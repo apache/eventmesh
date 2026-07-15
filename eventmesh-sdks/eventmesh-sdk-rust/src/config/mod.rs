@@ -21,9 +21,21 @@ pub mod grpc;
 pub mod identity;
 pub mod tls;
 
+#[cfg(feature = "grpc")]
+pub mod catalog;
+
+#[cfg(feature = "grpc")]
+pub mod workflow;
+
 pub use grpc::GrpcClientConfig;
 pub use identity::ClientIdentity;
 pub use tls::{TlsClientIdentity, TlsConfig, TlsConfigBuilder};
+
+#[cfg(feature = "grpc")]
+pub use catalog::{CatalogClientConfig, CatalogClientConfigBuilder};
+
+#[cfg(feature = "grpc")]
+pub use workflow::{WorkflowClientConfig, WorkflowClientConfigBuilder};
 
 #[cfg(feature = "http")]
 pub mod http;
