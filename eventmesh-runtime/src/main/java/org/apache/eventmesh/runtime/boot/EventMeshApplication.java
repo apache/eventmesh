@@ -280,12 +280,19 @@ public class EventMeshApplication {
         // dispatched through its LOCAL SubscriptionManager only and remote subscribers starved.
         org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore clusterSubs =
             new org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore(metaStore);
+        String internalToken = System.getProperty("eventmesh.admin.token");
+        if (internalToken == null || internalToken.isEmpty()) {
+            // #5453: /internal/forward is fail-closed without a token, so cross-instance
+            // forwarding cannot work until the operator configures one. Say so at boot.
+            log.error("cluster forwarding disabled: POST /internal/forward requires "
+                + "-Deventmesh.admin.token=<secret>; remote subscribers will not receive events");
+        }
         org.apache.eventmesh.runtime.cluster.ClusterCoordinator coordinator =
             new org.apache.eventmesh.runtime.cluster.ClusterCoordinator(
                 selfInstanceId, clusterSubs,
                 runtime.ingress()::deliverLocal,
                 new org.apache.eventmesh.runtime.cluster.HttpForwarder(
-                    clusterMembership, System.getProperty("eventmesh.admin.token")));
+                    clusterMembership, internalToken, internalPort()));
         runtime.ingress().withCluster(coordinator);
 
         // 5. #5359: flip the runtime's pull topology to PARTITION_OWNED_PULL and inject the shared
@@ -298,6 +305,19 @@ public class EventMeshApplication {
 
         log.info("cluster enabled (sticky + partition fencing): instance={} token={}",
             selfInstanceId, selfToken);
+    }
+
+    /**
+     * #5453: the port peers serve {@code POST /internal/forward} on ({@code -Deventmesh.internal.port}).
+     * -1 (default) keeps it on the traffic port, protected by the mandatory internal token.
+     */
+    private static int internalPort() {
+        try {
+            return Integer.parseInt(System.getProperty("eventmesh.internal.port", "-1"));
+        } catch (NumberFormatException e) {
+            log.warn("invalid eventmesh.internal.port, falling back to the traffic port: {}", e.toString());
+            return -1;
+        }
     }
 
     /** Start runtime + traffic HTTP + admin HTTP. Rolls back partial startup on failure (#5359). */
@@ -353,6 +373,10 @@ public class EventMeshApplication {
             clusterMembership.setSelfAddress(forwardAddr);
             httpServer.withClusterMembership(clusterMembership);
         }
+        // #5453: /internal/forward never shares the public traffic port when a dedicated
+        // internal listener is configured, and always requires the internal token.
+        httpServer.withInternalPort(internalPort());
+        httpServer.withInternalToken(System.getProperty("eventmesh.admin.token"));
         if (agentRegistrar != null) {
             httpServer.withAgentRegistrar(agentRegistrar);
         }

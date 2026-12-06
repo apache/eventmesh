@@ -722,6 +722,9 @@ public class CloudEventsClient {
     private boolean ack(String deliveryId) {
         ObjectNode body = mapper.createObjectNode();
         body.put("deliveryId", deliveryId);
+        // #5453: the runtime only completes a delivery for the client it was dispatched to, so
+        // the acknowledging client id must travel with the ACK.
+        body.put("clientId", clientId);
         return post(pollBaseUrl + "/events/ack", json(body), "application/json") == 200;
     }
 

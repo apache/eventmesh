@@ -43,6 +43,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
 import lombok.extern.slf4j.Slf4j;
@@ -68,11 +69,18 @@ public class UniHttpServer {
     /** §13.8.2 max message size — payloads larger than this are rejected with 413. */
     static final long MAX_MESSAGE_SIZE = 1024 * 1024;
 
+    /** #5453: the internal forwarding endpoint's own credential; unset = fail closed (503). */
+    private static final String INTERNAL_TOKEN_PROPERTY = "eventmesh.admin.token";
+
     private final UniIngressService ingress;
     private final UniAdminService admin;
     private final ObjectMapper mapper = new ObjectMapper();
 
     private HttpServer server;
+    /** #5453: optional dedicated listener for {@code /internal/forward} (never the traffic port). */
+    private HttpServer internalServer;
+    private int internalPort = -1;
+    private volatile String internalToken = System.getProperty(INTERNAL_TOKEN_PROPERTY);
     private javax.net.ssl.SSLContext sslContext;
     private org.apache.eventmesh.runtime.security.FilterChain filterChain;
     private org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
@@ -182,6 +190,23 @@ public class UniHttpServer {
     }
 
     /**
+     * #5453: serve {@code POST /internal/forward} on its own listener instead of the public
+     * traffic port. {@code port < 0} (the default) keeps it on the traffic port, where it is
+     * protected by the mandatory internal token instead. The listener binds to loopback unless
+     * {@code -Deventmesh.internal.bind} names another address.
+     */
+    public UniHttpServer withInternalPort(int port) {
+        this.internalPort = port;
+        return this;
+    }
+
+    /** #5453: override the internal forwarding token (tests; production reads {@code eventmesh.admin.token}). */
+    public UniHttpServer withInternalToken(String token) {
+        this.internalToken = token;
+        return this;
+    }
+
+    /**
      * Bind to {@code port} (0 = auto-select) and start serving.
      *
      * @return the actual bound port
@@ -205,38 +230,50 @@ public class UniHttpServer {
         } else {
             server = HttpServer.create(new InetSocketAddress(port), 0);
         }
-        server.createContext("/events/publish", this::publish);
-        server.createContext("/events/publish-batch", this::publishBatch);
-        server.createContext("/events/subscribe", this::subscribe);
-        server.createContext("/events/unsubscribe", this::unsubscribe);
-        server.createContext("/events/ack", this::ack);
-        // #5376: the receiving side of cross-instance forwarding (HttpForwarder POSTs here).
-        server.createContext("/internal/forward", this::internalForward);
-        server.createContext("/events/poll", this::poll);
-        server.createContext("/events/request", this::request);
-        server.createContext("/events/reply", this::reply);
-        server.createContext("/events/stream", this::stream);
-        server.createContext("/events/lite/create", this::liteCreate);
+        // #5453: every context is registered through register(..), which runs the security gate
+        // before the handler. A handler can no longer opt out of authorization by simply not
+        // calling checkSecurity(..).
+        register("/events/publish", this::publish, this::publishFrameTarget);
+        register("/events/publish-batch", this::publishBatch, this::publishBatchTarget);
+        register("/events/subscribe", this::subscribe, this::jsonBodyTarget);
+        register("/events/unsubscribe", this::unsubscribe, this::jsonBodyTarget);
+        register("/events/ack", this::ack, this::jsonBodyTarget);
+        register("/events/poll", this::poll, this::queryTarget);
+        register("/events/request", this::request, this::publishFrameTarget);
+        register("/events/reply", this::reply, this::jsonBodyTarget);
+        register("/events/stream", this::stream, this::queryTarget);
+        register("/events/lite/create", this::liteCreate, this::rawBodyTarget);
         // NOTE: publish-bytes/poll-bytes must precede publish/poll — HttpServer matches by longest
         // prefix and "/events/lite/publish" is a prefix of "/events/lite/publish-bytes".
-        server.createContext("/events/lite/publish-bytes", this::litePublishBytes);
-        server.createContext("/events/lite/poll-bytes", this::litePollBytes);
-        server.createContext("/events/lite/publish", this::litePublish);
-        server.createContext("/events/lite/poll", this::litePoll);
-        server.createContext("/agent/register", this::agentRegister);
-        server.createContext("/agent/ready", this::agentReady);
-        server.createContext("/agent/heartbeat", this::agentHeartbeat);
-        server.createContext("/agent/unregister", this::agentUnregister);
-        server.createContext("/session/open", this::sessionOpen);
-        server.createContext("/session/recommend", this::sessionRecommend);
-        server.createContext("/session/close", this::sessionClose);
-        server.createContext("/session/stream", this::sessionStream);
-        server.createContext("/session/publish", this::sessionPublish);
-        server.createContext("/session/subscribe", this::sessionSubscribe);
+        register("/events/lite/publish-bytes", this::litePublishBytes, this::rawBodyTarget);
+        register("/events/lite/poll-bytes", this::litePollBytes, this::queryTarget);
+        register("/events/lite/publish", this::litePublish, this::publishFrameTarget);
+        register("/events/lite/poll", this::litePoll, this::queryTarget);
+        register("/agent/register", this::agentRegister, this::jsonBodyTarget);
+        register("/agent/ready", this::agentReady, this::jsonBodyTarget);
+        register("/agent/heartbeat", this::agentHeartbeat, this::jsonBodyTarget);
+        register("/agent/unregister", this::agentUnregister, this::jsonBodyTarget);
+        register("/session/open", this::sessionOpen, this::jsonBodyTarget);
+        register("/session/recommend", this::sessionRecommend, this::queryTarget);
+        register("/session/close", this::sessionClose, this::pathTarget);
+        register("/session/stream", this::sessionStream, this::jsonBodyTarget);
+        register("/session/publish", this::sessionPublish, this::jsonBodyTarget);
+        register("/session/subscribe", this::sessionSubscribe, this::pathTarget);
         if (legacyBridge != null) {
-            server.createContext("/eventmesh/publish", this::legacyPublish);
-            server.createContext("/eventmesh/subscribe", this::legacySubscribe);
-            server.createContext("/eventmesh/unsubscribe", this::legacyUnsubscribe);
+            register("/eventmesh/publish", this::legacyPublish, this::rawBodyTarget);
+            register("/eventmesh/subscribe", this::legacySubscribe, this::rawBodyTarget);
+            register("/eventmesh/unsubscribe", this::legacyUnsubscribe, this::rawBodyTarget);
+        }
+        // #5376: the receiving side of cross-instance forwarding (HttpForwarder POSTs here).
+        // #5453: never on the public traffic port when a dedicated internal listener is configured.
+        if (internalPort >= 0) {
+            internalServer = HttpServer.create(internalBindAddress(internalPort), 0);
+            internalServer.createContext("/internal/forward", internalForwardHandler());
+            internalServer.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+            internalServer.start();
+            log.info("uni internal forward listener started on {}", internalServer.getAddress());
+        } else {
+            server.createContext("/internal/forward", internalForwardHandler());
         }
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.start();
@@ -250,6 +287,203 @@ public class UniHttpServer {
             server.stop(0);
             server = null;
         }
+        if (internalServer != null) {
+            internalServer.stop(0);
+            internalServer = null;
+        }
+    }
+
+    /** #5453: the internal listener binds to loopback unless {@code -Deventmesh.internal.bind} says otherwise. */
+    private static InetSocketAddress internalBindAddress(int port) {
+        String bind = System.getProperty("eventmesh.internal.bind");
+        return bind == null || bind.isEmpty()
+            ? new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), port)
+            : new InetSocketAddress(bind, port);
+    }
+
+    /** The bound internal forwarding port, or -1 when it is served on the traffic port. */
+    public int internalBoundPort() {
+        return internalServer == null ? -1 : internalServer.getAddress().getPort();
+    }
+
+    // ---- #5453: single security enforcement point ----
+
+    /**
+     * Everything the gate needs to know about a request, resolved once before the handler runs —
+     * plus the already-read body / parsed JSON / built frames, so the handler reuses exactly the
+     * same bytes instead of reading the stream a second time.
+     *
+     * <p>#5453: this is deliberately NOT cached in {@code HttpExchange} attributes — the JDK stores
+     * those per <i>context</i>, not per request, so a second request on the same path would see the
+     * first request's body.</p>
+     */
+    private static final class GateTarget {
+
+        private final String topic;
+        private final String clientId;
+        private final byte[] body;
+        private final JsonNode json;
+        private final EventMeshFrame frame;
+        private final List<EventMeshFrame> frames;
+
+        GateTarget(String topic, String clientId, byte[] body, JsonNode json,
+            EventMeshFrame frame, List<EventMeshFrame> frames) {
+            this.topic = topic;
+            this.clientId = clientId;
+            this.body = body;
+            this.json = json;
+            this.frame = frame;
+            this.frames = frames;
+        }
+
+        static GateTarget of(String topic, String clientId) {
+            return new GateTarget(topic, clientId, null, null, null, null);
+        }
+
+        /** The request body, or {@code null} when the resolver did not read one. */
+        byte[] body() {
+            return body;
+        }
+
+        /** The request body parsed as JSON, or {@code null} when the resolver did not parse one. */
+        JsonNode json() {
+            return json;
+        }
+    }
+
+    /** Resolves the gate target of a request; reads the body exactly once. */
+    private interface TargetResolver {
+        GateTarget resolve(HttpExchange exchange) throws IOException;
+    }
+
+    /** A handler that receives the resolved (and already gated) request. */
+    private interface GatedHandler {
+        void handle(HttpExchange exchange, GateTarget target) throws IOException;
+    }
+
+    /**
+     * Register a context whose every request passes the gate first. A batch target is checked
+     * element by element, exactly like the single-event path, and the whole request is rejected
+     * before anything is published when any element is denied.
+     */
+    private void register(String path, GatedHandler handler, TargetResolver resolver) {
+        server.createContext(path, exchange -> {
+            GateTarget target = resolver.resolve(exchange);
+            if (target.frames != null && !target.frames.isEmpty()) {
+                for (EventMeshFrame frame : target.frames) {
+                    if (!checkSecurity(exchange, target.topic, target.clientId, frame)) {
+                        return;
+                    }
+                }
+            } else if (!checkSecurity(exchange, target.topic, target.clientId, target.frame)) {
+                return;
+            }
+            handler.handle(exchange, target);
+        });
+    }
+
+    /** Identity from the query string ({@code topic} / {@code clientId}). */
+    private GateTarget queryTarget(HttpExchange exchange) {
+        return GateTarget.of(param(exchange.getRequestURI(), "topic"), param(exchange.getRequestURI(), "clientId"));
+    }
+
+    /** Identity from the JSON body ({@code topic} / {@code clientId}). */
+    private GateTarget jsonBodyTarget(HttpExchange exchange) throws IOException {
+        byte[] body = readAll(exchange);
+        JsonNode json;
+        try {
+            json = body.length == 0 ? mapper.createObjectNode() : mapper.readTree(body);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            // #5453: a malformed body must still be gated (authentication first) and then answered
+            // with the handler's own 400, never with an unhandled 500 from the wrapper.
+            json = mapper.createObjectNode();
+        }
+        return new GateTarget(text(json, "topic"), text(json, "clientId"), body, json, null, null);
+    }
+
+    /** No body identity (session paths carry their session id in the path; #5454 adds the admin policy). */
+    private GateTarget pathTarget(HttpExchange exchange) {
+        return GateTarget.of(null, null);
+    }
+
+    /** Opaque body (legacy bridge, lite publish-bytes): the gate still authenticates the caller. */
+    private GateTarget rawBodyTarget(HttpExchange exchange) throws IOException {
+        return new GateTarget(param(exchange.getRequestURI(), "topic"), null, readAll(exchange), null, null, null);
+    }
+
+    /**
+     * Single-event CloudEvents body: build the frame so signature / ACL filters see the real
+     * payload. A malformed body yields a null frame — the gate still authenticates, and the
+     * handler answers with its own 400 (including the A2A class-confusion hint).
+     */
+    private GateTarget publishFrameTarget(HttpExchange exchange) throws IOException {
+        String topic = param(exchange.getRequestURI(), "topic");
+        byte[] body = readAll(exchange);
+        EventMeshFrame frame = null;
+        try {
+            frame = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(body));
+        } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException ignored) {
+            // malformed body — the handler reports it
+        }
+        return new GateTarget(topic, null, body, null, frame, null);
+    }
+
+    /** Batch CloudEvents array: every element is gated exactly like a single publish. */
+    private GateTarget publishBatchTarget(HttpExchange exchange) throws IOException {
+        String topic = param(exchange.getRequestURI(), "topic");
+        byte[] body = readAll(exchange);
+        List<EventMeshFrame> frames = null;
+        try {
+            JsonNode node = mapper.readTree(body);
+            if (node.isArray()) {
+                frames = new java.util.ArrayList<>(node.size());
+                for (JsonNode el : node) {
+                    frames.add(FrameAdaptors.get("cloudevents")
+                        .toFrame(new ByteTransport(mapper.writeValueAsBytes(el))));
+                }
+            }
+        } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException
+            | com.fasterxml.jackson.core.JsonProcessingException ignored) {
+            // malformed body — the handler reports it
+        }
+        return new GateTarget(topic, null, body, null, null, frames);
+    }
+
+    /**
+     * #5453: {@code POST /internal/forward} is not a data-plane endpoint — it authenticates with
+     * the internal token, which is now mandatory (fail closed with 503 when unset) and compared in
+     * constant time.
+     */
+    private HttpHandler internalForwardHandler() {
+        return exchange -> {
+            if (!"POST".equals(exchange.getRequestMethod())) {
+                writeJson(exchange, 405, error("method not allowed"));
+                return;
+            }
+            String token = internalToken;
+            if (token == null || token.isEmpty()) {
+                writeJson(exchange, 503, error("internal forwarding is fail-closed: set -D"
+                    + INTERNAL_TOKEN_PROPERTY + "=<secret> to enable cross-instance forwarding"));
+                return;
+            }
+            String header = exchange.getRequestHeaders().getFirst("Authorization");
+            if (!constantTimeEquals("Bearer " + token, header)) {
+                log.warn("internal forward rejected from {}: bad or missing internal token",
+                    exchange.getRemoteAddress());
+                writeJson(exchange, 401, error("unauthorized"));
+                return;
+            }
+            internalForward(exchange);
+        };
+    }
+
+    /** Length-independent, content constant-time comparison (#5446 pattern). */
+    private static boolean constantTimeEquals(String expected, String actual) {
+        if (actual == null) {
+            return false;
+        }
+        return java.security.MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8), actual.getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -257,17 +491,20 @@ public class UniHttpServer {
      */
     private org.apache.eventmesh.runtime.security.gate.RequestContext.Operation inferOperation(HttpExchange exchange) {
         String path = exchange.getRequestURI().getPath();
-        if (path.startsWith("/events/publish") || path.startsWith("/events/lite/publish")) {
+        if (path.startsWith("/events/publish") || path.startsWith("/events/lite/publish")
+                || path.startsWith("/events/reply") || path.startsWith("/eventmesh/publish")) {
             return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.PUBLISH;
         }
         if (path.startsWith("/events/poll") || path.startsWith("/events/subscribe")
-                || path.startsWith("/events/lite/poll") || path.startsWith("/session/subscribe")) {
+                || path.startsWith("/events/unsubscribe") || path.startsWith("/events/stream")
+                || path.startsWith("/events/lite/poll") || path.startsWith("/session/subscribe")
+                || path.startsWith("/eventmesh/subscribe") || path.startsWith("/eventmesh/unsubscribe")) {
             return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE;
         }
         if (path.startsWith("/events/ack")) {
             return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.ACK;
         }
-        if (path.startsWith("/agent/") || path.startsWith("/session/open") || path.startsWith("/session/close")) {
+        if (path.startsWith("/agent/") || path.startsWith("/session/")) {
             return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.ADMIN;
         }
         return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.PUBLISH;
@@ -296,21 +533,26 @@ public class UniHttpServer {
     }
 
     /**
-     * Run the security filter chain (if configured) for any request. Returns true if allowed,
+     * Run the security gate / filter chain (if configured) for any request. Returns true if allowed,
      * false if already rejected (response written).
+     *
+     * <p>#5453: called exactly once per request, from the registration wrapper — never from a
+     * handler — so no endpoint can serve traffic without an authorization decision.</p>
      */
-    private boolean checkSecurity(HttpExchange exchange, String topic, String clientId) throws IOException {
+    private boolean checkSecurity(HttpExchange exchange, String topic, String clientId, EventMeshFrame frame)
+        throws IOException {
         if (securityGate != null) {
             org.apache.eventmesh.runtime.security.gate.RequestContext rc =
                 org.apache.eventmesh.runtime.security.gate.RequestContext.builder(inferOperation(exchange))
                     .topic(topic)
                     .clientId(clientId)
+                    .tenantId(frame == null ? null : frame.attributes().get("emtenantid"))
                     .credential(exchange.getRequestHeaders().getFirst("Authorization"))
                     .remoteAddress(exchange.getRemoteAddress().getAddress().getHostAddress())
                     .source("http")
                     .traceContext(java.util.Collections.emptyMap())
                     .build();
-            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc, null);
+            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc, frame);
             if (!decision.isAllowed()) {
                 writeJson(exchange, decision.getRejectStatus(), error(decision.getReason()));
                 return false;
@@ -321,7 +563,7 @@ public class UniHttpServer {
             return true;
         }
         String credential = exchange.getRequestHeaders().getFirst("Authorization");
-        String tenant = null;
+        String tenant = frame == null ? null : frame.attributes().get("emtenantid");
         // #5457: carry the request action so AclFilter can distinguish publish from subscribe.
         org.apache.eventmesh.runtime.security.FilterContext ctx =
             new org.apache.eventmesh.runtime.security.FilterContext(topic, clientId, tenant, credential,
@@ -331,8 +573,8 @@ public class UniHttpServer {
         // security-check frame so the filter chain has *something* to evaluate. The filters
         // themselves read tenant / credential from the FilterContext, so a frame with empty
         // attributes is sufficient for the auth/acl decision (#5299 sub-PR B).
-        org.apache.eventmesh.common.wire.EventMeshFrame stubFrame =
-            org.apache.eventmesh.common.wire.EventMeshFrame.event(java.util.Collections.emptyMap(), new byte[0]);
+        org.apache.eventmesh.common.wire.EventMeshFrame stubFrame = frame != null ? frame
+            : org.apache.eventmesh.common.wire.EventMeshFrame.event(java.util.Collections.emptyMap(), new byte[0]);
         org.apache.eventmesh.runtime.security.FilterVerdict verdict = filterChain.check(stubFrame, ctx);
         if (!verdict.isAllowed()) {
             writeJson(exchange, verdict.getRejectStatus(), error(verdict.getReason()));
@@ -343,7 +585,7 @@ public class UniHttpServer {
 
     // ---- handlers ----
 
-    private void publish(HttpExchange exchange) throws IOException {
+    private void publish(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -365,59 +607,27 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic'"));
             return;
         }
-        byte[] body = readAll(exchange);
-        EventMeshFrame frame;
-        try {
-            // Ingress: structured CloudEvents JSON bytes → internal EventMeshFrame.
-            // (#5299: runtime no longer touches io.cloudevents.CloudEvent directly on the ingress
-            // path; the protocol adaptor owns the conversion.)
-            frame = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(body));
-        } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException e) {
-            // #5225 / #5405: an A2A JSON-RPC body posted here is the most common class confusion —
-            // point the caller at the gateway endpoints instead of an opaque transform error.
-            if (looksLikeA2aJsonRpc(body)) {
-                writeJson(exchange, 400, error(
-                    "this endpoint accepts CloudEvents JSON, not A2A JSON-RPC; post A2A task "
-                    + "requests to the A2A gateway instead (POST /a2a/tasks on the a2a port, "
-                    + "default 10108, enabled via -Deventmesh.a2a.enabled=true)"));
-                return;
-            }
-            writeJson(exchange, 400, error("invalid CloudEvent: " + e.getMessage()));
-            return;
-        }
-        // Security filter chain (§4.5): auth/acl/signature run before the event enters the pipeline.
-        // #5299 sub-PR B: filters now read directly from EventMeshFrame.attributes() — no more
-        // CE bridge. Tenant still comes from the CloudEvent extension ("emtenantid") which the
-        // cloudevents FrameAdaptor round-trips into frame attributes under the same key.
-        // #5304: unified gate (auth + ACL + quota + audit) when installed; legacy
-        // filterChain path retained for deployments that only configured the chain.
-        if (securityGate != null) {
-            String credential = exchange.getRequestHeaders().getFirst("Authorization");
-            String tenant = frame.attributes().get("emtenantid");
-            org.apache.eventmesh.runtime.security.gate.RequestContext rc =
-                org.apache.eventmesh.runtime.security.gate.RequestContext.builder(
-                        org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.PUBLISH)
-                    .topic(topic)
-                    .tenantId(tenant)
-                    .credential(credential)
-                    .remoteAddress(exchange.getRemoteAddress().getAddress().getHostAddress())
-                    .source("http")
-                    .build();
-            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc, frame);
-            if (!decision.isAllowed()) {
-                writeJson(exchange, decision.getRejectStatus(), error(decision.getReason()));
-                return;
-            }
-        } else if (filterChain != null) {
-            String credential = exchange.getRequestHeaders().getFirst("Authorization");
-            String tenant = frame.attributes().get("emtenantid");
-            org.apache.eventmesh.runtime.security.FilterContext ctx =
-                new org.apache.eventmesh.runtime.security.FilterContext(topic, null, tenant, credential,
-                    exchange.getRemoteAddress().getAddress().getHostAddress(),
-                    org.apache.eventmesh.runtime.security.AclRule.Action.PUBLISH);
-            org.apache.eventmesh.runtime.security.FilterVerdict verdict = filterChain.check(frame, ctx);
-            if (!verdict.isAllowed()) {
-                writeJson(exchange, verdict.getRejectStatus(), error(verdict.getReason()));
+        byte[] body = target.body();
+        // #5453: the registration wrapper already built (and gated) this frame; re-parse only when
+        // the body was not parseable, so the caller still gets the specific 400 below.
+        EventMeshFrame frame = target.frame;
+        if (frame == null) {
+            try {
+                // Ingress: structured CloudEvents JSON bytes → internal EventMeshFrame.
+                // (#5299: runtime no longer touches io.cloudevents.CloudEvent directly on the ingress
+                // path; the protocol adaptor owns the conversion.)
+                frame = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(body));
+            } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException e) {
+                // #5225 / #5405: an A2A JSON-RPC body posted here is the most common class confusion —
+                // point the caller at the gateway endpoints instead of an opaque transform error.
+                if (looksLikeA2aJsonRpc(body)) {
+                    writeJson(exchange, 400, error(
+                        "this endpoint accepts CloudEvents JSON, not A2A JSON-RPC; post A2A task "
+                        + "requests to the A2A gateway instead (POST /a2a/tasks on the a2a port, "
+                        + "default 10108, enabled via -Deventmesh.a2a.enabled=true)"));
+                    return;
+                }
+                writeJson(exchange, 400, error("invalid CloudEvent: " + e.getMessage()));
                 return;
             }
         }
@@ -437,7 +647,7 @@ public class UniHttpServer {
     }
 
     /** Batch publish (§13.7.3): body is a CloudEvent JSON array → 202 Accepted. */
-    private void publishBatch(HttpExchange exchange) throws IOException {
+    private void publishBatch(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -448,17 +658,22 @@ public class UniHttpServer {
             return;
         }
         try {
-            com.fasterxml.jackson.databind.JsonNode node = mapper.readTree(readAll(exchange));
-            if (!node.isArray()) {
-                writeJson(exchange, 400, error("expected a CloudEvent JSON array"));
-                return;
-            }
-            // Batch ingress: each element is a CloudEvents-JSON object → internal EventMeshFrame.
-            // (#5299)
-            java.util.List<EventMeshFrame> frames = new java.util.ArrayList<>(node.size());
-            for (com.fasterxml.jackson.databind.JsonNode el : node) {
-                frames.add(FrameAdaptors.get("cloudevents")
-                    .toFrame(new ByteTransport(mapper.writeValueAsBytes(el))));
+            // #5453: the wrapper already parsed (and gated) every element with the same ACL /
+            // signature / quota checks the single-event path applies; reuse those frames.
+            List<EventMeshFrame> frames = target.frames;
+            if (frames == null) {
+                JsonNode node = mapper.readTree(target.body());
+                if (!node.isArray()) {
+                    writeJson(exchange, 400, error("expected a CloudEvent JSON array"));
+                    return;
+                }
+                // Batch ingress: each element is a CloudEvents-JSON object → internal EventMeshFrame.
+                // (#5299)
+                frames = new java.util.ArrayList<>(node.size());
+                for (JsonNode el : node) {
+                    frames.add(FrameAdaptors.get("cloudevents")
+                        .toFrame(new ByteTransport(mapper.writeValueAsBytes(el))));
+                }
             }
             ingress.publishBatchFrames(topic, frames).get(30, TimeUnit.SECONDS);
             writeJson(exchange, 202, ack("accepted"));
@@ -471,20 +686,17 @@ public class UniHttpServer {
         }
     }
 
-    private void subscribe(HttpExchange exchange) throws IOException {
+    private void subscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String clientId = text(body, "clientId");
         String topic = text(body, "topic");
         String modeName = text(body, "mode");
         if (clientId == null || topic == null || modeName == null) {
             writeJson(exchange, 400, error("missing clientId/topic/mode"));
-            return;
-        }
-        if (!checkSecurity(exchange, topic, clientId)) {
             return;
         }
         DistributionMode mode = DistributionMode.valueOf(modeName);
@@ -505,12 +717,12 @@ public class UniHttpServer {
      * </ul>
      * Returns {@code {removed: true|false}}.
      */
-    private void unsubscribe(HttpExchange exchange) throws IOException {
+    private void unsubscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String clientId = text(body, "clientId");
         String topic = text(body, "topic");
         if (clientId == null) {
@@ -530,23 +742,14 @@ public class UniHttpServer {
      * #5376: receiving side of cross-instance forwarding. A partition-owning peer POSTs
      * {@code {"clientId":..,"topic":..,"frameB64":..}}; we decode the frame and deliver through
      * the local reliable path (same as a local poll dispatch), so ACK/redelivery semantics are
-     * identical for forwarded and local deliveries. 401 without the internal token when one is
-     * configured (the forwarder sends it from eventmesh.admin.token).
+     * identical for forwarded and local deliveries.
+     *
+     * <p>#5453: the internal token is mandatory (see {@link #internalForwardHandler()}) and an
+     * unknown {@code clientId} is answered with 404 instead of silently creating a buffer for it.</p>
      */
     private void internalForward(HttpExchange exchange) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        String token = System.getProperty("eventmesh.admin.token");
-        if (token != null && !token.isEmpty()) {
-            String header = exchange.getRequestHeaders().getFirst("Authorization");
-            if (header == null || !header.equals("Bearer " + token)) {
-                writeJson(exchange, 401, error("unauthorized"));
-                return;
-            }
-        }
-        JsonNode body = readJson(exchange);
+        byte[] raw = readAll(exchange);
+        JsonNode body = raw.length == 0 ? mapper.createObjectNode() : mapper.readTree(raw);
         String clientId = text(body, "clientId");
         String topic = text(body, "topic");
         String frameB64 = text(body, "frameB64");
@@ -569,15 +772,29 @@ public class UniHttpServer {
         }
     }
 
-    private void ack(HttpExchange exchange) throws IOException {
+    private void ack(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String deliveryId = text(body, "deliveryId");
+        String clientId = text(body, "clientId");
         if (deliveryId == null) {
             writeJson(exchange, 400, error("missing deliveryId"));
+            return;
+        }
+        if (clientId == null) {
+            // #5453: without the acknowledging client we cannot tell whose delivery this is.
+            writeJson(exchange, 400, error("missing clientId"));
+            return;
+        }
+        // #5453: a delivery may only be completed by the client it was dispatched to. Completing
+        // a foreign delivery advanced that subscriber's offset and lost the message for its owner.
+        String owner = ingress.deliveryOwner(deliveryId);
+        if (owner != null && !owner.equals(clientId)) {
+            log.warn("ack rejected: delivery {} belongs to another client (caller={})", deliveryId, clientId);
+            writeJson(exchange, 403, error("delivery does not belong to client " + clientId));
             return;
         }
         try {
@@ -605,7 +822,7 @@ public class UniHttpServer {
         return m;
     }
 
-    private void poll(HttpExchange exchange) throws IOException {
+    private void poll(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -613,9 +830,6 @@ public class UniHttpServer {
         String clientId = param(exchange.getRequestURI(), "clientId");
         if (clientId == null) {
             writeJson(exchange, 400, error("missing clientId"));
-            return;
-        }
-        if (!checkSecurity(exchange, null, clientId)) {
             return;
         }
         int max = intParam(exchange.getRequestURI(), "max", 100);
@@ -648,7 +862,7 @@ public class UniHttpServer {
         writeJson(exchange, 200, out);
     }
 
-    private void request(HttpExchange exchange) throws IOException {
+    private void request(HttpExchange exchange, GateTarget target) throws IOException {
         // §17 blocking request-reply: body = CloudEvent; reply returned as the response body.
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
@@ -658,10 +872,9 @@ public class UniHttpServer {
         long timeout = longParam(exchange.getRequestURI(), "timeoutMs", 30_000L);
         try {
             // Ingress: structured CloudEvents JSON body → internal EventMeshFrame. (#5299)
-            EventMeshFrame event = FrameAdaptors.get("cloudevents")
-                .toFrame(new ByteTransport(readAll(exchange)));
-            if (!checkSecurity(exchange, topic, null)) {
-                return;
+            EventMeshFrame event = target.frame;
+            if (event == null) {
+                event = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(target.body()));
             }
             // request-reply: send Frame in, get Frame back, then serialize to CloudEvents JSON
             // for the response body via the egress adapter.
@@ -677,13 +890,13 @@ public class UniHttpServer {
         }
     }
 
-    private void reply(HttpExchange exchange) throws IOException {
+    private void reply(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
         try {
-            JsonNode body = readJson(exchange);
+            JsonNode body = target.json();
             String corrId = text(body, "correlationId");
             // Ingress: CloudEvents JSON → internal EventMeshFrame. (#5299)
             EventMeshFrame replyEvent = FrameAdaptors.get("cloudevents")
@@ -699,7 +912,7 @@ public class UniHttpServer {
         }
     }
 
-    private void stream(HttpExchange exchange) throws IOException {
+    private void stream(HttpExchange exchange, GateTarget target) throws IOException {
         // SSE: hold the response open and pump buffered events to the client (§5). Blocks this
         // thread until the client disconnects; Java-21 virtual threads (Phase 7) will make this cheap.
         if (!"GET".equals(exchange.getRequestMethod())) {
@@ -740,7 +953,7 @@ public class UniHttpServer {
     // ---- lite topic handlers (RIP-83, 5.x-only) ----
 
     /** {@code POST /events/lite/create?topic=<parent>&lite=<lite>} — ensure parent is lite-capable + declare lite sub-topic. */
-    private void liteCreate(HttpExchange exchange) throws IOException {
+    private void liteCreate(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -755,11 +968,8 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
             return;
         }
-        if (!checkSecurity(exchange, parent, null)) {
-            return;
-        }
         try {
-            readAll(exchange); // drain any body
+            target.body(); // drain any body
             int qc = intParam(exchange.getRequestURI(), "queueCount", 4);
             if (qc == 4) {
                 ingress.createLiteTopic(parent, lite);
@@ -773,7 +983,7 @@ public class UniHttpServer {
     }
 
     /** {@code POST /events/lite/publish?topic=<parent>&lite=<lite>} body=structured CloudEvent → 202. */
-    private void litePublish(HttpExchange exchange) throws IOException {
+    private void litePublish(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -788,13 +998,12 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
             return;
         }
-        if (!checkSecurity(exchange, parent, null)) {
-            return;
-        }
         try {
             // Ingress: structured CloudEvents JSON body → internal EventMeshFrame. (#5299)
-            EventMeshFrame event = FrameAdaptors.get("cloudevents")
-                .toFrame(new ByteTransport(readAll(exchange)));
+            EventMeshFrame event = target.frame;
+            if (event == null) {
+                event = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(target.body()));
+            }
             ingress.publishLiteFrame(parent, lite, event).get(10, TimeUnit.SECONDS);
             writeJson(exchange, 202, ack("accepted"));
         } catch (Exception e) {
@@ -803,7 +1012,7 @@ public class UniHttpServer {
     }
 
     /** {@code GET /events/lite/poll?topic=<parent>&lite=<lite>&max=&timeoutMs=} → CloudEvent JSON array from the LMQ. */
-    private void litePoll(HttpExchange exchange) throws IOException {
+    private void litePoll(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -816,9 +1025,6 @@ public class UniHttpServer {
         String lite = param(exchange.getRequestURI(), "lite");
         if (parent == null || lite == null) {
             writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        if (!checkSecurity(exchange, parent, null)) {
             return;
         }
         try {
@@ -845,7 +1051,7 @@ public class UniHttpServer {
      * serialization. The request body IS the frame bytes (Content-Type arbitrary). The internal
      * runtime↔agent streaming wire uses this endpoint (§1.3). 202 on success.
      */
-    private void litePublishBytes(HttpExchange exchange) throws IOException {
+    private void litePublishBytes(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -860,11 +1066,8 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
             return;
         }
-        if (!checkSecurity(exchange, parent, null)) {
-            return;
-        }
         try {
-            byte[] payload = readAll(exchange);
+            byte[] payload = target.body();
             if (payload.length == 0) {
                 writeJson(exchange, 400, error("empty body"));
                 return;
@@ -881,7 +1084,7 @@ public class UniHttpServer {
      * base64-encoded raw payloads from the LMQ (each a {@link org.apache.eventmesh.common.wire.EventMeshFrame}).
      * The byte counterpart of {@link #litePoll}; used by the agent over the internal streaming wire.
      */
-    private void litePollBytes(HttpExchange exchange) throws IOException {
+    private void litePollBytes(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -894,9 +1097,6 @@ public class UniHttpServer {
         String lite = param(exchange.getRequestURI(), "lite");
         if (parent == null || lite == null) {
             writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        if (!checkSecurity(exchange, parent, null)) {
             return;
         }
         try {
@@ -918,7 +1118,7 @@ public class UniHttpServer {
 
     // ---- agent control endpoints (§5.2) ----
 
-    private void agentRegister(HttpExchange exchange) throws IOException {
+    private void agentRegister(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -927,7 +1127,7 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String agentId = text(body, "agentId");
         if (agentId == null) {
             writeJson(exchange, 400, error("missing 'agentId'"));
@@ -949,7 +1149,7 @@ public class UniHttpServer {
         }
     }
 
-    private void agentReady(HttpExchange exchange) throws IOException {
+    private void agentReady(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -958,7 +1158,7 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        String agentId = text(readJson(exchange), "agentId");
+        String agentId = text(target.json(), "agentId");
         if (agentId == null) {
             writeJson(exchange, 400, error("missing 'agentId'"));
             return;
@@ -966,7 +1166,7 @@ public class UniHttpServer {
         writeJson(exchange, agentRegistrar.ready(agentId) ? 200 : 404, ack("ok"));
     }
 
-    private void agentHeartbeat(HttpExchange exchange) throws IOException {
+    private void agentHeartbeat(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -975,7 +1175,7 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String agentId = text(body, "agentId");
         if (agentId == null) {
             writeJson(exchange, 400, error("missing 'agentId'"));
@@ -985,7 +1185,7 @@ public class UniHttpServer {
         writeJson(exchange, agentRegistrar.heartbeat(agentId, activeSessions) ? 200 : 404, ack("ok"));
     }
 
-    private void agentUnregister(HttpExchange exchange) throws IOException {
+    private void agentUnregister(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -994,7 +1194,7 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        String agentId = text(readJson(exchange), "agentId");
+        String agentId = text(target.json(), "agentId");
         if (agentId == null) {
             writeJson(exchange, 400, error("missing 'agentId'"));
             return;
@@ -1003,7 +1203,7 @@ public class UniHttpServer {
         writeJson(exchange, 200, ack("ok"));
     }
 
-    private void sessionOpen(HttpExchange exchange) throws IOException {
+    private void sessionOpen(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1012,7 +1212,7 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("matchmaker not configured"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String clientId = text(body, "clientId");
         if (clientId == null) {
             writeJson(exchange, 400, error("missing 'clientId'"));
@@ -1040,7 +1240,7 @@ public class UniHttpServer {
      * wins; byte-rate/CPU dominate so a heavy client doesn't pile onto one instance. Overload
      * avoidance: instances past the load threshold have their score inflated (negative feedback).
      */
-    private void sessionRecommend(HttpExchange exchange) throws IOException {
+    private void sessionRecommend(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1113,7 +1313,7 @@ public class UniHttpServer {
         return advertisedAddr != null && !advertisedAddr.isEmpty() ? "http://" + advertisedAddr : "";
     }
 
-    private void sessionClose(HttpExchange exchange) throws IOException {
+    private void sessionClose(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1144,7 +1344,7 @@ public class UniHttpServer {
      * channel via the router, publishes one STREAM_REQ, and drains CHUNKs to the client until a terminal
      * chunk, the deadline, or disconnect.
      */
-    private void sessionStream(HttpExchange exchange) throws IOException {
+    private void sessionStream(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1163,7 +1363,7 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing sessionId in path"));
             return;
         }
-        JsonNode body = readJson(exchange);
+        JsonNode body = target.json();
         String prompt = text(body, "prompt");
         if (prompt == null) {
             writeJson(exchange, 400, error("missing 'prompt' in body"));
@@ -1256,7 +1456,7 @@ public class UniHttpServer {
      * lite key is derived deterministically from {@code sessionId} ({@code session.<sessionId>}), so
      * the publisher and subscriber always agree on the physical topic. One POST per chunk.
      */
-    private void sessionPublish(HttpExchange exchange) throws IOException {
+    private void sessionPublish(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1277,7 +1477,7 @@ public class UniHttpServer {
             return;
         }
         org.apache.eventmesh.common.stream.StreamChunk chunk =
-            mapper.treeToValue(readJson(exchange), org.apache.eventmesh.common.stream.StreamChunk.class);
+            mapper.treeToValue(target.json(), org.apache.eventmesh.common.stream.StreamChunk.class);
         if (chunk == null) {
             writeJson(exchange, 400, error("missing StreamChunk body"));
             return;
@@ -1299,7 +1499,7 @@ public class UniHttpServer {
      * from the head of the lite (persistence-backed), so a crashed-and-restarted consumer resyncs
      * without coordination. One subscriber per session at a time.
      */
-    private void sessionSubscribe(HttpExchange exchange) throws IOException {
+    private void sessionSubscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
@@ -1357,26 +1557,26 @@ public class UniHttpServer {
 
     // ---- legacy /eventmesh/* handlers (old EventMeshHttpClient compat) ----
 
-    private void legacyPublish(HttpExchange exchange) throws IOException {
+    private void legacyPublish(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
         try {
-            legacyBridge.publish(readAll(exchange)).get(10, TimeUnit.SECONDS);
+            legacyBridge.publish(target.body()).get(10, TimeUnit.SECONDS);
             writeJson(exchange, 200, ack("ok"));
         } catch (Exception e) {
             writeJson(exchange, 500, error("legacy publish failed: " + e.getMessage()));
         }
     }
 
-    private void legacySubscribe(HttpExchange exchange) throws IOException {
+    private void legacySubscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
         try {
-            legacyBridge.subscribe(readAll(exchange));
+            legacyBridge.subscribe(target.body());
             writeJson(exchange, 200, ack("ok"));
         } catch (IllegalArgumentException e) {
             writeJson(exchange, 400, error("legacy subscribe failed: " + e.getMessage()));
@@ -1385,12 +1585,12 @@ public class UniHttpServer {
         }
     }
 
-    private void legacyUnsubscribe(HttpExchange exchange) throws IOException {
+    private void legacyUnsubscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        int removed = legacyBridge.unsubscribe(readAll(exchange));
+        int removed = legacyBridge.unsubscribe(target.body());
         java.util.Map<String, Object> out = new java.util.HashMap<>();
         out.put("status", "ok");
         out.put("removed", removed);
@@ -1444,11 +1644,6 @@ public class UniHttpServer {
 
     private byte[] readAll(HttpExchange exchange) throws IOException {
         return exchange.getRequestBody().readAllBytes();
-    }
-
-    private JsonNode readJson(HttpExchange exchange) throws IOException {
-        byte[] body = readAll(exchange);
-        return body.length == 0 ? mapper.createObjectNode() : mapper.readTree(body);
     }
 
     private static String text(JsonNode node, String field) {
