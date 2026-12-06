@@ -116,6 +116,29 @@ opt out of authorization by simply not calling `checkSecurity(..)`.
   port, and `HttpForwarder` targets that port. An unknown `clientId` is answered with 404 —
   `deliverLocal` no longer creates a buffer for a client it does not know.
 
+## Agent / session control plane (issue #5454)
+
+`/agent/*` and `/session/*` are **administrative** operations (`RequestContext.Operation.ADMIN`) and
+are authenticated with their own credential, distinct from the data-plane token validated by the
+gate's `TokenAuthFilter`:
+
+- `-Deventmesh.security.adminToken=<secret>` (falls back to `eventmesh.admin.token`); compared in
+  constant time. **No token configured → 503** — the control plane is fail-closed, so an operator
+  cannot expose the agent registry or another party's session by forgetting to configure one.
+- A data-plane token is rejected with **401** on every control-plane endpoint; it grants nothing
+  there.
+- `sessionStream` / `sessionPublish` / `sessionSubscribe` / `sessionClose` additionally verify that
+  the caller is a **participant** of the addressed `sessionId` (`clientId` or `agentId` from the
+  session record, supplied in the body or query): a non-participant gets **403**, an unknown
+  session **404**, and the check runs *before* any capability probe so a stranger learns nothing
+  about the runtime.
+- `/session/recommend` (live cluster membership + per-instance load) requires the control-plane
+  credential as well.
+
+The ACL-layer half of the admin policy — `RequestContext.aclAction()` must not degrade into "any
+rule matches" for `ADMIN` / `CONNECTOR` — is addressed by #5457 (explicit `ADMIN` / `CONNECTOR`
+rule actions, unknown action denied).
+
 ## Where the code lives
 
 | Piece | Location |

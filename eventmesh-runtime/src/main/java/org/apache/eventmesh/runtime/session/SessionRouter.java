@@ -317,6 +317,15 @@ public class SessionRouter {
         return sessionStreamParent != null;
     }
 
+    /**
+     * #5454: the session's participants ({@code clientId} / {@code agentId}), or {@code null} when
+     * the session is unknown. The HTTP control plane uses it to refuse a caller that is not a
+     * party to the session it addresses.
+     */
+    public SessionRegistry.SessionMeta sessionOf(String sessionId) {
+        return registry == null ? null : registry.session(sessionId);
+    }
+
     /** Total active streams (mode-1 in-flight turns + mode-2 subscribers) for load metering. */
     public int activeStreamCount() {
         return sinks.size() + subscribeSinks.size();

@@ -84,6 +84,8 @@ class UniHttpServerGateCoverageTest {
         server = new UniHttpServer(ingress, new UniAdminService(ingress))
             .withSecurityGate(new SecurityGate(new FilterChain(filters), null, null))
             .withInternalToken("internal-secret")
+            // #5454: the agent/session control plane has its own credential
+            .withAdminToken("admin-secret")
             .withLegacyEndpoints(new LegacyHttpBridge(ingress, null, null, null, null));
         boundPort = server.start(0);
     }
