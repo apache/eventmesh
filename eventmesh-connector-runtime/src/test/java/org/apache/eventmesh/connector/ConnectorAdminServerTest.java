@@ -18,6 +18,7 @@
 package org.apache.eventmesh.connector;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
@@ -37,20 +38,30 @@ import io.cloudevents.CloudEvent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+/**
+ * Connector Runtime control plane: bearer-token authentication (fail-closed), loopback binding and
+ * the connector-class allow-list (issue #5446).
+ */
 class ConnectorAdminServerTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String FAKE_SOURCE =
         "org.apache.eventmesh.connector.ConnectorAdminServerTest$FakeSource";
+    private static final String TOKEN = "s3cret-token";
 
     private ConnectorManager manager;
     private ConnectorAdminServer server;
     private String base;
 
     private void startServer() throws Exception {
+        startServer(TOKEN);
+    }
+
+    private void startServer(String token) throws Exception {
         manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
-        server = new ConnectorAdminServer(manager);
-        base = "http://localhost:" + server.start(0);
+        manager.allowConnectorClass(FAKE_SOURCE);
+        server = new ConnectorAdminServer(manager, token, "127.0.0.1");
+        base = "http://127.0.0.1:" + server.start(0);
     }
 
     @AfterEach
@@ -63,60 +74,146 @@ class ConnectorAdminServerTest {
         }
     }
 
-    @Test
-    void controlStartStopStatus() throws Exception {
-        startServer();
-        HttpClient http = HttpClient.newHttpClient();
+    // ---- helpers ----
 
+    private HttpResponse<String> send(HttpClient http, String method, String path, String body,
+        String authorization) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(base + path))
+            .header("Content-Type", "application/json");
+        if (authorization != null) {
+            builder.header("Authorization", authorization);
+        }
+        if ("POST".equals(method)) {
+            builder.POST(HttpRequest.BodyPublishers.ofString(body == null ? "{}" : body));
+        } else {
+            builder.GET();
+        }
+        return http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> authed(HttpClient http, String method, String path, String body)
+        throws Exception {
+        return send(http, method, path, body, "Bearer " + TOKEN);
+    }
+
+    private static String defJson(String className) throws Exception {
+        ConnectorDef def = new ConnectorDef();
+        def.setId("c1");
+        def.setClassName(className);
+        def.setMode("source");
+        def.setTopic("t1");
+        def.setClientId("c1");
+        return MAPPER.writeValueAsString(def);
+    }
+
+    private static String defJson(long generation) throws Exception {
         ConnectorDef def = new ConnectorDef();
         def.setId("c1");
         def.setClassName(FAKE_SOURCE);
         def.setMode("source");
         def.setTopic("t1");
         def.setClientId("c1");
+        def.setGeneration(generation);
+        return MAPPER.writeValueAsString(def);
+    }
 
-        HttpResponse<String> r1 = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/start"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(def)))
-                .build(),
-            HttpResponse.BodyHandlers.ofString());
-        assertEquals(200, r1.statusCode());
+    // ---- tests ----
 
-        HttpResponse<String> r2 = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/status")).GET().build(),
-            HttpResponse.BodyHandlers.ofString());
-        assertEquals(200, r2.statusCode());
-        JsonNode arr = MAPPER.readTree(r2.body());
+    @Test
+    void controlStartStopStatus() throws Exception {
+        startServer();
+        HttpClient http = HttpClient.newHttpClient();
+
+        assertEquals(200, authed(http, "POST", "/control/start", defJson(FAKE_SOURCE)).statusCode());
+
+        HttpResponse<String> status = authed(http, "GET", "/control/status", null);
+        assertEquals(200, status.statusCode());
+        JsonNode arr = MAPPER.readTree(status.body());
         assertEquals(1, arr.size());
         assertEquals("c1", arr.get(0).get("id").asText());
         assertTrue(arr.get(0).get("running").asBoolean());
 
-        HttpResponse<String> r3 = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/stop"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(Map.of("id", "c1"))))
-                .build(),
-            HttpResponse.BodyHandlers.ofString());
-        assertEquals(200, r3.statusCode());
-
-        HttpResponse<String> r4 = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/status")).GET().build(),
-            HttpResponse.BodyHandlers.ofString());
-        assertEquals(0, MAPPER.readTree(r4.body()).size());
+        assertEquals(200, authed(http, "POST", "/control/stop",
+            MAPPER.writeValueAsString(Map.of("id", "c1"))).statusCode());
+        assertEquals(0, MAPPER.readTree(authed(http, "GET", "/control/status", null).body()).size());
     }
 
     @Test
     void controlStartRejectsMissingId() throws Exception {
         startServer();
         HttpClient http = HttpClient.newHttpClient();
-        HttpResponse<String> r = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/start"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString("{}"))
-                .build(),
-            HttpResponse.BodyHandlers.ofString());
-        assertEquals(400, r.statusCode());
+        assertEquals(400, authed(http, "POST", "/control/start", "{}").statusCode());
+    }
+
+    @Test
+    void unauthenticatedRequestsAreRejected() throws Exception {
+        // #5446: every endpoint is behind the bearer token — an attacker who can reach the port
+        // must not be able to start/stop connectors or read offsets and metrics.
+        startServer();
+        HttpClient http = HttpClient.newHttpClient();
+
+        assertEquals(401, send(http, "POST", "/control/start", defJson(FAKE_SOURCE), null).statusCode());
+        assertEquals(401, send(http, "POST", "/control/stop", "{\"id\":\"c1\"}", null).statusCode());
+        assertEquals(401, send(http, "GET", "/control/status", null, null).statusCode());
+        assertEquals(401, send(http, "GET", "/offsets", null, null).statusCode());
+        assertEquals(401, send(http, "GET", "/metrics", null, null).statusCode());
+        assertEquals(401, send(http, "GET", "/health", null, null).statusCode());
+        assertEquals(401, send(http, "GET", "/metrics", null, "Bearer wrong-token").statusCode());
+        assertEquals(0, manager.size(), "nothing was started by the unauthenticated attempts");
+    }
+
+    @Test
+    void withoutAConfiguredTokenThePlaneIsNotServed() throws Exception {
+        // Fail-closed: no token configured means the control plane is not served at all.
+        startServer(null);
+        HttpClient http = HttpClient.newHttpClient();
+
+        assertEquals(503, send(http, "POST", "/control/start", defJson(FAKE_SOURCE), null).statusCode());
+        assertEquals(503, send(http, "GET", "/metrics", null, "Bearer anything").statusCode());
+    }
+
+    @Test
+    void unknownConnectorClassIsRefused() throws Exception {
+        // #5446: className is resolved with Class.forName, so an arbitrary class must never be
+        // loaded — not even one that is on the classpath.
+        startServer();
+        HttpClient http = HttpClient.newHttpClient();
+
+        HttpResponse<String> r = authed(http, "POST", "/control/start", defJson("java.lang.String"));
+        assertEquals(403, r.statusCode());
+        assertTrue(r.body().contains("not allowed"), r.body());
+        assertEquals(0, manager.size());
+    }
+
+    @Test
+    void allowedButWrongTypedClassIsRefused() throws Exception {
+        startServer();
+        manager.allowConnectorClass("java.lang.String");
+        HttpClient http = HttpClient.newHttpClient();
+
+        HttpResponse<String> r = authed(http, "POST", "/control/start", defJson("java.lang.String"));
+        assertEquals(403, r.statusCode());
+        assertTrue(r.body().contains("does not implement"), r.body());
+    }
+
+    @Test
+    void allowListMatching() {
+        ConnectorManager m = new ConnectorManager(null, null);
+        assertFalse(m.isClassAllowed("org.apache.eventmesh.connector.file.source.FileSourceConnector"),
+            "empty allow-list denies everything");
+        assertFalse(m.isClassAllowed(null));
+
+        m.allowConnectorClass("com.example.MySource");
+        assertTrue(m.isClassAllowed("com.example.MySource"));
+        assertFalse(m.isClassAllowed("com.example.Other"));
+
+        m.allowConnectorClass("org.apache.eventmesh.connector.*");
+        assertTrue(m.isClassAllowed("org.apache.eventmesh.connector.file.source.FileSourceConnector"));
+        assertFalse(m.isClassAllowed("org.apache.eventmesh.evil.X"),
+            "a package prefix must not match a sibling package with the same name start");
+
+        m.allowConnectorClass("*");
+        assertTrue(m.isClassAllowed("anything.At.All"));
     }
 
     @Test
@@ -141,32 +238,15 @@ class ConnectorAdminServerTest {
     }
 
     private JsonNode postControl(HttpClient http, String path, String body) throws Exception {
-        HttpResponse<String> r = http.send(
-            HttpRequest.newBuilder(URI.create(base + path))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
-                .build(),
-            HttpResponse.BodyHandlers.ofString());
+        // #5446: the connector admin plane is fail-closed, so fencing tests must authenticate.
+        HttpResponse<String> r = authed(http, "POST", path, body);
         assertEquals(200, r.statusCode());
         return MAPPER.readTree(r.body());
     }
 
     private int statusSize(HttpClient http) throws Exception {
-        HttpResponse<String> r = http.send(
-            HttpRequest.newBuilder(URI.create(base + "/control/status")).GET().build(),
-            HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> r = authed(http, "GET", "/control/status", null);
         return MAPPER.readTree(r.body()).size();
-    }
-
-    private static String defJson(long generation) throws Exception {
-        ConnectorDef def = new ConnectorDef();
-        def.setId("c1");
-        def.setClassName(FAKE_SOURCE);
-        def.setMode("source");
-        def.setTopic("t1");
-        def.setClientId("c1");
-        def.setGeneration(generation);
-        return MAPPER.writeValueAsString(def);
     }
 
     // ---- fakes ----

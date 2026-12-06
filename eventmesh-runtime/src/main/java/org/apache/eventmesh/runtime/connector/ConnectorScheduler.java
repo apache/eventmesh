@@ -75,6 +75,16 @@ public class ConnectorScheduler {
     /** #5382: per-connector monotonic generation; bumped on every (re)assignment so a stale
      *  worker's delayed /control/start is rejected by the generation check. */
     private final ConcurrentHashMap<String, Long> generations = new ConcurrentHashMap<>();
+    /** #5446: shared bearer token for the workers' fail-closed control plane. */
+    private volatile String workerAdminToken = System.getProperty("connector.admin.token", "");
+    private volatile boolean warnedMissingToken;
+
+    /** #5446: set the bearer token the workers require on their control plane. */
+    public ConnectorScheduler withWorkerAdminToken(String token) {
+        this.workerAdminToken = token == null ? "" : token;
+        return this;
+    }
+
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     /** #5304: optional unified security/quota/audit gate; null = allow all. */
@@ -332,6 +342,14 @@ public class ConnectorScheduler {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
+            // #5446: the worker's control plane is fail-closed and requires a bearer token.
+            if (!workerAdminToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + workerAdminToken);
+            } else if (!warnedMissingToken) {
+                warnedMissingToken = true;
+                log.warn("connector.admin.token is not set — worker control planes will refuse these"
+                    + " pushes (they answer 503/401 without a shared token)");
+            }
             conn.setConnectTimeout(2000);
             conn.setReadTimeout(5000);
             conn.setDoOutput(true);

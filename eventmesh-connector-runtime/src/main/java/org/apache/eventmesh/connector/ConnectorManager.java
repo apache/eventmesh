@@ -45,10 +45,73 @@ public class ConnectorManager {
     private final ConnectorOffsetStore offsetStore;
     private final Map<String, ConnectorRuntime> runtimes = new ConcurrentHashMap<>();
     private final AtomicLong staticIdGen = new AtomicLong();
+    /**
+     * #5446: connector classes this process may load. Empty by default — a class pushed over
+     * {@code /control/start} is refused until it is explicitly allowed, because resolving an
+     * arbitrary {@code className} with {@code Class.forName} runs its static initializer and lets a
+     * caller construct any class on the connector classpath.
+     */
+    private final java.util.Set<String> allowedClassPatterns = ConcurrentHashMap.newKeySet();
 
     public ConnectorManager(EventMeshEndpoint endpoint, ConnectorOffsetStore offsetStore) {
         this.endpoint = endpoint;
         this.offsetStore = offsetStore;
+    }
+
+    // ---- connector class allow-list (#5446) ----
+
+    /**
+     * Allow a connector class. A pattern ending in {@code .*} allows that package and everything
+     * under it; {@code *} alone allows anything (explicit, logged opt-out).
+     */
+    public void allowConnectorClass(String pattern) {
+        if (pattern != null && !pattern.trim().isEmpty()) {
+            allowedClassPatterns.add(pattern.trim());
+        }
+    }
+
+    /** Allow a comma-separated list of patterns (see {@link #allowConnectorClass(String)}). */
+    public void allowConnectorClasses(String csv) {
+        if (csv == null) {
+            return;
+        }
+        for (String p : csv.split(",")) {
+            allowConnectorClass(p);
+        }
+    }
+
+    public boolean isClassAllowed(String className) {
+        if (className == null || className.isEmpty()) {
+            return false;
+        }
+        for (String pattern : allowedClassPatterns) {
+            if ("*".equals(pattern) || pattern.equals(className)) {
+                return true;
+            }
+            if (pattern.endsWith(".*")) {
+                String pkg = pattern.substring(0, pattern.length() - 1); // keep the trailing dot
+                if (className.startsWith(pkg)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolve a connector class after checking the allow-list and the expected SPI type, so an
+     * unknown or wrong-typed class is never loaded or instantiated (#5446).
+     */
+    private Class<?> loadAllowed(String className, Class<?> expected) throws Exception {
+        if (!isClassAllowed(className)) {
+            throw new SecurityException("connector class not allowed: " + className
+                + " (allow it with -Dconnector.class.allowlist=<class[,pkg.*]> or allowConnectorClass())");
+        }
+        Class<?> clazz = Class.forName(className);
+        if (!expected.isAssignableFrom(clazz)) {
+            throw new SecurityException("class " + className + " does not implement " + expected.getSimpleName());
+        }
+        return clazz;
     }
 
     // ---- dynamic (runtime-driven) ----
@@ -173,6 +236,10 @@ public class ConnectorManager {
             log.info("connector started: id={} mode={} topic={} gen={}", id, def.getMode(),
                 def.getTopic(), incomingGen);
             return ControlResult.ACCEPTED;
+        } catch (SecurityException e) {
+            // #5446: propagate the policy rejection unchanged so the control plane can answer 403.
+            log.error("refused to start connector {}: {}", id, e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("failed to start connector {}: {}", id, e.toString(), e);
             throw new RuntimeException("start connector '" + id + "' failed: " + e.getMessage(), e);
@@ -250,13 +317,15 @@ public class ConnectorManager {
         SourceConnector source = null;
         SinkConnector sink = null;
         if (isSource && def.getClassName() != null) {
-            source = (SourceConnector) Class.forName(def.getClassName()).getDeclaredConstructor().newInstance();
+            source = (SourceConnector) loadAllowed(def.getClassName(), SourceConnector.class)
+                .getDeclaredConstructor().newInstance();
             source.init(props);
         }
         if (isSink) {
             String sinkClass = def.getSinkClass() != null ? def.getSinkClass() : def.getClassName();
             if (sinkClass != null) {
-                sink = (SinkConnector) Class.forName(sinkClass).getDeclaredConstructor().newInstance();
+                sink = (SinkConnector) loadAllowed(sinkClass, SinkConnector.class)
+                    .getDeclaredConstructor().newInstance();
                 sink.init(props);
             }
         }
