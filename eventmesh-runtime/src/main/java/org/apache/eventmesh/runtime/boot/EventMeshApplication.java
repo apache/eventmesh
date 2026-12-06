@@ -600,6 +600,21 @@ public class EventMeshApplication {
         log.info("delivery-state store: RocksDB({}); dlq-ledger: {}",
             deliveryState.getClass().getSimpleName(),
             dlqLedger != null ? "MetaBackedDeadLetterStore" : "none (single-instance; DLQ sink only)");
+        // #5444: connector checkpoints (the remote side of the Connector Runtime's offset store)
+        // must survive a Runtime restart, and must be visible to every instance so a connector that
+        // is rescheduled onto another Runtime resumes from its last committed position instead of
+        // replaying the source from the beginning. Clustered → Meta (durable + shared);
+        // single-instance → local RocksDB (durable, not shared).
+        org.apache.eventmesh.runtime.offset.ConnectorOffsetBackend connectorOffsets;
+        if (clustered) {
+            connectorOffsets = new org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend(metaStore);
+        } else {
+            connectorOffsets = new org.apache.eventmesh.runtime.offset.RocksDbConnectorOffsetBackend(
+                new java.io.File(offsetPath).getParentFile().getAbsolutePath()
+                    + java.io.File.separator + "connector-offsets");
+        }
+        app.runtime().ingress().withConnectorOffsetBackend(connectorOffsets);
+        log.info("connector checkpoint store: {}", connectorOffsets.getClass().getSimpleName());
         // Dynamic connector scheduling (§8) — always on. InMemory defs/workers single-instance;
         // Nacos-shared across the cluster.
         app.withConnectorScheduler(

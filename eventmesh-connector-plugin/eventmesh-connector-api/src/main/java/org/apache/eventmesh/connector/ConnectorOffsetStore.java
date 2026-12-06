@@ -21,7 +21,7 @@ import java.util.Map;
 
 /**
  * Runtime-managed offset store for connectors (§8.9). Each connector's last-committed position is
- * persisted as a {@code key → value} pair (key = connector/topic id, value = connector-specific
+ * persisted as a {@code key → value} pair (key = the <b>connector id</b>, value = connector-specific
  * offset marker, e.g. CloudEvent id, Kafka partition+offset, binlog position).
  *
  * <p>Connectors with native offset (Kafka {@code commitSync}) can use that <em>and</em> the runtime
@@ -35,6 +35,19 @@ public interface ConnectorOffsetStore {
     String get(String key);
 
     Map<String, String> all();
+
+    /**
+     * Whether the backing store can currently be read (issue #5444).
+     *
+     * <p>{@link #get(String)} returning {@code null} means "no checkpoint yet". An <em>unreachable</em>
+     * store must not be reported the same way, otherwise a connector would silently resume from its
+     * own start position and replay the whole source. Implementations that talk to a remote service
+     * override this and probe it; the runtime refuses to start a source when it returns
+     * {@code false}.</p>
+     */
+    default boolean isAvailable() {
+        return true;
+    }
 
     void flush();
 
