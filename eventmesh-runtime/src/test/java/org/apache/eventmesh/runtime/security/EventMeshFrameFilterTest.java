@@ -98,12 +98,12 @@ class EventMeshFrameFilterTest {
     void signatureVerifierReadsSignatureFromFrameAttributes() {
         SignatureVerifierFilter verifier = new SignatureVerifierFilter("shared-secret");
         EventMeshFrame unsigned = frame();
-        String goodSig = verifier.sign(SignatureVerifierFilter.canonical(unsigned));
-        EventMeshFrame signed = withAttr(unsigned, SignatureVerifierFilter.EXT_SIGNATURE, goodSig);
+        EventMeshFrame signed = verifier.signFrame(unsigned);
 
         assertTrue(verifier.check(signed, ctx("tok", "tenantA", "orders")).isAllowed());
 
         // Tampered signature (flip last hex char) → reject.
+        String goodSig = signed.attributes().get(SignatureVerifierFilter.EXT_SIGNATURE);
         String tampered = goodSig.substring(0, goodSig.length() - 1)
             + (goodSig.charAt(goodSig.length() - 1) == '0' ? '1' : '0');
         EventMeshFrame bad = withAttr(signed, SignatureVerifierFilter.EXT_SIGNATURE, tampered);

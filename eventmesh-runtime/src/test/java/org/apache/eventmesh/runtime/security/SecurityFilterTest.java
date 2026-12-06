@@ -94,17 +94,16 @@ class SecurityFilterTest {
     @Test
     void signatureVerifierAcceptsValidRejectsTampered() {
         SignatureVerifierFilter verifier = new SignatureVerifierFilter("shared-secret");
-        CloudEvent event = event();
-
-        String goodSig = verifier.sign(SignatureVerifierFilter.canonical(EventMeshFrame.fromCloudEvent(event)));
-        CloudEvent signed = CloudEventBuilder.from(event).withExtension(SignatureVerifierFilter.EXT_SIGNATURE, goodSig).build();
+        EventMeshFrame signed = verifier.signFrame(EventMeshFrame.fromCloudEvent(event()));
         assertTrue(verifier.check(signed, ctx("tok", "tenantA", "orders")).isAllowed());
 
-        CloudEvent tampered = CloudEventBuilder.from(event)
-            .withExtension(SignatureVerifierFilter.EXT_SIGNATURE, goodSig.substring(0, goodSig.length() - 1) + "0").build();
+        String goodSig = signed.attributes().get(SignatureVerifierFilter.EXT_SIGNATURE);
+        EventMeshFrame tampered = signed.withAttribute(SignatureVerifierFilter.EXT_SIGNATURE,
+            goodSig.substring(0, goodSig.length() - 1) + "0");
         assertFalse(verifier.check(tampered, ctx("tok", "tenantA", "orders")).isAllowed());
 
-        assertFalse(verifier.check(event(), ctx("tok", "tenantA", "orders")).isAllowed(), "missing signature rejected");
+        assertFalse(verifier.check(EventMeshFrame.fromCloudEvent(event()), ctx("tok", "tenantA", "orders")).isAllowed(),
+            "missing signature rejected");
     }
 
     private static CloudEvent event() {
