@@ -71,6 +71,7 @@ public class UniWsServer {
 
     private final UniIngressService ingress;
     private SSLContext sslContext;
+    private volatile org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
     private EventLoopGroup boss;
     private EventLoopGroup worker;
     private Channel serverChannel;
@@ -82,6 +83,16 @@ public class UniWsServer {
     /** Enable TLS (wss://) on the WebSocket port. */
     public UniWsServer withTls(SSLContext sslContext) {
         this.sslContext = sslContext;
+        return this;
+    }
+
+    /**
+     * Install the ingress security gate (issue #5452). When set, every handshake is checked as a
+     * SUBSCRIBE operation before the WebSocket upgrade completes, so an unauthenticated client
+     * never gets a {@link WsConnection} or a pump over another subscriber's buffer.
+     */
+    public UniWsServer withSecurityGate(org.apache.eventmesh.runtime.security.gate.SecurityGate gate) {
+        this.securityGate = gate;
         return this;
     }
 
@@ -111,6 +122,10 @@ public class UniWsServer {
                     }
                     p.addLast(new HttpServerCodec());
                     p.addLast(new HttpObjectAggregator(65536));
+                    if (securityGate != null) {
+                        // #5452: authenticate before the upgrade, not after.
+                        p.addLast(new WsAuthHandler(securityGate));
+                    }
                     p.addLast(new WebSocketServerProtocolHandler(
                         io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig.newBuilder()
                             .websocketPath(WS_PATH)
@@ -134,6 +149,67 @@ public class UniWsServer {
         }
         if (worker != null) {
             worker.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Runs the security gate on the handshake request (#5452). A denied handshake gets a plain
+     * HTTP error response and the channel is closed — the upgrade never happens, so no
+     * {@link WsConnection} and no push pump are created.
+     */
+    private final class WsAuthHandler extends io.netty.channel.ChannelInboundHandlerAdapter {
+
+        private final org.apache.eventmesh.runtime.security.gate.SecurityGate gate;
+
+        WsAuthHandler(org.apache.eventmesh.runtime.security.gate.SecurityGate gate) {
+            this.gate = gate;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            if (msg instanceof io.netty.handler.codec.http.FullHttpRequest) {
+                io.netty.handler.codec.http.FullHttpRequest req =
+                    (io.netty.handler.codec.http.FullHttpRequest) msg;
+                org.apache.eventmesh.runtime.security.gate.GateDecision decision = check(req, ctx);
+                if (!decision.isAllowed()) {
+                    reject(ctx, req, decision.getRejectStatus(), decision.getReason());
+                    return;
+                }
+            }
+            ctx.fireChannelRead(msg);
+        }
+
+        private org.apache.eventmesh.runtime.security.gate.GateDecision check(
+            io.netty.handler.codec.http.FullHttpRequest req, ChannelHandlerContext ctx) {
+            String clientId = parseClientId(req.uri());
+            String credential = req.headers().get("Authorization");
+            String remote = ctx.channel().remoteAddress() instanceof InetSocketAddress
+                ? ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress().getHostAddress() : null;
+            org.apache.eventmesh.runtime.security.gate.RequestContext rc =
+                org.apache.eventmesh.runtime.security.gate.RequestContext
+                    .builder(org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE)
+                    .clientId(clientId)
+                    .credential(credential)
+                    .remoteAddress(remote)
+                    .source("ws")
+                    .traceContext(java.util.Collections.emptyMap())
+                    .build();
+            return gate.check(rc, null);
+        }
+
+        private void reject(ChannelHandlerContext ctx,
+            io.netty.handler.codec.http.FullHttpRequest req, int status, String reason) {
+            byte[] body = ("{\"error\":\"" + (reason == null ? "denied" : reason.replace('"', '\'')) + "\"}")
+                .getBytes(StandardCharsets.UTF_8);
+            io.netty.handler.codec.http.FullHttpResponse response =
+                new io.netty.handler.codec.http.DefaultFullHttpResponse(
+                    io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                    io.netty.handler.codec.http.HttpResponseStatus.valueOf(status),
+                    io.netty.buffer.Unpooled.wrappedBuffer(body));
+            response.headers().set(io.netty.handler.codec.http.HttpHeaderNames.CONTENT_TYPE, "application/json");
+            response.headers().setInt(io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH, body.length);
+            ctx.writeAndFlush(response).addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+            log.warn("ws handshake denied for {}: {} ({})", req.uri(), reason, status);
         }
     }
 
@@ -206,19 +282,20 @@ public class UniWsServer {
                 log.info("ws subscriber disconnected: clientId={}", clientId);
             }
         }
+    }
 
-        private String parseClientId(String requestUri) {
-            int q = requestUri.indexOf('?');
-            if (q < 0) {
-                return null;
-            }
-            for (String pair : requestUri.substring(q + 1).split("&")) {
-                int eq = pair.indexOf('=');
-                if (eq > 0 && pair.substring(0, eq).equals("clientId")) {
-                    return URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
-                }
-            }
+    /** {@code clientId} query parameter of the handshake URI, or {@code null} when absent. */
+    private static String parseClientId(String requestUri) {
+        int q = requestUri.indexOf('?');
+        if (q < 0) {
             return null;
         }
+        for (String pair : requestUri.substring(q + 1).split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && pair.substring(0, eq).equals("clientId")) {
+                return URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+            }
+        }
+        return null;
     }
 }

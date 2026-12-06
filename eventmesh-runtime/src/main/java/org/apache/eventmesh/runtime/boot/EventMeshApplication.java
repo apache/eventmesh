@@ -77,7 +77,7 @@ public class EventMeshApplication {
     private org.apache.eventmesh.runtime.session.Matchmaker matchmaker;
     private org.apache.eventmesh.runtime.session.SessionRouter sessionRouter;
 
-    /** #5381: install the SecurityGate on the traffic HTTP path (fail-closed profiles in main()). */
+    /** #5381 / #5452: install the SecurityGate on the traffic HTTP path. */
     public EventMeshApplication withSecurityGate(org.apache.eventmesh.runtime.security.gate.SecurityGate gate) {
         this.securityGate = gate;
         return this;
@@ -376,6 +376,10 @@ public class EventMeshApplication {
             if (sslContext != null) {
                 wsServer.withTls(sslContext);
             }
+            // #5452: the WebSocket plane is an ingress path too — authenticate the handshake.
+            if (securityGate != null) {
+                wsServer.withSecurityGate(securityGate);
+            }
             wsBoundPort = wsServer.start(wsPort);
         }
         // #5405: optional A2A gateway plane, started after the core servers so the ingress
@@ -602,8 +606,22 @@ public class EventMeshApplication {
             dlqLedger != null ? "MetaBackedDeadLetterStore" : "none (single-instance; DLQ sink only)");
         // Dynamic connector scheduling (§8) — always on. InMemory defs/workers single-instance;
         // Nacos-shared across the cluster.
-        app.withConnectorScheduler(
-            new org.apache.eventmesh.runtime.connector.ConnectorScheduler(metaStore, 15_000L, 5_000L, System::currentTimeMillis));
+        org.apache.eventmesh.runtime.connector.ConnectorScheduler connectorScheduler =
+            new org.apache.eventmesh.runtime.connector.ConnectorScheduler(metaStore, 15_000L, 5_000L,
+                System::currentTimeMillis);
+        app.withConnectorScheduler(connectorScheduler);
+
+        // #5452: build the ingress security profile from configuration and install it on every
+        // ingress path. Before this, main() only forwarded a gate an embedder had injected, so a
+        // binary started here served every endpoint unauthenticated while the code and docs read as
+        // if it were protected.
+        org.apache.eventmesh.runtime.security.SecurityProfile security =
+            org.apache.eventmesh.runtime.security.SecurityProfile.fromSystemProperties();
+        if (security.isConfigured()) {
+            app.withSecurityGate(security.gate());
+            connectorScheduler.withSecurityGate(security.gate());
+        }
+        log.info("security profile: mode={} {}", security.mode(), security.summary());
 
         // Multi-instance coordination only when real Meta is configured.
         if (clustered) {
@@ -651,12 +669,18 @@ public class EventMeshApplication {
         }
 
         // A2A gateway (optional, issue #5405): -Deventmesh.a2a.enabled=true, port 10108 by
-        // default, token via -Deventmesh.a2a.token (open gateway without it — dev mode).
+        // default. #5452: a token is now REQUIRED — an open task-submission plane is no longer a
+        // supported configuration.
         // Task store: local RocksDB under the same data dir by default; the Meta-backed store
         // (cluster-visible) when -Deventmesh.a2a.taskstore=meta and a real Meta is configured.
         if (Boolean.parseBoolean(System.getProperty("eventmesh.a2a.enabled", "false"))) {
             int a2aPort = Integer.getInteger("eventmesh.a2a.port", 10108);
             String a2aToken = System.getProperty("eventmesh.a2a.token", "");
+            if (a2aToken.isEmpty()) {
+                throw new IllegalStateException("eventmesh.a2a.enabled=true requires"
+                    + " -Deventmesh.a2a.token=<token>: the A2A gateway must not start as an open"
+                    + " task-submission plane");
+            }
             org.apache.eventmesh.runtime.state.TaskStore a2aTasks;
             if ("meta".equalsIgnoreCase(System.getProperty("eventmesh.a2a.taskstore", ""))
                     && metaStore != null && clustered) {
@@ -666,10 +690,9 @@ public class EventMeshApplication {
                     + java.io.File.separator + "a2a-tasks";
                 a2aTasks = new org.apache.eventmesh.runtime.state.RocksDBTaskStore(a2aDataDir);
             }
-            app.withA2aGateway(a2aPort, a2aTasks, a2aToken.isEmpty() ? null : a2aToken);
-            log.info("A2A gateway enabled: port={} taskStore={} token={}",
-                a2aPort, a2aTasks.getClass().getSimpleName(),
-                a2aToken.isEmpty() ? "off (open gateway)" : "on");
+            app.withA2aGateway(a2aPort, a2aTasks, a2aToken);
+            log.info("A2A gateway enabled: port={} taskStore={} auth=bearer token",
+                a2aPort, a2aTasks.getClass().getSimpleName());
         }
 
         // v2 streaming sessions are NOT auto-wired here: the channel strategy is an explicit choice,
