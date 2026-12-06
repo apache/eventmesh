@@ -92,12 +92,24 @@ public class PushService {
      * its {@code ack(..)} assertion.</p>
      */
     public boolean offer(String clientId, String deliveryId, EventMeshFrame event, AckCallback callback) {
+        // #5449: an evicted client must not resurrect a buffer on every dispatch attempt. The
+        // terminal marker is cleared by register() / resetClientState().
+        if (clientStates.get(clientId) == ClientState.EVICTED) {
+            return false;
+        }
         LinkedBlockingQueue<BufferedEvent> queue = buffers.computeIfAbsent(clientId, k -> new LinkedBlockingQueue<>());
         // P1-4 fix: synchronize the state check + queue cap check + state transition to prevent
         // TOCTOU over-fill and racing SLOW→STALLED→EVICTED transitions from concurrent dispatchers.
         synchronized (queue) {
             ClientState state = clientStates.getOrDefault(clientId, ClientState.HEALTHY);
             if (state == ClientState.STALLED || state == ClientState.EVICTED) {
+                if (state == ClientState.STALLED) {
+                    // #5449: keep advancing the stall counter while the client stays stalled.
+                    // offer() used to return here without ever calling updateClientState again, so
+                    // the stall counter froze at 1 and the EVICTED transition was unreachable —
+                    // the whole eviction path was dead code.
+                    updateClientState(clientId, queue.size(), true);
+                }
                 return false;
             }
             if (queue.size() >= maxPendingPerClient) {
@@ -164,22 +176,23 @@ public class PushService {
         if (full || currentSize >= threshold) {
             // Buffer is full or near-full: count consecutive slow signals
             int slow = slowCounters.computeIfAbsent(clientId, k -> new AtomicInteger()).incrementAndGet();
-            if (slow >= STALLED_CONSECUTIVE_CHECKS && state != ClientState.STALLED) {
-                clientStates.put(clientId, ClientState.STALLED);
-                log.warn("client {} → STALLED ({} consecutive slow)", clientId, slow);
-                stalledCounters.computeIfAbsent(clientId, k -> new AtomicInteger()).incrementAndGet();
-            } else if (state == ClientState.HEALTHY) {
-                clientStates.put(clientId, ClientState.SLOW);
-                log.info("client {} → SLOW (buffer {}/{})", clientId, currentSize, maxPendingPerClient);
-            }
-            // Check if stalled for too long → EVICTED
-            if (clientStates.get(clientId) == ClientState.STALLED) {
-                int stalled = stalledCounters.getOrDefault(clientId, new AtomicInteger()).get();
+            if (slow >= STALLED_CONSECUTIVE_CHECKS) {
+                if (state != ClientState.STALLED) {
+                    clientStates.put(clientId, ClientState.STALLED);
+                    log.warn("client {} → STALLED ({} consecutive slow)", clientId, slow);
+                }
+                // #5449: count consecutive checks while stalled. This used to increment only on the
+                // SLOW→STALLED transition, so the counter could never reach EVICT_AFTER_STALLED_CHECKS
+                // and the EVICTED state was effectively unreachable — the eviction path was dead code.
+                int stalled = stalledCounters.computeIfAbsent(clientId, k -> new AtomicInteger()).incrementAndGet();
                 if (stalled >= EVICT_AFTER_STALLED_CHECKS) {
                     clientStates.put(clientId, ClientState.EVICTED);
                     log.warn("client {} → EVICTED (auto-unsubscribe after sustained stall)", clientId);
-                    removeClient(clientId);
+                    evict(clientId);
                 }
+            } else if (state == ClientState.HEALTHY) {
+                clientStates.put(clientId, ClientState.SLOW);
+                log.info("client {} → SLOW (buffer {}/{})", clientId, currentSize, maxPendingPerClient);
             }
         } else {
             // Buffer healthy: reset counters, back to HEALTHY
@@ -191,6 +204,41 @@ public class PushService {
         }
     }
 
+    /**
+     * Evict a stalled client: drop its buffer and hand every buffered delivery back to the
+     * dispatcher through {@code nack}, so the deliveries are retried / dead-lettered instead of
+     * being silently lost with an orphaned ACK callback.
+     *
+     * <p>#5449: eviction is terminal <i>for this subscription</i>. The {@code EVICTED} marker is
+     * deliberately kept — it is what stops {@link #offer} from re-buffering while the client is
+     * still stalled — and is cleared by {@link #register(String)} (re-subscribe) or
+     * {@link #resetClientState(String)} (admin reset). Before this change the marker was never
+     * cleared by anything, so an evicted client could never receive a delivery again even after
+     * re-subscribing.</p>
+     */
+    private void evict(String clientId) {
+        slowCounters.remove(clientId);
+        stalledCounters.remove(clientId);
+        lastPollTime.remove(clientId);
+        LinkedBlockingQueue<BufferedEvent> queue = buffers.remove(clientId);
+        if (queue == null) {
+            return;
+        }
+        List<BufferedEvent> dropped = new ArrayList<>();
+        queue.drainTo(dropped);
+        for (BufferedEvent event : dropped) {
+            AckCallback cb = callbacksByDeliveryId.remove(event.getDeliveryId());
+            if (cb != null) {
+                try {
+                    cb.nack(new IllegalStateException("client evicted: " + clientId));
+                } catch (RuntimeException e) {
+                    log.warn("nack of evicted delivery {} failed: {}", event.getDeliveryId(), e.toString());
+                }
+            }
+        }
+        log.warn("client {} evicted with {} buffered deliveries handed back for retry/DLQ", clientId, dropped.size());
+    }
+
     /** Current state of a client (for admin/monitoring). */
     public ClientState getClientState(String clientId) {
         return clientStates.getOrDefault(clientId, ClientState.HEALTHY);
@@ -198,9 +246,29 @@ public class PushService {
 
     /**
      * Create the per-client buffer ahead of any delivery (called when a subscriber registers).
+     *
+     * <p>#5449: registering also clears any slow-consumer state left behind by a previous
+     * subscription, including the terminal {@code EVICTED} marker, so a client that re-subscribes
+     * after being evicted starts from {@code HEALTHY} and can receive deliveries again.</p>
      */
     public void register(String clientId) {
+        resetClientState(clientId);
         buffers.computeIfAbsent(clientId, k -> new LinkedBlockingQueue<>());
+    }
+
+    /**
+     * Clear the slow-consumer state machine for a client without touching its buffer.
+     *
+     * <p>Used by {@link #register(String)} and exposed for an explicit admin reset of an
+     * {@code EVICTED} / {@code STALLED} client.</p>
+     *
+     * @param clientId the client to reset
+     */
+    public void resetClientState(String clientId) {
+        clientStates.remove(clientId);
+        slowCounters.remove(clientId);
+        stalledCounters.remove(clientId);
+        lastPollTime.remove(clientId);
     }
 
     /**
@@ -266,12 +334,46 @@ public class PushService {
     }
 
     /**
-     * Drop all state for a client (on disconnect / eviction).
+     * Drop all state for a client (on disconnect / unsubscribe / stale cleanup).
+     *
+     * <p>#5449: every per-client map is cleared, not just the buffer. Previously
+     * {@code clientStates}, {@code slowCounters}, {@code stalledCounters} and {@code lastPollTime}
+     * retained an entry forever, so (a) the maps grew without bound across subscribe/unsubscribe
+     * cycles with unique client ids, (b) {@link #slowConsumerCount()} stayed inflated by clients
+     * that no longer existed, and (c) a re-subscribing client inherited a stale
+     * {@code SLOW}/{@code STALLED}/{@code EVICTED} state.</p>
+     *
+     * <p>ACK callbacks are keyed by deliveryId rather than by client and are intentionally left
+     * resolvable: the dispatcher owns their lifetime and times them out through its own ACK
+     * deadline. Callbacks for deliveries that reach the DLQ are dropped by
+     * {@link #removeCallback(String)}, which the dispatcher invokes when it retires a delivery.</p>
      */
     public void removeClient(String clientId) {
         buffers.remove(clientId);
-        // Callbacks for this client remain resolvable by deliveryId; the dispatcher will time them
-        // out via its own ACK deadline if the client never acks.
+        resetClientState(clientId);
+    }
+
+    /**
+     * Forget the ACK callback of a delivery that will never be acknowledged again — a delivery
+     * the dispatcher retired to the DLQ (#5449). Without this the callback stays in
+     * {@code callbacksByDeliveryId} forever, so a late ACK from the subscriber would still
+     * "succeed" against a dead delivery and the map would grow with every dead-lettered event.
+     *
+     * @param deliveryId the retired delivery
+     * @return true when a callback was registered and removed
+     */
+    public boolean removeCallback(String deliveryId) {
+        return callbacksByDeliveryId.remove(deliveryId) != null;
+    }
+
+    /** Number of ACK callbacks currently retained (leak indicator for tests / metrics). */
+    public int callbackCount() {
+        return callbacksByDeliveryId.size();
+    }
+
+    /** Number of clients that currently have slow-consumer state retained (leak indicator). */
+    public int trackedStateCount() {
+        return clientStates.size();
     }
 
     public int pending(String clientId) {
@@ -284,11 +386,17 @@ public class PushService {
         return new java.util.HashSet<>(buffers.keySet());
     }
 
-    /** Count of clients in SLOW or STALLED state (§13.5.1 {@code eventmesh_slow_consumer_count}). */
+    /**
+     * Count of clients in SLOW or STALLED state (§13.5.1 {@code eventmesh_slow_consumer_count}).
+     *
+     * <p>#5449: only clients that still have a buffer are counted, so retained state for clients
+     * that already unsubscribed cannot inflate the gauge.</p>
+     */
     public int slowConsumerCount() {
         int n = 0;
-        for (ClientState s : clientStates.values()) {
-            if (s == ClientState.SLOW || s == ClientState.STALLED) {
+        for (java.util.Map.Entry<String, ClientState> entry : clientStates.entrySet()) {
+            ClientState s = entry.getValue();
+            if ((s == ClientState.SLOW || s == ClientState.STALLED) && buffers.containsKey(entry.getKey())) {
                 n++;
             }
         }

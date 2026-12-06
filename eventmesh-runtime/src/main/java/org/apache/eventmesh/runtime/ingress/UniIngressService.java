@@ -125,6 +125,11 @@ public class UniIngressService {
         // pending ledger never drains. Set this before the first recover() pass and before
         // EventMeshApplication injects the RocksDB state store (which triggers another pass).
         this.dispatcher.withRecoveryChannel(this::channelFor);
+        // #5449: when a delivery is retired to the DLQ, drop the ACK callback the push layer kept
+        // for it. Otherwise the callback stays resolvable forever — a late subscriber ACK would
+        // still "succeed" against a dead delivery, and the callback map grows with every
+        // dead-lettered event.
+        this.dispatcher.withRetiredDeliveryListener(pushService::removeCallback);
         // Sub-PR B: re-ACK any in-flight deliveries from a previous JVM so they do not become
         // orphans after a crash. Safe on first start (store is empty) and idempotent.
         this.dispatcher.recover();

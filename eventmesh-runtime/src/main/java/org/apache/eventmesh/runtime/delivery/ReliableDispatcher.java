@@ -100,6 +100,8 @@ public class ReliableDispatcher {
      *  to the 8-arg ctor (which assigns null) and then overwrites with the supplied ledger;
      *  after the ctor returns this field is never reassigned by the runtime. */
     private DeadLetterStore deadLetterStore;
+    /** #5449: invoked with the deliveryId when a delivery is retired to the DLQ. */
+    private volatile java.util.function.Consumer<String> retiredDeliveryListener;
     private final Map<String, Delivery> liveDeliveries = new ConcurrentHashMap<>();
     private final AtomicLong deliverySeq = new AtomicLong();
     /** Process boot epoch + per-process random salt: delivery ids stay unique across restarts and
@@ -380,6 +382,20 @@ public class ReliableDispatcher {
         return this;
     }
 
+    /**
+     * #5449: notify a listener when a delivery is retired to the DLQ, so the push layer can drop
+     * the ACK callback it kept for that delivery. Without this the callback stays resolvable
+     * forever: a late subscriber ACK would still "succeed" against a dead delivery, and the
+     * callback map grows with every dead-lettered event.
+     *
+     * @param listener receives the deliveryId of every retired delivery; may be null
+     * @return this, for boot-wiring chains
+     */
+    public ReliableDispatcher withRetiredDeliveryListener(java.util.function.Consumer<String> listener) {
+        this.retiredDeliveryListener = listener;
+        return this;
+    }
+
     public UniMetrics metrics() {
         return metrics;
     }
@@ -572,6 +588,17 @@ public class ReliableDispatcher {
                         // does not retire a delivery that is already dead-lettered.
                         stateStore.remove(rec.deliveryId);
                         liveDeliveries.remove(rec.deliveryId);
+                        // #5449: let the push layer drop the ACK callback it kept for this
+                        // delivery, so a late ACK cannot resolve a dead delivery and the callback
+                        // map does not grow with every dead-lettered event.
+                        java.util.function.Consumer<String> retired = retiredDeliveryListener;
+                        if (retired != null) {
+                            try {
+                                retired.accept(rec.deliveryId);
+                            } catch (RuntimeException e) {
+                                log.warn("retired-delivery listener failed for {}: {}", rec.deliveryId, e.toString());
+                            }
+                        }
                     } else {
                         rec.nextAttemptAtMs = clock.getAsLong() + backoffMs(Math.max(1, rec.attempt));
                         stateStore.put(rec);
