@@ -182,18 +182,26 @@ public class ConnectorManager {
 
         String topic = def.getTopic() != null ? def.getTopic() : "default-topic";
         String clientId = def.getClientId() != null ? def.getClientId() : def.getId();
+        ConnectorRuntime rt;
         if (source != null && sink != null) {
-            return new ConnectorRuntime(source, sink, endpoint, topic, clientId, 100, 1000L);
+            rt = new ConnectorRuntime(source, sink, endpoint, topic, clientId, 100, 1000L);
         } else if (source != null) {
-            return new ConnectorRuntime(source, endpoint, topic);
+            rt = new ConnectorRuntime(source, endpoint, topic);
         } else {
-            return new ConnectorRuntime(sink, endpoint, clientId, 100, 1000L);
+            rt = new ConnectorRuntime(sink, endpoint, clientId, 100, 1000L);
         }
+        // #5444: scope the runtime-managed checkpoint by the connector's stable identity, not by
+        // the target topic — two connectors publishing into the same topic must not share it.
+        rt.setConnectorId(def.getId());
+        return rt;
     }
 
     // ---- static (-D driven, backward compatible) ----
 
     public ConnectorManager add(String id, ConnectorRuntime runtime) {
+        // #5444: statically-registered runtimes get the same identity-scoped checkpoint as
+        // dynamically-scheduled ones.
+        runtime.setConnectorId(id);
         runtimes.put(id, runtime);
         return this;
     }

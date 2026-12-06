@@ -133,22 +133,127 @@ class FileSourceConnectorTest {
     }
 
     /**
-     * commit() is a no-op; the runtime only requires the contract to exist.
+     * commit() records the line the last published event came from (issue #5444).
      */
     @Test
-    void commitIsNoOp(@TempDir Path tmp) throws IOException {
-        Path file = tmp.resolve("noop.txt");
+    void commitRecordsTheLineNumber(@TempDir Path tmp) throws IOException {
+        Path file = tmp.resolve("commit.txt");
         try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
             w.write("x");
+            w.newLine();
+            w.write("y");
         }
         FileSourceConnector connector = new FileSourceConnector();
         Properties props = new Properties();
         props.setProperty("connector.filePath", file.toAbsolutePath().toString());
         connector.init(props);
         try {
-            // Should not throw; behaviour is intentionally a no-op.
             CloudEvent event = connector.poll().get(0);
             connector.commit(event);
+            assertEquals(1L, connector.getLastCommittedLine());
+        } finally {
+            connector.closeReaderQuietly();
+        }
+    }
+
+    /**
+     * A restart resumes after the committed line instead of replaying the whole file (#5444).
+     */
+    @Test
+    void resumeContinuesAfterTheCommittedLine(@TempDir Path tmp) throws IOException {
+        Path file = tmp.resolve("resume.txt");
+        try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            w.write("one");
+            w.newLine();
+            w.write("two");
+            w.newLine();
+            w.write("three");
+        }
+        Properties props = new Properties();
+        props.setProperty("connector.filePath", file.toAbsolutePath().toString());
+
+        // First process: publish the first two lines and checkpoint on the second.
+        FileSourceConnector first = new FileSourceConnector();
+        first.init(props);
+        String checkpoint;
+        try {
+            List<CloudEvent> batch = first.poll();
+            first.commit(batch.get(1));
+            checkpoint = batch.get(1).getId();
+            assertEquals(2L, first.getLastCommittedLine());
+        } finally {
+            first.closeReaderQuietly();
+        }
+
+        // Second process: resume from the stored marker (the runtime stores the event id).
+        FileSourceConnector second = new FileSourceConnector();
+        second.init(props);
+        try {
+            assertTrue(second.supportsResume());
+            second.resume(checkpoint);
+            List<CloudEvent> batch = second.poll();
+            assertEquals(1, batch.size(), "only the line after the checkpoint is re-read");
+            assertEquals("three", new String(batch.get(0).getData().toBytes(), StandardCharsets.UTF_8));
+        } finally {
+            second.closeReaderQuietly();
+        }
+    }
+
+    /**
+     * Event ids are deterministic, so the stored checkpoint survives a restart and still resolves
+     * to the same line.
+     */
+    @Test
+    void eventIdsAreDeterministicAcrossRestarts(@TempDir Path tmp) throws IOException {
+        Path file = tmp.resolve("stable.txt");
+        try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            w.write("a");
+            w.newLine();
+            w.write("b");
+        }
+        Properties props = new Properties();
+        props.setProperty("connector.filePath", file.toAbsolutePath().toString());
+
+        FileSourceConnector first = new FileSourceConnector();
+        first.init(props);
+        List<String> firstIds;
+        try {
+            firstIds = first.poll().stream().map(CloudEvent::getId).toList();
+        } finally {
+            first.closeReaderQuietly();
+        }
+
+        FileSourceConnector second = new FileSourceConnector();
+        second.init(props);
+        List<String> secondIds;
+        try {
+            secondIds = second.poll().stream().map(CloudEvent::getId).toList();
+        } finally {
+            second.closeReaderQuietly();
+        }
+
+        assertEquals(firstIds, secondIds, "ids must not depend on wall-clock / nanoTime");
+        assertEquals(2L, FileSourceConnector.parseOffset(firstIds.get(1)));
+    }
+
+    /**
+     * An unparseable marker must not silently seek somewhere random — replay from the start.
+     */
+    @Test
+    void resumeWithUnparseableOffsetReplaysFromStart(@TempDir Path tmp) throws IOException {
+        Path file = tmp.resolve("bad-offset.txt");
+        try (BufferedWriter w = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            w.write("one");
+            w.newLine();
+            w.write("two");
+        }
+        FileSourceConnector connector = new FileSourceConnector();
+        Properties props = new Properties();
+        props.setProperty("connector.filePath", file.toAbsolutePath().toString());
+        connector.init(props);
+        try {
+            connector.resume("not-a-line-number");
+            assertEquals(2, connector.poll().size(), "replays from the beginning");
         } finally {
             connector.closeReaderQuietly();
         }

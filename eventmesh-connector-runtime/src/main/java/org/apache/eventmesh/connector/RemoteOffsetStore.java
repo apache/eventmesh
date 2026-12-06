@@ -41,6 +41,9 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class RemoteOffsetStore implements ConnectorOffsetStore {
 
+    /** Synthetic connector id used only to probe that the Runtime's offset endpoint answers. */
+    private static final String AVAILABILITY_PROBE_ID = "__availability_probe__";
+
     private final String adminUrl;
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -97,7 +100,48 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
 
     @Override
     public Map<String, String> all() {
-        return new HashMap<>();
+        // #5444: list the checkpoints the Runtime actually holds. Returning an empty map made the
+        // Connector Runtime's /offsets view report "no offsets" while checkpoints did exist.
+        Map<String, String> out = new HashMap<>();
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(adminUrl + "/connector/offset").openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(10000);
+            if (conn.getResponseCode() != 200) {
+                log.warn("remote offset listing failed: status {}", conn.getResponseCode());
+                return out;
+            }
+            JsonNode resp = mapper.readTree(conn.getInputStream().readAllBytes());
+            JsonNode offsets = resp.get("offsets");
+            if (offsets != null && offsets.isObject()) {
+                offsets.fields().forEachRemaining(e -> out.put(e.getKey(), e.getValue().asText()));
+            }
+        } catch (Exception e) {
+            log.warn("remote offset listing failed: {}", e.toString());
+        }
+        return out;
+    }
+
+    /**
+     * Probe the Runtime's offset endpoint (issue #5444). A false return means "the store cannot be
+     * read right now" — the caller must not treat that as "this connector has no checkpoint".
+     */
+    @Override
+    public boolean isAvailable() {
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(
+                adminUrl + "/connector/offset?connectorId=" + AVAILABILITY_PROBE_ID).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(10000);
+            int status = conn.getResponseCode();
+            conn.getInputStream().close();
+            return status == 200;
+        } catch (Exception e) {
+            log.warn("remote offset store unavailable: {}", e.toString());
+            return false;
+        }
     }
 
     @Override

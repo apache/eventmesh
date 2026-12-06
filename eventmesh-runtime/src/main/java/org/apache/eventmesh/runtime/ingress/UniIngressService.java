@@ -82,8 +82,13 @@ public class UniIngressService {
     private final ConcurrentHashMap<String, Long> pollCount = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> pollEmptyCount = new ConcurrentHashMap<>();
 
-    /** Connector offset store (remote side) — String key → String offset value (§8.9). */
-    private final java.util.concurrent.ConcurrentHashMap<String, String> connectorOffsets = new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * Connector checkpoint store (remote side) — connector id → connector-specific offset marker
+     * (§8.9). Durable/shared by default in production wiring; process-local until
+     * {@link #withConnectorOffsetBackend} is called.
+     */
+    private volatile org.apache.eventmesh.runtime.offset.ConnectorOffsetBackend connectorOffsets =
+        new org.apache.eventmesh.runtime.offset.InMemoryConnectorOffsetBackend();
     private final UniMetrics metrics;
 
     private final ConcurrentHashMap<String, PushChannel> channels = new ConcurrentHashMap<>();
@@ -132,12 +137,39 @@ public class UniIngressService {
 
     // ---- connector offset (remote side, §8.9) ----
 
+    /**
+     * Install the durable/shared checkpoint backend (issue #5444). Called during bootstrap before
+     * the admin server starts serving {@code /connector/offset}.
+     */
+    public void withConnectorOffsetBackend(org.apache.eventmesh.runtime.offset.ConnectorOffsetBackend backend) {
+        if (backend != null) {
+            this.connectorOffsets = backend;
+        }
+    }
+
+    public org.apache.eventmesh.runtime.offset.ConnectorOffsetBackend connectorOffsetBackend() {
+        return connectorOffsets;
+    }
+
+    /**
+     * @return the stored checkpoint for {@code connectorId}, or {@code null} when it never
+     *         checkpointed. Keys are connector ids, never topics: two connectors publishing into
+     *         the same topic must not share a checkpoint (issue #5444).
+     */
     public String getConnectorOffset(String connectorId) {
         return connectorOffsets.get(connectorId);
     }
 
-    public void putConnectorOffset(String connectorId, String offset) {
-        connectorOffsets.put(connectorId, offset);
+    /**
+     * @return {@code true} when the checkpoint reached the backing store
+     */
+    public boolean putConnectorOffset(String connectorId, String offset) {
+        return connectorOffsets.put(connectorId, offset);
+    }
+
+    /** All connector checkpoints held by this Runtime, keyed by connector id. */
+    public java.util.Map<String, String> listConnectorOffsets() {
+        return connectorOffsets.all();
     }
 
     /**

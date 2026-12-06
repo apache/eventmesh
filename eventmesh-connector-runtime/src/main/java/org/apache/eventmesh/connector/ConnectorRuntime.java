@@ -128,7 +128,7 @@ public class ConnectorRuntime {
             source.commit(last);
             if (offsetStore != null) {
                 try {
-                    offsetStore.put(sourceTopic != null ? sourceTopic : "source", last.getId());
+                    offsetStore.put(sourceOffsetKey(), last.getId());
                 } catch (RuntimeException e) {
                     log.warn("offsetStore.put failed for source: {} — checkpoint lost", e.toString());
                 }
@@ -181,8 +181,7 @@ public class ConnectorRuntime {
         }
         if (offsetStore != null && !batch.isEmpty()) {
             try {
-                offsetStore.put(sinkClientId != null ? sinkClientId : "sink",
-                    batch.get(batch.size() - 1).getDeliveryId());
+                offsetStore.put(sinkOffsetKey(), batch.get(batch.size() - 1).getDeliveryId());
             } catch (RuntimeException e) {
                 log.warn("offsetStore.put failed for sink: {} — checkpoint lost", e.toString());
             }
@@ -203,6 +202,19 @@ public class ConnectorRuntime {
 
     // Runtime-managed offset (optional; connectors with native offset may ignore)
     private ConnectorOffsetStore offsetStore;
+
+    /**
+     * Stable connector identity used to scope the runtime-managed checkpoint (issue #5444).
+     * Without it the checkpoint falls back to the target topic / sink client id, which collides
+     * between two connectors writing into the same topic.
+     */
+    private volatile String connectorId;
+    /** Optional source partition, appended to the checkpoint key when set (issue #5444). */
+    private volatile String sourcePartition;
+    /** Escape hatch for starting without a reachable checkpoint store. Off by default. */
+    private volatile boolean allowStartWithoutCheckpoint =
+        Boolean.parseBoolean(System.getProperty("connector.offset.startWithoutCheckpoint", "false"));
+
     private final java.util.concurrent.atomic.AtomicLong sourcePublishedCount = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong sourcePublishFailures = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong sinkProcessedCount = new java.util.concurrent.atomic.AtomicLong();
@@ -221,6 +233,52 @@ public class ConnectorRuntime {
 
     public ConnectorOffsetStore getOffsetStore() {
         return offsetStore;
+    }
+
+    public void setConnectorId(String connectorId) {
+        this.connectorId = connectorId;
+    }
+
+    public String getConnectorId() {
+        return connectorId;
+    }
+
+    public void setSourcePartition(String sourcePartition) {
+        this.sourcePartition = sourcePartition;
+    }
+
+    public String getSourcePartition() {
+        return sourcePartition;
+    }
+
+    public void setAllowStartWithoutCheckpoint(boolean allow) {
+        this.allowStartWithoutCheckpoint = allow;
+    }
+
+    /**
+     * Checkpoint key for the source direction, scoped by connector identity (issue #5444).
+     *
+     * <p>Before this, the key was the target EventMesh topic, so two source connectors publishing
+     * into the same topic overwrote and read each other's checkpoint. A connector that has no id
+     * (statically built runtimes) keeps the legacy topic-scoped key and logs a warning.</p>
+     */
+    String sourceOffsetKey() {
+        if (connectorId == null || connectorId.isEmpty()) {
+            log.warn("connector has no id — the source checkpoint is scoped by topic '{}', which collides"
+                + " with any other connector publishing into the same topic", sourceTopic);
+            return sourceTopic != null ? sourceTopic : "source";
+        }
+        return sourcePartition == null || sourcePartition.isEmpty()
+            ? connectorId + "#source"
+            : connectorId + "#source#" + sourcePartition;
+    }
+
+    /** Checkpoint key for the sink direction, scoped by connector identity (issue #5444). */
+    String sinkOffsetKey() {
+        if (connectorId == null || connectorId.isEmpty()) {
+            return sinkClientId != null ? sinkClientId : "sink";
+        }
+        return connectorId + "#sink";
     }
 
     public long getSourcePublishedCount() {
@@ -248,13 +306,34 @@ public class ConnectorRuntime {
         if (!running.compareAndSet(false, true)) {
             return;
         }
-        // Resume source from runtime-managed offset (if available)
-        if (source != null && offsetStore != null) {
-            String lastOffset = offsetStore.get(sourceTopic != null ? sourceTopic : "source");
-            if (lastOffset != null) {
-                log.info("resuming source from offset: {}", lastOffset);
-                source.resume(lastOffset);
+        try {
+            // Resume source from runtime-managed offset (if available)
+            if (source != null && offsetStore != null) {
+                if (!offsetStore.isAvailable() && !allowStartWithoutCheckpoint) {
+                    // #5444: an unreachable checkpoint store is NOT an absent checkpoint. Starting
+                    // anyway would make the source resume from its own start position and replay
+                    // everything it already delivered.
+                    throw new IllegalStateException("offset store is unavailable — refusing to start the"
+                        + " source loop for connector '" + connectorId + "': an unreachable checkpoint store"
+                        + " must not be treated as an absent checkpoint (set"
+                        + " -Dconnector.offset.startWithoutCheckpoint=true to start anyway and accept replay)");
+                }
+                String lastOffset = offsetStore.get(sourceOffsetKey());
+                if (lastOffset != null) {
+                    if (source.supportsResume()) {
+                        log.info("resuming source from offset: {}", lastOffset);
+                        source.resume(lastOffset);
+                    } else {
+                        // #5444: say so instead of implying recovery works.
+                        log.error("source connector {} does not support resume() — the stored checkpoint '{}'"
+                                + " will be IGNORED and this source will replay from its own start position",
+                            connectorId, lastOffset);
+                    }
+                }
             }
+        } catch (RuntimeException e) {
+            running.set(false);
+            throw e;
         }
         // Java 21 virtual threads: source/sink loops are blocking-I/O (poll external system, publish
         // over HTTP). A cached platform pool would spawn an unbounded number of OS threads under load;

@@ -42,6 +42,18 @@ public interface SourceConnector {
         // no-op by default — connectors override if they support runtime-managed offset
     }
 
+    /**
+     * Whether {@link #resume(String)} actually repositions this connector (issue #5444).
+     *
+     * <p>The runtime-managed checkpoint is only meaningful for connectors that can seek with it.
+     * The default is {@code false} so the runtime can report "the stored checkpoint will be
+     * ignored and this source will replay from its own start position" instead of implying that
+     * recovery works. Connectors that implement {@code resume} must override this to {@code true}.</p>
+     */
+    default boolean supportsResume() {
+        return false;
+    }
+
     /** Pull the next batch from the external system (empty list when nothing ready). */
     List<CloudEvent> poll();
 

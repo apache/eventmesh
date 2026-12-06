@@ -346,7 +346,11 @@ public class UniAdminServer {
         String connectorId = param(exchange.getRequestURI(), "connectorId");
         if ("GET".equals(method)) {
             if (connectorId == null) {
-                writeJson(exchange, 400, err("missing connectorId"));
+                // #5444: listing, so the Connector Runtime's /offsets view can report the real
+                // remote checkpoint state instead of an empty map that looks like "no offsets".
+                Map<String, Object> all = new LinkedHashMap<>();
+                all.put("offsets", admin.getIngress().listConnectorOffsets());
+                writeJson(exchange, 200, all);
                 return;
             }
             Map<String, Object> out = new LinkedHashMap<>();
@@ -363,7 +367,11 @@ public class UniAdminServer {
                     writeJson(exchange, 400, err("missing connectorId or offset"));
                     return;
                 }
-                admin.getIngress().putConnectorOffset(cid, offset);
+                if (!admin.getIngress().putConnectorOffset(cid, offset)) {
+                    // #5444: never report success for a checkpoint that did not reach the store.
+                    writeJson(exchange, 500, err("offset write failed for " + cid));
+                    return;
+                }
                 writeJson(exchange, 200, ack("ok"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("offset write failed: " + e.getMessage()));
