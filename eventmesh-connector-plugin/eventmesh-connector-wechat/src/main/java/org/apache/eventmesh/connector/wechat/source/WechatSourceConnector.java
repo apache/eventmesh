@@ -17,9 +17,9 @@
 
 package org.apache.eventmesh.connector.wechat.source;
 
+import org.apache.eventmesh.connector.SecureXml;
 import org.apache.eventmesh.connector.SourceConnector;
 
-import java.io.ByteArrayInputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -30,11 +30,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.LinkedBlockingQueue;
-
-import javax.xml.parsers.DocumentBuilderFactory;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
+import org.xml.sax.SAXException;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -58,6 +58,13 @@ public class WechatSourceConnector implements SourceConnector {
 
     private HttpServer server;
     private final LinkedBlockingQueue<CloudEvent> buffer = new LinkedBlockingQueue<>();
+    /** Payloads rejected by the XXE hardening (#5447) — surfaced for metrics / tests. */
+    private final AtomicLong rejectedDoctype = new AtomicLong();
+
+    /** Number of payloads rejected because they declared a DOCTYPE or an entity (#5447). */
+    public long rejectedDoctypeCount() {
+        return rejectedDoctype.get();
+    }
 
     @Override
     public void init(Properties props) {
@@ -88,8 +95,20 @@ public class WechatSourceConnector implements SourceConnector {
                 return;
             }
             byte[] body = exchange.getRequestBody().readAllBytes();
-            Document doc = DocumentBuilderFactory.newInstance()
-                .newDocumentBuilder().parse(new ByteArrayInputStream(body));
+            Document doc;
+            try {
+                // #5447: the POST body is attacker-controlled — parse it through the hardened
+                // factory (no DTD, no external entities, no XInclude) instead of a default one.
+                doc = SecureXml.parse(body);
+            } catch (SAXException e) {
+                if (SecureXml.isDoctypeRejected(e)) {
+                    rejectedDoctype.incrementAndGet();
+                    log.warn("wechat source rejected a payload declaring a DOCTYPE / entity: {}", e.getMessage());
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                throw e;
+            }
             Element root = doc.getDocumentElement();
             String fromUser = textOf(root, "FromUserName");
             String msgType = textOf(root, "MsgType");
