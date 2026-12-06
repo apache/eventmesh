@@ -90,6 +90,12 @@ public class UniHttpServer {
     private volatile String internalToken = System.getProperty(INTERNAL_TOKEN_PROPERTY);
     /** #5454: agent/session control-plane credential; unset = fail closed (503). */
     private volatile String adminToken = defaultAdminToken();
+    /**
+     * #5455: credential → identity binding. Null keeps the legacy request-derived principal; when
+     * set, the ACL principal and quota key come from the credential and a request that claims a
+     * different tenant / client is rejected.
+     */
+    private volatile org.apache.eventmesh.runtime.security.gate.IdentityResolver identityResolver;
     private javax.net.ssl.SSLContext sslContext;
     private org.apache.eventmesh.runtime.security.FilterChain filterChain;
     private org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
@@ -224,6 +230,16 @@ public class UniHttpServer {
         return this;
     }
 
+    /**
+     * #5455: bind credentials to identities ({@code -Deventmesh.security.identities}).
+     * Pass {@code null} to keep the legacy request-derived principal.
+     */
+    public UniHttpServer withIdentityResolver(
+        org.apache.eventmesh.runtime.security.gate.IdentityResolver resolver) {
+        this.identityResolver = resolver;
+        return this;
+    }
+
     private static String defaultAdminToken() {
         String dedicated = System.getProperty(ADMIN_TOKEN_PROPERTY);
         if (dedicated != null && !dedicated.isEmpty()) {
@@ -352,6 +368,8 @@ public class UniHttpServer {
         private final JsonNode json;
         private final EventMeshFrame frame;
         private final List<EventMeshFrame> frames;
+        /** #5455: the identity the credential resolved to; set by the gate before the handler runs. */
+        private org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity;
 
         GateTarget(String topic, String clientId, byte[] body, JsonNode json,
             EventMeshFrame frame, List<EventMeshFrame> frames) {
@@ -375,6 +393,11 @@ public class UniHttpServer {
         /** The request body parsed as JSON, or {@code null} when the resolver did not parse one. */
         JsonNode json() {
             return json;
+        }
+
+        /** #5455: the client the credential is bound to, or {@code null} when unbound / not resolved. */
+        String identityClientId() {
+            return identity == null ? null : identity.clientId();
         }
     }
 
@@ -407,11 +430,11 @@ public class UniHttpServer {
             }
             if (target.frames != null && !target.frames.isEmpty()) {
                 for (EventMeshFrame frame : target.frames) {
-                    if (!checkSecurity(exchange, target.topic, target.clientId, frame)) {
+                    if (!checkSecurity(exchange, target, frame)) {
                         return;
                     }
                 }
-            } else if (!checkSecurity(exchange, target.topic, target.clientId, target.frame)) {
+            } else if (!checkSecurity(exchange, target, target.frame)) {
                 return;
             }
             handler.handle(exchange, target);
@@ -658,20 +681,62 @@ public class UniHttpServer {
      * <p>#5453: called exactly once per request, from the registration wrapper — never from a
      * handler — so no endpoint can serve traffic without an authorization decision.</p>
      */
-    private boolean checkSecurity(HttpExchange exchange, String topic, String clientId, EventMeshFrame frame)
+    private boolean checkSecurity(HttpExchange exchange, GateTarget target, EventMeshFrame frame)
         throws IOException {
+        String credential = exchange.getRequestHeaders().getFirst("Authorization");
+        String claimedTenant = frame == null ? null : frame.attributes().get("emtenantid");
+        String claimedClient = target.clientId;
+
+        // #5455: the principal / quota key come from the credential, never from the request.
+        org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity =
+            identityResolver == null ? null : identityResolver.resolve(credential);
+        if (identityResolver != null && identity == null) {
+            // An identity map is configured, so an unbound credential is not authenticated at all.
+            log.warn("SECURITY: unbound credential from {} on {}", exchange.getRemoteAddress(),
+                exchange.getRequestURI().getPath());
+            writeJson(exchange, 401, error("unknown credential"));
+            return false;
+        }
+        if (identity != null) {
+            if (claimedTenant != null && !claimedTenant.equals(identity.tenantId())) {
+                log.warn("SECURITY: credential bound to tenant {} presented emtenantid={} on {} from {}",
+                    identity.tenantId(), claimedTenant, exchange.getRequestURI().getPath(),
+                    exchange.getRemoteAddress());
+                writeJson(exchange, 403, error("emtenantid does not match the authenticated tenant"));
+                return false;
+            }
+            if (claimedClient != null && identity.clientId() != null && !claimedClient.equals(identity.clientId())) {
+                log.warn("SECURITY: credential bound to client {} presented clientId={} on {} from {}",
+                    identity.clientId(), claimedClient, exchange.getRequestURI().getPath(),
+                    exchange.getRemoteAddress());
+                writeJson(exchange, 403, error("clientId does not match the authenticated client"));
+                return false;
+            }
+            target.identity = identity;
+        }
+
+        // Authorized identity: the credential's, when bound; otherwise the legacy request-derived one.
+        String tenant = identity != null ? identity.tenantId() : claimedTenant;
+        String clientId = identity != null ? identity.clientId() : claimedClient;
+
         if (securityGate != null) {
-            org.apache.eventmesh.runtime.security.gate.RequestContext rc =
+            org.apache.eventmesh.runtime.security.gate.RequestContext.Builder rc =
                 org.apache.eventmesh.runtime.security.gate.RequestContext.builder(inferOperation(exchange))
-                    .topic(topic)
+                    .topic(target.topic)
                     .clientId(clientId)
-                    .tenantId(frame == null ? null : frame.attributes().get("emtenantid"))
-                    .credential(exchange.getRequestHeaders().getFirst("Authorization"))
+                    .tenantId(tenant)
+                    .credential(credential)
                     .remoteAddress(exchange.getRemoteAddress().getAddress().getHostAddress())
                     .source("http")
-                    .traceContext(java.util.Collections.emptyMap())
-                    .build();
-            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc, frame);
+                    .traceContext(java.util.Collections.emptyMap());
+            if (identity != null) {
+                // Quota and audit follow the authenticated tenant, never the payload.
+                rc.principal(identity.tenantId())
+                    .quotaKey(identity.tenantId())
+                    .roles(identity.roles())
+                    .scopes(identity.scopes());
+            }
+            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc.build(), frame);
             if (!decision.isAllowed()) {
                 writeJson(exchange, decision.getRejectStatus(), error(decision.getReason()));
                 return false;
@@ -681,11 +746,9 @@ public class UniHttpServer {
         if (filterChain == null) {
             return true;
         }
-        String credential = exchange.getRequestHeaders().getFirst("Authorization");
-        String tenant = frame == null ? null : frame.attributes().get("emtenantid");
         // #5457: carry the request action so AclFilter can distinguish publish from subscribe.
         org.apache.eventmesh.runtime.security.FilterContext ctx =
-            new org.apache.eventmesh.runtime.security.FilterContext(topic, clientId, tenant, credential,
+            new org.apache.eventmesh.runtime.security.FilterContext(target.topic, clientId, tenant, credential,
                 exchange.getRemoteAddress().getAddress().getHostAddress(),
                 aclActionFor(inferOperation(exchange)));
         // For non-publish endpoints there's no EventMeshFrame to check; build a minimal
@@ -811,7 +874,9 @@ public class UniHttpServer {
             return;
         }
         JsonNode body = target.json();
-        String clientId = text(body, "clientId");
+        // #5455: fall back to the client the credential is bound to; a claimed clientId that
+        // disagrees with it was already rejected by the gate.
+        String clientId = text(body, "clientId") != null ? text(body, "clientId") : target.identityClientId();
         String topic = text(body, "topic");
         String modeName = text(body, "mode");
         if (clientId == null || topic == null || modeName == null) {
@@ -842,7 +907,7 @@ public class UniHttpServer {
             return;
         }
         JsonNode body = target.json();
-        String clientId = text(body, "clientId");
+        String clientId = text(body, "clientId") != null ? text(body, "clientId") : target.identityClientId();
         String topic = text(body, "topic");
         if (clientId == null) {
             writeJson(exchange, 400, error("missing clientId"));
@@ -898,7 +963,7 @@ public class UniHttpServer {
         }
         JsonNode body = target.json();
         String deliveryId = text(body, "deliveryId");
-        String clientId = text(body, "clientId");
+        String clientId = text(body, "clientId") != null ? text(body, "clientId") : target.identityClientId();
         if (deliveryId == null) {
             writeJson(exchange, 400, error("missing deliveryId"));
             return;
@@ -946,7 +1011,8 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        String clientId = param(exchange.getRequestURI(), "clientId");
+        String clientId = param(exchange.getRequestURI(), "clientId") != null
+            ? param(exchange.getRequestURI(), "clientId") : target.identityClientId();
         if (clientId == null) {
             writeJson(exchange, 400, error("missing clientId"));
             return;
@@ -1038,7 +1104,8 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        String clientId = param(exchange.getRequestURI(), "clientId");
+        String clientId = param(exchange.getRequestURI(), "clientId") != null
+            ? param(exchange.getRequestURI(), "clientId") : target.identityClientId();
         if (clientId == null) {
             writeJson(exchange, 400, error("missing clientId"));
             return;
