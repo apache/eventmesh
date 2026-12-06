@@ -83,6 +83,8 @@ class ConnectorSchedulingIntegrationTest {
     private static final HttpClient HTTP = HttpClient.newHttpClient();
     private static final String FAKE_SOURCE =
         "org.apache.eventmesh.runtime.it.ConnectorSchedulingIntegrationTest$FakeSource";
+    /** #5446: shared bearer token between the scheduler and the worker's control plane. */
+    private static final String WORKER_TOKEN = "test-worker-token";
 
     // runtime side
     private InMemoryStorage storage;
@@ -152,7 +154,7 @@ class ConnectorSchedulingIntegrationTest {
 
         // 4. the worker reports the connector running.
         boolean running = false;
-        for (JsonNode s : M.readTree(get(worker("/control/status")))) {
+        for (JsonNode s : M.readTree(getWorker(worker("/control/status")))) {
             if ("src1".equals(s.get("id").asText()) && s.get("running").asBoolean()) {
                 running = true;
             }
@@ -175,7 +177,8 @@ class ConnectorSchedulingIntegrationTest {
         storage = new InMemoryStorage();
         runtime = new UniRuntime(storage, new InMemoryOffsetStore(), 50L, 200L, 100, 500L);
         runtime.start();
-        scheduler = new ConnectorScheduler(new InMemoryMetaStore(), 15_000L, 5_000L, System::currentTimeMillis);
+        scheduler = new ConnectorScheduler(new InMemoryMetaStore(), 15_000L, 5_000L, System::currentTimeMillis)
+            .withWorkerAdminToken(WORKER_TOKEN);
         scheduler.start();
         UniAdminService adminService = new UniAdminService(runtime.ingress());
         adminServer = new UniAdminServer(adminService).withConnectorScheduler(scheduler).withAdminToken("test-admin-token");
@@ -187,7 +190,10 @@ class ConnectorSchedulingIntegrationTest {
     private void bootWorker() throws Exception {
         EventMeshHttpEndpoint endpoint = new EventMeshHttpEndpoint("http://localhost:" + httpPort);
         manager = new ConnectorManager(endpoint, new org.apache.eventmesh.connector.InMemoryOffsetStore());
-        workerServer = new ConnectorAdminServer(manager);
+        // #5446: the control plane is fail-closed — it needs a token, binds loopback, and only
+        // loads connector classes that were explicitly allowed.
+        manager.allowConnectorClass(FAKE_SOURCE);
+        workerServer = new ConnectorAdminServer(manager, WORKER_TOKEN, "127.0.0.1");
         workerPort = workerServer.start(0);
     }
 
@@ -198,7 +204,7 @@ class ConnectorSchedulingIntegrationTest {
     }
 
     private String worker(String path) {
-        return "http://localhost:" + workerPort + path;
+        return "http://127.0.0.1:" + workerPort + path;
     }
 
     private static int post(String url, String json) throws Exception {
@@ -213,6 +219,13 @@ class ConnectorSchedulingIntegrationTest {
     private static String get(String url) throws Exception {
         return HTTP.send(HttpRequest.newBuilder(URI.create(url))
             .header("Authorization", "Bearer test-admin-token").GET().build(),
+            HttpResponse.BodyHandlers.ofString()).body();
+    }
+
+    /** Worker control plane reads use the worker token, not the runtime admin token (#5446). */
+    private static String getWorker(String url) throws Exception {
+        return HTTP.send(HttpRequest.newBuilder(URI.create(url))
+            .header("Authorization", "Bearer " + WORKER_TOKEN).GET().build(),
             HttpResponse.BodyHandlers.ofString()).body();
     }
 

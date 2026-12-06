@@ -34,31 +34,85 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Lightweight admin HTTP endpoint for the Connector Runtime process. Aggregates health/offsets/
  * metrics across all connector runtimes managed by a {@link ConnectorManager}.
+ *
+ * <p><b>Security posture (issue #5446).</b> This plane can start arbitrary connector classes and
+ * stop any connector, so it is fail-closed like the EventMesh Runtime admin plane:</p>
+ * <ul>
+ *   <li>every endpoint requires {@code Authorization: Bearer <connector.admin.token>}; with no
+ *       token configured the plane answers {@code 503} instead of serving anything;</li>
+ *   <li>the listener binds <b>loopback</b> by default ({@code connector.admin.bind}); dynamic worker
+ *       mode, where the EventMesh Runtime pushes control commands over the network, needs an
+ *       explicit bind address plus a shared token;</li>
+ *   <li>{@code /control/start} only accepts connector classes on the manager's allow-list.</li>
+ * </ul>
  */
 @Slf4j
 public class ConnectorAdminServer {
 
     private final ConnectorManager manager;
     private final ObjectMapper mapper = new ObjectMapper();
+    private final String token;
+    private final String bindAddress;
     private HttpServer server;
 
     public ConnectorAdminServer(ConnectorManager manager) {
+        this(manager, System.getProperty("connector.admin.token"),
+            System.getProperty("connector.admin.bind", "127.0.0.1"));
+    }
+
+    public ConnectorAdminServer(ConnectorManager manager, String token, String bindAddress) {
         this.manager = manager;
+        this.token = token;
+        this.bindAddress = bindAddress == null || bindAddress.isEmpty() ? "127.0.0.1" : bindAddress;
     }
 
     public int start(int port) throws IOException {
-        server = HttpServer.create(new InetSocketAddress(port), 0);
-        server.createContext("/health", this::health);
-        server.createContext("/offsets", this::offsets);
-        server.createContext("/metrics", this::metrics);
-        server.createContext("/control/start", this::controlStart);
-        server.createContext("/control/stop", this::controlStop);
-        server.createContext("/control/status", this::controlStatus);
+        server = HttpServer.create(new InetSocketAddress(bindAddress, port), 0);
+        server.createContext("/health", guarded(this::health));
+        server.createContext("/offsets", guarded(this::offsets));
+        server.createContext("/metrics", guarded(this::metrics));
+        server.createContext("/control/start", guarded(this::controlStart));
+        server.createContext("/control/stop", guarded(this::controlStop));
+        server.createContext("/control/status", guarded(this::controlStatus));
         server.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
         server.start();
         int bound = server.getAddress().getPort();
-        log.info("connector admin started on port {}", bound);
+        if (token == null || token.isEmpty()) {
+            log.error("connector admin started on {}:{} WITHOUT a token — every endpoint answers 503"
+                + " until -Dconnector.admin.token is set", bindAddress, bound);
+        } else {
+            log.info("connector admin started on {}:{} (bearer token required)", bindAddress, bound);
+        }
         return bound;
+    }
+
+    /**
+     * Fail-closed guard for every admin context: no configured token means the plane is not served
+     * at all; a missing or wrong bearer token is {@code 401}.
+     */
+    private com.sun.net.httpserver.HttpHandler guarded(com.sun.net.httpserver.HttpHandler delegate) {
+        return exchange -> {
+            if (token == null || token.isEmpty()) {
+                writeJson(exchange, 503, err("connector admin token is not configured — refusing to serve"
+                    + " the control plane (set -Dconnector.admin.token)"));
+                return;
+            }
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            if (!isAuthorized(auth)) {
+                writeJson(exchange, 401, err("unauthorized"));
+                return;
+            }
+            delegate.handle(exchange);
+        };
+    }
+
+    private boolean isAuthorized(String authorization) {
+        if (authorization == null) {
+            return false;
+        }
+        byte[] expected = ("Bearer " + token).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] actual = authorization.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return java.security.MessageDigest.isEqual(expected, actual);
     }
 
     public void stop() {
@@ -129,6 +183,9 @@ public class ConnectorAdminServer {
             // command from an applied one.
             ConnectorManager.ControlResult result = manager.startConnector(def.getId(), def);
             writeJson(exchange, 200, controlResult(result));
+        } catch (SecurityException e) {
+            // #5446: a class outside the allow-list is a policy rejection, not a server error.
+            writeJson(exchange, 403, err("start refused: " + e.getMessage()));
         } catch (Exception e) {
             writeJson(exchange, 500, err("start failed: " + e.getMessage()));
         }

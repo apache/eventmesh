@@ -48,6 +48,7 @@ class ConnectorManagerTest {
     @Test
     void startConnectorLoadsClassAndRuns() {
         ConnectorManager manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
+        manager.allowConnectorClass(FAKE_SOURCE);
         manager.startConnector("c1", sourceDef("c1"));
 
         assertEquals(1, manager.size());
@@ -60,6 +61,7 @@ class ConnectorManagerTest {
     @Test
     void startConnectorIsIdempotentWhenRunning() {
         ConnectorManager manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
+        manager.allowConnectorClass(FAKE_SOURCE);
         manager.startConnector("c1", sourceDef("c1"));
         manager.startConnector("c1", sourceDef("c1")); // no-op (already running)
 
@@ -77,6 +79,7 @@ class ConnectorManagerTest {
     @Test
     void startConnectorThrowsOnUnknownClass() {
         ConnectorManager manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
+        manager.allowConnectorClass("no.such.Class");
         ConnectorDef def = sourceDef("c1");
         def.setClassName("no.such.Class");
         assertThrows(RuntimeException.class, () -> manager.startConnector("c1", def));
@@ -84,8 +87,17 @@ class ConnectorManagerTest {
     }
 
     @Test
+    void startConnectorRefusesClassOutsideTheAllowList() {
+        // #5446: an arbitrary className must never reach Class.forName.
+        ConnectorManager manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
+        assertThrows(SecurityException.class, () -> manager.startConnector("c1", sourceDef("c1")));
+        assertEquals(0, manager.size());
+    }
+
+    @Test
     void statusReflectsRunningConnectors() {
         ConnectorManager manager = new ConnectorManager(new FakeEndpoint(), new InMemoryOffsetStore());
+        manager.allowConnectorClass(FAKE_SOURCE);
         manager.startConnector("c1", sourceDef("c1"));
         manager.startConnector("c2", sourceDef("c2"));
 

@@ -76,6 +76,19 @@ public class ConnectorApplication {
 
         ConnectorManager manager = new ConnectorManager(endpoint, offsetStore);
 
+        // #5446: only explicitly allowed connector classes may be loaded. The allow-list comes from
+        // -Dconnector.class.allowlist plus the locally configured static connectors, so the default
+        // deployment keeps working while a class pushed over /control/start is refused unless the
+        // operator opted in.
+        manager.allowConnectorClasses(System.getProperty("connector.class.allowlist"));
+        for (Map.Entry<Integer, Properties> entry : loadMultiConnectorConfigs().entrySet()) {
+            ConnectorDef def = defFromMulti(entry.getKey(), entry.getValue());
+            manager.allowConnectorClass(def.getClassName());
+            manager.allowConnectorClass(def.getSinkClass());
+        }
+        manager.allowConnectorClass(System.getProperty("connector.class"));
+        manager.allowConnectorClass(System.getProperty("connector.sinkClass"));
+
         // ---- static -D connectors (if any) ----
         Map<Integer, Properties> connectorConfigs = loadMultiConnectorConfigs();
         if (connectorConfigs.isEmpty()) {
