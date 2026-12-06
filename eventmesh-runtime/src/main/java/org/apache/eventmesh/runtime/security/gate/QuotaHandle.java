@@ -17,6 +17,8 @@
 
 package org.apache.eventmesh.runtime.security.gate;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Paired release handle for a quota acquisition (issue #5358 / plan #5354 Phase 0).
  *
@@ -37,7 +39,8 @@ public final class QuotaHandle implements AutoCloseable {
     private final QuotaManager.Resource resource;
     private final long units;
     private final boolean releasable;
-    private boolean closed;
+    /** #5459: idempotent under concurrency — a plain boolean let two threads release twice. */
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     QuotaHandle(QuotaManager manager, String quotaKey, QuotaManager.Resource resource,
                 long units, boolean releasable) {
@@ -59,11 +62,12 @@ public final class QuotaHandle implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (closed || !releasable) {
-            closed = true;
+        if (!closed.compareAndSet(false, true)) {
             return;
         }
-        closed = true;
+        if (!releasable) {
+            return;
+        }
         manager.release(quotaKey, resource, units);
     }
 }
