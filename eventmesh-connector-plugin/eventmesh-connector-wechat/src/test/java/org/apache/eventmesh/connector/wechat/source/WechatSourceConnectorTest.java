@@ -91,4 +91,69 @@ class WechatSourceConnectorTest {
         assertTrue(event.getId().startsWith("wechat-"),
             "event id must be namespaced by the platform, got: " + event.getId());
     }
+
+    /**
+     * #5447: a callback body that declares an external entity must be rejected outright instead
+     * of being resolved against the local filesystem / network.
+     */
+    @Test
+    void externalEntityPayloadIsRejected() throws Exception {
+        String xxe = "<?xml version=\"1.0\"?>"
+            + "<!DOCTYPE xml [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>"
+            + "<xml><ToUserName><![CDATA[gh_1]]></ToUserName>"
+            + "<FromUserName><![CDATA[o-1]]></FromUserName>"
+            + "<MsgType><![CDATA[text]]></MsgType>"
+            + "<Content>&xxe;</Content><MsgId>1</MsgId></xml>";
+
+        WechatSourceConnector source = boot();
+        source.poll();
+        int status = post(hookPort(source), xxe);
+        assertEquals(400, status, "an XXE payload must be rejected with 400, got " + status);
+        assertEquals(0, source.poll().size(), "no event may be produced from a rejected payload");
+        assertEquals(1, source.rejectedDoctypeCount(), "the rejection must be counted");
+    }
+
+    /**
+     * #5447: entity expansion (billion laughs) must not be attempted — the DOCTYPE is refused
+     * before any expansion happens.
+     */
+    @Test
+    void billionLaughsPayloadIsRejected() throws Exception {
+        StringBuilder lol = new StringBuilder();
+        lol.append("<?xml version=\"1.0\"?><!DOCTYPE lolz [<!ENTITY lol \"lol\">");
+        for (int i = 1; i <= 9; i++) {
+            lol.append("<!ENTITY lol").append(i).append(" \"");
+            for (int j = 0; j < 10; j++) {
+                lol.append("&lol").append(i == 1 ? "" : i - 1).append(";");
+            }
+            lol.append("\">");
+        }
+        lol.append("]><xml><MsgType><![CDATA[text]]></MsgType><Content>&lol9;</Content>"
+            + "<FromUserName><![CDATA[o-1]]></FromUserName><MsgId>2</MsgId></xml>");
+        String payload = lol.toString();
+
+        WechatSourceConnector source = boot();
+        source.poll();
+        long start = System.nanoTime();
+        int status = post(hookPort(source), payload);
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+
+        assertEquals(400, status, "an entity-expansion payload must be rejected with 400, got " + status);
+        assertTrue(elapsedMs < 5_000, "the payload must not be expanded, took " + elapsedMs + "ms");
+        assertEquals(0, source.poll().size(), "no event may be produced from a rejected payload");
+    }
+
+    private int post(int port, String body) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+            "http://127.0.0.1:" + port + "/wechat").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "text/xml");
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        int status = conn.getResponseCode();
+        conn.disconnect();
+        return status;
+    }
 }
