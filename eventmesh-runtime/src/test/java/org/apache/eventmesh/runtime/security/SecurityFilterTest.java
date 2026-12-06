@@ -111,6 +111,6 @@ class SecurityFilterTest {
     }
 
     private static FilterContext ctx(String credential, String tenant, String topic) {
-        return new FilterContext(topic, "client-1", tenant, credential, "127.0.0.1");
+        return new FilterContext(topic, "client-1", tenant, credential, "127.0.0.1", AclRule.Action.PUBLISH);
     }
 }

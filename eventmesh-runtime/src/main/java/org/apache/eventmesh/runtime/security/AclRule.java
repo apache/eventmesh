@@ -29,7 +29,7 @@ package org.apache.eventmesh.runtime.security;
 public final class AclRule {
 
     public enum Action {
-        PUBLISH, SUBSCRIBE, REQUEST, ANY
+        PUBLISH, SUBSCRIBE, REQUEST, ADMIN, CONNECTOR, ANY
     }
 
     public enum Effect {
@@ -51,13 +51,17 @@ public final class AclRule {
     }
 
     /**
-     * Does this rule match the request? {@code reqAction == null} means "action not known" (the
-     * filter context doesn't carry it yet) — in that case any rule action matches.
+     * Does this rule match the request?
+     *
+     * <p>#5457: an unknown request action ({@code reqAction == null}) no longer matches every rule
+     * action. It used to be treated as a wildcard, which made a {@code PUBLISH} grant imply
+     * {@code SUBSCRIBE} and a {@code SUBSCRIBE} deny block publishes as well. An action-less
+     * request must be refused by the caller instead ({@link AclFilter} denies it).</p>
      */
     boolean matches(String reqPrincipal, String reqResource, Action reqAction) {
         return matchPattern(principal, reqPrincipal)
             && matchPattern(resource, reqResource)
-            && (action == Action.ANY || reqAction == null || action == reqAction);
+            && (action == Action.ANY || action == reqAction);
     }
 
     private static boolean matchPattern(String pattern, String value) {

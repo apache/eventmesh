@@ -29,13 +29,29 @@ public final class FilterContext {
     private final String tenant;
     private final String credential;
     private final String remoteAddress;
+    private final AclRule.Action action;
 
     public FilterContext(String topic, String clientId, String tenant, String credential, String remoteAddress) {
+        this(topic, clientId, tenant, credential, remoteAddress, null);
+    }
+
+    /**
+     * @param action what the caller is trying to do; {@link AclFilter} denies a request whose
+     *               action is unknown, so callers should always supply it (#5457)
+     */
+    public FilterContext(String topic, String clientId, String tenant, String credential, String remoteAddress,
+                         AclRule.Action action) {
         this.topic = topic;
         this.clientId = clientId;
         this.tenant = tenant;
         this.credential = credential;
         this.remoteAddress = remoteAddress;
+        this.action = action;
+    }
+
+    /** The ACL action this request maps to, or {@code null} when the caller did not supply one. */
+    public AclRule.Action getAction() {
+        return action;
     }
 
     public String getTopic() {
