@@ -95,13 +95,20 @@ public class ConnectorAdminServer {
     private void metrics(HttpExchange exchange) throws IOException {
         long totalPublished = 0;
         long totalProcessed = 0;
+        long totalPublishFailures = 0;
+        long totalQuarantined = 0;
         for (ConnectorRuntime rt : manager.getRuntimes()) {
             totalPublished += rt.getSourcePublishedCount();
             totalProcessed += rt.getSinkProcessedCount();
+            // #5442: surface unpublishable + dead-lettered events so operators can alert on them
+            totalPublishFailures += rt.getSourcePublishFailures();
+            totalQuarantined += rt.getSourceQuarantinedCount();
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalSourcePublished", totalPublished);
         out.put("totalSinkProcessed", totalProcessed);
+        out.put("totalSourcePublishFailures", totalPublishFailures);
+        out.put("totalSourceQuarantined", totalQuarantined);
         writeJson(exchange, 200, out);
     }
 

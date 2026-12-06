@@ -19,6 +19,8 @@ package org.apache.eventmesh.connector;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.cloudevents.CloudEvent;
 
@@ -77,52 +79,97 @@ public class ConnectorRuntime {
 
     /**
      * Source step: pull a batch from the external system, publish each to EventMesh, and checkpoint
-     * the source offset only after EventMesh accepts (at-least-once on the source side).
+     * the source offset only after EventMesh has accepted every event up to that point
+     * (at-least-once on the source side).
      *
-     * <p><b>Per-event isolation (fix #5231 / #5232 / #5233 follow-up):</b> one bad event — whose
-     * publish throws (e.g. CloudEvent serialization error, HTTP NPE on a broken URL) — must not
-     * kill the source loop and silently strand every subsequent event in the batch. We catch
-     * per-event exceptions, log+skip, and continue with the next event so the rest of the batch
-     * still gets a chance to publish. Failures are also counted via
-     * {@link #getSourcePublishFailures()} so the admin endpoint can surface the loss.</p>
+     * <p><b>Checkpoint contract (issue #5442).</b> The source SPI checkpoints through
+     * {@code commit(lastPublished)}, i.e. "everything up to and including this event is done".
+     * The runtime therefore <b>stops the batch at the first event EventMesh did not accept</b> —
+     * whether {@code publish} returned {@code false} or threw — and commits only the accepted
+     * prefix. Advancing the checkpoint past an unaccepted event would silently drop it, turning a
+     * transient publish error into permanent data loss for sources that honour
+     * {@code lastPublished}.</p>
      *
-     * @return number of events successfully published
+     * <p><b>Poison events.</b> A batch that always stops at the same event would stall the
+     * connector forever, so a failed event is retried across polls with exponential backoff
+     * (see {@link #runSourceOnceWithRetry()}) and, after
+     * {@link #setMaxPublishFailuresBeforeQuarantine(int)} consecutive failures on the same event
+     * id, is <b>durably dead-lettered</b> by publishing it to {@code <sourceTopic>_DLQ} (the same
+     * suffix the runtime's {@code ReliableDispatcher} uses). Only a successful DLQ publish counts
+     * as a disposition: the checkpoint may then advance past the event. If the DLQ publish itself
+     * fails, the batch stops and the checkpoint stays put — fail-closed, never lose the event.</p>
+     *
+     * <p>A {@code null} entry returned by {@code poll()} carries no id and cannot be dead-lettered,
+     * so it stops the batch as well (counted as a publish failure).</p>
+     *
+     * @return number of events successfully published to the source topic
      */
     public int runSourceOnce() {
+        return runSourceBatch().published;
+    }
+
+    /**
+     * Outcome of one source step. {@code stoppedOnFailure} means the batch was cut short at an
+     * event EventMesh did not accept, so the caller must not treat the run as a complete batch.
+     */
+    static final class SourceRunResult {
+
+        final int published;
+        final int quarantined;
+        final boolean stoppedOnFailure;
+
+        SourceRunResult(int published, int quarantined, boolean stoppedOnFailure) {
+            this.published = published;
+            this.quarantined = quarantined;
+            this.stoppedOnFailure = stoppedOnFailure;
+        }
+    }
+
+    private SourceRunResult runSourceBatch() {
         if (source == null) {
-            return 0;
+            return new SourceRunResult(0, 0, false);
         }
         List<CloudEvent> batch = source.poll();
         if (batch == null || batch.isEmpty()) {
-            return 0;
+            return new SourceRunResult(0, 0, false);
         }
         CloudEvent last = null;
         int published = 0;
+        int quarantined = 0;
+        boolean stoppedOnFailure = false;
         for (CloudEvent event : batch) {
             if (event == null) {
-                log.warn("source.poll() returned a null event — skipping (data-loss guard)");
+                log.warn("source.poll() returned a null event — stopping the batch (a null entry has no id"
+                    + " and cannot be dead-lettered; the checkpoint must not advance past it)");
                 sourcePublishFailures.incrementAndGet();
-                continue;
-            }
-            boolean ok;
-            try {
-                ok = endpoint.publish(sourceTopic, event);
-            } catch (RuntimeException e) {
-                // #5231-style: a publish failure (e.g. CloudEvent serialization, HTTP NPE) on one
-                // event must not strand the rest of the batch or kill the source loop. Log and
-                // continue so the next event still gets a chance to publish.
-                log.warn("source publish threw on event id={} type={}: {} — skipping",
-                    event.getId(), event.getType(), e.toString());
-                sourcePublishFailures.incrementAndGet();
-                continue;
-            }
-            if (ok) {
-                last = event;
-                published++;
-            } else {
-                // Stop at the first publish failure so the next run re-pulls from the same offset.
+                stoppedOnFailure = true;
                 break;
             }
+            boolean accepted;
+            try {
+                accepted = endpoint.publish(sourceTopic, event);
+            } catch (RuntimeException e) {
+                if (!onPublishFailure(event, e.toString())) {
+                    stoppedOnFailure = true;
+                    break;
+                }
+                // durably dead-lettered → disposition reached, the checkpoint may advance past it
+                last = event;
+                quarantined++;
+                continue;
+            }
+            if (accepted) {
+                consecutivePublishFailures.remove(event.getId());
+                last = event;
+                published++;
+                continue;
+            }
+            if (!onPublishFailure(event, "publish returned false")) {
+                stoppedOnFailure = true;
+                break;
+            }
+            last = event;
+            quarantined++;
         }
         if (last != null) {
             source.commit(last);
@@ -135,7 +182,64 @@ public class ConnectorRuntime {
             }
             sourcePublishedCount.addAndGet(published);
         }
-        return published;
+        return new SourceRunResult(published, quarantined, stoppedOnFailure);
+    }
+
+    /**
+     * Records a publish failure for {@code event} and decides whether the batch may continue.
+     *
+     * @return {@code true} only when the event was durably dead-lettered, i.e. it has a durable
+     *         disposition and the checkpoint may advance past it; {@code false} when the batch must
+     *         stop at this event
+     */
+    private boolean onPublishFailure(CloudEvent event, String reason) {
+        sourcePublishFailures.incrementAndGet();
+        String id = event.getId();
+        int failures = recordConsecutiveFailure(id);
+        if (!quarantineEnabled || failures < maxPublishFailuresBeforeQuarantine) {
+            log.warn("source publish failed for event id={} type={} ({}/{} before dead-lettering): {}"
+                    + " — stopping the batch, checkpoint stays before this event",
+                id, event.getType(), failures, maxPublishFailuresBeforeQuarantine, reason);
+            return false;
+        }
+        return deadLetter(event, reason);
+    }
+
+    /** Bounded per-event-id consecutive failure counter (evict-all when the cap is reached). */
+    private int recordConsecutiveFailure(String id) {
+        if (id == null) {
+            return Integer.MAX_VALUE; // no id → cannot be tracked; let the DLQ policy decide
+        }
+        if (consecutivePublishFailures.size() >= MAX_TRACKED_FAILING_EVENTS) {
+            log.warn("tracked failing-event map reached {} entries — resetting poison tracking",
+                MAX_TRACKED_FAILING_EVENTS);
+            consecutivePublishFailures.clear();
+        }
+        return consecutivePublishFailures.computeIfAbsent(id, key -> new AtomicInteger()).incrementAndGet();
+    }
+
+    /**
+     * Durable quarantine: publish the poison event to {@code <sourceTopic>_DLQ}. Only a successful
+     * DLQ publish is a disposition — anything else keeps the checkpoint before the event.
+     */
+    private boolean deadLetter(CloudEvent event, String reason) {
+        String dlqTopic = (sourceTopic != null ? sourceTopic : "source") + DLQ_TOPIC_SUFFIX;
+        try {
+            if (endpoint.publish(dlqTopic, event)) {
+                consecutivePublishFailures.remove(event.getId());
+                sourceQuarantinedCount.incrementAndGet();
+                log.error("dead-lettered poison source event id={} to {} after {} consecutive publish"
+                        + " failures (last reason: {}) — checkpoint advances past it",
+                    event.getId(), dlqTopic, maxPublishFailuresBeforeQuarantine, reason);
+                return true;
+            }
+            log.error("dead-letter publish to {} returned false for event id={} — stopping the batch",
+                dlqTopic, event.getId());
+        } catch (RuntimeException e) {
+            log.error("dead-letter publish to {} threw for event id={}: {} — stopping the batch",
+                dlqTopic, event.getId(), e.toString());
+        }
+        return false;
     }
 
     /**
@@ -196,6 +300,13 @@ public class ConnectorRuntime {
     private static final int DEFAULT_MAX_RETRIES = 3;
     private static final long DEFAULT_POLL_INTERVAL_MS = 1000L;
 
+    /** Dead-letter suffix, matching the runtime's {@code ReliableDispatcher} convention. */
+    static final String DLQ_TOPIC_SUFFIX = "_DLQ";
+    /** Consecutive failures on one event id before it is dead-lettered (issue #5442). */
+    private static final int DEFAULT_MAX_PUBLISH_FAILURES_BEFORE_QUARANTINE = 5;
+    /** Upper bound on tracked failing event ids, so poison tracking cannot grow without limit. */
+    private static final int MAX_TRACKED_FAILING_EVENTS = 10_000;
+
     private final long pollIntervalMs;
     private final int maxRetries;
     private java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -205,7 +316,12 @@ public class ConnectorRuntime {
     private ConnectorOffsetStore offsetStore;
     private final java.util.concurrent.atomic.AtomicLong sourcePublishedCount = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong sourcePublishFailures = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong sourceQuarantinedCount = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong sinkProcessedCount = new java.util.concurrent.atomic.AtomicLong();
+
+    private final ConcurrentHashMap<String, AtomicInteger> consecutivePublishFailures = new ConcurrentHashMap<>();
+    private volatile int maxPublishFailuresBeforeQuarantine = DEFAULT_MAX_PUBLISH_FAILURES_BEFORE_QUARANTINE;
+    private volatile boolean quarantineEnabled = true;
 
     public long getPollIntervalMs() {
         return pollIntervalMs;
@@ -229,6 +345,40 @@ public class ConnectorRuntime {
 
     public long getSourcePublishFailures() {
         return sourcePublishFailures.get();
+    }
+
+    /** Events durably dead-lettered to {@code <sourceTopic>_DLQ} after repeated publish failures. */
+    public long getSourceQuarantinedCount() {
+        return sourceQuarantinedCount.get();
+    }
+
+    /** Event ids currently tracked as repeatedly failing (bounded by {@code MAX_TRACKED_FAILING_EVENTS}). */
+    public int getTrackedFailingEventCount() {
+        return consecutivePublishFailures.size();
+    }
+
+    /**
+     * Consecutive publish failures on one event id before it is dead-lettered. Must be >= 1.
+     * A lower value quarantines faster; {@link #setQuarantineEnabled(boolean)} {@code false}
+     * disables dead-lettering entirely (the connector then stalls at the poison event).
+     */
+    public void setMaxPublishFailuresBeforeQuarantine(int max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("maxPublishFailuresBeforeQuarantine must be >= 1, got " + max);
+        }
+        this.maxPublishFailuresBeforeQuarantine = max;
+    }
+
+    public int getMaxPublishFailuresBeforeQuarantine() {
+        return maxPublishFailuresBeforeQuarantine;
+    }
+
+    public void setQuarantineEnabled(boolean enabled) {
+        this.quarantineEnabled = enabled;
+    }
+
+    public boolean isQuarantineEnabled() {
+        return quarantineEnabled;
     }
 
     public long getSinkProcessedCount() {
@@ -286,8 +436,10 @@ public class ConnectorRuntime {
     private void runSourceLoop() {
         while (running.get()) {
             try {
-                int n = runSourceOnceWithRetry();
-                if (n == 0) {
+                SourceRunResult result = runSourceOnceWithRetry();
+                // A batch that stopped on an unaccepted event must not spin: the retry budget is
+                // already spent inside runSourceOnceWithRetry, so always back off before re-polling.
+                if (result.published == 0 || result.stoppedOnFailure) {
                     Thread.sleep(pollIntervalMs);
                 }
             } catch (InterruptedException e) {
@@ -315,17 +467,27 @@ public class ConnectorRuntime {
         }
     }
 
-    /** runSourceOnce with exponential-backoff retry on publish failure. */
-    private int runSourceOnceWithRetry() throws InterruptedException {
+    /**
+     * {@code runSourceOnce} with exponential-backoff retry.
+     *
+     * <p>Issue #5442: a partial batch is <b>not</b> a success. The retry budget is spent while the
+     * batch stopped at an event EventMesh did not accept — re-polling then re-attempts that event
+     * from the unchanged checkpoint. Once the batch drains cleanly (or the source has nothing), the
+     * run is complete and no further attempt is made.</p>
+     */
+    private SourceRunResult runSourceOnceWithRetry() throws InterruptedException {
+        SourceRunResult last = new SourceRunResult(0, 0, false);
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
-            int published = runSourceOnce();
-            if (published > 0) {
-                return published;
+            last = runSourceBatch();
+            if (!last.stoppedOnFailure) {
+                return last;
             }
-            // publish returned 0 (all failed); backoff and retry
+            if (attempt == maxRetries) {
+                break;
+            }
             long backoff = Math.min(10_000L, 1000L * (1L << (attempt - 1)));
             Thread.sleep(backoff);
         }
-        return 0;
+        return last;
     }
 }
