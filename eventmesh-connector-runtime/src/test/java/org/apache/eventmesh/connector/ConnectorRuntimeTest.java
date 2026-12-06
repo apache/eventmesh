@@ -18,6 +18,7 @@
 package org.apache.eventmesh.connector;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -142,14 +143,28 @@ class ConnectorRuntimeTest {
     private static final class FakeEndpoint implements EventMeshEndpoint {
 
         final List<CloudEvent> published = new ArrayList<>();
+        final List<String> publishedTopics = new ArrayList<>();
+        final List<String> attempted = new ArrayList<>();
         final Set<String> acked = new HashSet<>();
         String failOn;
         String throwOnPublish;
         String throwOnAck;
+        boolean failDlqPublish;
         List<PollEntry> sinkBatch;
 
         @Override
         public boolean publish(String topic, CloudEvent event) {
+            attempted.add(event.getId());
+            if (topic != null && topic.endsWith("_DLQ")) {
+                // Dead-letter publishes are configured separately: the poison event itself is
+                // unpublishable on the source topic, but its DLQ copy must be able to succeed.
+                if (failDlqPublish) {
+                    return false;
+                }
+                published.add(event);
+                publishedTopics.add(topic);
+                return true;
+            }
             if (throwOnPublish != null && throwOnPublish.equals(event.getId())) {
                 throw new RuntimeException("simulated publish NPE for " + event.getId());
             }
@@ -157,6 +172,7 @@ class ConnectorRuntimeTest {
                 return false;
             }
             published.add(event);
+            publishedTopics.add(topic);
             return true;
         }
 
@@ -177,29 +193,129 @@ class ConnectorRuntimeTest {
     // ---- P0 hardening tests (issues #5231 / #5232 / #5233 follow-up) ----
 
     @Test
-    void sourcePublishThrowsOnOneEventDoesNotKillBatch() {
-        // #5231-style scenario: publish throws a RuntimeException for one event in the middle of
-        // the batch. Before the fix this would propagate up to runSourceLoop's outer catch and the
-        // rest of the batch would never be attempted. After the fix each event is isolated: the
-        // bad event is logged+skipped, the next events still get a chance to publish, and the
-        // commit advances only to the last accepted event.
+    void sourcePublishThrowsOnOneEventStopsBatchAndKeepsCheckpoint() {
+        // #5442: publish throws a RuntimeException for an event in the middle of the batch.
+        // The batch must stop there — e3 is never attempted — and the checkpoint must stay on the
+        // last accepted event. Committing e3 would skip e2-bad forever on any source that
+        // checkpoints through lastPublished, turning a transient error into permanent data loss.
         FakeSource source = new FakeSource(Arrays.asList(event("e1"), event("e2-bad"), event("e3")));
         FakeEndpoint endpoint = new FakeEndpoint();
         endpoint.throwOnPublish = "e2-bad";
         ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
 
-        assertEquals(2, runtime.runSourceOnce(), "e1 + e3 still publish, e2-bad is skipped");
-        assertEquals(2, endpoint.published.size());
-        assertTrue(endpoint.published.stream().anyMatch(e -> "e1".equals(e.getId())));
-        assertTrue(endpoint.published.stream().anyMatch(e -> "e3".equals(e.getId())));
-        assertEquals("e3", source.lastCommitted.getId(), "checkpoint advances past the skipped event");
-        assertEquals(1, runtime.getSourcePublishFailures(), "the failure counter recorded the skip");
+        assertEquals(1, runtime.runSourceOnce(), "only e1 is published");
+        assertEquals(1, endpoint.published.size());
+        assertEquals("e1", endpoint.published.get(0).getId());
+        assertTrue(endpoint.attempted.contains("e2-bad"), "the failing event was attempted");
+        assertFalse(endpoint.attempted.contains("e3"), "events after the failure are not attempted");
+        assertEquals("e1", source.lastCommitted.getId(), "checkpoint never advances past the failed event");
+        assertEquals(1, runtime.getSourcePublishFailures(), "the failure counter recorded the failure");
+        assertEquals(0, runtime.getSourceQuarantinedCount(), "nothing is dead-lettered yet");
     }
 
     @Test
-    void sourceNullEventInBatchIsSkippedNotCrash() {
+    void poisonEventIsDeadLetteredAfterRepeatedFailures() {
+        // #5442 quarantine policy: after N consecutive failures on the same event id the event is
+        // durably published to <topic>_DLQ. Only then may the checkpoint advance past it.
+        FakeSource source = new FakeSource(Arrays.asList(event("e1"), event("e2-bad"), event("e3")));
+        FakeEndpoint endpoint = new FakeEndpoint();
+        endpoint.throwOnPublish = "e2-bad";
+        ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
+        runtime.setMaxPublishFailuresBeforeQuarantine(2);
+
+        assertEquals(1, runtime.runSourceOnce(), "first run stops at e2-bad (1/2 failures)");
+        assertEquals("e1", source.lastCommitted.getId());
+        assertEquals(1, runtime.getTrackedFailingEventCount(), "e2-bad is tracked as failing");
+
+        assertEquals(2, runtime.runSourceOnce(), "second run: e1 republished, e2-bad dead-lettered, e3 published");
+        assertEquals("e3", source.lastCommitted.getId(), "checkpoint advances only after the DLQ copy is durable");
+        assertEquals(1, runtime.getSourceQuarantinedCount());
+        assertEquals(2, runtime.getSourcePublishFailures());
+        assertEquals(0, runtime.getTrackedFailingEventCount(), "tracking is cleared once disposed");
+        assertTrue(endpoint.publishedTopics.contains("orders_DLQ"), "the poison event went to <topic>_DLQ");
+        assertEquals(4, endpoint.published.size(), "e1 twice (re-poll), e2-bad (DLQ) and e3");
+    }
+
+    @Test
+    void deadLetterPublishFailureKeepsCheckpointBeforeTheEvent() {
+        // Fail-closed: if the DLQ publish itself does not succeed there is no durable disposition,
+        // so the batch stops and the checkpoint must not move past the poison event.
+        FakeSource source = new FakeSource(Arrays.asList(event("e1"), event("e2-bad"), event("e3")));
+        FakeEndpoint endpoint = new FakeEndpoint();
+        endpoint.throwOnPublish = "e2-bad";
+        endpoint.failDlqPublish = true;
+        ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
+        runtime.setMaxPublishFailuresBeforeQuarantine(1);
+
+        assertEquals(1, runtime.runSourceOnce());
+        assertEquals("e1", source.lastCommitted.getId(), "no disposition → checkpoint stays at e1");
+        assertEquals(0, runtime.getSourceQuarantinedCount());
+        assertFalse(endpoint.attempted.contains("e3"));
+    }
+
+    @Test
+    void quarantineDisabledNeverAdvancesPastTheFailedEvent() {
+        FakeSource source = new FakeSource(Arrays.asList(event("e1"), event("e2-bad"), event("e3")));
+        FakeEndpoint endpoint = new FakeEndpoint();
+        endpoint.throwOnPublish = "e2-bad";
+        ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
+        runtime.setQuarantineEnabled(false);
+        runtime.setMaxPublishFailuresBeforeQuarantine(1);
+
+        for (int i = 0; i < 3; i++) {
+            assertEquals(1, runtime.runSourceOnce());
+            assertEquals("e1", source.lastCommitted.getId());
+        }
+        assertEquals(0, runtime.getSourceQuarantinedCount());
+        assertFalse(endpoint.publishedTopics.contains("orders_DLQ"));
+    }
+
+    @Test
+    void successfulPublishClearsTrackedFailures() {
+        FakeSource source = new FakeSource(Arrays.asList(event("e1")));
+        FakeEndpoint endpoint = new FakeEndpoint();
+        endpoint.failOn = "e1";
+        ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
+        runtime.setQuarantineEnabled(false);
+
+        runtime.runSourceOnce();
+        assertEquals(1, runtime.getTrackedFailingEventCount());
+
+        endpoint.failOn = null;
+        assertEquals(1, runtime.runSourceOnce());
+        assertEquals(0, runtime.getTrackedFailingEventCount(), "a successful publish clears the counter");
+    }
+
+    @Test
+    void maxPublishFailuresBeforeQuarantineRejectsNonPositive() {
+        ConnectorRuntime runtime = new ConnectorRuntime(new FakeSource(new ArrayList<>()), new FakeEndpoint(), "orders");
+        assertThrows(IllegalArgumentException.class, () -> runtime.setMaxPublishFailuresBeforeQuarantine(0));
+    }
+
+    @Test
+    void managerStatusExposesPublishFailuresAndQuarantine() {
+        // #5442: operators must be able to alert on unpublishable / dead-lettered events.
+        FakeSource source = new FakeSource(Arrays.asList(event("e1"), event("e2-bad")));
+        FakeEndpoint endpoint = new FakeEndpoint();
+        endpoint.throwOnPublish = "e2-bad";
+        ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
+        runtime.setQuarantineEnabled(false);
+        runtime.runSourceOnce();
+
+        ConnectorManager manager = new ConnectorManager(endpoint, new InMemoryOffsetStore());
+        manager.add("c1", runtime);
+        Map<String, Object> status = manager.status().get(0);
+
+        assertEquals(1L, status.get("sourcePublishFailures"));
+        assertEquals(0L, status.get("sourceQuarantined"));
+        assertEquals(1, status.get("trackedFailingEvents"));
+    }
+
+    @Test
+    void sourceNullEventInBatchStopsBatchWithoutAdvancingCheckpoint() {
         // Defensive: if source.poll() returns a list containing null entries (a buggy source impl),
-        // the runtime must skip them rather than NPE.
+        // the runtime must not NPE — and must not commit past the null entry either, because a null
+        // has no id and therefore cannot be dead-lettered.
         List<CloudEvent> batch = new ArrayList<>();
         batch.add(event("e1"));
         batch.add(null);
@@ -208,8 +324,8 @@ class ConnectorRuntimeTest {
         FakeEndpoint endpoint = new FakeEndpoint();
         ConnectorRuntime runtime = new ConnectorRuntime(source, endpoint, "orders");
 
-        assertEquals(2, runtime.runSourceOnce());
-        assertEquals("e3", source.lastCommitted.getId());
+        assertEquals(1, runtime.runSourceOnce());
+        assertEquals("e1", source.lastCommitted.getId());
         assertEquals(1, runtime.getSourcePublishFailures(), "null event counted as a failure");
     }
 

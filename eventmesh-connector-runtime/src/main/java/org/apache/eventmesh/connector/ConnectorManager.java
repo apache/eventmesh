@@ -144,6 +144,11 @@ public class ConnectorManager {
             e.put("source", rt.hasSource());
             e.put("sink", rt.hasSink());
             e.put("sourcePublished", rt.getSourcePublishedCount());
+            // #5442: operators must be able to alert on events the runtime could not publish and
+            // on events it durably dead-lettered, otherwise a stalled/poison source is invisible.
+            e.put("sourcePublishFailures", rt.getSourcePublishFailures());
+            e.put("sourceQuarantined", rt.getSourceQuarantinedCount());
+            e.put("trackedFailingEvents", rt.getTrackedFailingEventCount());
             e.put("sinkProcessed", rt.getSinkProcessedCount());
             out.add(e);
         });
