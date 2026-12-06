@@ -119,6 +119,56 @@ class ConnectorAdminServerTest {
         assertEquals(400, r.statusCode());
     }
 
+    @Test
+    void controlEndpointsReportFencingOutcome() throws Exception {
+        // #5445: the scheduler must be able to tell a fenced-out command from an applied one,
+        // and a delayed stop must not kill a newer generation.
+        startServer();
+        HttpClient http = HttpClient.newHttpClient();
+
+        assertEquals("accepted", postControl(http, "/control/start", defJson(1L)).get("status").asText());
+        assertEquals("accepted", postControl(http, "/control/start", defJson(2L)).get("status").asText());
+
+        JsonNode staleStop = postControl(http, "/control/stop", MAPPER.writeValueAsString(
+            Map.of("id", "c1", "generation", 1L)));
+        assertEquals("stale", staleStop.get("status").asText(), "a delayed stop for gen 1 is fenced out");
+        assertEquals(1, statusSize(http), "the gen-2 connector keeps running");
+
+        JsonNode acceptedStop = postControl(http, "/control/stop", MAPPER.writeValueAsString(
+            Map.of("id", "c1", "generation", 2L)));
+        assertEquals("accepted", acceptedStop.get("status").asText());
+        assertEquals(0, statusSize(http));
+    }
+
+    private JsonNode postControl(HttpClient http, String path, String body) throws Exception {
+        HttpResponse<String> r = http.send(
+            HttpRequest.newBuilder(URI.create(base + path))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, r.statusCode());
+        return MAPPER.readTree(r.body());
+    }
+
+    private int statusSize(HttpClient http) throws Exception {
+        HttpResponse<String> r = http.send(
+            HttpRequest.newBuilder(URI.create(base + "/control/status")).GET().build(),
+            HttpResponse.BodyHandlers.ofString());
+        return MAPPER.readTree(r.body()).size();
+    }
+
+    private static String defJson(long generation) throws Exception {
+        ConnectorDef def = new ConnectorDef();
+        def.setId("c1");
+        def.setClassName(FAKE_SOURCE);
+        def.setMode("source");
+        def.setTopic("t1");
+        def.setClientId("c1");
+        def.setGeneration(generation);
+        return MAPPER.writeValueAsString(def);
+    }
+
     // ---- fakes ----
 
     public static final class FakeSource implements SourceConnector {

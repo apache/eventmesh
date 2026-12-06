@@ -118,8 +118,10 @@ public class ConnectorAdminServer {
                 writeJson(exchange, 400, err("missing id"));
                 return;
             }
-            manager.startConnector(def.getId(), def);
-            writeJson(exchange, 200, ack("started"));
+            // #5445: report the fencing outcome so the scheduler can tell a stale (rejected)
+            // command from an applied one.
+            ConnectorManager.ControlResult result = manager.startConnector(def.getId(), def);
+            writeJson(exchange, 200, controlResult(result));
         } catch (Exception e) {
             writeJson(exchange, 500, err("start failed: " + e.getMessage()));
         }
@@ -137,21 +139,26 @@ public class ConnectorAdminServer {
                 writeJson(exchange, 400, err("missing id"));
                 return;
             }
-            manager.stopConnector(id);
-            writeJson(exchange, 200, ack("stopped"));
+            // #5445: the stop is fenced by the generation of the assignment it revokes. Absent
+            // generation = legacy unfenced stop (accepted, but logged by the manager).
+            Long generation = body.has("generation") && !body.get("generation").isNull()
+                ? body.get("generation").asLong() : null;
+            ConnectorManager.ControlResult result = manager.stopConnector(id, generation);
+            writeJson(exchange, 200, controlResult(result));
         } catch (Exception e) {
             writeJson(exchange, 500, err("stop failed: " + e.getMessage()));
         }
     }
 
-    private void controlStatus(HttpExchange exchange) throws IOException {
-        writeJson(exchange, 200, manager.status());
+    private static Map<String, Object> controlResult(ConnectorManager.ControlResult result) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("status", result.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-'));
+        m.put("result", result.name());
+        return m;
     }
 
-    private static Map<String, Object> ack(String msg) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("status", msg);
-        return m;
+    private void controlStatus(HttpExchange exchange) throws IOException {
+        writeJson(exchange, 200, manager.status());
     }
 
     private static Map<String, Object> err(String msg) {

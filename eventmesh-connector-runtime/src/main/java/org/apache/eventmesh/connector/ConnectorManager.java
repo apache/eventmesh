@@ -53,52 +53,107 @@ public class ConnectorManager {
 
     // ---- dynamic (runtime-driven) ----
 
-    /** #5382: the generation each connector currently runs at (fencing). */
+    /**
+     * Outcome of a control command, so the scheduler can tell a fenced-out command from an applied
+     * one (issue #5445).
+     */
+    public enum ControlResult {
+        /** The command was applied. */
+        ACCEPTED,
+        /** Idempotent re-push of the generation already running; nothing changed. */
+        ALREADY_RUNNING,
+        /** Fenced out: the request carries a superseded assignment generation. */
+        STALE,
+        /** A stop for a connector this worker does not run. */
+        NOT_RUNNING
+    }
+
+    /**
+     * Monotonic high-water generation per connector — never removed, so it survives a stop and a
+     * delayed start from a superseded assignment stays rejected (issues #5382 / #5445).
+     */
+    private final ConcurrentHashMap<String, Long> generationHighWater = new ConcurrentHashMap<>();
+    /** #5382: the generation each connector currently runs at; absent = stopped (tombstoned). */
     private final ConcurrentHashMap<String, Long> runningGenerations = new ConcurrentHashMap<>();
 
     /**
-     * #5382: the fencing decision, isolated for testability. Accepts a start iff its
-     * generation is >= the currently running one (equal = idempotent re-push, greater =
-     * superseding assignment). A stale delayed start (< running) is rejected.
+     * #5382 / #5445: the start fencing decision, isolated for testability.
+     *
+     * <p>Accepts a start iff its generation is <b>newer</b> than the high-water mark, or equal to
+     * it while that generation is still running (idempotent re-push). Equal-to-high-water after a
+     * stop is rejected: that assignment was already revoked, so the start is a delayed duplicate.
+     * A lower generation is always rejected.</p>
      */
     boolean shouldAcceptStart(String id, long incomingGen) {
-        Long runningGen = runningGenerations.get(id);
-        return runningGen == null || incomingGen >= runningGen;
+        Long highWater = generationHighWater.get(id);
+        if (highWater == null) {
+            return true; // never seen → accept
+        }
+        if (incomingGen > highWater) {
+            return true; // newer assignment supersedes
+        }
+        Long running = runningGenerations.get(id);
+        return incomingGen == highWater && running != null && running.longValue() == highWater.longValue();
+    }
+
+    /**
+     * #5445: the stop fencing decision. A stop may only revoke the assignment it was issued for,
+     * so a delayed stop carrying an older generation than this worker has already seen is rejected
+     * instead of killing the newer generation. A {@code null} generation is an unfenced legacy stop
+     * and is accepted (the scheduler in this repo always sends one).
+     */
+    boolean shouldAcceptStop(String id, Long generation) {
+        if (generation == null) {
+            return true;
+        }
+        Long highWater = generationHighWater.get(id);
+        return highWater == null || generation >= highWater;
     }
 
     /** Records the generation a connector now runs at (fencing bookkeeping, #5382). */
     void recordRunningGeneration(String id, long generation) {
+        generationHighWater.merge(id, generation, Math::max);
         runningGenerations.put(id, generation);
     }
 
-    /** Test accessor: the running generation of a connector (fencing, #5382). */
+    /** Test accessor: the running generation of a connector (fencing, #5382); -1 when stopped. */
     public long runningGenerationForTest(String id) {
         Long g = runningGenerations.get(id);
         return g == null ? -1L : g;
     }
 
+    /** Test accessor: the high-water generation of a connector, which survives a stop (#5445). */
+    public long generationHighWaterForTest(String id) {
+        Long g = generationHighWater.get(id);
+        return g == null ? -1L : g;
+    }
+
     /**
-     * Build + start a connector by id. Idempotent: a no-op if {@code id} is already running (the
-     * runtime re-pushes start on its own restart; the worker must not restart a healthy connector).
-     * Throws if the connector class cannot be loaded/initialised.
+     * Build + start a connector by id. Idempotent: a no-op if {@code id} is already running at the
+     * same generation (the runtime re-pushes start on its own restart; the worker must not restart
+     * a healthy connector). Throws if the connector class cannot be loaded/initialised.
+     *
+     * @return {@link ControlResult#ACCEPTED}, {@link ControlResult#ALREADY_RUNNING} or
+     *         {@link ControlResult#STALE} — never a silent no-op
      */
-    public synchronized void startConnector(String id, ConnectorDef def) {
+    public synchronized ControlResult startConnector(String id, ConnectorDef def) {
         // #5382: generation fencing — a delayed /control/start from a superseded assignment
         // (worker restart, membership change, def update) must NOT take over a connector that
         // already runs at a newer generation. The stale worker keeps its copy only until its
         // stop arrives; exactly one generation is authoritative.
         long incomingGen = def.getGeneration();
         if (!shouldAcceptStart(id, incomingGen)) {
-            log.warn("rejecting stale start for connector {}: gen {} < running gen {}"
-                + " (superseded assignment)", id, incomingGen, runningGenerations.get(id));
-            return;
+            log.warn("rejecting stale start for connector {}: gen {} vs high-water gen {} (running gen {})"
+                + " — superseded or already-revoked assignment", id, incomingGen,
+                generationHighWater.get(id), runningGenerations.get(id));
+            return ControlResult.STALE;
         }
         ConnectorRuntime existing = runtimes.get(id);
         if (existing != null && existing.isRunning()) {
             Long runningGen = runningGenerations.get(id);
             if (runningGen != null && incomingGen == runningGen) {
                 log.debug("connector {} already running at gen {} — start no-op", id, incomingGen);
-                return;
+                return ControlResult.ALREADY_RUNNING;
             }
             // newer generation: fall through and stop the old runtime before rebuild
         }
@@ -109,30 +164,55 @@ public class ConnectorManager {
                 // best-effort cleanup before rebuild
             }
         }
-        runningGenerations.put(id, incomingGen);
+        recordRunningGeneration(id, incomingGen);
         try {
             ConnectorRuntime rt = buildRuntime(def);
             rt.setOffsetStore(offsetStore);
             runtimes.put(id, rt);
             rt.start();
-            log.info("connector started: id={} mode={} topic={}", id, def.getMode(), def.getTopic());
+            log.info("connector started: id={} mode={} topic={} gen={}", id, def.getMode(),
+                def.getTopic(), incomingGen);
+            return ControlResult.ACCEPTED;
         } catch (Exception e) {
             log.error("failed to start connector {}: {}", id, e.toString(), e);
             throw new RuntimeException("start connector '" + id + "' failed: " + e.getMessage(), e);
         }
     }
 
-    public synchronized void stopConnector(String id) {
-        runningGenerations.remove(id);
-        ConnectorRuntime rt = runtimes.remove(id);
-        if (rt != null) {
-            try {
-                rt.stop();
-            } catch (Exception ignored) {
-                // best-effort
-            }
-            log.info("connector stopped: id={}", id);
+    /** Unfenced stop (legacy schedulers that send no generation). */
+    public synchronized ControlResult stopConnector(String id) {
+        return stopConnector(id, null);
+    }
+
+    /**
+     * Stop a connector, fenced by the assignment generation the request was issued for (#5445).
+     *
+     * <p>A stale stop is rejected so a delayed command cannot kill a newer generation. The
+     * high-water mark is <b>kept</b> after the stop — it is a tombstone that keeps delayed older
+     * starts rejected, while a newer generation may still start the connector.</p>
+     */
+    public synchronized ControlResult stopConnector(String id, Long generation) {
+        if (!shouldAcceptStop(id, generation)) {
+            log.warn("rejecting stale stop for connector {}: gen {} < high-water gen {}"
+                + " — a delayed stop must not kill a newer generation", id, generation,
+                generationHighWater.get(id));
+            return ControlResult.STALE;
         }
+        if (generation != null) {
+            generationHighWater.merge(id, generation, Math::max);
+        }
+        ConnectorRuntime rt = runtimes.remove(id);
+        runningGenerations.remove(id);
+        if (rt == null) {
+            return ControlResult.NOT_RUNNING;
+        }
+        try {
+            rt.stop();
+        } catch (Exception ignored) {
+            // best-effort
+        }
+        log.info("connector stopped: id={} gen={}", id, generation);
+        return ControlResult.ACCEPTED;
     }
 
     public List<Map<String, Object>> status() {

@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import lombok.extern.slf4j.Slf4j;
@@ -52,7 +53,10 @@ import lombok.extern.slf4j.Slf4j;
  * for a connector already running, so duplicate pushes from multiple runtime instances (no leader
  * election in v1 — the assignment is deterministic, so every instance computes the same owner) are
  * harmless. A connector definition update (same owner, changed config) is pushed as {@code stop} +
- * {@code start}. Gen fencing is deferred to v2 — connectors are at-least-once anyway.</p>
+ * {@code start}. Every assignment carries a fencing generation (#5382): starts are rejected by the
+ * worker when they carry a superseded generation, and stops are fenced by the generation of the
+ * assignment they revoke (#5445), so a delayed control message can neither start nor kill the
+ * wrong generation.</p>
  */
 @Slf4j
 public class ConnectorScheduler {
@@ -237,7 +241,9 @@ public class ConnectorScheduler {
                 // Old owner still alive → tell it to stop; if dead (no address), its connectors died with it.
                 String addr = addrById.get(oldOwnerId);
                 if (addr != null) {
-                    pushStop(addr, id);
+                    // #5445: fence the stop with the generation of the assignment being revoked,
+                    // so a delayed stop cannot kill a newer generation on that worker.
+                    pushStop(addr, id, cached == null ? null : cached.generation);
                 }
             }
             long oldGen = cached == null ? 0L : cached.generation;
@@ -263,7 +269,7 @@ public class ConnectorScheduler {
                 if (cached != null && cached.owner != null) {
                     String addr = addrById.get(cached.owner);
                     if (addr != null) {
-                        pushStop(addr, id);
+                        pushStop(addr, id, cached.generation);
                     }
                 }
             }
@@ -274,26 +280,53 @@ public class ConnectorScheduler {
         if (workerAddress == null) {
             return;
         }
-        if (postJson("http://" + workerAddress + "/control/start", defJson)) {
-            log.info("pushed start to {}", workerAddress);
+        String status = postJsonForStatus("http://" + workerAddress + "/control/start", defJson);
+        if (status == null) {
+            return;
+        }
+        if ("stale".equals(status)) {
+            log.info("worker {} fenced out a stale start (superseded assignment)", workerAddress);
+        } else {
+            log.info("pushed start to {} ({} )", workerAddress, status);
         }
     }
 
-    private void pushStop(String workerAddress, String id) {
+    /**
+     * Push a stop fenced by the generation of the assignment being revoked (#5445). A
+     * {@code null} generation means the scheduler has no fencing information for this assignment.
+     */
+    private void pushStop(String workerAddress, String id, Long generation) {
         if (workerAddress == null) {
             return;
         }
         try {
-            String body = mapper.writeValueAsString(Collections.singletonMap("id", id));
-            if (postJson("http://" + workerAddress + "/control/stop", body)) {
-                log.info("pushed stop {} to {}", id, workerAddress);
+            Map<String, Object> body = new HashMap<>();
+            body.put("id", id);
+            if (generation != null) {
+                body.put("generation", generation);
+            }
+            String status = postJsonForStatus("http://" + workerAddress + "/control/stop",
+                mapper.writeValueAsString(body));
+            if (status == null) {
+                return;
+            }
+            if ("stale".equals(status)) {
+                log.info("worker {} fenced out a stale stop for {} (gen {})", workerAddress, id, generation);
+            } else {
+                log.info("pushed stop {} to {} ({})", id, workerAddress, status);
             }
         } catch (Exception e) {
             log.warn("stop body serialize failed for {}: {}", id, e.toString());
         }
     }
 
-    private boolean postJson(String urlStr, String json) {
+    /**
+     * POST and read the control result.
+     *
+     * @return the {@code status} reported by the worker ({@code accepted}, {@code already-running},
+     *         {@code stale}, {@code not-running}), or {@code null} when the call did not succeed
+     */
+    private String postJsonForStatus(String urlStr, String json) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
@@ -306,10 +339,15 @@ public class ConnectorScheduler {
                 os.write(json.getBytes(StandardCharsets.UTF_8));
             }
             int code = conn.getResponseCode();
-            return code >= 200 && code < 300;
+            if (code < 200 || code >= 300) {
+                log.debug("POST {} returned {}", urlStr, code);
+                return null;
+            }
+            JsonNode resp = mapper.readTree(conn.getInputStream().readAllBytes());
+            return resp.has("status") ? resp.get("status").asText() : "ok";
         } catch (Exception e) {
             log.debug("POST {} failed: {}", urlStr, e.toString());
-            return false;
+            return null;
         } finally {
             if (conn != null) {
                 conn.disconnect();
