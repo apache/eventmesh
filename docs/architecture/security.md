@@ -165,6 +165,23 @@ the **resolved identity**:
 The token may be presented bare or as `Bearer <token>`; lookup is constant-time over the
 configured credentials.
 
+## Bounded request bodies (issue #5458)
+
+The 1 MiB `MAX_MESSAGE_SIZE` used to be enforced from the `Content-Length` header only, and the
+body was then read with an unbounded `readAllBytes()`. Chunked encoding carried no header and
+skipped the check, a malformed header was swallowed, and a lying header was never compared with
+the bytes actually read — so a handful of concurrent oversized requests could exhaust the heap.
+
+- The limit is enforced **while reading** (`readBounded`): a malformed / negative
+  `Content-Length` is **400**, an over-limit body is **413** regardless of `Content-Length` or
+  `Transfer-Encoding`, and a body larger than its declared length is **400**. Every endpoint that
+  reads a body goes through it — there is one read per request, in the registration wrapper.
+- `POST /events/publish-batch` is bounded on three axes: total body (`MAX_BATCH_BODY_SIZE`,
+  4 MiB), element count (`MAX_BATCH_ELEMENTS`, 1000) and per-element size (`MAX_MESSAGE_SIZE`).
+- Every request reserves its whole allowance from a per-instance in-flight budget
+  (`MAX_INFLIGHT_BYTES`, 64 MiB) before reading and releases it when the response is written;
+  a saturated instance answers **503** instead of growing the heap.
+
 ## Where the code lives
 
 | Piece | Location |

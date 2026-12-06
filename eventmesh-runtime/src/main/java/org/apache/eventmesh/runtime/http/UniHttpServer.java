@@ -69,6 +69,23 @@ public class UniHttpServer {
     /** §13.8.2 max message size — payloads larger than this are rejected with 413. */
     static final long MAX_MESSAGE_SIZE = 1024 * 1024;
 
+    /**
+     * #5458: total body budget for {@code POST /events/publish-batch} (a batch is several events,
+     * so it gets a larger envelope than a single publish — but still bounded).
+     */
+    static final long MAX_BATCH_BODY_SIZE = 4 * MAX_MESSAGE_SIZE;
+
+    /** #5458: maximum number of elements in one {@code publish-batch} request. */
+    static final int MAX_BATCH_ELEMENTS = 1000;
+
+    /**
+     * #5458: per-instance budget of request bytes in flight. Each request reserves its whole
+     * allowance up front and releases it when the response is written, so a handful of concurrent
+     * oversized requests cannot exhaust the heap (the server runs on virtual threads with no
+     * concurrency cap).
+     */
+    static final long MAX_INFLIGHT_BYTES = 64L * 1024 * 1024;
+
     /** #5453: the internal forwarding endpoint's own credential; unset = fail closed (503). */
     private static final String INTERNAL_TOKEN_PROPERTY = "eventmesh.admin.token";
 
@@ -96,6 +113,9 @@ public class UniHttpServer {
      * different tenant / client is rejected.
      */
     private volatile org.apache.eventmesh.runtime.security.gate.IdentityResolver identityResolver;
+    /** #5458: bytes reserved by requests currently being read / handled. */
+    private final java.util.concurrent.atomic.AtomicLong inFlightBytes =
+        new java.util.concurrent.atomic.AtomicLong();
     private javax.net.ssl.SSLContext sslContext;
     private org.apache.eventmesh.runtime.security.FilterChain filterChain;
     private org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
@@ -423,22 +443,38 @@ public class UniHttpServer {
             if (isControlPlanePath(exchange.getRequestURI().getPath()) && !checkAdminCredential(exchange)) {
                 return;
             }
-            GateTarget target = resolver.resolve(exchange);
-            if (isControlPlanePath(exchange.getRequestURI().getPath())) {
-                handler.handle(exchange, target);
+            long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
+            if (!tryReserveBytes(allowance)) {
+                writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
                 return;
             }
-            if (target.frames != null && !target.frames.isEmpty()) {
-                for (EventMeshFrame frame : target.frames) {
-                    if (!checkSecurity(exchange, target, frame)) {
-                        return;
-                    }
-                }
-            } else if (!checkSecurity(exchange, target, target.frame)) {
-                return;
+            try {
+                handleGated(exchange, resolver, handler);
+            } catch (RequestBodyException e) {
+                writeJson(exchange, e.status(), error(e.getMessage()));
+            } finally {
+                releaseBytes(allowance);
             }
-            handler.handle(exchange, target);
         });
+    }
+
+    private void handleGated(HttpExchange exchange, TargetResolver resolver, GatedHandler handler)
+        throws IOException {
+        GateTarget target = resolver.resolve(exchange);
+        if (isControlPlanePath(exchange.getRequestURI().getPath())) {
+            handler.handle(exchange, target);
+            return;
+        }
+        if (target.frames != null && !target.frames.isEmpty()) {
+            for (EventMeshFrame frame : target.frames) {
+                if (!checkSecurity(exchange, target, frame)) {
+                    return;
+                }
+            }
+        } else if (!checkSecurity(exchange, target, target.frame)) {
+            return;
+        }
+        handler.handle(exchange, target);
     }
 
     /** #5454: the agent / session control plane is authenticated by its own credential, not the gate. */
@@ -578,12 +614,24 @@ public class UniHttpServer {
         try {
             JsonNode node = mapper.readTree(body);
             if (node.isArray()) {
+                // #5458: a batch is bounded on three axes — total body (readBounded), element
+                // count, and the size of each individual element.
+                if (node.size() > MAX_BATCH_ELEMENTS) {
+                    throw new RequestBodyException(413,
+                        "too many events in one batch (max " + MAX_BATCH_ELEMENTS + ")");
+                }
                 frames = new java.util.ArrayList<>(node.size());
                 for (JsonNode el : node) {
-                    frames.add(FrameAdaptors.get("cloudevents")
-                        .toFrame(new ByteTransport(mapper.writeValueAsBytes(el))));
+                    byte[] encoded = mapper.writeValueAsBytes(el);
+                    if (encoded.length > MAX_MESSAGE_SIZE) {
+                        throw new RequestBodyException(413,
+                            "event too large (max " + MAX_MESSAGE_SIZE + " bytes)");
+                    }
+                    frames.add(FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(encoded)));
                 }
             }
+        } catch (RequestBodyException e) {
+            throw e;
         } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException
             | com.fasterxml.jackson.core.JsonProcessingException ignored) {
             // malformed body — the handler reports it
@@ -602,6 +650,12 @@ public class UniHttpServer {
                 writeJson(exchange, 405, error("method not allowed"));
                 return;
             }
+            // #5458: the forwarding envelope carries a base64 frame, so it gets the same bounded
+            // read and in-flight reservation as any other body.
+            if (!tryReserveBytes(MAX_MESSAGE_SIZE)) {
+                writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
+                return;
+            }
             String token = internalToken;
             if (token == null || token.isEmpty()) {
                 writeJson(exchange, 503, error("internal forwarding is fail-closed: set -D"
@@ -615,7 +669,13 @@ public class UniHttpServer {
                 writeJson(exchange, 401, error("unauthorized"));
                 return;
             }
-            internalForward(exchange);
+            try {
+                internalForward(exchange);
+            } catch (RequestBodyException e) {
+                writeJson(exchange, e.status(), error(e.getMessage()));
+            } finally {
+                releaseBytes(MAX_MESSAGE_SIZE);
+            }
         };
     }
 
@@ -772,18 +832,8 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
-        // §13.8.2: reject oversized payloads up front (no auto-sharding — data goes to external storage).
-        String contentLength = exchange.getRequestHeaders().getFirst("Content-Length");
-        if (contentLength != null) {
-            try {
-                if (Long.parseLong(contentLength) > MAX_MESSAGE_SIZE) {
-                    writeJson(exchange, 413, error("payload too large (max " + MAX_MESSAGE_SIZE + " bytes)"));
-                    return;
-                }
-            } catch (NumberFormatException ignored) {
-                // Content-Length is not a valid number; ignore and proceed with normal parsing
-            }
-        }
+        // §13.8.2 / #5458: the size limit is enforced while reading (readBounded), not from the
+        // Content-Length header — chunked bodies and lying headers cannot get past it.
         String topic = param(exchange.getRequestURI(), "topic");
         if (topic == null) {
             writeJson(exchange, 400, error("missing query param 'topic'"));
@@ -1847,7 +1897,93 @@ public class UniHttpServer {
     }
 
     private byte[] readAll(HttpExchange exchange) throws IOException {
-        return exchange.getRequestBody().readAllBytes();
+        return readBounded(exchange, maxBodyBytes(exchange.getRequestURI().getPath()));
+    }
+
+    /** #5458: the body allowance of a path — batch publish gets a larger envelope. */
+    private static long maxBodyBytes(String path) {
+        return path.startsWith("/events/publish-batch") ? MAX_BATCH_BODY_SIZE : MAX_MESSAGE_SIZE;
+    }
+
+    /**
+     * #5458: read the request body with a hard cap enforced <b>while reading</b>.
+     *
+     * <p>The old code inspected the {@code Content-Length} header and then called
+     * {@code readAllBytes()}, so the limit was advisory only: chunked encoding carries no
+     * {@code Content-Length} and was skipped entirely, a malformed header was swallowed, and a
+     * lying header was never compared with the bytes actually read — an unbounded {@code byte[]}
+     * either way.</p>
+     *
+     * @throws RequestBodyException 400 for a malformed / contradicted {@code Content-Length},
+     *         413 once {@code limit} bytes have been consumed
+     */
+    private static byte[] readBounded(HttpExchange exchange, long limit) throws IOException {
+        String header = exchange.getRequestHeaders().getFirst("Content-Length");
+        long declared = -1;
+        if (header != null) {
+            try {
+                declared = Long.parseLong(header.trim());
+            } catch (NumberFormatException e) {
+                throw new RequestBodyException(400, "malformed Content-Length header");
+            }
+            if (declared < 0) {
+                throw new RequestBodyException(400, "negative Content-Length header");
+            }
+            if (declared > limit) {
+                throw new RequestBodyException(413, "payload too large (max " + limit + " bytes)");
+            }
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        long total = 0;
+        try (java.io.InputStream in = exchange.getRequestBody()) {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > limit) {
+                    throw new RequestBodyException(413, "payload too large (max " + limit + " bytes)");
+                }
+                out.write(buf, 0, n);
+            }
+        }
+        if (declared >= 0 && total > declared) {
+            throw new RequestBodyException(400, "body is larger than the declared Content-Length");
+        }
+        return out.toByteArray();
+    }
+
+    /** #5458: reserve {@code bytes} of the in-flight budget; false when the instance is saturated. */
+    private boolean tryReserveBytes(long bytes) {
+        while (true) {
+            long current = inFlightBytes.get();
+            if (current + bytes > MAX_INFLIGHT_BYTES) {
+                return false;
+            }
+            if (inFlightBytes.compareAndSet(current, current + bytes)) {
+                return true;
+            }
+        }
+    }
+
+    private void releaseBytes(long bytes) {
+        inFlightBytes.addAndGet(-bytes);
+    }
+
+    /** #5458: a body-level rejection carrying the HTTP status to answer with. */
+    private static final class RequestBodyException extends IOException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final int status;
+
+        RequestBodyException(int status, String reason) {
+            super(reason);
+            this.status = status;
+        }
+
+        int status() {
+            return status;
+        }
     }
 
     private static String text(JsonNode node, String field) {
