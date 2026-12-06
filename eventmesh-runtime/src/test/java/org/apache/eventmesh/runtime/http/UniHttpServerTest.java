@@ -100,9 +100,10 @@ class UniHttpServerTest {
         String deliveryId = polled.get(0).get("deliveryId").asText();
         assertEquals("o-1", polled.get(0).get("event").get("id").asText());
 
-        // ack → offset advances
+        // ack → offset advances (#5453: the acknowledging client id must travel with the ACK)
         ObjectNode ackReq = mapper.createObjectNode();
         ackReq.put("deliveryId", deliveryId);
+        ackReq.put("clientId", "c1");
         assertEquals("acked", post("/events/ack", mapper.writeValueAsBytes(ackReq)).get("status").asText());
 
         // admin endpoints live on the separate UniAdminServer (not on this traffic server);

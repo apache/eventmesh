@@ -120,7 +120,7 @@ class UniHttpServerAckErrorTest {
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
         try (OutputStream out = conn.getOutputStream()) {
-            out.write(("{\"deliveryId\":\"" + deliveryId + "\"}").getBytes(StandardCharsets.UTF_8));
+            out.write(("{\"deliveryId\":\"" + deliveryId + "\",\"clientId\":\"c1\"}").getBytes(StandardCharsets.UTF_8));
         }
 
         // Reading the response code must not blow up with a closed connection.
@@ -143,7 +143,7 @@ class UniHttpServerAckErrorTest {
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
         try (OutputStream out = conn.getOutputStream()) {
-            out.write("{\"deliveryId\":\"d-does-not-exist\"}".getBytes(StandardCharsets.UTF_8));
+            out.write("{\"deliveryId\":\"d-does-not-exist\",\"clientId\":\"c1\"}".getBytes(StandardCharsets.UTF_8));
         }
         assertEquals(404, conn.getResponseCode());
     }

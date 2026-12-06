@@ -509,11 +509,33 @@ public class UniIngressService {
      * Local delivery for one subscriber — handed to the reliability layer + the subscriber's push
      * channel. Exposed so a {@link org.apache.eventmesh.runtime.cluster.ClusterCoordinator} can route
      * same-instance targets here while forwarding remote ones.
+     *
+     * <p>#5453: returns {@code false} for a {@code clientId} this instance does not know. It used to
+     * create a channel on demand and unconditionally answer {@code true}, so the
+     * {@code 404 no such client} branch of {@code POST /internal/forward} was unreachable and any
+     * caller could inject a frame into a buffer it had just created for a foreign client id.</p>
      */
     public boolean deliverLocal(String topic, String clientId, org.apache.eventmesh.common.wire.EventMeshFrame event) {
+        if (!hasLocalClient(clientId)) {
+            log.warn("deliverLocal rejected: no local client {} on topic {}", clientId, topic);
+            return false;
+        }
         long offset = nextOffset(topic);
         dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId));
         return true;
+    }
+
+    /**
+     * #5453: does this instance hold any state for {@code clientId} — a subscription, a registered
+     * push channel, or a push buffer? Used to fail closed on delivery injection for unknown clients.
+     */
+    public boolean hasLocalClient(String clientId) {
+        if (clientId == null || clientId.isEmpty()) {
+            return false;
+        }
+        return channels.containsKey(clientId)
+            || pushService.clientIds().contains(clientId)
+            || !subscriptionManager.topicsForClient(clientId).isEmpty();
     }
 
     /**
@@ -772,6 +794,15 @@ public class UniIngressService {
      */
     public boolean ack(String deliveryId) {
         return pushService.ack(deliveryId);
+    }
+
+    /**
+     * #5453: the client an in-flight delivery belongs to, or {@code null} when the delivery is
+     * unknown here. The HTTP ACK edge compares it with the caller's client id so a third party
+     * cannot complete (and thereby silently drop) another client's delivery.
+     */
+    public String deliveryOwner(String deliveryId) {
+        return dispatcher.clientOf(deliveryId);
     }
 
     /**

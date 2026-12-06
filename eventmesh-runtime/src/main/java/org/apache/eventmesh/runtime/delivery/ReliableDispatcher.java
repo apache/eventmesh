@@ -405,6 +405,17 @@ public class ReliableDispatcher {
         return new java.util.HashSet<>(liveDeliveries.keySet());
     }
 
+    /**
+     * #5453: the client an in-flight delivery belongs to, or {@code null} when the delivery is
+     * unknown / already retired. The HTTP ACK edge uses it to refuse a third party completing
+     * somebody else's delivery (which silently advanced that subscriber's offset and lost the
+     * message for the real owner).
+     */
+    public String clientOf(String deliveryId) {
+        Delivery d = currentRecord(deliveryId);
+        return d == null ? null : d.getClientId();
+    }
+
     /** Test accessors for the injected stores (#5378). */
     public DeliveryStateStore stateStoreForTest() {
         return stateStore;

@@ -96,6 +96,26 @@ guard (`-Deventmesh.admin.token=<secret>`):
   accidentally. Only `/admin/health` (liveness probe) is exempt.
 - The comparison is constant-time (`MessageDigest.isEqual`).
 
+## Data plane: one gate for every endpoint (issue #5453)
+
+Every context registered on `UniHttpServer` goes through `register(path, handler, resolver)`,
+which resolves the request identity (topic / clientId / payload frame) and runs the
+`SecurityGate` (or the legacy `FilterChain`) **before** the handler. A handler can no longer
+opt out of authorization by simply not calling `checkSecurity(..)`.
+
+- `POST /events/publish-batch` is gated **per element**, with the same ACL / signature / quota
+  checks as a single publish; one denied element rejects the whole batch before anything is
+  published.
+- `POST /events/ack` requires the acknowledging `clientId` and refuses (403) a `deliveryId`
+  that belongs to another client — completing a foreign delivery used to advance that
+  subscriber's offset and lose the message for its owner.
+- `POST /internal/forward` is **not** a data-plane endpoint: it requires
+  `-Deventmesh.admin.token=<secret>` (constant-time compare) and answers **503** when none is
+  configured. With `-Deventmesh.internal.port=<port>` it is served on its own listener (bound
+  to loopback unless `-Deventmesh.internal.bind` says otherwise) instead of the public traffic
+  port, and `HttpForwarder` targets that port. An unknown `clientId` is answered with 404 —
+  `deliverLocal` no longer creates a buffer for a client it does not know.
+
 ## Where the code lives
 
 | Piece | Location |

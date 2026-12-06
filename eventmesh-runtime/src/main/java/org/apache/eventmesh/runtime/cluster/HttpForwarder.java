@@ -46,6 +46,8 @@ public class HttpForwarder implements Forwarder {
     private final ClusterMembership membership;
     private final HttpClient client;
     private final String bearerToken;
+    /** #5453: port of the peer's dedicated internal listener; <= 0 = traffic port. */
+    private final int internalPort;
 
     public HttpForwarder(ClusterMembership membership) {
         this(membership, null);
@@ -56,11 +58,33 @@ public class HttpForwarder implements Forwarder {
      *                    ({@code eventmesh.admin.token}); null/empty sends none
      */
     public HttpForwarder(ClusterMembership membership, String bearerToken) {
+        this(membership, bearerToken, -1);
+    }
+
+    /**
+     * @param bearerToken  the internal token; the receiving side is fail-closed since #5453, so a
+     *                     clustered deployment MUST configure one
+     * @param internalPort the port peers serve {@code /internal/forward} on when they run a
+     *                     dedicated internal listener ({@code -Deventmesh.internal.port}); &lt;= 0
+     *                     keeps the traffic port
+     */
+    public HttpForwarder(ClusterMembership membership, String bearerToken, int internalPort) {
         this.membership = membership;
         this.bearerToken = bearerToken;
+        this.internalPort = internalPort;
         this.client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3))
             .build();
+    }
+
+    /** #5453: the internal endpoint URL, honouring a dedicated internal listener port. */
+    private String forwardUrl(String address) {
+        if (internalPort <= 0) {
+            return "http://" + address + "/internal/forward";
+        }
+        int colon = address.lastIndexOf(':');
+        String host = colon > 0 ? address.substring(0, colon) : address;
+        return "http://" + host + ":" + internalPort + "/internal/forward";
     }
 
     @Override
@@ -70,7 +94,7 @@ public class HttpForwarder implements Forwarder {
             log.warn("forward failed: no live address for instance {} (membership churn?)", targetInstance);
             return false;
         }
-        String url = "http://" + address + "/internal/forward";
+        String url = forwardUrl(address);
         String body = "{\"clientId\":\"" + clientId + "\",\"topic\":\"" + topic
             + "\",\"frameB64\":\"" + Base64.getEncoder().encodeToString(event.encode()) + "\"}";
         try {
