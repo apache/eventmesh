@@ -226,10 +226,16 @@ public final class ArchitectureRules {
      * issue #5358). Any other production class calling the manager directly
      * bypasses the release-handle contract and reintroduces the leak class
      * where acquire has no guaranteed release.
+     *
+     * <p>#5452: {@code SecurityProfile} is the configuration composition root — it only
+     * constructs a {@code TenantQuotaManager} and hands it to {@code SecurityGate}; it never
+     * calls {@code tryAcquire/release}. Exempt that one package from the that()-clause so
+     * the gate can be built from {@code main()} without weakening the acquire/release rule.
      */
     public static ArchRule ruleQuotaManagerOnlyFromGate = noClasses()
             .that().resideInAPackage("org.apache.eventmesh..")
             .and().resideOutsideOfPackage("org.apache.eventmesh.runtime.security.gate..")
+            .and().resideOutsideOfPackage("org.apache.eventmesh.runtime.security")
             .should().dependOnClassesThat()
             .haveFullyQualifiedName("org.apache.eventmesh.runtime.security.gate.QuotaManager")
             .because("quota acquire/release must be paired through SecurityGate +"
