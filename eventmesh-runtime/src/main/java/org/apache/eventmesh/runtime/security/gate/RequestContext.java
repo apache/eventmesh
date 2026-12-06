@@ -183,13 +183,18 @@ public final class RequestContext {
     /**
      * Bridge to the legacy {@link FilterContext} consumed by existing
      * {@link org.apache.eventmesh.runtime.security.IngressFilter}s. Lossless for the fields the
-     * current filters read (topic, clientId, tenant, credential, remoteAddress).
+     * current filters read (topic, clientId, tenant, credential, remoteAddress, action).
      */
     public FilterContext toFilterContext() {
-        return new FilterContext(topic, clientId, tenantId, credential, remoteAddress);
+        return new FilterContext(topic, clientId, tenantId, credential, remoteAddress, aclAction());
     }
 
-    /** Maps this request's {@link Operation} onto the ACL rule action, or {@code null} for ADMIN. */
+    /**
+     * Maps this request's {@link Operation} onto the ACL rule action. Never {@code null} since
+     * #5457 — {@code ADMIN} and {@code CONNECTOR} used to map to {@code null}, which
+     * {@code AclRule.matches} treated as a wildcard, so an administrative request matched whatever
+     * rule happened to be first.
+     */
     org.apache.eventmesh.runtime.security.AclRule.Action aclAction() {
         switch (operation) {
             case PUBLISH:
@@ -199,8 +204,11 @@ public final class RequestContext {
                 return org.apache.eventmesh.runtime.security.AclRule.Action.SUBSCRIBE;
             case A2A:
                 return org.apache.eventmesh.runtime.security.AclRule.Action.REQUEST;
+            case ADMIN:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.ADMIN;
+            case CONNECTOR:
             default:
-                return null;
+                return org.apache.eventmesh.runtime.security.AclRule.Action.CONNECTOR;
         }
     }
 

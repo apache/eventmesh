@@ -19,7 +19,6 @@ package org.apache.eventmesh.runtime.security.gate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.security.AclRule;
@@ -74,8 +73,9 @@ class SecurityGateTest {
         assertEquals(AclRule.Action.SUBSCRIBE, ctx(Operation.SUBSCRIBE, "a", "t").aclAction());
         assertEquals(AclRule.Action.SUBSCRIBE, ctx(Operation.ACK, "a", "t").aclAction());
         assertEquals(AclRule.Action.REQUEST, ctx(Operation.A2A, "a", "t").aclAction());
-        assertNull(ctx(Operation.ADMIN, "a", "t").aclAction());
-        assertNull(ctx(Operation.CONNECTOR, "a", "t").aclAction());
+        // #5457: ADMIN and CONNECTOR used to map to null, which AclRule treated as a wildcard.
+        assertEquals(AclRule.Action.ADMIN, ctx(Operation.ADMIN, "a", "t").aclAction());
+        assertEquals(AclRule.Action.CONNECTOR, ctx(Operation.CONNECTOR, "a", "t").aclAction());
     }
 
     // ============================ allow path ============================

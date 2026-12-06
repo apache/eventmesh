@@ -63,6 +63,12 @@ public class AclFilter implements IngressFilter {
      * We no longer read them from the event because that path was CloudEvent-specific; sub-PR
      * B keeps the contract simple by reading the principal from the context and only using the
      * frame to confirm an event-shaped payload arrived.
+     *
+     * <p>#5457: the request action now comes from the context and is matched against the rule
+     * action. It used to be passed as {@code null}, which {@link AclRule#matches} treated as a
+     * wildcard — so a publish grant also allowed subscribing and a subscribe deny also blocked
+     * publishing. A request whose action is unknown is denied rather than matched against every
+     * rule.</p>
      */
     @Override
     public FilterVerdict check(EventMeshFrame frame, FilterContext ctx) {
@@ -71,13 +77,17 @@ public class AclFilter implements IngressFilter {
         if (principal == null || resource == null) {
             return FilterVerdict.deny(FilterVerdict.STATUS_FORBIDDEN, "no principal/resource for ACL");
         }
+        AclRule.Action action = ctx.getAction();
+        if (action == null) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_FORBIDDEN,
+                "no action for ACL (default deny) — the caller must supply the request action");
+        }
         if (frame != null && !frame.isEvent()) {
             return FilterVerdict.deny(FilterVerdict.STATUS_FORBIDDEN,
                 "ACL applies to EVENT frames only (got msgType=" + frame.msgType() + ")");
         }
-        // action not yet carried in FilterContext — pass null so rule action doesn't restrict (any matches).
         for (AclRule rule : rules) {
-            if (rule.matches(principal, resource, null)) {
+            if (rule.matches(principal, resource, action)) {
                 return rule.getEffect() == AclRule.Effect.ALLOW
                     ? FilterVerdict.allow()
                     : FilterVerdict.deny(FilterVerdict.STATUS_FORBIDDEN,
@@ -85,6 +95,6 @@ public class AclFilter implements IngressFilter {
             }
         }
         return FilterVerdict.deny(FilterVerdict.STATUS_FORBIDDEN,
-            "principal " + principal + " not permitted on " + resource + " (default deny)");
+            "principal " + principal + " not permitted to " + action + " on " + resource + " (default deny)");
     }
 }

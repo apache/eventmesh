@@ -274,6 +274,28 @@ public class UniHttpServer {
     }
 
     /**
+     * Map a gate operation onto the ACL rule action for the legacy {@code filterChain} path
+     * (#5457) — the gate path gets it from {@code RequestContext.aclAction()}.
+     */
+    private static org.apache.eventmesh.runtime.security.AclRule.Action aclActionFor(
+        org.apache.eventmesh.runtime.security.gate.RequestContext.Operation operation) {
+        switch (operation) {
+            case PUBLISH:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.PUBLISH;
+            case SUBSCRIBE:
+            case ACK:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.SUBSCRIBE;
+            case A2A:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.REQUEST;
+            case ADMIN:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.ADMIN;
+            case CONNECTOR:
+            default:
+                return org.apache.eventmesh.runtime.security.AclRule.Action.CONNECTOR;
+        }
+    }
+
+    /**
      * Run the security filter chain (if configured) for any request. Returns true if allowed,
      * false if already rejected (response written).
      */
@@ -300,9 +322,11 @@ public class UniHttpServer {
         }
         String credential = exchange.getRequestHeaders().getFirst("Authorization");
         String tenant = null;
+        // #5457: carry the request action so AclFilter can distinguish publish from subscribe.
         org.apache.eventmesh.runtime.security.FilterContext ctx =
             new org.apache.eventmesh.runtime.security.FilterContext(topic, clientId, tenant, credential,
-                exchange.getRemoteAddress().getAddress().getHostAddress());
+                exchange.getRemoteAddress().getAddress().getHostAddress(),
+                aclActionFor(inferOperation(exchange)));
         // For non-publish endpoints there's no EventMeshFrame to check; build a minimal
         // security-check frame so the filter chain has *something* to evaluate. The filters
         // themselves read tenant / credential from the FilterContext, so a frame with empty
@@ -389,7 +413,8 @@ public class UniHttpServer {
             String tenant = frame.attributes().get("emtenantid");
             org.apache.eventmesh.runtime.security.FilterContext ctx =
                 new org.apache.eventmesh.runtime.security.FilterContext(topic, null, tenant, credential,
-                    exchange.getRemoteAddress().getAddress().getHostAddress());
+                    exchange.getRemoteAddress().getAddress().getHostAddress(),
+                    org.apache.eventmesh.runtime.security.AclRule.Action.PUBLISH);
             org.apache.eventmesh.runtime.security.FilterVerdict verdict = filterChain.check(frame, ctx);
             if (!verdict.isAllowed()) {
                 writeJson(exchange, verdict.getRejectStatus(), error(verdict.getReason()));
