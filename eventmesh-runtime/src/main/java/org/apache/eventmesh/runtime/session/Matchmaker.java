@@ -73,6 +73,15 @@ public class Matchmaker {
         return removed;
     }
 
+    /**
+     * #5454: the session's participants ({@code clientId} / {@code agentId}), or {@code null} when
+     * the session is unknown. The HTTP control plane uses it to refuse a caller that is not a
+     * party to the session it addresses.
+     */
+    public SessionRegistry.SessionMeta sessionOf(String sessionId) {
+        return registry.session(sessionId);
+    }
+
     private AgentRecord resolveAgent(String clientId, String model) {
         // 1. reuse the sticky binding if the agent is still good
         SessionRegistry.AgentBinding binding = registry.binding(clientId);

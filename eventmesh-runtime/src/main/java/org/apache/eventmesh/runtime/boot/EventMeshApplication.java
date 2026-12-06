@@ -377,6 +377,14 @@ public class EventMeshApplication {
         // internal listener is configured, and always requires the internal token.
         httpServer.withInternalPort(internalPort());
         httpServer.withInternalToken(System.getProperty("eventmesh.admin.token"));
+        // #5454: the agent/session control plane needs its own credential; without one every
+        // /agent/* and /session/* endpoint answers 503.
+        if ((agentRegistrar != null || matchmaker != null || sessionRouter != null)
+            && System.getProperty("eventmesh.security.adminToken") == null
+            && System.getProperty("eventmesh.admin.token") == null) {
+            log.error("agent/session control plane is LOCKED: set -Deventmesh.security.adminToken=<secret> "
+                + "to enable /agent/* and /session/*");
+        }
         if (agentRegistrar != null) {
             httpServer.withAgentRegistrar(agentRegistrar);
         }

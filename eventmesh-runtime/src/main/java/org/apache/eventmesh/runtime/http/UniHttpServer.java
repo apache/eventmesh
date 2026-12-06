@@ -72,6 +72,13 @@ public class UniHttpServer {
     /** #5453: the internal forwarding endpoint's own credential; unset = fail closed (503). */
     private static final String INTERNAL_TOKEN_PROPERTY = "eventmesh.admin.token";
 
+    /**
+     * #5454: credential for the agent / session control plane. Deliberately distinct from the
+     * data-plane token validated by the gate's {@code TokenAuthFilter}: holding a data-plane
+     * token must not grant agent registration or access to somebody else's session.
+     */
+    private static final String ADMIN_TOKEN_PROPERTY = "eventmesh.security.adminToken";
+
     private final UniIngressService ingress;
     private final UniAdminService admin;
     private final ObjectMapper mapper = new ObjectMapper();
@@ -81,6 +88,8 @@ public class UniHttpServer {
     private HttpServer internalServer;
     private int internalPort = -1;
     private volatile String internalToken = System.getProperty(INTERNAL_TOKEN_PROPERTY);
+    /** #5454: agent/session control-plane credential; unset = fail closed (503). */
+    private volatile String adminToken = defaultAdminToken();
     private javax.net.ssl.SSLContext sslContext;
     private org.apache.eventmesh.runtime.security.FilterChain filterChain;
     private org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
@@ -207,6 +216,24 @@ public class UniHttpServer {
     }
 
     /**
+     * #5454: override the agent/session control-plane credential (tests; production reads
+     * {@code -Deventmesh.security.adminToken}, falling back to {@code eventmesh.admin.token}).
+     */
+    public UniHttpServer withAdminToken(String token) {
+        this.adminToken = token;
+        return this;
+    }
+
+    private static String defaultAdminToken() {
+        String dedicated = System.getProperty(ADMIN_TOKEN_PROPERTY);
+        if (dedicated != null && !dedicated.isEmpty()) {
+            return dedicated;
+        }
+        String shared = System.getProperty(INTERNAL_TOKEN_PROPERTY);
+        return shared == null || shared.isEmpty() ? null : shared;
+    }
+
+    /**
      * Bind to {@code port} (0 = auto-select) and start serving.
      *
      * @return the actual bound port
@@ -255,7 +282,7 @@ public class UniHttpServer {
         register("/agent/unregister", this::agentUnregister, this::jsonBodyTarget);
         register("/session/open", this::sessionOpen, this::jsonBodyTarget);
         register("/session/recommend", this::sessionRecommend, this::queryTarget);
-        register("/session/close", this::sessionClose, this::pathTarget);
+        register("/session/close", this::sessionClose, this::jsonBodyTarget);
         register("/session/stream", this::sessionStream, this::jsonBodyTarget);
         register("/session/publish", this::sessionPublish, this::jsonBodyTarget);
         register("/session/subscribe", this::sessionSubscribe, this::pathTarget);
@@ -368,7 +395,16 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
+            // #5454: the agent/session control plane has its own credential, checked before the
+            // data-plane gate (whose token must NOT grant control-plane access).
+            if (isControlPlanePath(exchange.getRequestURI().getPath()) && !checkAdminCredential(exchange)) {
+                return;
+            }
             GateTarget target = resolver.resolve(exchange);
+            if (isControlPlanePath(exchange.getRequestURI().getPath())) {
+                handler.handle(exchange, target);
+                return;
+            }
             if (target.frames != null && !target.frames.isEmpty()) {
                 for (EventMeshFrame frame : target.frames) {
                     if (!checkSecurity(exchange, target.topic, target.clientId, frame)) {
@@ -380,6 +416,89 @@ public class UniHttpServer {
             }
             handler.handle(exchange, target);
         });
+    }
+
+    /** #5454: the agent / session control plane is authenticated by its own credential, not the gate. */
+    private static boolean isControlPlanePath(String path) {
+        return path.startsWith("/agent/") || path.startsWith("/session/");
+    }
+
+    /**
+     * #5454: fail-closed control-plane authentication. The credential is compared in constant
+     * time; an unset token answers 503 so an operator can never expose the agent registry or
+     * another party's session stream by forgetting to configure one.
+     */
+    private boolean checkAdminCredential(HttpExchange exchange) throws IOException {
+        String token = adminToken;
+        if (token == null || token.isEmpty()) {
+            writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
+                + ADMIN_TOKEN_PROPERTY + "=<secret> to enable it"));
+            return false;
+        }
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        if (!constantTimeEquals("Bearer " + token, header)) {
+            log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
+                exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
+            writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
+                + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + ">"));
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * #5454: a session may only be read, written or torn down by one of its participants
+     * ({@code clientId} / {@code agentId} from the session record). Holding a valid control-plane
+     * credential is not enough — otherwise any caller could replay another party's persisted
+     * session chunks or inject into its stream.
+     *
+     * @return true when the caller may proceed; otherwise the response has been written
+     */
+    private boolean verifySessionParticipant(HttpExchange exchange, GateTarget target, String sessionId)
+        throws IOException {
+        org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta meta = sessionMeta(sessionId);
+        if (meta == null) {
+            writeJson(exchange, 404, error("no such session"));
+            return false;
+        }
+        String caller = participantOf(exchange, target);
+        if (caller == null) {
+            writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
+            return false;
+        }
+        if (!caller.equals(meta.getClientId()) && !caller.equals(meta.getAgentId())) {
+            log.warn("control-plane request rejected: {} is not a participant of session {}", caller, sessionId);
+            writeJson(exchange, 403, error("not a participant of session " + sessionId));
+            return false;
+        }
+        return true;
+    }
+
+    /** The participant the caller claims to be: body {@code clientId}/{@code agentId}/{@code participantId}, else query. */
+    private static String participantOf(HttpExchange exchange, GateTarget target) {
+        JsonNode json = target.json();
+        if (json != null) {
+            for (String field : new String[] {"clientId", "agentId", "participantId"}) {
+                String v = text(json, field);
+                if (v != null) {
+                    return v;
+                }
+            }
+        }
+        for (String field : new String[] {"clientId", "agentId", "participantId"}) {
+            String v = param(exchange.getRequestURI(), field);
+            if (v != null) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta sessionMeta(String sessionId) {
+        if (sessionRouter != null) {
+            return sessionRouter.sessionOf(sessionId);
+        }
+        return matchmaker == null ? null : matchmaker.sessionOf(sessionId);
     }
 
     /** Identity from the query string ({@code topic} / {@code clientId}). */
@@ -497,7 +616,7 @@ public class UniHttpServer {
         }
         if (path.startsWith("/events/poll") || path.startsWith("/events/subscribe")
                 || path.startsWith("/events/unsubscribe") || path.startsWith("/events/stream")
-                || path.startsWith("/events/lite/poll") || path.startsWith("/session/subscribe")
+                || path.startsWith("/events/lite/poll")
                 || path.startsWith("/eventmesh/subscribe") || path.startsWith("/eventmesh/unsubscribe")) {
             return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE;
         }
@@ -1329,6 +1448,10 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing sessionId in path"));
             return;
         }
+        // #5454: only a participant may tear a session down.
+        if (!verifySessionParticipant(exchange, target, sessionId)) {
+            return;
+        }
         boolean closed = matchmaker.close(sessionId);
         if (closed && sessionRouter != null) {
             // Explicit close tears the session's channel down: in mode 2 the per-session reply
@@ -1349,18 +1472,22 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
+        String path = exchange.getRequestURI().getPath();
+        String sessionId = path.startsWith("/session/stream/") ? path.substring("/session/stream/".length()) : null;
+        if (sessionId == null || sessionId.isEmpty()) {
+            writeJson(exchange, 400, error("missing sessionId in path"));
+            return;
+        }
+        // #5454: authorize first — only a participant may stream another turn of this session.
+        if (!verifySessionParticipant(exchange, target, sessionId)) {
+            return;
+        }
         if (!ingress.isLiteCapable()) {
             writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
             return;
         }
         if (sessionRouter == null) {
             writeJson(exchange, 503, error("session router not configured"));
-            return;
-        }
-        String path = exchange.getRequestURI().getPath();
-        String sessionId = path.startsWith("/session/stream/") ? path.substring("/session/stream/".length()) : null;
-        if (sessionId == null || sessionId.isEmpty()) {
-            writeJson(exchange, 400, error("missing sessionId in path"));
             return;
         }
         JsonNode body = target.json();
@@ -1461,19 +1588,23 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
+        String path = exchange.getRequestURI().getPath();
+        String sessionId = path.startsWith("/session/publish/")
+            ? path.substring("/session/publish/".length()) : null;
+        if (sessionId == null || sessionId.isEmpty()) {
+            writeJson(exchange, 400, error("missing sessionId in path"));
+            return;
+        }
+        // #5454: authorize first — only a participant may inject chunks into this session's stream.
+        if (!verifySessionParticipant(exchange, target, sessionId)) {
+            return;
+        }
         if (!ingress.isLiteCapable()) {
             writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
             return;
         }
         if (sessionRouter == null || !sessionRouter.isMode2Enabled()) {
             writeJson(exchange, 503, error("session publish/subscribe not configured on this runtime"));
-            return;
-        }
-        String path = exchange.getRequestURI().getPath();
-        String sessionId = path.startsWith("/session/publish/")
-            ? path.substring("/session/publish/".length()) : null;
-        if (sessionId == null || sessionId.isEmpty()) {
-            writeJson(exchange, 400, error("missing sessionId in path"));
             return;
         }
         org.apache.eventmesh.common.stream.StreamChunk chunk =
@@ -1504,19 +1635,25 @@ public class UniHttpServer {
             writeJson(exchange, 405, error("method not allowed"));
             return;
         }
+        String path = exchange.getRequestURI().getPath();
+        String sessionId = path.startsWith("/session/subscribe/")
+            ? path.substring("/session/subscribe/".length()) : null;
+        if (sessionId == null || sessionId.isEmpty()) {
+            writeJson(exchange, 400, error("missing sessionId in path"));
+            return;
+        }
+        // #5454: authorize before anything else — only a participant may replay this session's
+        // persisted chunks, and a non-participant must not even learn whether the runtime is
+        // lite-capable.
+        if (!verifySessionParticipant(exchange, target, sessionId)) {
+            return;
+        }
         if (!ingress.isLiteCapable()) {
             writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
             return;
         }
         if (sessionRouter == null || !sessionRouter.isMode2Enabled()) {
             writeJson(exchange, 503, error("session publish/subscribe not configured on this runtime"));
-            return;
-        }
-        String path = exchange.getRequestURI().getPath();
-        String sessionId = path.startsWith("/session/subscribe/")
-            ? path.substring("/session/subscribe/".length()) : null;
-        if (sessionId == null || sessionId.isEmpty()) {
-            writeJson(exchange, 400, error("missing sessionId in path"));
             return;
         }
         org.apache.eventmesh.runtime.session.SessionRouter.StreamSink sink;
