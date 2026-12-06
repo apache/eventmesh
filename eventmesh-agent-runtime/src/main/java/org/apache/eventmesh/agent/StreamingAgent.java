@@ -30,9 +30,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -68,6 +72,11 @@ public class StreamingAgent {
 
     private static final int MAX_TOOL_ITERATIONS = 5;
 
+    /** Default cap on concurrently running streams (issue #5451). */
+    private static final int DEFAULT_MAX_CONCURRENT_SESSIONS = 32;
+    /** Default cap on retained per-session rate-limit entries. */
+    private static final int MAX_TRACKED_SESSIONS = 10_000;
+
     private final CloudEventsClient client;
     private final String agentParent;
     private final String agentId;
@@ -78,6 +87,14 @@ public class StreamingAgent {
     private final ExecutorService streamExecutor = Executors.newThreadPerTaskExecutor(
         Thread.ofVirtual().name("em-agent-stream-", 1).factory());
     private final AtomicInteger activeSessions = new AtomicInteger(0);
+    private final AtomicLong acceptedStreams = new AtomicLong(0);
+    private final AtomicLong rejectedStreams = new AtomicLong(0);
+
+    /** Admission control (#5451): bounds the number of streams actually executing. */
+    private final Semaphore concurrency;
+    /** Per-session rate limiting (#5451); only populated when a minimum interval is configured. */
+    private final long minIntervalNanos;
+    private final ConcurrentMap<String, AtomicLong> lastAcceptedNanos = new ConcurrentHashMap<>();
 
     public StreamingAgent(CloudEventsClient client, String agentParent, String agentId,
                           LlmClient llm, ConversationMemory store) {
@@ -92,6 +109,51 @@ public class StreamingAgent {
         this.llm = llm;
         this.store = store;
         this.tools = tools == null ? new ToolRegistry() : tools;
+        this.concurrency = new Semaphore(
+            Math.max(1, Integer.getInteger("agent.stream.maxConcurrent", DEFAULT_MAX_CONCURRENT_SESSIONS)));
+        this.minIntervalNanos = Math.max(0L, Long.getLong("agent.stream.minIntervalMs", 0L)) * 1_000_000L;
+    }
+
+    /**
+     * Admit a request, or refuse it because the agent is at capacity / the session is calling too
+     * fast (#5451). Never blocks: the caller gets an explicit rejection instead of an unbounded
+     * queue of virtual threads each holding an LLM call.
+     *
+     * @param sessionId the session the request belongs to
+     * @return true when the request may run; the caller must then {@link #releaseAdmission()}
+     */
+    private boolean tryAdmit(String sessionId) {
+        if (minIntervalNanos > 0 && sessionId != null) {
+            long now = System.nanoTime();
+            AtomicLong last = lastAcceptedNanos.computeIfAbsent(sessionId, k -> new AtomicLong(0L));
+            long previous = last.get();
+            if (previous != 0L && now - previous < minIntervalNanos) {
+                return false;
+            }
+            if (!last.compareAndSet(previous, now)) {
+                // Another request for the same session won the race; treat this one as too fast.
+                return false;
+            }
+            if (lastAcceptedNanos.size() > MAX_TRACKED_SESSIONS) {
+                // Bound the rate-limit map: drop everything rather than grow without limit.
+                lastAcceptedNanos.clear();
+            }
+        }
+        return concurrency.tryAcquire();
+    }
+
+    private void releaseAdmission() {
+        concurrency.release();
+    }
+
+    /** Streams accepted since start-up (#5451 metric). */
+    public long acceptedStreamCount() {
+        return acceptedStreams.get();
+    }
+
+    /** Streams refused by admission control since start-up (#5451 metric). */
+    public long rejectedStreamCount() {
+        return rejectedStreams.get();
     }
 
     /** Subscribe to this agent's channel; runs until {@link #shutdown()}. */
@@ -110,18 +172,42 @@ public class StreamingAgent {
     }
 
     private void handleRequest(byte[] frame) {
-        StreamRequest req = org.apache.eventmesh.common.wire.WireCodecs.get().decodeRequest(frame);
+        StreamRequest req;
+        try {
+            req = org.apache.eventmesh.common.wire.WireCodecs.get().decodeRequest(frame);
+        } catch (RuntimeException e) {
+            // #5451: an undecodable frame has no replyTo, so there is nobody to answer — count it
+            // and drop it instead of leaking a session counter on an unhandled path.
+            rejectedStreams.incrementAndGet();
+            log.warn("dropping undecodable stream request: {}", e.toString());
+            return;
+        }
         String sessionId = req.getSessionId();
         String replyTo = req.getReplyTo();
         int[] seq = {0};
+
+        // #5451: admit before doing any work, and answer an explicit rejection instead of
+        // queueing without bound.
+        if (!tryAdmit(sessionId)) {
+            rejectedStreams.incrementAndGet();
+            log.warn("stream rejected: sessionId={} inFlight={} (capacity or rate limit)",
+                sessionId, activeSessions.get());
+            publishTerminal(replyTo, sessionId, seq, "agent busy: capacity or rate limit exhausted");
+            return;
+        }
+
+        acceptedStreams.incrementAndGet();
+        // #5451: the counter must be incremented inside the guarded region. It used to be
+        // incremented before store.get(), so an exception thrown while loading the history leaked
+        // the count permanently and the heartbeat reported phantom in-flight sessions.
         activeSessions.incrementAndGet();
-        log.info("stream request: sessionId={} replyTo={} model={} tools={}", sessionId, replyTo, req.getModel(),
-            tools.size());
-        // Multi-turn: prepend conversation history (empty for a new sessionId), then this turn's prompt.
-        List<Map<String, String>> messages = store.get(sessionId);
-        messages.add(message("user", req.getPrompt()));
-        StringBuilder answer = new StringBuilder();
         try {
+            log.info("stream request: sessionId={} replyTo={} model={} tools={}", sessionId, replyTo,
+                req.getModel(), tools.size());
+            // Multi-turn: prepend conversation history (empty for a new sessionId), then this turn's prompt.
+            List<Map<String, String>> messages = store.get(sessionId);
+            messages.add(message("user", req.getPrompt()));
+            StringBuilder answer = new StringBuilder();
             if (tools.isEmpty()) {
                 llm.stream(messages, req.getModel(), token -> {
                     answer.append(token);
@@ -136,9 +222,31 @@ public class StreamingAgent {
             store.appendTurn(sessionId, req.getPrompt(), answer.toString());
         } catch (Exception e) {
             log.warn("stream failed: sessionId={} err={}", sessionId, e.toString());
-            publish(replyTo, sessionId, seq, "", true, "llm error: " + e.getMessage());
+            // #5451: the terminal chunk must still be attempted when reporting a failure, and a
+            // failure to publish it must not mask the original error.
+            publishTerminal(replyTo, sessionId, seq, "llm error: " + e.getMessage());
         } finally {
             activeSessions.decrementAndGet();
+            releaseAdmission();
+        }
+    }
+
+    /**
+     * Publish the terminal (done) chunk, retrying once if the first attempt does not reach the
+     * runtime, and never propagating an exception — the caller is already handling a failure
+     * (#5451). Without this a subscriber could wait forever for a stream that already failed.
+     */
+    private void publishTerminal(String replyTo, String sessionId, int[] seq, String error) {
+        try {
+            if (publish(replyTo, sessionId, seq, "", true, error)) {
+                return;
+            }
+            log.warn("terminal chunk publish did not reach the runtime, retrying once: sessionId={}", sessionId);
+            if (!publish(replyTo, sessionId, seq, "", true, error)) {
+                log.warn("terminal chunk could not be delivered: sessionId={}", sessionId);
+            }
+        } catch (RuntimeException e) {
+            log.warn("terminal chunk publish failed: sessionId={} err={}", sessionId, e.toString());
         }
     }
 
@@ -150,14 +258,22 @@ public class StreamingAgent {
      */
     public void onEvent(CloudEvent event, String outputTopic) {
         streamExecutor.submit(() -> {
-            String data = event.getData() == null ? "{}"
-                : new String(event.getData().toBytes(), StandardCharsets.UTF_8);
-            String prompt = "Incoming event (type=" + event.getType() + "):\n" + data
-                + "\n\nProcess this event and decide the follow-up action.";
-            String conversationId = "trigger:" + event.getId();
-            List<Map<String, String>> messages = store.get(conversationId);
-            messages.add(message("user", prompt));
+            // #5451: the trigger path is unbounded too — gate it on the same concurrency budget.
+            if (!tryAdmit("trigger:" + event.getId())) {
+                rejectedStreams.incrementAndGet();
+                log.warn("trigger rejected: eventId={} inFlight={} (capacity or rate limit)",
+                    event.getId(), activeSessions.get());
+                return;
+            }
+            activeSessions.incrementAndGet();
             try {
+                String data = event.getData() == null ? "{}"
+                    : new String(event.getData().toBytes(), StandardCharsets.UTF_8);
+                String prompt = "Incoming event (type=" + event.getType() + "):\n" + data
+                    + "\n\nProcess this event and decide the follow-up action.";
+                String conversationId = "trigger:" + event.getId();
+                List<Map<String, String>> messages = store.get(conversationId);
+                messages.add(message("user", prompt));
                 String answer = tools.isEmpty() ? aggregate(messages) : runToolLoop(messages, null);
                 store.appendTurn(conversationId, prompt, answer);
                 CloudEvent out = CloudEventBuilder.v1()
@@ -168,10 +284,14 @@ public class StreamingAgent {
                     .withData(MAPPER.writeValueAsBytes(Map.of("agentId", agentId, "answer", answer)))
                     .build();
                 client.publish(outputTopic, out);
+                acceptedStreams.incrementAndGet();
                 log.info("trigger processed: eventId={} -> topic={} answerChars={}", event.getId(), outputTopic,
                     answer.length());
             } catch (Exception e) {
                 log.warn("trigger failed: eventId={} err={}", event.getId(), e.toString());
+            } finally {
+                activeSessions.decrementAndGet();
+                releaseAdmission();
             }
         });
     }
@@ -212,7 +332,7 @@ public class StreamingAgent {
         return MAPPER.readValue(argumentsJson, Map.class);
     }
 
-    private void publish(String replyTo, String sessionId, int[] seq, String chunk, boolean done, String error) {
+    private boolean publish(String replyTo, String sessionId, int[] seq, String chunk, boolean done, String error) {
         StreamChunk c = StreamChunk.builder()
             .sessionId(sessionId).seq(seq[0]++).chunk(chunk).done(done).error(error).build();
         // replyTo = "parent#lite" (client-parent#client.<clientId>); fall back to agentParent.
@@ -225,9 +345,12 @@ public class StreamingAgent {
             if (!client.publishLiteBytes(parent, lite, frame)) {
                 log.warn("publishLiteBytes non-202: sessionId={} seq={} (runtime not lite-capable?)",
                     sessionId, c.getSeq());
+                return false;
             }
+            return true;
         } catch (Exception e) {
             log.warn("publishLiteBytes failed: sessionId={} seq={} err={}", sessionId, c.getSeq(), e.toString());
+            return false;
         }
     }
 
