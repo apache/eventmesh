@@ -19,6 +19,7 @@ package org.apache.eventmesh.runtime.security.gate;
 
 import org.apache.eventmesh.runtime.security.gate.QuotaManager.Resource;
 
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,15 +34,35 @@ import java.util.concurrent.atomic.AtomicLong;
  * acquire after the window rolls. CONNECTIONS / SUBSCRIPTIONS / BACKLOG are gauge-style —
  * acquire/release must be paired or the usage leaks.</p>
  *
- * <p>Thread-safe; hot path is a single {@link AtomicLong#incrementAndGet} + compare.</p>
+ * <h2>Accounting guarantees (issue #5459)</h2>
+ * <ul>
+ *   <li><b>No unbounded key growth.</b> Entries idle for {@code idleTtlMs} (default 10 minutes)
+ *       are evicted, and the map is capped at {@code maxTrackedKeys} (default 100000); a caller
+ *       cannot mint an unbounded number of {@code Usage} objects by varying its
+ *       {@code clientId}.</li>
+ *   <li><b>No negative gauges.</b> {@link #release} clamps at zero and never releases more than
+ *       the key currently holds, so a double or oversized release cannot inflate the effective
+ *       limit.</li>
+ *   <li><b>Atomic window rollover.</b> The reset and the increment happen under the same lock,
+ *       so units charged in the new window cannot be wiped by a late reset.</li>
+ * </ul>
+ *
+ * <p>Thread-safe.</p>
  */
 public final class TenantQuotaManager implements QuotaManager {
+
+    /** Default idle time after which a key's accounting is dropped. */
+    public static final long DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000L;
+    /** Default cap on tracked keys. */
+    public static final int DEFAULT_MAX_TRACKED_KEYS = 100_000;
 
     private final long maxConnections;
     private final long maxSubscriptions;
     private final long maxThroughputPerWindow;
     private final long maxBacklog;
     private final long windowMs;
+    private final long idleTtlMs;
+    private final int maxTrackedKeys;
 
     private final ConcurrentHashMap<String, Usage> usage = new ConcurrentHashMap<>();
 
@@ -50,37 +71,60 @@ public final class TenantQuotaManager implements QuotaManager {
         final AtomicLong connections = new AtomicLong();
         final AtomicLong subscriptions = new AtomicLong();
         final AtomicLong backlog = new AtomicLong();
-        volatile long windowStart = System.currentTimeMillis();
         final AtomicLong throughput = new AtomicLong();
+        volatile long windowStart = System.currentTimeMillis();
+        volatile long lastTouched = System.currentTimeMillis();
 
-        void rollWindow(long windowMs) {
-            long now = System.currentTimeMillis();
+        synchronized void rollWindow(long windowMs, long now) {
             if (now - windowStart >= windowMs) {
                 throughput.set(0);
                 windowStart = now;
             }
         }
+
+        boolean isIdle(long cutoff) {
+            return lastTouched < cutoff
+                && connections.get() == 0
+                && subscriptions.get() == 0
+                && backlog.get() == 0;
+        }
     }
 
     public TenantQuotaManager(long maxConnections, long maxSubscriptions,
                               long maxThroughputPerWindow, long maxBacklog, long windowMs) {
+        this(maxConnections, maxSubscriptions, maxThroughputPerWindow, maxBacklog, windowMs,
+            DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_TRACKED_KEYS);
+    }
+
+    public TenantQuotaManager(long maxConnections, long maxSubscriptions,
+                              long maxThroughputPerWindow, long maxBacklog, long windowMs,
+                              long idleTtlMs, int maxTrackedKeys) {
         this.maxConnections = maxConnections;
         this.maxSubscriptions = maxSubscriptions;
         this.maxThroughputPerWindow = maxThroughputPerWindow;
         this.maxBacklog = maxBacklog;
         this.windowMs = windowMs;
+        this.idleTtlMs = idleTtlMs;
+        this.maxTrackedKeys = Math.max(1, maxTrackedKeys);
     }
 
     @Override
     public boolean tryAcquire(String quotaKey, Resource resource, long units) {
         Objects.requireNonNull(quotaKey, "quotaKey");
+        if (units <= 0) {
+            throw new IllegalArgumentException("units must be positive, got " + units);
+        }
+        long now = System.currentTimeMillis();
+        evictIdleKeys(now);
         Usage u = usage.computeIfAbsent(quotaKey, k -> new Usage());
+        enforceKeyCap(quotaKey);
+        u.lastTouched = now;
         switch (resource) {
             case CONNECTIONS:
-                return u.connections.incrementAndGet() <= maxConnections
+                return u.connections.addAndGet(units) <= maxConnections
                     || rollback(u.connections, units);
             case SUBSCRIPTIONS:
-                return u.subscriptions.incrementAndGet() <= maxSubscriptions
+                return u.subscriptions.addAndGet(units) <= maxSubscriptions
                     || rollback(u.subscriptions, units);
             case BACKLOG:
                 long backlog = u.backlog.addAndGet(units);
@@ -91,11 +135,17 @@ public final class TenantQuotaManager implements QuotaManager {
                 return true;
             case THROUGHPUT:
             default:
+                // #5459: reset and increment under the same lock, so a late window reset cannot
+                // wipe units already charged in the new window.
                 synchronized (u) {
-                    u.rollWindow(windowMs);
+                    u.rollWindow(windowMs, now);
+                    long used = u.throughput.addAndGet(units);
+                    if (used > maxThroughputPerWindow) {
+                        u.throughput.addAndGet(-units);
+                        return false;
+                    }
+                    return true;
                 }
-                return u.throughput.addAndGet(units) <= maxThroughputPerWindow
-                    || rollback(u.throughput, units);
         }
     }
 
@@ -106,24 +156,84 @@ public final class TenantQuotaManager implements QuotaManager {
 
     @Override
     public void release(String quotaKey, Resource resource, long units) {
+        if (quotaKey == null || units <= 0) {
+            // #5459: a non-positive release would inflate the effective limit.
+            return;
+        }
         Usage u = usage.get(quotaKey);
         if (u == null) {
             return;
         }
+        u.lastTouched = System.currentTimeMillis();
         switch (resource) {
             case CONNECTIONS:
-                u.connections.addAndGet(-units);
+                clampRelease(u.connections, units);
                 break;
             case SUBSCRIPTIONS:
-                u.subscriptions.addAndGet(-units);
+                clampRelease(u.subscriptions, units);
                 break;
             case BACKLOG:
-                u.backlog.addAndGet(-units);
+                clampRelease(u.backlog, units);
                 break;
             case THROUGHPUT:
             default:
                 // window-based; self-expiring, no explicit release
                 break;
+        }
+    }
+
+    /**
+     * Subtract at most what the counter currently holds, so a double or oversized release can
+     * never drive the gauge negative (#5459). A negative gauge would let the key acquire
+     * {@code max + |negative|} units afterwards.
+     */
+    private static void clampRelease(AtomicLong counter, long units) {
+        while (true) {
+            long current = counter.get();
+            if (current <= 0) {
+                return;
+            }
+            long next = Math.max(0L, current - units);
+            if (counter.compareAndSet(current, next)) {
+                return;
+            }
+        }
+    }
+
+    /** Drop accounting for keys that hold nothing and have been idle past the TTL (#5459). */
+    private void evictIdleKeys(long now) {
+        if (idleTtlMs <= 0) {
+            return;
+        }
+        long cutoff = now - idleTtlMs;
+        Iterator<Map.Entry<String, Usage>> it = usage.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Usage> entry = it.next();
+            if (entry.getValue().isIdle(cutoff)) {
+                it.remove();
+            }
+        }
+    }
+
+    /**
+     * Hard cap: a caller that keeps minting fresh keys must not grow the map without bound.
+     * The key currently being accounted for is never the one evicted.
+     */
+    private void enforceKeyCap(String keep) {
+        while (usage.size() > maxTrackedKeys) {
+            Iterator<Map.Entry<String, Usage>> cap = usage.entrySet().iterator();
+            boolean removed = false;
+            while (cap.hasNext()) {
+                Map.Entry<String, Usage> entry = cap.next();
+                if (!entry.getKey().equals(keep)) {
+                    cap.remove();
+                    removed = true;
+                    break;
+                }
+            }
+            if (!removed) {
+                return;
+            }
         }
     }
 

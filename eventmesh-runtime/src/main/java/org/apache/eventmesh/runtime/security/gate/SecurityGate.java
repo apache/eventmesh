@@ -109,8 +109,19 @@ public final class SecurityGate {
         return GateDecision.allowed();
     }
 
-    /** Release a previously-charged unit (connection closed, subscription removed, backlog drained). */
+    /**
+     * Release a previously-charged unit (connection closed, subscription removed, backlog drained).
+     *
+     * <p>#5459: prefer the {@link QuotaHandle} returned by {@link #acquire} — it is idempotent and
+     * releases exactly once. This method is the escape hatch for callers that cannot hold a
+     * handle; it ignores non-positive unit counts so a bad value cannot inflate the effective
+     * limit, and {@link TenantQuotaManager} clamps the gauge at zero so a double release is
+     * harmless.</p>
+     */
     public void release(RequestContext context, long units) {
+        if (units <= 0) {
+            return;
+        }
         quotaManager.release(context.getQuotaKey(), resourceFor(context), units);
     }
 
