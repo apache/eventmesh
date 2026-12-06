@@ -20,27 +20,71 @@ package org.apache.eventmesh.runtime.security;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Verifies an HMAC-SHA256 signature over a canonical projection of the CloudEvent (§13.4.4), so the
+ * Verifies an HMAC-SHA256 signature over a canonical projection of the frame (§13.4.4), so the
  * receiver can detect tampering and assert provenance. The signature travels in the
- * {@code emsignature} extension (no hyphens — CloudEvents extension-name rules) and covers
- * {@code id|source|type}. A missing or mismatched signature → 401.
+ * {@code emsignature} attribute (no hyphens — CloudEvents extension-name rules).
+ *
+ * <h2>Signature version 2 (issue #5456)</h2>
+ * <p>Version 1 signed only {@code id|source|type}, which meant the payload could be replaced
+ * freely while the signature still verified, the signature never expired (so a captured frame
+ * could be replayed forever), and the unescaped {@code |} separator let content move across
+ * field boundaries. Version 2 fixes all three:</p>
+ * <ul>
+ *   <li>the projection covers {@code id}, {@code source}, {@code type}, {@code subject},
+ *       {@code time}, {@code datacontenttype} <b>and a SHA-256 digest of the payload bytes</b>;</li>
+ *   <li>every field is length-prefixed, so no two distinct attribute sets can produce the same
+ *       canonical string;</li>
+ *   <li>a timestamp ({@code emsignaturets}) and a nonce ({@code emsignaturenonce}) are signed and
+ *       required: a signature outside {@code eventmesh.security.signature.maxSkewMs} (default
+ *       5 minutes) is rejected, and a nonce seen inside the window is rejected as a replay.</li>
+ * </ul>
+ *
+ * <p>The version travels in {@code emsignatureversion}; a frame without it — a v1 signature — is
+ * rejected. Producers should use {@link #signFrame(EventMeshFrame)}, which stamps the version,
+ * timestamp, nonce and signature in one call.</p>
  */
 public class SignatureVerifierFilter implements IngressFilter {
 
-    /** CloudEvents extension carrying the hex-encoded HMAC-SHA256 signature. */
+    /** Attribute carrying the hex-encoded HMAC-SHA256 signature. */
     public static final String EXT_SIGNATURE = "emsignature";
+    /** Attribute carrying the signature scheme version. */
+    public static final String EXT_SIGNATURE_VERSION = "emsignatureversion";
+    /** Attribute carrying the signing timestamp (epoch millis), signed and window-checked. */
+    public static final String EXT_SIGNATURE_TIMESTAMP = "emsignaturets";
+    /** Attribute carrying the single-use nonce, signed and replay-checked. */
+    public static final String EXT_SIGNATURE_NONCE = "emsignaturenonce";
+
+    /** Current signature scheme version. */
+    public static final String SIGNATURE_VERSION = "2";
+
+    /** Default accepted clock skew / signature lifetime. */
+    public static final long DEFAULT_MAX_SKEW_MS = 5 * 60 * 1000L;
+    /** Upper bound on retained nonces; the cache is pruned when it is exceeded. */
+    private static final int MAX_TRACKED_NONCES = 100_000;
 
     private final byte[] secret;
+    private final long maxSkewMs;
+    private final ConcurrentMap<String, Long> seenNonces = new ConcurrentHashMap<>();
 
     public SignatureVerifierFilter(String secret) {
+        this(secret, Long.getLong("eventmesh.security.signature.maxSkewMs", DEFAULT_MAX_SKEW_MS));
+    }
+
+    public SignatureVerifierFilter(String secret, long maxSkewMs) {
         this.secret = secret.getBytes(StandardCharsets.UTF_8);
+        this.maxSkewMs = maxSkewMs;
     }
 
     @Override
@@ -48,15 +92,56 @@ public class SignatureVerifierFilter implements IngressFilter {
         // The signature travels in the frame attributes under the same key the legacy CloudEvent
         // extension used, so a signed CE-JSON payload becomes a signed frame automatically after
         // the cloudevents FrameAdaptor round-trip.
-        String provided = frame.attributes().get(EXT_SIGNATURE);
+        Map<String, String> attributes = frame.attributes();
+        String provided = attributes.get(EXT_SIGNATURE);
         if (provided == null) {
             return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED, "missing signature");
         }
-        String expected = sign(canonical(frame));
-        if (constantTimeEquals(expected, provided)) {
-            return FilterVerdict.allow();
+        // #5456: a v1 signature covers neither the payload nor a timestamp, so it is not accepted.
+        if (!SIGNATURE_VERSION.equals(attributes.get(EXT_SIGNATURE_VERSION))) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED,
+                "unsupported or missing signature version (expected " + SIGNATURE_VERSION + ")");
         }
-        return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED, "signature mismatch");
+        String timestamp = attributes.get(EXT_SIGNATURE_TIMESTAMP);
+        String nonce = attributes.get(EXT_SIGNATURE_NONCE);
+        if (timestamp == null || nonce == null || nonce.isEmpty()) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED,
+                "missing signature timestamp or nonce");
+        }
+        long signedAt;
+        try {
+            signedAt = Long.parseLong(timestamp);
+        } catch (NumberFormatException e) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED, "malformed signature timestamp");
+        }
+        long now = System.currentTimeMillis();
+        if (Math.abs(now - signedAt) > maxSkewMs) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED,
+                "signature outside the accepted time window");
+        }
+        String expected = sign(canonical(frame));
+        if (!constantTimeEquals(expected, provided)) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED, "signature mismatch");
+        }
+        if (!registerNonce(nonce, now)) {
+            return FilterVerdict.deny(FilterVerdict.STATUS_UNAUTHENTICATED, "replayed signature nonce");
+        }
+        return FilterVerdict.allow();
+    }
+
+    /**
+     * Stamp a frame with the version, a fresh timestamp, a fresh nonce and the matching signature.
+     * This is the producer-side counterpart of {@link #check}.
+     *
+     * @param frame the frame to sign
+     * @return a copy carrying the signature attributes
+     */
+    public EventMeshFrame signFrame(EventMeshFrame frame) {
+        EventMeshFrame stamped = frame
+            .withAttribute(EXT_SIGNATURE_VERSION, SIGNATURE_VERSION)
+            .withAttribute(EXT_SIGNATURE_TIMESTAMP, Long.toString(System.currentTimeMillis()))
+            .withAttribute(EXT_SIGNATURE_NONCE, UUID.randomUUID().toString());
+        return stamped.withAttribute(EXT_SIGNATURE, sign(canonical(stamped)));
     }
 
     /**
@@ -74,12 +159,52 @@ public class SignatureVerifierFilter implements IngressFilter {
         }
     }
 
+    /**
+     * Version-2 canonical projection: length-prefixed attributes plus a SHA-256 digest of the
+     * payload, so no two distinct frames share a canonical string and no field can be swapped.
+     */
     static String canonical(EventMeshFrame frame) {
-        // Same projection as before (#5299 sub-PR B): id|source|type, all read from frame
-        // attributes. For non-EVENT frames the canonical string still computes (we may want to
-        // tighten to isEvent() in a follow-up if streaming chunks ever need sigs).
         Map<String, String> a = frame.attributes();
-        return a.getOrDefault("id", "") + "|" + a.getOrDefault("source", "") + "|" + a.getOrDefault("type", "");
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(SIGNATURE_VERSION).append('\n');
+        appendField(sb, a.get("id"));
+        appendField(sb, a.get("source"));
+        appendField(sb, a.get("type"));
+        appendField(sb, a.get("subject"));
+        appendField(sb, a.get("time"));
+        appendField(sb, a.get("datacontenttype"));
+        appendField(sb, a.get(EXT_SIGNATURE_TIMESTAMP));
+        appendField(sb, a.get(EXT_SIGNATURE_NONCE));
+        appendField(sb, payloadDigest(frame));
+        return sb.toString();
+    }
+
+    private static void appendField(StringBuilder sb, String value) {
+        String v = value == null ? "" : value;
+        sb.append(v.length()).append(':').append(v);
+    }
+
+    /** Hex SHA-256 of the payload bytes, so the body is covered without copying it inline. */
+    private static String payloadDigest(EventMeshFrame frame) {
+        byte[] data = frame.data();
+        if (data == null) {
+            return "";
+        }
+        try {
+            return toHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /** Record a nonce; returns false when it was already used inside the accepted window. */
+    private boolean registerNonce(String nonce, long now) {
+        if (seenNonces.size() > MAX_TRACKED_NONCES) {
+            long cutoff = now - maxSkewMs;
+            seenNonces.entrySet().removeIf(e -> e.getValue() < cutoff);
+        }
+        Long previous = seenNonces.putIfAbsent(nonce, now);
+        return previous == null || now - previous > maxSkewMs;
     }
 
     private static String toHex(byte[] bytes) {
