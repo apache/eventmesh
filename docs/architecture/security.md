@@ -139,6 +139,32 @@ The ACL-layer half of the admin policy — `RequestContext.aclAction()` must not
 rule matches" for `ADMIN` / `CONNECTOR` — is addressed by #5457 (explicit `ADMIN` / `CONNECTOR`
 rule actions, unknown action denied).
 
+## Identity binding: the principal comes from the credential (issue #5455)
+
+Authentication and authorization used to be decoupled: `TokenAuthFilter` only checked that the
+`Authorization` header was a member of a flat token set, while the ACL principal and the quota key
+were taken from caller-supplied request fields — the `emtenantid` CloudEvent extension on publish,
+the `clientId` in the body / query on subscribe and poll. Any caller holding *any* valid token
+could therefore claim *any* tenant (cross-tenant ACL bypass, quota evasion, audit poisoning).
+
+With an identity map configured, the edge resolves the credential and builds `RequestContext` from
+the **resolved identity**:
+
+```
+-Deventmesh.security.identities=tokenA=tenantA:clientA,tokenB=tenantB
+```
+
+| Situation | Result |
+| --- | --- |
+| Credential resolves, no claim in the request | Principal / quota key = the credential's tenant; `clientId` defaults to the credential's client |
+| `emtenantid` (payload) or `clientId` (body/query) matches the credential | Honored |
+| `emtenantid` / `clientId` disagrees with the credential | **403**, logged as a security event — never silently overridden |
+| Identity map configured but the credential is unbound | **401** — an unmapped token is not authenticated at all |
+| No identity map configured | Legacy behaviour (request-derived principal), with a boot warning |
+
+The token may be presented bare or as `Bearer <token>`; lookup is constant-time over the
+configured credentials.
+
 ## Where the code lives
 
 | Piece | Location |

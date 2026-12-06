@@ -377,6 +377,20 @@ public class EventMeshApplication {
         // internal listener is configured, and always requires the internal token.
         httpServer.withInternalPort(internalPort());
         httpServer.withInternalToken(System.getProperty("eventmesh.admin.token"));
+        // #5455: bind credentials to identities so the ACL principal and the quota key come from
+        // the credential instead of the caller-supplied emtenantid / clientId.
+        org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver identities =
+            org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.fromSystemProperty();
+        if (identities.size() > 0) {
+            httpServer.withIdentityResolver(identities);
+            log.info("credential identity binding enabled: {} credential(s) across tenant(s) {}",
+                identities.size(), identities.tenants());
+        } else {
+            log.warn("no credential identity binding configured ({}): the ACL principal and quota key "
+                + "stay request-derived — set -D{}=token=tenant[:clientId],...",
+                org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY,
+                org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY);
+        }
         // #5454: the agent/session control plane needs its own credential; without one every
         // /agent/* and /session/* endpoint answers 503.
         if ((agentRegistrar != null || matchmaker != null || sessionRouter != null)
