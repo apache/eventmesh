@@ -115,8 +115,15 @@ public class DefaultStreamingResponse implements StreamingResponse {
     public static DefaultStreamingResponse start(String baseUrl, ObjectMapper mapper,
                                                  String sessionId, String agentId, String bodyJson,
                                                  int queueCapacity, Runnable onClose) {
+        return start(baseUrl, mapper, sessionId, agentId, bodyJson, queueCapacity, onClose, null);
+    }
+
+    public static DefaultStreamingResponse start(String baseUrl, ObjectMapper mapper,
+                                                 String sessionId, String agentId, String bodyJson,
+                                                 int queueCapacity, Runnable onClose,
+                                                 java.util.function.Supplier<String> tokenSupplier) {
         return start(baseUrl, mapper, "POST", "/session/stream/" + encode(sessionId), sessionId, agentId,
-            bodyJson, queueCapacity, onClose);
+            bodyJson, queueCapacity, onClose, tokenSupplier);
     }
 
     /**
@@ -125,12 +132,19 @@ public class DefaultStreamingResponse implements StreamingResponse {
      */
     private static DefaultStreamingResponse start(String baseUrl, ObjectMapper mapper, String method,
                                                   String path, String sessionId, String agentId,
-                                                  String bodyJson, int queueCapacity, Runnable onClose) {
+                                                  String bodyJson, int queueCapacity, Runnable onClose,
+                                                  java.util.function.Supplier<String> tokenSupplier) {
         int capacity = queueCapacity <= 0 ? DEFAULT_QUEUE_CAPACITY : queueCapacity;
         try {
             HttpURLConnection conn = (HttpURLConnection)
                 new java.net.URL(baseUrl + path).openConnection();
             conn.setRequestMethod(method);
+            if (tokenSupplier != null) {
+                String token = tokenSupplier.get();
+                if (token != null && !token.isBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                }
+            }
             if (bodyJson != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -163,8 +177,15 @@ public class DefaultStreamingResponse implements StreamingResponse {
     public static DefaultStreamingResponse startSubscribe(String baseUrl, ObjectMapper mapper,
                                                           String sessionId, int queueCapacity,
                                                           Runnable onClose) {
+        return startSubscribe(baseUrl, mapper, sessionId, queueCapacity, onClose, null);
+    }
+
+    public static DefaultStreamingResponse startSubscribe(String baseUrl, ObjectMapper mapper,
+                                                          String sessionId, int queueCapacity,
+                                                          Runnable onClose,
+                                                          java.util.function.Supplier<String> tokenSupplier) {
         return start(baseUrl, mapper, "GET", "/session/subscribe/" + encode(sessionId), sessionId, sessionId,
-            null, queueCapacity, onClose);
+            null, queueCapacity, onClose, tokenSupplier);
     }
 
     private static String encode(String s) {

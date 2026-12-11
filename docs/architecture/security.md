@@ -116,24 +116,22 @@ opt out of authorization by simply not calling `checkSecurity(..)`.
   port, and `HttpForwarder` targets that port. An unknown `clientId` is answered with 404 —
   `deliverLocal` no longer creates a buffer for a client it does not know.
 
-## Agent / session control plane (issue #5454)
+## Agent / session control plane (issue #5454, updated #5480)
 
-`/agent/*` and `/session/*` are **administrative** operations (`RequestContext.Operation.ADMIN`) and
-are authenticated with their own credential, distinct from the data-plane token validated by the
-gate's `TokenAuthFilter`:
+`/agent/*` and `/session/*` are protected by a two-tier fail-closed control-plane guard:
 
-- `-Deventmesh.security.adminToken=<secret>` (falls back to `eventmesh.admin.token`); compared in
-  constant time. **No token configured → 503** — the control plane is fail-closed, so an operator
-  cannot expose the agent registry or another party's session by forgetting to configure one.
-- A data-plane token is rejected with **401** on every control-plane endpoint; it grants nothing
-  there.
-- `sessionStream` / `sessionPublish` / `sessionSubscribe` / `sessionClose` additionally verify that
-  the caller is a **participant** of the addressed `sessionId` (`clientId` or `agentId` from the
-  session record, supplied in the body or query): a non-participant gets **403**, an unknown
-  session **404**, and the check runs *before* any capability probe so a stranger learns nothing
-  about the runtime.
-- `/session/recommend` (live cluster membership + per-instance load) requires the control-plane
-  credential as well.
+- **Administrative credential** (`-Deventmesh.security.adminToken=<secret>`, falling back to
+  `eventmesh.admin.token`), compared in constant time: grants full administrative access,
+  including `/session/recommend` (live cluster membership and per-instance load).
+- **Bound participant credential** (`-Deventmesh.security.identities=<token>=<tenant>:<clientId>`):
+  ordinary SDK clients and agent runtimes (`-Dagent.runtime.token=<token>`) authenticate with
+  their own bound credential without needing the admin token. The server derives the participant
+  identity (`clientId` / `agentId`) strictly from the authenticated principal — never from
+  untrusted request parameters — and rejects mismatched claims or cross-participant session
+  access with **403**.
+- **No admin token and no identity map configured → 503** — the control plane is fail-closed.
+- An unbound or missing credential is rejected with **401**; `/session/recommend` rejects
+  non-admin credentials with **403**.
 
 The ACL-layer half of the admin policy — `RequestContext.aclAction()` must not degrade into "any
 rule matches" for `ADMIN` / `CONNECTOR` — is addressed by #5457 (explicit `ADMIN` / `CONNECTOR`

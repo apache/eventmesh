@@ -390,6 +390,8 @@ public class UniHttpServer {
         private final List<EventMeshFrame> frames;
         /** #5455: the identity the credential resolved to; set by the gate before the handler runs. */
         private org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity;
+        /** #5480: true when authenticated with the control-plane admin credential. */
+        private boolean isAdmin;
 
         GateTarget(String topic, String clientId, byte[] body, JsonNode json,
             EventMeshFrame frame, List<EventMeshFrame> frames) {
@@ -438,11 +440,6 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
-            // #5454: the agent/session control plane has its own credential, checked before the
-            // data-plane gate (whose token must NOT grant control-plane access).
-            if (isControlPlanePath(exchange.getRequestURI().getPath()) && !checkAdminCredential(exchange)) {
-                return;
-            }
             long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
                 writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
@@ -462,6 +459,9 @@ public class UniHttpServer {
         throws IOException {
         GateTarget target = resolver.resolve(exchange);
         if (isControlPlanePath(exchange.getRequestURI().getPath())) {
+            if (!authenticateControlPlane(exchange, target)) {
+                return;
+            }
             handler.handle(exchange, target);
             return;
         }
@@ -483,33 +483,47 @@ public class UniHttpServer {
     }
 
     /**
-     * #5454: fail-closed control-plane authentication. The credential is compared in constant
-     * time; an unset token answers 503 so an operator can never expose the agent registry or
-     * another party's session stream by forgetting to configure one.
+     * #5454 / #5480: fail-closed control-plane authentication. Accepts either the administrative
+     * token ({@code target.isAdmin = true}) or a bound participant credential resolved via
+     * {@link IdentityResolver} ({@code target.identity != null}). When neither is configured,
+     * answers 503 so an operator can never expose the agent registry or another party's session.
      */
-    private boolean checkAdminCredential(HttpExchange exchange) throws IOException {
+    private boolean authenticateControlPlane(HttpExchange exchange, GateTarget target) throws IOException {
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
         String token = adminToken;
+        if (token != null && !token.isEmpty() && constantTimeEquals("Bearer " + token, header)) {
+            target.isAdmin = true;
+            return true;
+        }
+        if (identityResolver != null) {
+            org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity =
+                identityResolver.resolve(header);
+            if (identity == null) {
+                log.warn("control-plane request rejected from {}: {} requires a valid Bearer credential",
+                    exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
+                writeJson(exchange, 401, error("unauthorized: valid Bearer credential required"));
+                return false;
+            }
+            target.identity = identity;
+            return true;
+        }
         if (token == null || token.isEmpty()) {
             writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
-                + ADMIN_TOKEN_PROPERTY + "=<secret> to enable it"));
+                + ADMIN_TOKEN_PROPERTY + "=<secret> or -Deventmesh.security.identities=... to enable it"));
             return false;
         }
-        String header = exchange.getRequestHeaders().getFirst("Authorization");
-        if (!constantTimeEquals("Bearer " + token, header)) {
-            log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
-                exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
-            writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
-                + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + ">"));
-            return false;
-        }
-        return true;
+        log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
+            exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
+        writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
+            + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + ">"));
+        return false;
     }
 
     /**
-     * #5454: a session may only be read, written or torn down by one of its participants
-     * ({@code clientId} / {@code agentId} from the session record). Holding a valid control-plane
-     * credential is not enough — otherwise any caller could replay another party's persisted
-     * session chunks or inject into its stream.
+     * #5454 / #5480: a session may only be read, written or torn down by an admin or one of its
+     * participants ({@code clientId} / {@code agentId} from the session record). For non-admin
+     * callers, the participant identity is derived strictly from the authenticated principal
+     * ({@code target.identityClientId()}), never from untrusted request parameters alone.
      *
      * @return true when the caller may proceed; otherwise the response has been written
      */
@@ -520,9 +534,21 @@ public class UniHttpServer {
             writeJson(exchange, 404, error("no such session"));
             return false;
         }
-        String caller = participantOf(exchange, target);
-        if (caller == null) {
-            writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
+        if (target.isAdmin) {
+            return true;
+        }
+        String caller = target.identityClientId();
+        if (caller == null || caller.isEmpty()) {
+            log.warn("control-plane request rejected: authenticated credential has no participant identity for session {}",
+                sessionId);
+            writeJson(exchange, 403, error("authenticated credential has no participant identity"));
+            return false;
+        }
+        String claimed = participantOf(exchange, target);
+        if (claimed != null && !claimed.equals(caller)) {
+            log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
+                caller, claimed, sessionId);
+            writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
             return false;
         }
         if (!caller.equals(meta.getClientId()) && !caller.equals(meta.getAgentId())) {
@@ -1354,6 +1380,29 @@ public class UniHttpServer {
 
     // ---- agent control endpoints (§5.2) ----
 
+    private String resolveAuthorizedParticipant(HttpExchange exchange, GateTarget target, String claimed,
+        String fieldName) throws IOException {
+        if (target.isAdmin) {
+            if (claimed == null) {
+                writeJson(exchange, 400, error("missing '" + fieldName + "'"));
+                return null;
+            }
+            return claimed;
+        }
+        String principal = target.identityClientId();
+        if (principal == null || principal.isEmpty()) {
+            writeJson(exchange, 403, error("authenticated credential has no participant identity"));
+            return null;
+        }
+        if (claimed != null && !claimed.equals(principal)) {
+            log.warn("SECURITY: credential bound to {} claimed {}={} on {}",
+                principal, fieldName, claimed, exchange.getRequestURI().getPath());
+            writeJson(exchange, 403, error(fieldName + " does not match authenticated credential"));
+            return null;
+        }
+        return principal;
+    }
+
     private void agentRegister(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
@@ -1364,9 +1413,8 @@ public class UniHttpServer {
             return;
         }
         JsonNode body = target.json();
-        String agentId = text(body, "agentId");
+        String agentId = resolveAuthorizedParticipant(exchange, target, text(body, "agentId"), "agentId");
         if (agentId == null) {
-            writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
         int capacity = body.has("capacity") ? body.get("capacity").asInt() : 100;
@@ -1394,9 +1442,8 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        String agentId = text(target.json(), "agentId");
+        String agentId = resolveAuthorizedParticipant(exchange, target, text(target.json(), "agentId"), "agentId");
         if (agentId == null) {
-            writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
         writeJson(exchange, agentRegistrar.ready(agentId) ? 200 : 404, ack("ok"));
@@ -1412,9 +1459,8 @@ public class UniHttpServer {
             return;
         }
         JsonNode body = target.json();
-        String agentId = text(body, "agentId");
+        String agentId = resolveAuthorizedParticipant(exchange, target, text(body, "agentId"), "agentId");
         if (agentId == null) {
-            writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
         int activeSessions = body.has("activeSessions") ? body.get("activeSessions").asInt() : 0;
@@ -1430,9 +1476,8 @@ public class UniHttpServer {
             writeJson(exchange, 503, error("agent registrar not configured"));
             return;
         }
-        String agentId = text(target.json(), "agentId");
+        String agentId = resolveAuthorizedParticipant(exchange, target, text(target.json(), "agentId"), "agentId");
         if (agentId == null) {
-            writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
         agentRegistrar.unregister(agentId);
@@ -1449,9 +1494,8 @@ public class UniHttpServer {
             return;
         }
         JsonNode body = target.json();
-        String clientId = text(body, "clientId");
+        String clientId = resolveAuthorizedParticipant(exchange, target, text(body, "clientId"), "clientId");
         if (clientId == null) {
-            writeJson(exchange, 400, error("missing 'clientId'"));
             return;
         }
         String model = text(body, "model");
@@ -1479,6 +1523,10 @@ public class UniHttpServer {
     private void sessionRecommend(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
+            return;
+        }
+        if (!target.isAdmin) {
+            writeJson(exchange, 403, error("admin credential required for /session/recommend"));
             return;
         }
         String clientId = param(exchange.getRequestURI(), "clientId");

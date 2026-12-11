@@ -47,6 +47,7 @@ public class AgentApplication {
 
     public static void main(String[] args) throws Exception {
         String runtimeUrl = System.getProperty("agent.runtime.url", "http://localhost:10105");
+        String runtimeToken = System.getProperty("agent.runtime.token", "");
         String agentId = System.getProperty("agent.id", "agent-" + Long.toString(System.currentTimeMillis(), 36));
         String llmBase = System.getProperty("llm.base.url", "https://api.openai.com");
         String llmKey = System.getProperty("llm.api.key", "");
@@ -71,13 +72,14 @@ public class AgentApplication {
         String spiTools = System.getProperty("agent.tools.spi", "");
 
         // Step 1: register (gets the assigned agent-parent + client-reply-parent)
-        AgentControlClient control = new AgentControlClient(runtimeUrl);
+        AgentControlClient control = new AgentControlClient(runtimeUrl, runtimeToken);
         AgentControlClient.RegisterResult reg = control.register(agentId, List.of(llmModel), capacity);
         String agentParent = reg.parent();
         log.info("agent registered: agentId={} parent={} clientParent={}", agentId, agentParent, reg.clientParent());
 
         // Step 2: subscribe the agent's channel (with connector tools, if configured)
-        CloudEventsClient client = CloudEventsClient.builder().runtimeUrl(runtimeUrl).clientId(agentId).build();
+        CloudEventsClient client = CloudEventsClient.builder().runtimeUrl(runtimeUrl).clientId(agentId)
+            .bearerToken(runtimeToken).build();
         OpenAiLlmClient llm = new OpenAiLlmClient(llmBase, llmKey, llmModel);
         ConversationStore store = new ConversationStore(maxHistory, maxConversations);
         ToolRegistry tools = buildConnectorTools();
@@ -88,7 +90,7 @@ public class AgentApplication {
         CloudEventsClient triggerClient = null;
         if (!triggerTopics.isBlank()) {
             triggerClient = CloudEventsClient.builder().runtimeUrl(runtimeUrl)
-                .clientId(agentId + "-triggers").build();
+                .clientId(agentId + "-triggers").bearerToken(runtimeToken).build();
             for (String topic : triggerTopics.split(",")) {
                 String trimmed = topic.trim();
                 if (trimmed.isEmpty()) {

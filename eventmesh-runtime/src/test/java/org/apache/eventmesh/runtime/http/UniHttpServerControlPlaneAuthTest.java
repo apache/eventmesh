@@ -201,6 +201,73 @@ class UniHttpServerControlPlaneAuthTest {
         return status;
     }
 
+    @Test
+    void boundParticipantCanOperateOwnSessionButCannotImpersonateOrCrossAccess() throws Exception {
+        var identities = org.apache.eventmesh.runtime.security.gate.IdentityResolver.parse(
+            "tok-alice=tenantA:alice,tok-bob=tenantB:bob,tok-agent=tenantA:agent-1");
+        boot(ADMIN_TOKEN);
+        server.withIdentityResolver(identities);
+
+        // Agent registers itself with its own bound credential
+        assertEquals(200, request("POST", "/agent/register", "tok-agent",
+            "{\"agentId\":\"agent-1\",\"capabilities\":[\"gpt-4o\"],\"capacity\":10}"));
+        assertEquals(200, request("POST", "/agent/ready", "tok-agent", "{\"agentId\":\"agent-1\"}"));
+        // Agent cannot register or unregister as another agent
+        assertEquals(403, request("POST", "/agent/register", "tok-agent",
+            "{\"agentId\":\"agent-2\",\"capabilities\":[\"gpt-4o\"],\"capacity\":10}"));
+        assertEquals(403, request("POST", "/agent/unregister", "tok-agent", "{\"agentId\":\"agent-2\"}"));
+
+        // Alice cannot open a session claiming to be Bob
+        assertEquals(403, request("POST", "/session/open", "tok-alice", "{\"clientId\":\"bob\"}"));
+        // Non-admin cannot access /session/recommend
+        assertEquals(403, request("GET", "/session/recommend?clientId=alice", "tok-alice", null));
+        assertEquals(200, request("GET", "/session/recommend?clientId=alice", ADMIN_TOKEN, null));
+
+        // Create a session owned by alice & agent-1
+        var openRes = matchmaker.open("alice", "gpt-4o");
+        String sessionId = openRes.sessionId();
+
+        // Bob cannot close or publish to Alice's session (even if he claims clientId=alice)
+        assertEquals(403, request("POST", "/session/close/" + sessionId, "tok-bob", "{\"clientId\":\"alice\"}"));
+        assertEquals(403, request("POST", "/session/close/" + sessionId, "tok-bob", "{\"clientId\":\"bob\"}"));
+        assertEquals(403, request("POST", "/session/publish/" + sessionId, "tok-bob",
+            "{\"clientId\":\"alice\",\"chunk\":\"hi\",\"seq\":0,\"done\":true}"));
+
+        // Alice can close her own session without needing the admin token
+        assertEquals(200, request("POST", "/session/close/" + sessionId, "tok-alice", "{}"));
+
+        // Missing or invalid credentials return 401
+        assertEquals(401, request("POST", "/session/open", null, "{}"));
+        assertEquals(401, request("POST", "/session/open", "   ", "{}"));
+        assertEquals(401, request("POST", "/session/open", "unknown-token", "{}"));
+
+        // Query-based identity spoofing is rejected with 403
+        var session2 = matchmaker.open("alice", "gpt-4o");
+        assertEquals(403, request("GET", "/session/subscribe/" + session2.sessionId() + "?clientId=alice",
+            "tok-bob", null));
+        assertEquals(403, request("POST", "/session/stream/" + session2.sessionId() + "?clientId=alice",
+            "tok-bob", "{\"prompt\":\"hi\"}"));
+    }
+
+    private int request(String method, String path, String bearerToken, String body) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) URI.create("http://127.0.0.1:" + port + path).toURL()
+            .openConnection();
+        conn.setRequestMethod(method);
+        if (bearerToken != null) {
+            conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        }
+        if (body != null) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        int status = conn.getResponseCode();
+        conn.disconnect();
+        return status;
+    }
+
     private static final class InMemStorage implements MeshStoragePlugin {
 
         @Override
