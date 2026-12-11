@@ -15,7 +15,7 @@
 
 [📦 文档(英文)](https://eventmesh.apache.org/docs/introduction) |
 [📔 例子](https://github.com/apache/eventmesh/tree/develop/eventmesh-examples) |
-[⚙️ 路线图](https://eventmesh.apache.org/docs/roadmap) |
+[⚙️ 路线图](https://eventmesh.apache.org/zh/docs/next/roadmap) |
 [🌐 英文版](README.zh-CN.md)
 </div>
 
