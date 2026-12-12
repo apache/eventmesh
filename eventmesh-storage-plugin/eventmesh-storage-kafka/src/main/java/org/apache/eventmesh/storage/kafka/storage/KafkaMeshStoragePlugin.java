@@ -196,12 +196,24 @@ public class KafkaMeshStoragePlugin
             assignedTopics.put(topic, tps);
         }
 
-        // Pull one batch. The shared consumer is assigned EVERY partition of EVERY topic this
-        // instance polls, so the batch carries records for all of them: buffer them per
-        // (topic, partition), then hand the caller only its own partition's frames. The consumer
-        // position advances for every record in the batch, so dropping the others here would
-        // lose them permanently — file each record under ITS OWN topic (a poll for topic X can
-        // return records of topic Y while the assignment covers both).
+        // #5486: serve the per-(topic, partition) buffer FIRST, and block on consumer.poll only
+        // when nothing is buffered for this pair. One shared consumer serves every topic this
+        // instance polls, so a single fetch returns records for all of them; a record for THIS
+        // pair that was buffered by an EARLIER pair's poll must not wait behind another
+        // full-timeout blocking poll for every pair the pull loop visits before it (up to
+        // (N-1) x pollTimeout of added dispatch latency at low traffic).
+        List<EventMeshFrame> buffered = drainPending(topic, partition, maxEvents);
+        if (!buffered.isEmpty()) {
+            return buffered;
+        }
+
+        // Nothing buffered for this pair: block for up to the timeout for new records. The
+        // shared consumer is assigned EVERY partition of EVERY topic this instance polls, so
+        // the batch carries records for all of them: buffer them per (topic, partition), then
+        // hand the caller only its own partition's frames. The consumer position advances for
+        // every record in the batch, so dropping the others here would lose them permanently —
+        // file each record under ITS OWN topic (a poll for topic X can return records of
+        // topic Y while the assignment covers both).
         org.apache.kafka.clients.consumer.ConsumerRecords<byte[], byte[]> records =
             consumer.poll(java.time.Duration.ofMillis(timeoutMs));
         for (var record : records) {
@@ -209,6 +221,10 @@ public class KafkaMeshStoragePlugin
             pullOffsets.computeIfAbsent(record.topic(), k -> new ConcurrentHashMap<>())
                 .put(record.partition(), record.offset());
         }
+        // First drain (above) is the latency fix (#5486): the buffered frames of THIS pair are
+        // returned without ever blocking. After a blocking poll the pair may ALSO have frames
+        // in the buffer (this pair's own fetch results), so drain AGAIN to pick those up —
+        // `drainPending` is idempotent when the buffer for this pair is empty.
         return drainPending(topic, partition, maxEvents);
     }
 
