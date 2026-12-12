@@ -29,6 +29,7 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.util.EntityUtils;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -147,7 +148,7 @@ public class A2AClient implements AutoCloseable {
                 req.setHeader("Authorization", "Bearer " + token);
             }
         }
-        return executeWithAuth(req);
+        return httpClient.execute(req);
     }
 
     public void registerAgentCard() throws Exception {
