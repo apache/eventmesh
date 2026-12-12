@@ -438,16 +438,10 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
-            // #5454/#5480: the agent/session control plane has its own credential, checked before
-            // the data-plane gate (whose token must NOT grant control-plane access). The credential
-            // is either the administrative token (full control) or a per-client/agent identity-map
-            // credential (the principal is the bound clientId / agentId).
-            ControlPlaneCredential credential = null;
-            if (isControlPlanePath(exchange.getRequestURI().getPath())) {
-                credential = resolveControlPlaneCredential(exchange);
-                if (credential == null) {
-                    return;
-                }
+            // #5454: the agent/session control plane has its own credential, checked before the
+            // data-plane gate (whose token must NOT grant control-plane access).
+            if (isControlPlanePath(exchange.getRequestURI().getPath()) && !checkAdminCredential(exchange)) {
+                return;
             }
             long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
@@ -457,7 +451,15 @@ public class UniHttpServer {
             try {
                 handleGated(exchange, resolver, handler);
             } catch (RequestBodyException e) {
-                writeJson(exchange, e.status(), error(e.getMessage()));
+                writeBestEffort(exchange, e.status(), error(e.getMessage()));
+            } catch (IllegalArgumentException e) {
+                // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
+                // answer 400 JSON, not bubble to the JDK server which drops the connection.
+                writeBestEffort(exchange, 400, error("bad request: " + e.getMessage()));
+            } catch (Exception e) {
+                // #5485: top-level catch — an uncaught handler exception used to close the
+                // connection with no response at all, so clients saw an empty reply.
+                writeBestEffort(exchange, 500, error("internal error: " + e));
             } finally {
                 releaseBytes(allowance);
             }
