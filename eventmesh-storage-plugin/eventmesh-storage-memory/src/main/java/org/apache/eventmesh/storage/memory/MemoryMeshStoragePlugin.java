@@ -431,6 +431,11 @@ public class MemoryMeshStoragePlugin
 
     @Override
     public void start() {
+        // SPI hands out ONE instance per extension name: when several tests (or runtimes) boot
+        // in the same JVM, a previous shutdown's closed flag would poison every later user of
+        // this singleton ("plugin is closed"). start() marks the plugin usable again — the
+        // same init→start cycle the extension factory contract supports.
+        closed = false;
         started = true;
     }
 

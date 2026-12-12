@@ -225,6 +225,25 @@ public class MetaBackedTaskStore implements TaskStore {
     }
 
     @Override
+    public List<TaskRecord> listByClient(String clientId, Status statusFilter) {
+        // #5483: the gateway lists tasks by submitter (record clientId = gatewayId), mirroring
+        // listByAgent's local-filtered read fan-out.
+        if (clientId == null) {
+            return List.of();
+        }
+        Map<String, String> all = meta.getWithPrefix(PREFIX);
+        List<TaskRecord> out = new ArrayList<>();
+        for (String value : all.values()) {
+            TaskRecord r = decode(value);
+            if (r != null && clientId.equals(r.clientId)
+                && (statusFilter == null || r.status == statusFilter)) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    @Override
     public List<String> expireStale(long olderThanMs) {
         long deadline = System.currentTimeMillis() - olderThanMs;
         List<String> expired = new ArrayList<>();

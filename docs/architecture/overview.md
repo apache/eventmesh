@@ -236,15 +236,15 @@ data plane:
 ```
   agent A (or client)                     EventMesh Runtime
   ────────────────                        ─────────────────
-  POST /a2a/tasks/send  ───────────────▶  A2AGatewayHttpHandler
+  POST /a2a/tasks  ─────────────────────▶  A2AGatewayHttpHandler
                                               │
                                               │  SecurityGate.check(ctx, frame)   (Operation.A2A)
                                               ▼
                                           A2AGatewayService.submit(task)
                                               │
                                               │  TaskStore.create(task, taskEpoch)  ─▶ L3 (meta, CAS)
-                                              │
-                                              │  EventMeshA2ATransport.send(target, task) ─▶ topic
+                                              │  per-task subscribe .../response/{gw}/{taskId}   ─▶ exact topic (#5482)
+                                              │  EventMeshA2ATransport.publish(topic, event) ─▶ ingress
                                               │      topic = A2ATopicFactory.agentInbox(target)
                                               ▼
                                           async fan-out to target agent's listener
@@ -252,7 +252,7 @@ data plane:
                                               ▼
                                           agent B (or its runtime) processes task
                                               │
-                                              │  POST /a2a/tasks/{id}/reply  ─▶ TaskStore.complete(...)
+                                              │  publish on .../response/{gw}/{taskId}  ─▶ handleResponse → TaskStore.complete(...)
                                               ▼
                                           completion event published on
                                           A2ATopicFactory.gatewayResponseTopic(...)
@@ -264,18 +264,28 @@ data plane:
 Key classes:
 
 * `A2ATopicFactory` — `agentInbox(agentId)`, `gatewayResponseTopic(ns, gw, taskId)`,
-  and a `+` wildcard for in-process tests. The convention is the same as
-  Pulsar / MQTT — **single-level** `+`, **not** globstar `*`.
+  and a `+` wildcard helper kept for in-process tests only. **On the runtime
+  transport the wildcard is not routable** (#5482): the uni ingress matches
+  subscriptions by the literal topic key, so the gateway subscribes to the
+  exact `.../response/{gw}/{taskId}` (and status) topic of each in-flight task
+  before publishing and unsubscribes on terminal state. The convention is the
+  same as Pulsar / MQTT — **single-level** `+`, **not** globstar `*`.
 * `A2AGatewayService` — durable task store facade. Every mutation is
   epoch-protected: a stale write with a `taskEpoch` different from the create
   value is rejected. This is the only safe way to handle out-of-order
   responses from multiple agents.
-* `AgentCardRegistry` — declares what an agent can do (`/a2a/agent-card`).
-  Two implementations: `InMemoryAgentCardRegistry` (default) and a
-  Meta-backed adapter (D2 of the A2A rollout, see issue `#5302`).
+* `AgentCardRegistry` — declares what an agent can do. Registration contract:
+  `POST /a2a/agents` (idempotent, liveness TTL) +
+  `POST /a2a/agents/{id}/heartbeat`. Two implementations selected by
+  `-Deventmesh.a2a.registry`: `memory` (default — `InMemoryAgentCardRegistry`
+  with TTL liveness) and `meta` (`MetaAgentCardRegistry`, cluster-shared via
+  the wired MetaStore; liveness TTL degrades to plain registration — fails
+  fast at boot if no MetaStore is wired).
 * `EventMeshA2ATransport` — bridges the A2A `MessageTransport` SPI to the
   same `UniIngressService` the data plane uses, so reliability, quota, and
-  observability are uniform.
+  observability are uniform. Routing is exact-topic (#5482); the publish side
+  stamps the topic as the CloudEvent `subject` so the receiving poll loop can
+  route the reply back to the subscribing callback.
 
 The protocol is **Experimental** (see capability status table). The wire
 contract is the JSON envelope from

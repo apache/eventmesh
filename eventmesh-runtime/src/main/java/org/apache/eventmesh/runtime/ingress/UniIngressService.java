@@ -797,6 +797,20 @@ public class UniIngressService {
     }
 
     /**
+     * Subscriber negatively acknowledges a delivery (#5482): the delivery is not dropped — it
+     * is retried with backoff (and eventually dead-lettered) by the reliability layer. Used by
+     * subscribers that cannot currently process an event (e.g. no callback is registered yet)
+     * instead of silently acking it away.
+     *
+     * @param deliveryId the delivery to nack
+     * @param reason     the reason for the negative acknowledgement (logged by the dispatcher)
+     * @return {@code true} when the delivery was known and nacked
+     */
+    public boolean nack(String deliveryId, Throwable reason) {
+        return pushService.nack(deliveryId, reason);
+    }
+
+    /**
      * #5453: the client an in-flight delivery belongs to, or {@code null} when the delivery is
      * unknown here. The HTTP ACK edge compares it with the caller's client id so a third party
      * cannot complete (and thereby silently drop) another client's delivery.

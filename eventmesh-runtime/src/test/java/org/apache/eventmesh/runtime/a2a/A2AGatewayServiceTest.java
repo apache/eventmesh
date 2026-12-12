@@ -149,7 +149,15 @@ class A2AGatewayServiceTest {
 
         @Override
         public void unsubscribe(String subscriptionId) {
-            subs.remove(subscriptionId.replace("sub-", ""));
+            // #5482: the transport returns subscription ids prefixed "a2a-sub-"; strip exactly
+            // that prefix to recover the topic.
+            if (subscriptionId == null) {
+                return;
+            }
+            String topic = subscriptionId.startsWith("a2a-sub-")
+                ? subscriptionId.substring("a2a-sub-".length())
+                : subscriptionId.replace("sub-", "");
+            subs.remove(topic);
         }
 
         private boolean matches(String topic, String pattern) {
