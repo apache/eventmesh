@@ -946,10 +946,17 @@ public class UniHttpServer {
             out.put("error", "batch publish failed for " + countFailures(results) + " of "
                 + results.size() + " events");
             // One entry per event, in request order: null = accepted, otherwise the failure.
+            // The event's id is echoed so the client knows exactly which ids to retry.
             List<Object> perEvent = new java.util.ArrayList<>(results.size());
             for (int i = 0; i < results.size(); i++) {
                 Map<String, Object> entry = new HashMap<>();
                 entry.put("index", i);
+                if (i < frames.size()) {
+                    String id = frames.get(i).attributes().get("id");
+                    if (id != null) {
+                        entry.put("id", id);
+                    }
+                }
                 entry.put("accepted", results.get(i) == null);
                 if (results.get(i) != null) {
                     entry.put("error", results.get(i));

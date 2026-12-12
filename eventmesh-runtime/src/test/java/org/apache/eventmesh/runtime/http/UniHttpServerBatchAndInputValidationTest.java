@@ -112,7 +112,10 @@ class UniHttpServerBatchAndInputValidationTest {
     /** Acceptance (edge validation): invalid topic segments answer 400 JSON. */
     @Test
     void invalidTopicSegmentReturns400() throws Exception {
-        Response r = post("/events/publish?topic=a|b",
+        // The '|' is percent-encoded: the JDK server rejects a raw '|' in the request line
+        // before the handler runs; after decoding, the topic is still "a|b" and must be
+        // refused by the endpoint's own id-segment validation with a 400 JSON body.
+        Response r = post("/events/publish?topic=a%7Cb",
             "{\"specversion\":\"1.0\",\"id\":\"e-1\",\"source\":\"/it\",\"type\":\"t\"}".getBytes(StandardCharsets.UTF_8));
         assertEquals(400, r.status, "a '|' in the topic must be a 400, got: " + r.status + " " + r.body);
         assertTrue(r.body.contains("invalid topic"), r.body);
