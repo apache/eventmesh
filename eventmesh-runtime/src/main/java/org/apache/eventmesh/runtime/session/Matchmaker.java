@@ -54,6 +54,11 @@ public class Matchmaker {
         this.clock = clock;
     }
 
+    /** #5480: the backing registry (for the HTTP layer's mode-2 lazy session-ownership claim). */
+    public SessionRegistry registry() {
+        return registry;
+    }
+
     /** Resolve (or establish) the client→agent binding and mint a new sessionId for this conversation. */
     public OpenResult open(String clientId, String model) {
         AgentRecord agent = resolveAgent(clientId, model);

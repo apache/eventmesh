@@ -83,12 +83,26 @@ public class StreamingCallDemo {
         CloudEventsClient client = CloudEventsClient.builder()
                 .runtimeUrl(runtimeUrl)
                 .clientId("streaming-demo-" + System.nanoTime())
+                .bearerToken(tokenFromEnv())
                 .build();
         try {
             action.run(client);
         } finally {
             client.shutdown();
         }
+    }
+
+    /**
+     * #5480: the demo attaches a bearer token when the operator supplies one, so it works against a
+     * runtime with the agent/session control plane fail-closed. Reads {@code eventmesh.demo.token}
+     * (system property or env var); null keeps the demo unauthenticated (open dev runtime).
+     */
+    private static String tokenFromEnv() {
+        String v = System.getProperty("eventmesh.demo.token");
+        if (v == null || v.isEmpty()) {
+            v = System.getenv("EVENTMESH_DEMO_TOKEN");
+        }
+        return v == null || v.isEmpty() ? null : v;
     }
 
     @FunctionalInterface

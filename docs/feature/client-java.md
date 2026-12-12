@@ -430,6 +430,38 @@ For configuration and the three wiring points
 > and the Runtime decides. If the Runtime requires auth, it returns `401` and
 > your handler can re-authenticate and retry.
 
+### 9.1 Attaching a bearer token (issue #5480)
+
+When the runtime enforces credentials, build the client with a bearer token —
+it is attached to every HTTP / SSE / WebSocket call (publish, poll, subscribe,
+streaming sessions, A2A):
+
+```java
+CloudEventsClient client = CloudEventsClient.builder()
+    .runtimeUrl("http://127.0.0.1:10105")
+    .bearerToken("token-clientA")            // Authorization: Bearer token-clientA
+    .build();
+```
+
+Two credentials exist, and the token you pass decides which one you hold:
+
+| Server config | What to pass | Grants |
+| --- | --- | --- |
+| `-Deventmesh.security.identities=tokenA=tenantA:clientA,...` | the per-client token (`tokenA`) | data-plane access **as** `clientA`, plus control-plane `/session/*` as `clientA` — a bound credential can only act as its own principal (#5480) |
+| `-Deventmesh.security.adminToken=<secret>` | the admin secret | full control-plane `/agent/*` + `/session/*` (operator credential; never hand it to end users) |
+
+The agent runtime takes the same token from `-Dagent.runtime.token=<secret>`;
+`AgentControlClient` / `AgentApplication` attach it to every `/agent/*` and
+data-plane call. Session streams opened through `client.streaming()` carry the
+token on the SSE connection (`DefaultStreamingResponse`) and chunk publishes
+(`SessionPublisher`) automatically, and the caller's `clientId` is stamped into
+every turn / close request so the runtime can verify the participant.
+
+> **Mode-2 session ownership.** A mode-2 pub/sub session key (`/session/publish` +
+> `/session/subscribe`) is free-form — no matchmaker is involved. The runtime
+> claims such a key for the first *identity-bound* caller and refuses every
+> other principal afterwards (403). An admin credential retains full control.
+
 ---
 
 ## 10. Reliability: ACK, retries, dead-letter, idempotency
@@ -466,20 +498,22 @@ canceled`) on top of the same storage substrate. The client side is
 
 ```java
 A2AClient client = A2AClient.builder()
-    .gatewayUrl("http://localhost:10105")    // Runtime A2A gateway (port 10105 by default)
+    .gatewayUrl("http://localhost:10108")    // Runtime A2A gateway (port 10108 by default)
     .namespace("default")
     .agentName("order-agent")
+    .token(token)                             // optional; Bearer auth when the gateway has one
     .heartbeatInterval(30_000L)
     .build();
 ```
 
 | Builder key | Required | Notes |
 | --- | --- | --- |
-| `gatewayUrl` | yes | Runtime HTTP base URL (A2A is served on the same HTTP port) |
+| `gatewayUrl` | yes | A2A gateway base URL (the gateway's own port, default 10108) |
 | `namespace` | recommended | A2A namespace for topic isolation |
 | `agentName` | recommended | Local agent identity; used in topic factory and `AgentCard` |
-| `heartbeatInterval` | no | Heartbeat to the Runtime; default 30s |
-| `socketTimeoutMs` | no | Underlying HTTP client socket timeout |
+| `token` | no | Bearer token attached to every call when the gateway enforces auth |
+| `heartbeatInterval` | no | Heartbeat to `POST /a2a/agents/{id}/heartbeat`; default 30s |
+| `socketTimeoutMs` | no | Underlying HTTP client socket timeout (default 30s) |
 
 ### 11.2 Core operations
 
@@ -506,16 +540,28 @@ always lands in the same slot.
 ### 11.4 Server-side wiring
 
 The A2A gateway is enabled at the Runtime by booting the `A2AGatewayServer`
-(Netty) on a configurable port (defaults to the main HTTP port). The endpoint
-surface is:
+(Netty) on a configurable port (default 10108; set via
+`-Deventmesh.a2a.port`, or let `EventMeshApplication.withA2aGateway(port, ...)`
+choose). The endpoint surface is:
 
-* `POST /a2a/tasks/send` — submit a task
-* `POST /a2a/tasks/sync` — submit and block
+* `POST /a2a/tasks` — submit a task (body `{"targetAgent","message","sync":bool,...}`; `"sync": true` blocks up to 10s for the result, default returns `202` + `taskId`)
 * `GET /a2a/tasks/{id}` — query state
-* `POST /a2a/tasks/{id}/cancel` — cancel
+* `DELETE /a2a/tasks/{id}` — cancel
+* `GET /a2a/tasks/{id}/wait` — long-poll for the result
 * `GET /a2a/tasks/{id}/stream` — SSE stream of state transitions
-* `GET /a2a/agents` — list agents
-* `POST /a2a/agents` — register an agent card
+* `GET /a2a/tasks` — list tasks (`?state=&limit=&offset=`)
+* `POST /a2a/agents` — register an agent card (idempotent; id = `card.name`)
+* `GET /a2a/agents` — list live agents
+* `POST /a2a/agents/{agentId}/heartbeat` — refresh agent liveness (default TTL 90s)
+
+The routes `POST /a2a/tasks/send`, `POST /a2a/tasks/sync` and
+`POST /a2a/tasks/{id}/cancel` listed in earlier drafts never existed in the
+shipped handler — submission is a single `POST /a2a/tasks` with a `sync`
+body flag, and cancellation is `DELETE /a2a/tasks/{id}`.
+
+When the gateway is started with a bearer token (`-Deventmesh.a2a.token` or
+`withA2aGateway(..., token)`), pass it to the client via
+`.token(token)`; every call then carries `Authorization: Bearer <token>`.
 
 See [docs/feature/a2a.md](../feature/a2a.md) for the wire contract and
 [docs/architecture/overview.md §5](../architecture/overview.md#5-agent-plane--a2a-on-the-same-substrate)
