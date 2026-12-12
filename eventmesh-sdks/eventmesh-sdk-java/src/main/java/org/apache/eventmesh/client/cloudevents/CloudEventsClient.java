@@ -69,6 +69,7 @@ public class CloudEventsClient {
      *  means subscribeWs falls back to {@link #baseUrl}. */
     private final String wsBaseUrl;
     private final long pollIntervalMs;
+    private final java.util.function.Supplier<String> tokenSupplier;
     private final ObjectMapper mapper = new ObjectMapper();
     private final ExecutorService pollExecutor;
     private final AtomicBoolean polling = new AtomicBoolean(false);
@@ -87,11 +88,17 @@ public class CloudEventsClient {
         new java.util.concurrent.ConcurrentHashMap<>();
 
     CloudEventsClient(String runtimeUrl, String clientId, long pollIntervalMs, String wsUrl) {
+        this(runtimeUrl, clientId, pollIntervalMs, wsUrl, null);
+    }
+
+    CloudEventsClient(String runtimeUrl, String clientId, long pollIntervalMs, String wsUrl,
+        java.util.function.Supplier<String> tokenSupplier) {
         this.baseUrl = runtimeUrl.endsWith("/") ? runtimeUrl.substring(0, runtimeUrl.length() - 1) : runtimeUrl;
         this.pollBaseUrl = this.baseUrl;
         this.clientId = clientId;
         this.wsBaseUrl = wsUrl == null ? null : (wsUrl.endsWith("/") ? wsUrl.substring(0, wsUrl.length() - 1) : wsUrl);
         this.pollIntervalMs = pollIntervalMs;
+        this.tokenSupplier = tokenSupplier;
         // Java 21 virtual threads: the long-poll / SSE / WebSocket loops do blocking HTTP with
         // readTimeouts up to 70s. Running each on its own virtual thread (instead of a single parked
         // platform thread) frees the carrier pool while blocked. Thread-per-task keeps one VT per
@@ -422,7 +429,7 @@ public class CloudEventsClient {
     public StreamingResponse openStreamResponse(String sessionId, String agentId,
                                                 StreamRequest req, Runnable onClose) {
         return DefaultStreamingResponse.start(baseUrl, mapper, sessionId, agentId,
-            req.toJsonString(), DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, onClose);
+            req.toJsonString(), DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, onClose, tokenSupplier);
     }
 
     /**
@@ -440,7 +447,7 @@ public class CloudEventsClient {
     public StreamingResponse subscribeSession(String sessionId) {
         return DefaultStreamingResponse.startSubscribe(baseUrl, mapper, sessionId,
             DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, () -> {
-            });
+            }, tokenSupplier);
     }
 
     /**
@@ -449,7 +456,7 @@ public class CloudEventsClient {
      * session's lite topic. {@link SessionPublisher#close()} emits the terminal chunk.
      */
     public SessionPublisher openSessionPublisher(String sessionId) {
-        return new SessionPublisher(baseUrl, mapper, sessionId);
+        return new SessionPublisher(baseUrl, mapper, sessionId, tokenSupplier);
     }
 
     /**
@@ -520,6 +527,7 @@ public class CloudEventsClient {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/events/stream?clientId=" + enc(clientId)).openConnection();
                 conn.setRequestProperty("Accept", "text/event-stream");
+                applyAuth(conn);
                 conn.setReadTimeout(0); // long-lived stream
                 try (java.io.BufferedReader reader = new java.io.BufferedReader(
                     new java.io.InputStreamReader(conn.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
@@ -730,6 +738,16 @@ public class CloudEventsClient {
 
     // ---- HTTP helpers (HttpURLConnection, Java 8) ----
 
+    private void applyAuth(HttpURLConnection conn) {
+        if (tokenSupplier == null) {
+            return;
+        }
+        String token = tokenSupplier.get();
+        if (token != null && !token.isBlank()) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+        }
+    }
+
     private int post(String url, byte[] body, String contentType) {
         HttpURLConnection conn = null;
         try {
@@ -737,6 +755,8 @@ public class CloudEventsClient {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", contentType);
+            applyAuth(conn);
+            applyAuth(conn);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(60000);
             try (OutputStream os = conn.getOutputStream()) {
@@ -762,6 +782,7 @@ public class CloudEventsClient {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", contentType);
+            applyAuth(conn);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(70000);
             try (OutputStream os = conn.getOutputStream()) {
@@ -790,6 +811,7 @@ public class CloudEventsClient {
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod("GET");
+            applyAuth(conn);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(70000);
             if (conn.getResponseCode() >= 400) {

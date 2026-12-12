@@ -52,12 +52,19 @@ public class SessionPublisher implements AutoCloseable {
     private final String baseUrl;
     private final ObjectMapper mapper;
     private final String sessionId;
+    private final java.util.function.Supplier<String> tokenSupplier;
     private int seq;
 
     public SessionPublisher(String baseUrl, ObjectMapper mapper, String sessionId) {
+        this(baseUrl, mapper, sessionId, null);
+    }
+
+    public SessionPublisher(String baseUrl, ObjectMapper mapper, String sessionId,
+        java.util.function.Supplier<String> tokenSupplier) {
         this.baseUrl = baseUrl;
         this.mapper = mapper;
         this.sessionId = sessionId;
+        this.tokenSupplier = tokenSupplier;
         this.seq = 0;
     }
 
@@ -80,6 +87,12 @@ public class SessionPublisher implements AutoCloseable {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
+            if (tokenSupplier != null) {
+                String token = tokenSupplier.get();
+                if (token != null && !token.isBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                }
+            }
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
             try (OutputStream os = conn.getOutputStream()) {

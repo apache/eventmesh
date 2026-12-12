@@ -118,6 +118,33 @@ org.apache.eventmesh.client.cloudevents.CloudEventsClient
 
 ## 3. Builder and configuration
 
+### Authentication (`bearerToken`)
+
+When the runtime enforces authentication (`-Deventmesh.security.identities=...`), configure the
+client's Bearer credential on `CloudEventsClientBuilder`:
+
+```java
+CloudEventsClient client = CloudEventsClient.builder()
+    .runtimeUrl("http://localhost:10105")
+    .clientId("alice")
+    .bearerToken(System.getenv("EVENTMESH_CLIENT_TOKEN"))
+    .build();
+```
+
+For rotatable credentials, pass a `Supplier<String>`:
+
+```java
+CloudEventsClient client = CloudEventsClient.builder()
+    .runtimeUrl("http://localhost:10105")
+    .clientId("alice")
+    .bearerToken(() -> tokenProvider.currentToken())
+    .build();
+```
+
+The configured token is propagated as `Authorization: Bearer <token>` across data-plane requests,
+SSE streams, `SessionPublisher`, and `DefaultStreamingResponse`. For `AgentApplication`, configure
+`-Dagent.runtime.token=<token>` (independent of `-Dllm.api.key`).
+
 ```java
 CloudEventsClient.builder()
     .runtimeUrl("http://localhost:10105")     // required — Runtime HTTP endpoint

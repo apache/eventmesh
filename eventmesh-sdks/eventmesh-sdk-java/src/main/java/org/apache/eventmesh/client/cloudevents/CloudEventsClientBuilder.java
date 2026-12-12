@@ -28,6 +28,7 @@ public class CloudEventsClientBuilder {
      * to deriving from {@code runtimeUrl} (only works if the runtime serves WS on the traffic port,
      * which it normally does not — so set this explicitly for WS). */
     private String wsUrl;
+    private java.util.function.Supplier<String> tokenSupplier;
 
     public CloudEventsClientBuilder runtimeUrl(String runtimeUrl) {
         this.runtimeUrl = runtimeUrl;
@@ -50,7 +51,19 @@ public class CloudEventsClientBuilder {
         return this;
     }
 
+    /** Configure a static Bearer token for EventMesh HTTP/control-plane authentication. */
+    public CloudEventsClientBuilder bearerToken(String token) {
+        this.tokenSupplier = (token == null || token.isBlank()) ? null : () -> token;
+        return this;
+    }
+
+    /** Configure a dynamic Bearer token supplier for EventMesh HTTP/control-plane authentication. */
+    public CloudEventsClientBuilder bearerToken(java.util.function.Supplier<String> tokenSupplier) {
+        this.tokenSupplier = tokenSupplier;
+        return this;
+    }
+
     public CloudEventsClient build() {
-        return new CloudEventsClient(runtimeUrl, clientId, pollIntervalMs, wsUrl);
+        return new CloudEventsClient(runtimeUrl, clientId, pollIntervalMs, wsUrl, tokenSupplier);
     }
 }

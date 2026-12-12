@@ -29,6 +29,7 @@ import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.util.EntityUtils;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -83,6 +84,7 @@ public class A2AClient implements AutoCloseable {
 
     private A2AMessageTransport transport;
     private String requestSubscriptionId;
+    private final java.util.function.Supplier<String> tokenSupplier;
 
     A2AClient(Builder builder) {
         this.gatewayUrl = builder.gatewayUrl;
@@ -90,6 +92,7 @@ public class A2AClient implements AutoCloseable {
         this.agentName = builder.agentName;
         this.agentCard = builder.agentCard;
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
+        this.tokenSupplier = builder.tokenSupplier;
         RequestConfig config = RequestConfig.custom()
             .setConnectTimeout(10_000)
             .setSocketTimeout(builder.socketTimeoutMs)
@@ -138,6 +141,16 @@ public class A2AClient implements AutoCloseable {
     // AgentCard Registration
     // =========================================================================
 
+    private HttpResponse executeWithAuth(org.apache.http.client.methods.HttpRequestBase req) throws IOException {
+        if (tokenSupplier != null) {
+            String token = tokenSupplier.get();
+            if (token != null && !token.isBlank()) {
+                req.setHeader("Authorization", "Bearer " + token);
+            }
+        }
+        return httpClient.execute(req);
+    }
+
     public void registerAgentCard() throws Exception {
         String[] parts = agentName.split("/");
         String orgId = parts.length >= 1 ? parts[0] : "default";
@@ -151,7 +164,7 @@ public class A2AClient implements AutoCloseable {
         post.setHeader("Content-Type", "application/json");
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
+        HttpResponse response = executeWithAuth(post);
         int statusCode = response.getStatusLine().getStatusCode();
         if (statusCode >= 400) {
             String respBody = response.getEntity() != null
@@ -192,7 +205,7 @@ public class A2AClient implements AutoCloseable {
             post.setHeader("Content-Type", "application/json");
             post.setEntity(new StringEntity(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8));
 
-            httpClient.execute(post);
+            executeWithAuth(post);
             log.debug("Heartbeat sent for agent: {}", agentName);
         } catch (Exception e) {
             log.warn("Heartbeat failed: {}", e.getMessage());
@@ -230,7 +243,7 @@ public class A2AClient implements AutoCloseable {
         post.setHeader("Content-Type", "application/json");
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
+        HttpResponse response = executeWithAuth(post);
         int statusCode = response.getStatusLine().getStatusCode();
         String respBody = response.getEntity() != null
             ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
@@ -257,7 +270,7 @@ public class A2AClient implements AutoCloseable {
         post.setHeader("Content-Type", "application/json");
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
+        HttpResponse response = executeWithAuth(post);
         int statusCode = response.getStatusLine().getStatusCode();
         String respBody = response.getEntity() != null
             ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
@@ -272,7 +285,7 @@ public class A2AClient implements AutoCloseable {
 
     public TaskResult getTaskStatus(String taskId) throws Exception {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = httpClient.execute(get);
+        HttpResponse response = executeWithAuth(get);
         String respBody = response.getEntity() != null
             ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
             : "";
@@ -281,7 +294,7 @@ public class A2AClient implements AutoCloseable {
 
     public boolean cancelTask(String taskId) throws Exception {
         HttpDelete delete = new HttpDelete(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = httpClient.execute(delete);
+        HttpResponse response = executeWithAuth(delete);
         return response.getStatusLine().getStatusCode() == 200;
     }
 
@@ -300,7 +313,7 @@ public class A2AClient implements AutoCloseable {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId + "/stream");
         get.setHeader("Accept", "text/event-stream");
 
-        HttpResponse response = httpClient.execute(get);
+        HttpResponse response = executeWithAuth(get);
         int statusCode = response.getStatusLine().getStatusCode();
         if (statusCode != 200) {
             String body = response.getEntity() != null
@@ -350,7 +363,7 @@ public class A2AClient implements AutoCloseable {
 
     public List<String> listAgents() throws Exception {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/agents");
-        HttpResponse response = httpClient.execute(get);
+        HttpResponse response = executeWithAuth(get);
         String respBody = response.getEntity() != null
             ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
             : "[]";
@@ -476,6 +489,18 @@ public class A2AClient implements AutoCloseable {
 
         public Builder socketTimeoutMs(int timeoutMs) {
             this.socketTimeoutMs = timeoutMs;
+            return this;
+        }
+
+        private java.util.function.Supplier<String> tokenSupplier;
+
+        public Builder bearerToken(String token) {
+            this.tokenSupplier = (token == null || token.isBlank()) ? null : () -> token;
+            return this;
+        }
+
+        public Builder bearerToken(java.util.function.Supplier<String> tokenSupplier) {
+            this.tokenSupplier = tokenSupplier;
             return this;
         }
 

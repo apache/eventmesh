@@ -40,11 +40,21 @@ import lombok.extern.slf4j.Slf4j;
 public class AgentControlClient {
 
     private final String runtimeUrl;
+    private final java.util.function.Supplier<String> tokenSupplier;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     private final ObjectMapper json = new ObjectMapper();
 
     public AgentControlClient(String runtimeUrl) {
+        this(runtimeUrl, (java.util.function.Supplier<String>) null);
+    }
+
+    public AgentControlClient(String runtimeUrl, String bearerToken) {
+        this(runtimeUrl, (bearerToken == null || bearerToken.isBlank()) ? null : () -> bearerToken);
+    }
+
+    public AgentControlClient(String runtimeUrl, java.util.function.Supplier<String> tokenSupplier) {
         this.runtimeUrl = runtimeUrl.replaceAll("/+$", "");
+        this.tokenSupplier = tokenSupplier;
     }
 
     /** Register; returns the assigned agent-parent + client-reply-parent. */
@@ -91,12 +101,18 @@ public class AgentControlClient {
 
     private JsonNode post(String path, JsonNode body) {
         try {
-            HttpRequest req = HttpRequest.newBuilder()
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(runtimeUrl + path))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(30))
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
-                .build();
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+            if (tokenSupplier != null) {
+                String token = tokenSupplier.get();
+                if (token != null && !token.isBlank()) {
+                    reqBuilder.header("Authorization", "Bearer " + token);
+                }
+            }
+            HttpRequest req = reqBuilder.build();
             HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() >= 400) {
                 throw new RuntimeException("control " + path + " -> HTTP " + resp.statusCode() + ": " + resp.body());
