@@ -144,8 +144,8 @@ class A2ATransportIngressIntegrationTest {
 
         assertTrue(kept.await(15, TimeUnit.SECONDS),
             "unsubscribe of one subscription must not drop the client's other subscriptions");
-        assertEquals(0, removed.getCount(),
-            "removed subscription must not receive events after unsubscribe");
+        assertEquals(1, removed.getCount(),
+            "removed subscription must not receive events after unsubscribe (latch must stay armed)");
     }
 
     @Test
