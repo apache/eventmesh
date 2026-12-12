@@ -534,22 +534,24 @@ public class UniHttpServer {
             writeJson(exchange, 404, error("no such session"));
             return false;
         }
-        if (target.isAdmin) {
-            return true;
-        }
         String caller = target.identityClientId();
         if (caller == null || caller.isEmpty()) {
-            log.warn("control-plane request rejected: authenticated credential has no participant identity for session {}",
-                sessionId);
-            writeJson(exchange, 403, error("authenticated credential has no participant identity"));
-            return false;
-        }
-        String claimed = participantOf(exchange, target);
-        if (claimed != null && !claimed.equals(caller)) {
-            log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
-                caller, claimed, sessionId);
-            writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
-            return false;
+            // #5454 invariant: an admin (unbound) credential is still not a free pass — it may
+            // only act on behalf of a participant asserted in the body/query, exactly like the
+            // legacy admin path. A bound credential never reaches this branch.
+            caller = target.isAdmin ? participantOf(exchange, target) : null;
+            if (caller == null) {
+                writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
+                return false;
+            }
+        } else {
+            String claimed = participantOf(exchange, target);
+            if (claimed != null && !claimed.equals(caller)) {
+                log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
+                    caller, claimed, sessionId);
+                writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
+                return false;
+            }
         }
         if (!caller.equals(meta.getClientId()) && !caller.equals(meta.getAgentId())) {
             log.warn("control-plane request rejected: {} is not a participant of session {}", caller, sessionId);
