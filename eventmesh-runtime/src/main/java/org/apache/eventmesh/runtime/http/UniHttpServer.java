@@ -2082,6 +2082,45 @@ public class UniHttpServer {
         return node != null && node.has(field) ? node.get(field).asText() : null;
     }
 
+    /**
+     * #5485: DistributionMode lookup without {@code valueOf} — an unknown mode is a client
+     * input error and must answer 400 JSON, not an escaping IllegalArgumentException.
+     */
+    private static DistributionMode resolveMode(String modeName) {
+        for (DistributionMode m : DistributionMode.values()) {
+            if (m.name().equalsIgnoreCase(modeName)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * #5485: HTTP-edge copy of the ingress id-segment rules — non-null, non-empty, &le;255 chars,
+     * no leading/trailing space, no {@code |} / {@code #} / control characters (the RocksDB state
+     * store's key separators).
+     */
+    static boolean validIdSegment(String s) {
+        if (s == null || s.isEmpty() || s.length() > 255) {
+            return false;
+        }
+        if (s.charAt(0) == ' ' || s.charAt(s.length() - 1) == ' ') {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '|' || c == '#' || c < 0x20 || c == 0x7f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** #5485: a safe rejection description — never echoes the rejected value back. */
+    static String describeRejected(String s) {
+        return s == null ? "null" : "len=" + s.length();
+    }
+
     private static String param(URI uri, String name) {
         String query = uri.getQuery();
         if (query == null) {
