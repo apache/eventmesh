@@ -32,7 +32,7 @@ import lombok.Data;
  * DTO).
  */
 @Data
-@Builder
+@Builder(toBuilder = true)
 public class StreamRequest {
 
     /** The user prompt (required). */
@@ -41,10 +41,15 @@ public class StreamRequest {
     private final String model;
     /** Optional per-call timeout (null = use session default, or runtime default). */
     private final Duration timeout;
+    /**
+     * #5480: the caller's clientId, stamped by the client on each turn so the control plane can
+     * verify the participant even for unbound (admin) credentials. Never set by the application.
+     */
+    private final String clientId;
 
     /**
      * Serialize to the JSON body of {@code POST /session/stream/{sessionId}}.
-     * Produces: {@code {"prompt":"...","model":"...","timeoutMs":N}}.
+     * Produces: {@code {"prompt":"...","model":"...","timeoutMs":N,"clientId":"..."}}.
      * Null/absent fields are omitted.
      */
     public String toJsonString() {
@@ -55,6 +60,9 @@ public class StreamRequest {
         }
         if (timeout != null) {
             sb.append(",\"timeoutMs\":").append(timeout.toMillis());
+        }
+        if (clientId != null) {
+            sb.append(",\"clientId\":\"").append(jsonEscape(clientId)).append('"');
         }
         sb.append('}');
         return sb.toString();

@@ -40,6 +40,7 @@ import lombok.extern.slf4j.Slf4j;
 public class AgentControlClient {
 
     private final String runtimeUrl;
+    /** #5480: control-plane bearer token supplier; null = unauthenticated (open dev runtime). */
     private final java.util.function.Supplier<String> tokenSupplier;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     private final ObjectMapper json = new ObjectMapper();
@@ -48,10 +49,17 @@ public class AgentControlClient {
         this(runtimeUrl, (java.util.function.Supplier<String>) null);
     }
 
+    /**
+     * #5480: control-plane-aware construction. {@code bearerToken} is attached as
+     * {@code Authorization: Bearer <token>} on every register/ready/heartbeat/unregister call so the
+     * agent can authenticate against a runtime whose /agent/* plane is fail-closed
+     * ({@code -Deventmesh.security.adminToken}). Null or empty keeps the client unauthenticated.
+     */
     public AgentControlClient(String runtimeUrl, String bearerToken) {
         this(runtimeUrl, (bearerToken == null || bearerToken.isBlank()) ? null : () -> bearerToken);
     }
 
+    /** #5480: token supplier for long-lived clients that refresh credentials. */
     public AgentControlClient(String runtimeUrl, java.util.function.Supplier<String> tokenSupplier) {
         this.runtimeUrl = runtimeUrl.replaceAll("/+$", "");
         this.tokenSupplier = tokenSupplier;
@@ -101,7 +109,7 @@ public class AgentControlClient {
 
     private JsonNode post(String path, JsonNode body) {
         try {
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+            HttpRequest.Builder req = HttpRequest.newBuilder()
                 .uri(URI.create(runtimeUrl + path))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(30))
@@ -109,11 +117,10 @@ public class AgentControlClient {
             if (tokenSupplier != null) {
                 String token = tokenSupplier.get();
                 if (token != null && !token.isBlank()) {
-                    reqBuilder.header("Authorization", "Bearer " + token);
+                    req.header("Authorization", "Bearer " + token); // #5480
                 }
             }
-            HttpRequest req = reqBuilder.build();
-            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() >= 400) {
                 throw new RuntimeException("control " + path + " -> HTTP " + resp.statusCode() + ": " + resp.body());
             }

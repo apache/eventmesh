@@ -90,6 +90,9 @@ class LiteStreamCallIntegrationTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    /** #5480: deterministic control-plane credential for the test runtime + raw-HTTP helpers. */
+    static final String CONTROL_TOKEN = "test-admin-token";
+
     /**
      * Shared lifecycle + helpers for one streaming-call mode. Each {@link Nested} subclass selects its
      * mode by overriding {@link #mode2()} / {@link #useRealLlm()} and contributes its own
@@ -166,7 +169,9 @@ class LiteStreamCallIntegrationTest {
             SessionRouter sessionRouter =
                 new SessionRouter(ingress, sessionRegistry, strategy, 120_000L);
             app.withAgentRegistrar(agentRegistrar).withMatchmaker(matchmaker).withSessionRouter(sessionRouter);
-
+            // #5480: a deterministic control-plane credential so the /agent/* + /session/* plane is
+            // not fail-closed in this test JVM (no global system property is set).
+            app.withControlPlaneToken(CONTROL_TOKEN);
             app.start();
             trafficPort = app.trafficPort();
 
@@ -186,11 +191,12 @@ class LiteStreamCallIntegrationTest {
 
             // Register the agent (HTTP), subscribe its channel, flip READY.
             agentId = "agent-it-" + System.nanoTime();
-            control = new AgentControlClient("http://localhost:" + trafficPort);
+            control = new AgentControlClient("http://localhost:" + trafficPort, CONTROL_TOKEN);
             AgentControlClient.RegisterResult reg = control.register(agentId, List.of("model"), 100);
             assertThat(reg.parent()).isEqualTo(agentParent);
             agentClient = CloudEventsClient.builder()
-                .runtimeUrl("http://localhost:" + trafficPort).clientId(agentId).build();
+                .runtimeUrl("http://localhost:" + trafficPort).clientId(agentId)
+                .bearerToken(CONTROL_TOKEN).build();
             conversations = new ConversationStore(20);
             agent = new StreamingAgent(agentClient, agentParent, agentId, llm, conversations);
             agent.start();
@@ -274,6 +280,7 @@ class LiteStreamCallIntegrationTest {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + CONTROL_TOKEN);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(("{\"clientId\":\"" + clientId + "\"}").getBytes(StandardCharsets.UTF_8));
             }
@@ -292,6 +299,7 @@ class LiteStreamCallIntegrationTest {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + CONTROL_TOKEN);
             conn.setReadTimeout(realLlm ? 120_000 : 60_000);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(("{\"prompt\":\"" + prompt + "\"}").getBytes(StandardCharsets.UTF_8));
