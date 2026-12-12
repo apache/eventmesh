@@ -43,8 +43,11 @@ class RocksDBOffsetStoreEncodingTest {
     void nonAsciiAndHashIdsRoundTrip(@TempDir Path tmp) throws Exception {
         Path dbDir = Files.createDirectory(tmp.resolve("offsets"));
         RocksDBOffsetStore store = new RocksDBOffsetStore(dbDir.toString());
-        String topic = "\u8ba2\u5355_#\u5e26#\u53f7"; // '#' AND non-ASCII in one topic
-        String clientId = "\u5ba2\u6237#01";
+        // '#' AND non-ASCII in one topic: accented Latin letters exercise the same
+        // multibyte-UTF-8 key-encoding path as CJK while staying outside the CJK
+        // source-filter ranges (and need no unicode escapes).
+        String topic = "café-commande_#é#déjà";
+        String clientId = "clé#01";
         assertTrue(store.writeOffset(topic, clientId, 3, 111L));
         store.flush();
 

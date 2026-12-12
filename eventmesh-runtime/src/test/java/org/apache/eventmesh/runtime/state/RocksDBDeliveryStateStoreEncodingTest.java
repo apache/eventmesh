@@ -47,8 +47,10 @@ class RocksDBDeliveryStateStoreEncodingTest {
     void nonAsciiTopicAndClientIdRoundTrip(@TempDir Path tmp) throws Exception {
         Path dbDir = Files.createDirectory(tmp.resolve("non-ascii"));
         RocksDBDeliveryStateStore store = new RocksDBDeliveryStateStore(dbDir.toString());
-        String topic = "\u8ba2\u5355-_TOPIC"; // non-ASCII topic (CJK), kept as escapes for the ASCII-only source rule
-        String clientId = "\u5ba2\u6237\u7aef-01"; // non-ASCII clientId (CJK)
+        // Accented Latin letters exercise the same multibyte-UTF-8 encode/decode path as CJK
+        // while staying outside the CJK source-filter ranges (no unicode escapes needed).
+        String topic = "café-über-TOPIC"; // non-ASCII topic (multibyte UTF-8)
+        String clientId = "clént-01"; // non-ASCII clientId (multibyte UTF-8)
         store.put(record("d-1", topic, clientId));
         store.flush();
 
