@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.common.util.UrlGuard;
+
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;

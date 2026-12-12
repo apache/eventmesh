@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.agent.plugin.httpfetch;
+package org.apache.eventmesh.common.util;
 
 import java.net.InetAddress;
 import java.net.URI;
@@ -27,33 +27,33 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Outbound-request policy for {@link HttpFetchTool} (issue #5448).
+ * Deny-by-default outbound URL policy, shared by every runtime path that performs an HTTP request
+ * towards a caller-chosen URL (issue #5448 for the http-fetch agent tool, issue #5484 for the
+ * legacy gRPC bridge's webhook pushes).
  *
- * <p>The tool performs HTTP requests on behalf of a language model, so the URL is effectively
- * attacker-controlled: without a policy it is a server-side request forgery primitive that can
- * read cloud instance metadata, probe internal services and exfiltrate the responses into the
- * model's context.</p>
+ * <p>Callers hand the guard a URL that is effectively attacker-controlled: without a policy it is
+ * a server-side request forgery primitive that can read cloud instance metadata, probe internal
+ * services and exfiltrate the responses.</p>
  *
  * <p>The policy is <b>deny by default</b>:</p>
  * <ul>
  *   <li>only {@code http} and {@code https} are accepted;</li>
- *   <li>the host must match an operator-provided allow-list
- *       ({@code agent.tools.httpfetch.allowHosts}, comma-separated, {@code *.suffix} wildcards);</li>
- *   <li>only default ports are allowed unless {@code agent.tools.httpfetch.allowPorts} says
- *       otherwise (default {@code 80,443});</li>
+ *   <li>the host must match an operator-provided allow-list ({@code *.suffix} wildcards);</li>
+ *   <li>only default ports are allowed unless the port allow-list says otherwise
+ *       (default {@code 80,443});</li>
  *   <li>every address the host resolves to must be a public address — loopback, link-local,
  *       site-local, unique-local, CGNAT, multicast, wildcard and the well-known cloud metadata
- *       endpoints are rejected unless {@code agent.tools.httpfetch.allowPrivate=true} is set
- *       explicitly for local development.</li>
+ *       endpoints are rejected unless {@code allowPrivate=true} is set explicitly for local
+ *       development.</li>
  * </ul>
  *
  * <p>Resolution is checked for <em>all</em> returned addresses so that a name resolving to both a
- * public and an internal address is rejected. Redirects are not followed at all — see
- * {@link HttpFetchTool} — so there is no second hop to re-validate.</p>
+ * public and an internal address is rejected. Redirects are not followed (callers must disable
+ * them) so there is no second hop to re-validate.</p>
  */
 public final class UrlGuard {
 
-    /** Cloud metadata endpoints that must never be reachable through the tool. */
+    /** Cloud metadata endpoints that must never be reachable through a guarded caller. */
     private static final Set<String> METADATA_ADDRESSES = Set.of(
         "169.254.169.254", // AWS / Azure / GCP / OpenStack
         "169.254.170.2",   // AWS ECS task metadata
@@ -63,16 +63,30 @@ public final class UrlGuard {
     private final Set<String> allowHosts;
     private final boolean allowPrivate;
     private final Set<Integer> allowPorts;
+    /** Name of the operator property the host allow-list came from (rejection messages quote it). */
+    private final String allowHostsProperty;
 
     public UrlGuard(Set<String> allowHosts, boolean allowPrivate, Set<Integer> allowPorts) {
-        this.allowHosts = allowHosts == null ? Set.of() : Set.copyOf(allowHosts);
-        this.allowPrivate = allowPrivate;
-        this.allowPorts = allowPorts == null || allowPorts.isEmpty() ? Set.of(80, 443) : Set.copyOf(allowPorts);
+        this(allowHosts, allowPrivate, allowPorts, "agent.tools.httpfetch.allowHosts");
     }
 
     /**
-     * Build the policy from system properties. With no {@code agent.tools.httpfetch.allowHosts}
-     * configured the guard denies every request — the operator has to opt in explicitly.
+     * @param allowHostsProperty the system-property name to quote in host rejections so operators
+     *                           know which knob to turn for this caller
+     */
+    public UrlGuard(Set<String> allowHosts, boolean allowPrivate, Set<Integer> allowPorts,
+        String allowHostsProperty) {
+        this.allowHosts = allowHosts == null ? Set.of() : Set.copyOf(allowHosts);
+        this.allowPrivate = allowPrivate;
+        this.allowPorts = allowPorts == null || allowPorts.isEmpty() ? Set.of(80, 443) : Set.copyOf(allowPorts);
+        this.allowHostsProperty = allowHostsProperty == null || allowHostsProperty.isEmpty()
+            ? "allowHosts" : allowHostsProperty;
+    }
+
+    /**
+     * Build the http-fetch tool policy from system properties. With no
+     * {@code agent.tools.httpfetch.allowHosts} configured the guard denies every request — the
+     * operator has to opt in explicitly.
      *
      * @return the configured policy
      */
@@ -86,9 +100,9 @@ public final class UrlGuard {
     /**
      * Validate a URL against the policy.
      *
-     * @param uri the absolute URL the model asked for
+     * @param uri the absolute URL the caller asked for
      * @throws SecurityException when the URL is not permitted; the message is safe to return to
-     *                           the model because it contains no resolved addresses
+     *                           the caller because it contains no resolved addresses
      */
     public void validate(URI uri) {
         if (uri == null || !uri.isAbsolute()) {
@@ -104,11 +118,11 @@ public final class UrlGuard {
         }
         String normalizedHost = host.toLowerCase(Locale.ROOT);
         if (!hostAllowed(normalizedHost)) {
-            throw new SecurityException("host '" + normalizedHost + "' is not in agent.tools.httpfetch.allowHosts");
+            throw new SecurityException("host '" + normalizedHost + "' is not in " + allowHostsProperty);
         }
         int port = uri.getPort() > 0 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
         if (!allowPorts.contains(port)) {
-            throw new SecurityException("port " + port + " is not in agent.tools.httpfetch.allowPorts");
+            throw new SecurityException("port " + port + " is not in the allowPorts policy");
         }
         if (!allowPrivate) {
             rejectInternalAddresses(normalizedHost);
@@ -204,7 +218,7 @@ public final class UrlGuard {
             try {
                 ports.add(Integer.parseInt(trimmed));
             } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("agent.tools.httpfetch.allowPorts contains a non-numeric entry: "
+                throw new IllegalArgumentException("allowPorts policy contains a non-numeric entry: "
                     + trimmed, e);
             }
         }

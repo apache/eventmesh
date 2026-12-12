@@ -51,6 +51,12 @@ public class EventMeshGrpcClientConfig {
     @Builder.Default
     private String password = "passwd";
 
+    /**
+     * #5484: bearer token for the server's auth interceptor
+     * ({@code -Deventmesh.grpc.token} on the runtime side); null/empty = send no Authorization.
+     */
+    private String token;
+
     @Builder.Default
     private String language = "JAVA";
 
@@ -76,13 +82,15 @@ public class EventMeshGrpcClientConfig {
             + consumerGroup
             + ",sys="
             + sys
-            + ",userName="
-            + userName
-            + ",password=***"
-            + ",useTls="
-            + useTls
-            + ",timeOut="
-            + timeOut
-            + "}";
+                + ",userName="
+                + userName
+                + ",password=***"
+                + ",token="
+                + (token == null || token.isEmpty() ? "(unset)" : "***")
+                + ",useTls="
+                + useTls
+                + ",timeOut="
+                + timeOut
+                + "}";
     }
 }
