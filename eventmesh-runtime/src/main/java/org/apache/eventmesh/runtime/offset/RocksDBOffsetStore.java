@@ -55,7 +55,7 @@ public class RocksDBOffsetStore implements OffsetStore {
     static final String V2_PREFIX = "v2#";
 
     /** #5481: cumulative count of legacy keys that failed to decode and were skipped. */
-    private final java.util.concurrent.atomic.AtomicLong skippedKeys =
+    private static final java.util.concurrent.atomic.AtomicLong skippedKeys =
         new java.util.concurrent.atomic.AtomicLong();
 
     private final RocksDB db;
