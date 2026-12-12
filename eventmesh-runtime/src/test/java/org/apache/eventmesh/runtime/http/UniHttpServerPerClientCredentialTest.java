@@ -257,6 +257,7 @@ class UniHttpServerPerClientCredentialTest {
             ownerStatus == 503 || ownerStatus == 501 || ownerStatus == 201,
             "the owner passes the participant check (status=" + ownerStatus + ")");
     }
+
     private String openSessionId(String body, String auth) throws IOException {
         String resp = body("POST", "/session/open", body, auth);
         return resp == null ? null : extract("sessionId", resp);
