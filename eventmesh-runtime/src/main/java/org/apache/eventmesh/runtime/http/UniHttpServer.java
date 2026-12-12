@@ -451,7 +451,15 @@ public class UniHttpServer {
             try {
                 handleGated(exchange, resolver, handler);
             } catch (RequestBodyException e) {
-                writeJson(exchange, e.status(), error(e.getMessage()));
+                writeBestEffort(exchange, e.status(), error(e.getMessage()));
+            } catch (IllegalArgumentException e) {
+                // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
+                // answer 400 JSON, not bubble to the JDK server which drops the connection.
+                writeBestEffort(exchange, 400, error("bad request: " + e.getMessage()));
+            } catch (Exception e) {
+                // #5485: top-level catch — an uncaught handler exception used to close the
+                // connection with no response at all, so clients saw an empty reply.
+                writeBestEffort(exchange, 500, error("internal error: " + e));
             } finally {
                 releaseBytes(allowance);
             }
@@ -839,6 +847,12 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic'"));
             return;
         }
+        // #5485: reject invalid topic segments at the HTTP edge — a 400 JSON instead of the
+        // ingress's downstream IllegalArgumentException (which used to drop the connection).
+        if (!validIdSegment(topic)) {
+            writeJson(exchange, 400, error("invalid topic: " + describeRejected(topic)));
+            return;
+        }
         byte[] body = target.body();
         // #5453: the registration wrapper already built (and gated) this frame; re-parse only when
         // the body was not parseable, so the caller still gets the specific 400 below.
@@ -889,6 +903,12 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing query param 'topic'"));
             return;
         }
+        // #5485: same id-segment rules the ingress enforces — reject at the HTTP edge so the
+        // error is a 400 JSON, not a half-accepted batch or a poisoned RocksDB key.
+        if (!validIdSegment(topic)) {
+            writeJson(exchange, 400, error("invalid topic: " + describeRejected(topic)));
+            return;
+        }
         try {
             // #5453: the wrapper already parsed (and gated) every element with the same ACL /
             // signature / quota checks the single-event path applies; reuse those frames.
@@ -907,8 +927,44 @@ public class UniHttpServer {
                         .toFrame(new ByteTransport(mapper.writeValueAsBytes(el))));
                 }
             }
-            ingress.publishBatchFrames(topic, frames).get(30, TimeUnit.SECONDS);
-            writeJson(exchange, 202, ack("accepted"));
+            // #5485: per-event results — a single failure must surface which elements failed
+            // (docs/feature/client-java.md: partial batch failure answers 502 with results).
+            java.util.List<String> results = ingress.publishBatchFramesDetailed(topic, frames)
+                .get(30, TimeUnit.SECONDS);
+            boolean anyFailure = false;
+            for (String r : results) {
+                if (r != null) {
+                    anyFailure = true;
+                    break;
+                }
+            }
+            if (!anyFailure) {
+                writeJson(exchange, 202, ack("accepted"));
+                return;
+            }
+            Map<String, Object> out = new HashMap<>();
+            out.put("error", "batch publish failed for " + countFailures(results) + " of "
+                + results.size() + " events");
+            // One entry per event, in request order: null = accepted, otherwise the failure.
+            // The event's id is echoed so the client knows exactly which ids to retry.
+            List<Object> perEvent = new java.util.ArrayList<>(results.size());
+            for (int i = 0; i < results.size(); i++) {
+                Map<String, Object> entry = new HashMap<>();
+                entry.put("index", i);
+                if (i < frames.size()) {
+                    String id = frames.get(i).attributes().get("id");
+                    if (id != null) {
+                        entry.put("id", id);
+                    }
+                }
+                entry.put("accepted", results.get(i) == null);
+                if (results.get(i) != null) {
+                    entry.put("error", results.get(i));
+                }
+                perEvent.add(entry);
+            }
+            out.put("results", perEvent);
+            writeJson(exchange, 502, out);
         } catch (Exception e) {
             if (isRateLimited(e)) {
                 writeJson(exchange, 429, error("rate limited: " + e.getMessage()));
@@ -916,6 +972,16 @@ public class UniHttpServer {
                 writeJson(exchange, 500, error("batch publish failed: " + e.getMessage()));
             }
         }
+    }
+
+    private static int countFailures(List<String> results) {
+        int n = 0;
+        for (String r : results) {
+            if (r != null) {
+                n++;
+            }
+        }
+        return n;
     }
 
     private void subscribe(HttpExchange exchange, GateTarget target) throws IOException {
@@ -933,7 +999,24 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing clientId/topic/mode"));
             return;
         }
-        DistributionMode mode = DistributionMode.valueOf(modeName);
+        // #5485: validate topic/clientId at the edge (the ingress has the same rules — this
+        // makes the rejection a 400 JSON instead of a downstream exception), and resolve the
+        // mode without valueOf so an unknown value answers 400 instead of dropping the
+        // connection (IllegalArgumentException used to escape to the JDK server).
+        if (!validIdSegment(topic)) {
+            writeJson(exchange, 400, error("invalid topic: " + describeRejected(topic)));
+            return;
+        }
+        if (!validIdSegment(clientId)) {
+            writeJson(exchange, 400, error("invalid clientId: " + describeRejected(clientId)));
+            return;
+        }
+        DistributionMode mode = resolveMode(modeName);
+        if (mode == null) {
+            writeJson(exchange, 400, error("unknown mode '" + modeName
+                + "': expected BROADCAST or LOAD_BALANCE"));
+            return;
+        }
         String subId = ingress.subscribe(topic, clientId, mode, null);
         Map<String, String> out = new HashMap<>();
         out.put("subscriptionId", subId);
@@ -1878,6 +1961,24 @@ public class UniHttpServer {
     }
 
     /**
+     * #5485: error-path variant of {@link #writeJson} used from the top-level handler catch:
+     * never throws — if the response head was already sent (the handler answered then threw
+     * anyway, or the socket died), swallow so the JDK server still closes the exchange cleanly
+     * instead of logging an unhandled exchange error.
+     */
+    private void writeBestEffort(HttpExchange exchange, int status, Object body) {
+        try {
+            writeJson(exchange, status, body);
+        } catch (Exception suppressed) {
+            try {
+                exchange.close();
+            } catch (Exception ignore) {
+                // socket already gone
+            }
+        }
+    }
+
+    /**
      * #5405: heuristic A2A JSON-RPC detection for the traffic-port guidance — a body whose
      * first object contains a {@code "jsonrpc":"2.0"} member (A2A/MCP wire shape) or an
      * {@code "protocoltype: a2a"} request header. Cheap prefix scan, no full parse.
@@ -1988,6 +2089,45 @@ public class UniHttpServer {
 
     private static String text(JsonNode node, String field) {
         return node != null && node.has(field) ? node.get(field).asText() : null;
+    }
+
+    /**
+     * #5485: DistributionMode lookup without {@code valueOf} — an unknown mode is a client
+     * input error and must answer 400 JSON, not an escaping IllegalArgumentException.
+     */
+    private static DistributionMode resolveMode(String modeName) {
+        for (DistributionMode m : DistributionMode.values()) {
+            if (m.name().equalsIgnoreCase(modeName)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * #5485: HTTP-edge copy of the ingress id-segment rules — non-null, non-empty, &le;255 chars,
+     * no leading/trailing space, no {@code |} / {@code #} / control characters (the RocksDB state
+     * store's key separators).
+     */
+    static boolean validIdSegment(String s) {
+        if (s == null || s.isEmpty() || s.length() > 255) {
+            return false;
+        }
+        if (s.charAt(0) == ' ' || s.charAt(s.length() - 1) == ' ') {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '|' || c == '#' || c < 0x20 || c == 0x7f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** #5485: a safe rejection description — never echoes the rejected value back. */
+    static String describeRejected(String s) {
+        return s == null ? "null" : "len=" + s.length();
     }
 
     private static String param(URI uri, String name) {
