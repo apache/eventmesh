@@ -288,6 +288,32 @@ public class UniIngressService {
     }
 
     /**
+     * #5485: per-event batch result. The HTTP batch endpoint answers 202 only when every element
+     * landed; on partial failure it answers 502 (docs/feature/client-java.md "batch publish"
+     * contract) with one result entry per event so the client knows exactly which ids to retry.
+     *
+     * @return a future completed with one entry per frame (null error = that element succeeded)
+     */
+    public CompletableFuture<java.util.List<String>> publishBatchFramesDetailed(
+        String topic, java.util.List<EventMeshFrame> frames) {
+        if (frames == null || frames.isEmpty()) {
+            return CompletableFuture.completedFuture(java.util.Collections.emptyList());
+        }
+        @SuppressWarnings("unchecked")
+        CompletableFuture<String>[] futures = frames.stream()
+            .map(f -> publish(topic, f)
+                .handle((v, err) -> err == null ? null : err.toString()))
+            .toArray(CompletableFuture[]::new);
+        return CompletableFuture.allOf(futures).handle((v, aggregateErr) -> {
+            java.util.List<String> results = new java.util.ArrayList<>(futures.length);
+            for (CompletableFuture<String> f : futures) {
+                results.add(f.isDone() && !f.isCompletedExceptionally() ? f.join() : "pending");
+            }
+            return results;
+        });
+    }
+
+    /**
      * Register a custom push channel for a client (e.g. a WebHook URL for legacy HTTP webhook-push
      * subscribers, or a {@code TcpPushChannel} for legacy TCP clients). Overrides the default
      * long-polling channel for this {@code clientId} on subsequent dispatches.
