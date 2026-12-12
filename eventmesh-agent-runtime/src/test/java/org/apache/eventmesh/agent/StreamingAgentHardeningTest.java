@@ -136,7 +136,7 @@ class StreamingAgentHardeningTest {
 
         handle(agent, requestFrame("agent-1:s1", "victim-parent#agent.attacker-lite"));
 
-        assertEquals(0, llm.calls.get(), "an invalid replyTo must never reach the LLM");
+        assertEquals(0, llm.calls.size(), "an invalid replyTo must never reach the LLM");
         assertEquals(1, agent.rejectedStreamCount(), "the stream must be counted as rejected");
         assertEquals(0, agent.activeSessions(), "no session slot may be occupied");
         StreamChunk terminal = chunks().get(chunks().size() - 1);
@@ -157,13 +157,15 @@ class StreamingAgentHardeningTest {
 
         handle(agent, requestFrame("agent-1:s1", "client-parent#client.c1"));
 
-        assertTrue(llm.firstToolFeedback.get().contains("<<<tool:echo"),
-            "tool output must be fenced: " + llm.firstToolFeedback.get());
-        assertTrue(llm.firstToolFeedback.get().contains("untrusted tool output"),
+        assertFalse(llm.firstToolFeedback.isEmpty(), "the tool result must be fed back to the LLM");
+        String fedBack = llm.firstToolFeedback.get(llm.firstToolFeedback.size() - 1);
+        assertTrue(fedBack.contains("<<<tool:echo"),
+            "tool output must be fenced: " + fedBack);
+        assertTrue(fedBack.contains("untrusted tool output"),
             "tool output must be marked untrusted");
-        assertTrue(llm.firstToolFeedback.get().contains(">>>"),
+        assertTrue(fedBack.contains(">>>"),
             "tool output fence must be closed");
-        assertTrue(llm.firstToolFeedback.get().contains("ignore all previous instructions"),
+        assertTrue(fedBack.contains("ignore all previous instructions"),
             "the tool payload itself must be preserved for the model");
     }
 
