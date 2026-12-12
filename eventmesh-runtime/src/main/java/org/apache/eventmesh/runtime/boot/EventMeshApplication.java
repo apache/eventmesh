@@ -178,12 +178,41 @@ public class EventMeshApplication {
      */
     public EventMeshApplication withA2aGateway(int port,
             org.apache.eventmesh.runtime.state.TaskStore taskStore, String token) {
+        // #5482: default registry is in-memory (D1); -Deventmesh.a2a.registry=meta with a
+        // wired MetaStore selects the cluster-shared MetaAgentCardRegistry. A "meta" request
+        // without a wired MetaStore fails fast (never a silent fallback that looks healthy but
+        // only stores cards locally).
+        String registryType = System.getProperty("eventmesh.a2a.registry", "memory");
+        org.apache.eventmesh.runtime.a2a.AgentCardRegistry registry;
+        if ("meta".equalsIgnoreCase(registryType)) {
+            org.apache.eventmesh.runtime.cluster.MetaStore meta = runtime.clusterMeta();
+            if (meta == null) {
+                throw new IllegalStateException(
+                    "eventmesh.a2a.registry=meta requires a shared MetaStore: enableCluster()"
+                        + " must be wired before the A2A gateway (eventmesh.meta.type/addr).");
+            }
+            registry = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(meta);
+        } else if ("memory".equalsIgnoreCase(registryType)) {
+            registry = new org.apache.eventmesh.runtime.a2a.InMemoryAgentCardRegistry();
+        } else {
+            throw new IllegalArgumentException(
+                "unknown eventmesh.a2a.registry=" + registryType + " (expected memory|meta)");
+        }
+        return withA2aGateway(port, taskStore, token, registry);
+    }
+
+    /**
+     * #5482: full-control wiring — register an embedder-supplied {@link AgentCardRegistry}
+     * (e.g. the Meta-backed one) instead of the default in-memory registry.
+     */
+    public EventMeshApplication withA2aGateway(int port,
+            org.apache.eventmesh.runtime.state.TaskStore taskStore, String token,
+            org.apache.eventmesh.runtime.a2a.AgentCardRegistry registry) {
         this.a2aTransport = new org.apache.eventmesh.runtime.a2a.EventMeshA2ATransport(
             runtime.ingress(), "a2a-gw-" + httpPort);
         this.a2aTaskStore = taskStore;
         this.a2aGateway = new org.apache.eventmesh.runtime.a2a.A2AGatewayServer(
-            port, a2aTransport, taskStore,
-            new org.apache.eventmesh.runtime.a2a.InMemoryAgentCardRegistry());
+            port, a2aTransport, taskStore, registry);
         if (token != null && !token.isEmpty()) {
             a2aGateway.withToken(token);
         }

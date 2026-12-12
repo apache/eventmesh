@@ -38,6 +38,30 @@ public interface AgentCardRegistry {
     void registerCard(AgentIdentity id, AgentCard card);
 
     /**
+     * #5482: registers a card and stamps it live for the next {@code ttlMs}. A card whose
+     * liveness entry expires is treated as offline: {@link #isAgentRegistered} returns false
+     * until the agent heartbeats again. Implementations without liveness semantics (e.g. the
+     * Meta-backed registry) may treat this as a plain {@link #registerCard}.
+     *
+     * @param id    the agent identity (agentId is the registration key)
+     * @param card  the card payload
+     * @param ttlMs liveness window; &lt;= 0 means "no expiry" (always live)
+     */
+    default void registerCard(AgentIdentity id, AgentCard card, long ttlMs) {
+        registerCard(id, card);
+    }
+
+    /**
+     * #5482: refresh the liveness window of a registered agent (heartbeat). No-op for
+     * implementations without liveness semantics.
+     *
+     * @return {@code true} if the agent is known (heartbeat accepted)
+     */
+    default boolean heartbeat(String agentId, long ttlMs) {
+        return isAgentRegistered(agentId);
+    }
+
+    /**
      * Removes a card by identity. Returns {@code true} if a card was removed.
      */
     boolean removeCard(AgentIdentity id);
@@ -52,4 +76,11 @@ public interface AgentCardRegistry {
      * Looks up a card by agent name.
      */
     AgentCard getCard(String agentName);
+
+    /**
+     * #5482: all currently registered agent ids (route discovery, {@code GET /a2a/agents}).
+     */
+    default java.util.List<String> listAgentIds() {
+        return java.util.Collections.emptyList();
+    }
 }
