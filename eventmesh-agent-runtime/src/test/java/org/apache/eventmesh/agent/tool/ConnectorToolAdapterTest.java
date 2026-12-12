@@ -18,6 +18,7 @@
 package org.apache.eventmesh.agent.tool;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.apache.eventmesh.connector.SinkConnector;
 import org.apache.eventmesh.connector.SourceConnector;
@@ -90,7 +91,8 @@ class ConnectorToolAdapterTest {
         assertThat(tool.name()).isEqualTo("notify");
         assertThat(tool.parametersJsonSchema()).contains("\"object\"");
 
-        String result = tool.invoke(Map.of("text", "high risk order"));
+        // #5487e: the tightened schema requires the arguments under an explicit 'payload' key
+        String result = tool.invoke(Map.of("payload", Map.of("text", "high risk order")));
         assertThat(result).isEqualTo("delivered");
     }
 
@@ -98,10 +100,20 @@ class ConnectorToolAdapterTest {
     void sinkToolWritesTheArgumentsObjectAsEventData() throws Exception {
         RecordingSink sink = new RecordingSink();
         AgentTool tool = ConnectorToolAdapter.sinkTool("notify", "d", sink);
-        tool.invoke(Map.of("order", 42, "risk", "high"));
+        // #5487e: the tightened schema requires the arguments under an explicit 'payload' key
+        tool.invoke(Map.of("payload", Map.of("order", 42, "risk", "high")));
         assertThat(sink.lastWritten).hasSize(1);
         assertThat(new String(sink.lastWritten.get(0).getData().toBytes(), StandardCharsets.UTF_8))
             .contains("\"order\":42").contains("\"risk\":\"high\"");
+    }
+
+    @Test
+    void sinkToolWithoutPayloadArgumentIsRejected() throws Exception {
+        // #5487e: an unshaped envelope must not reach a registered sink
+        AgentTool tool = ConnectorToolAdapter.sinkTool("notify", "d", new RecordingSink());
+        assertThatThrownBy(() -> tool.invoke(Map.of("text", "high risk order")))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("payload");
     }
 
     @Test
