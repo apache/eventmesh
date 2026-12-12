@@ -76,7 +76,6 @@ public class AgentApplication {
         // #5480: agent.runtime.token authenticates against the runtime's fail-closed control
         // plane (-Deventmesh.security.adminToken). Without it an enforced runtime answers 401/503
         // on /agent/* and the register below fails.
-        String runtimeToken = System.getProperty("agent.runtime.token", "");
         AgentControlClient control = new AgentControlClient(runtimeUrl, runtimeToken);
         AgentControlClient.RegisterResult reg = control.register(agentId, List.of(llmModel), capacity);
         String agentParent = reg.parent();
