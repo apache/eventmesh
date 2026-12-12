@@ -448,15 +448,7 @@ public class UniHttpServer {
             try {
                 handleGated(exchange, resolver, handler);
             } catch (RequestBodyException e) {
-                writeBestEffort(exchange, e.status(), error(e.getMessage()));
-            } catch (IllegalArgumentException e) {
-                // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
-                // answer 400 JSON, not bubble to the JDK server which drops the connection.
-                writeBestEffort(exchange, 400, error("bad request: " + e.getMessage()));
-            } catch (Exception e) {
-                // #5485: top-level catch — an uncaught handler exception used to close the
-                // connection with no response at all, so clients saw an empty reply.
-                writeBestEffort(exchange, 500, error("internal error: " + e));
+                writeJson(exchange, e.status(), error(e.getMessage()));
             } finally {
                 releaseBytes(allowance);
             }
