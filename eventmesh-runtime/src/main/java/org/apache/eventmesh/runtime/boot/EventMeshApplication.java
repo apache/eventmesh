@@ -639,14 +639,35 @@ public class EventMeshApplication {
         }
         try {
             char[] pass = System.getProperty("eventmesh.tls.keystore.password", "").toCharArray();
+            // The shared eventmesh.tls.* material is a PKCS12/JKS keystore; netty's
+            // SslContextBuilder only accepts PEM pairs or a KeyManagerFactory, so build the
+            // KMF from the keystore exactly like TlsContextFactory does for the traffic port.
+            java.security.KeyStore keyStore = java.security.KeyStore.getInstance("PKCS12");
+            try (java.io.InputStream is = new java.io.FileInputStream(keystore)) {
+                keyStore.load(is, pass);
+            }
+            javax.net.ssl.KeyManagerFactory kmf =
+                javax.net.ssl.KeyManagerFactory.getInstance(
+                    javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(keyStore, pass);
+
             io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder builder =
-                io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.forServer(
-                    new java.io.File(keystore), pass);
+                io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.configure(
+                    io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(kmf));
+
             String trust = System.getProperty("eventmesh.tls.truststore", "");
             if (!trust.isEmpty()) {
                 char[] trustPass = System.getProperty("eventmesh.tls.truststore.password", "")
                     .toCharArray();
-                builder.trustManager(new java.io.File(trust), trustPass);
+                java.security.KeyStore trustStore = java.security.KeyStore.getInstance("PKCS12");
+                try (java.io.InputStream is = new java.io.FileInputStream(trust)) {
+                    trustStore.load(is, trustPass);
+                }
+                javax.net.ssl.TrustManagerFactory tmf =
+                    javax.net.ssl.TrustManagerFactory.getInstance(
+                        javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init(trustStore);
+                builder.trustManager(tmf);
             }
             return builder.build();
         } catch (Exception e) {
