@@ -51,8 +51,27 @@ public final class ConnectorToolAdapter {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    private static final String PERMISSIVE_SCHEMA = "{\"type\":\"object\",\"properties\":{},"
+    /**
+     * #5487e: sink tools WRITE to external systems, so the default argument schema is NO longer
+     * fully permissive. Each sink tool takes exactly one required field — the JSON payload to
+     * deliver — while the rest of the args object stays available as an envelope. Deployments
+     * wanting the old laissez-faire shape can pass {@code -Dagent.tools.sink.permissiveSchema=true},
+     * at their own risk.
+     */
+    private static final String SINK_SCHEMA = "{\"type\":\"object\","
+        + "\"properties\":{\"payload\":{\"type\":\"object\",\"description\":\"The JSON payload delivered as the event body\"}},"
+        + "\"required\":[\"payload\"],"
+        + "\"additionalProperties\":true,"
+        + "\"description\":\"Arguments for one sink delivery; the payload field becomes the event body\"}";
+
+    /** #5487e: read tools keep the permissive schema (polling takes no meaningful arguments). */
+    private static final String SOURCE_SCHEMA = "{\"type\":\"object\",\"properties\":{},"
         + "\"additionalProperties\":true,\"description\":\"Arguments delivered as the event payload\"}";
+
+    /** #5487e: permissive schema retained behind an explicit opt-in flag. */
+    static boolean permissiveSinkSchemaRequested() {
+        return Boolean.parseBoolean(System.getProperty("agent.tools.sink.permissiveSchema", "false"));
+    }
 
     private ConnectorToolAdapter() {
     }
@@ -114,11 +133,18 @@ public final class ConnectorToolAdapter {
 
         @Override
         public String parametersJsonSchema() {
-            return PERMISSIVE_SCHEMA;
+            // #5487e: write tools default to the tightened schema; the old fully permissive one
+            // is an explicit opt-in for deployments that know their sink contract better.
+            return permissiveSinkSchemaRequested() ? SOURCE_SCHEMA : SINK_SCHEMA;
         }
 
         @Override
         public String invoke(Map<String, Object> args) throws Exception {
+            // #5487e: when the tightened schema is active, require an explicit payload object —
+            // the model cannot push an arbitrary unshaped envelope through a registered sink.
+            if (!permissiveSinkSchemaRequested() && (args == null || !(args.get("payload") instanceof Map))) {
+                throw new IllegalArgumentException("sink tool '" + name + "' requires a 'payload' object argument");
+            }
             CloudEvent event = CloudEventBuilder.v1()
                 .withId(UUID.randomUUID().toString())
                 .withSource(URI.create("urn:eventmesh:agent-tool:" + name))
@@ -159,7 +185,7 @@ public final class ConnectorToolAdapter {
 
         @Override
         public String parametersJsonSchema() {
-            return PERMISSIVE_SCHEMA;
+            return SOURCE_SCHEMA;
         }
 
         @Override
