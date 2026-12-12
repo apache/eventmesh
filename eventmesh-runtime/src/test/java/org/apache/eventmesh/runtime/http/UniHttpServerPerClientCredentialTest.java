@@ -161,6 +161,9 @@ class UniHttpServerPerClientCredentialTest {
     @Test
     void adminOnlyModeRejectsIdentityTokens() throws Exception {
         bootAdminOnly();
+        // a ready agent is needed for /session/open to reach matchmaking and answer 200
+        registry.registerAgent("agent1", "agent-parent-0", List.of("m1"), 10);
+        registry.markAgentReady("agent1");
         // the identity map is absent, so per-client tokens are not credentials on the control plane
         assertEquals(401, call("POST", "/session/open", "{\"clientId\":\"clientA\"}",
             "Bearer " + TOKEN_A));

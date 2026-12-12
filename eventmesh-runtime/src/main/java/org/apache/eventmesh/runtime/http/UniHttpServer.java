@@ -637,14 +637,6 @@ public class UniHttpServer {
         return null;
     }
 
-    /**
-     * #5480: a credential-bound caller may only act as its own principal (the {@code clientId} the
-     * credential is bound to). Administrative (unbound) callers keep the legacy body-derived
-     * behavior. Applies to {@code agentId} / {@code clientId} identities alike: an agent runtime's
-     * per-agent credential is bound with {@code token=tenant:<agentId>}.
-     *
-     * @return false when the caller claimed someone else's identity (403 written)
-     */
     private org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta sessionMeta(String sessionId) {
         if (sessionRouter != null) {
             return sessionRouter.sessionOf(sessionId);

@@ -443,6 +443,7 @@ public class CloudEventsClient {
         return DefaultStreamingResponse.start(baseUrl, mapper, sessionId, agentId,
             stamped.toJsonString(), DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, onClose, tokenSupplier);
     }
+
     /**
      * Mode 2 (publish/subscribe, §5④) — subscribe to a session's stream as a {@link StreamingResponse}
      * (the same {@code forEach} consumption posture as mode 1). Opens {@code GET /session/subscribe/
