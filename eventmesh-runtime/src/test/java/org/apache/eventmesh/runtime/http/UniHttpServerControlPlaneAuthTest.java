@@ -203,7 +203,7 @@ class UniHttpServerControlPlaneAuthTest {
 
     @Test
     void boundParticipantCanOperateOwnSessionButCannotImpersonateOrCrossAccess() throws Exception {
-        var identities = org.apache.eventmesh.runtime.security.gate.IdentityResolver.parse(
+        var identities = org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.parse(
             "tok-alice=tenantA:alice,tok-bob=tenantB:bob,tok-agent=tenantA:agent-1");
         boot(ADMIN_TOKEN);
         server.withIdentityResolver(identities);
