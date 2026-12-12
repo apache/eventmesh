@@ -45,7 +45,9 @@ spec:
         fsGroup: 10001
       containers:
         - name: runtime
-          image: apache/eventmesh:latest
+          # #5487a: pin the image tag — `latest` hides which release a pod actually runs
+          # and lets a registry push silently change a deployed cluster.
+          image: apache/eventmesh:1.11.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -67,8 +69,16 @@ spec:
                 secretKeyRef:
                   name: eventmesh-admin-token
                   key: token
+            # #5487a secure-by-default: the ingress credential. The container's
+            # conf sets eventmesh.security.mode=required, so an instance without
+            # a security token refuses to start rather than serving unauthenticated.
+            - name: EVENTMESH_SECURITY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eventmesh-admin-token
+                  key: security
             - name: JAVA_OPTS
-              value: "-Deventmesh.admin.token=$(EVENTMESH_ADMIN_TOKEN) -XX:MaxRAMPercentage=70"
+              value: "-Deventmesh.admin.token=$(EVENTMESH_ADMIN_TOKEN) -Deventmesh.security.tokens=$(EVENTMESH_SECURITY_TOKEN) -XX:MaxRAMPercentage=70"
           resources:
             requests:
               cpu: 500m
