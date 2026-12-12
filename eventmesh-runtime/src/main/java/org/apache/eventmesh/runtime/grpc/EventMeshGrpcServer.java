@@ -26,6 +26,7 @@ import org.apache.eventmesh.common.protocol.grpc.cloudevents.PublisherServiceGrp
 import org.apache.eventmesh.common.protocol.grpc.common.ProtocolKey;
 import org.apache.eventmesh.common.protocol.grpc.common.StatusCode;
 import org.apache.eventmesh.common.util.JsonUtils;
+import org.apache.eventmesh.common.util.UrlGuard;
 import org.apache.eventmesh.runtime.delivery.AckCallback;
 import org.apache.eventmesh.runtime.delivery.CloudEventSerializer;
 import org.apache.eventmesh.runtime.delivery.HttpCaller;
@@ -37,8 +38,11 @@ import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,7 +53,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import io.grpc.Server;
-import io.grpc.ServerBuilder;
 import io.grpc.stub.StreamObserver;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -87,11 +90,23 @@ public class EventMeshGrpcServer {
     /** Attribute key carrying the delivery id on stream pushes (client echoes it to ACK). */
     public static final String DELIVERY_ID_ATTR = "emdeliveryid";
 
+    /** #5484: attribute key on the subscribe response carrying the random webhook secret. */
+    public static final String WEBHOOK_SECRET_ATTR = "emwebhooksecret";
+
     private final UniIngressService ingress;
     private final int port;
     private final HttpCaller httpCaller;
     private final CloudEventSerializer serializer;
 
+    /** #5484: optional bearer token for the whole bridge; null = open (dev only, boot logs it). */
+    private volatile String token;
+    /** #5484: deny-by-default webhook URL policy; null = reject every webhook subscribe. */
+    private volatile UrlGuard webhookGuard;
+    /**
+     * #5484: server TLS material for the bridge (item 1). Null = plaintext (the dev/test
+     * default); production sets it from the shared {@code eventmesh.tls.*} properties.
+     */
+    private volatile io.grpc.netty.shaded.io.netty.handler.ssl.SslContext tlsContext;
     private Server server;
     private GrpcClientRegistry clientRegistry = new GrpcClientRegistry();
     private ScheduledExecutorService reaper;
@@ -99,6 +114,8 @@ public class EventMeshGrpcServer {
     private final Map<String, AckCallback> pendingStreamAcks = new ConcurrentHashMap<>();
     /** Per-client stream channel (latest stream wins), for push targeting. */
     private final Map<String, GrpcStreamChannel> streamChannels = new ConcurrentHashMap<>();
+    /** #5484: per-subscription webhook secrets (256-bit, hex). */
+    private final SecureRandom webhookRandom = new SecureRandom();
 
     public EventMeshGrpcServer(UniIngressService ingress, int port,
         HttpCaller httpCaller, CloudEventSerializer serializer) {
@@ -108,12 +125,46 @@ public class EventMeshGrpcServer {
         this.serializer = serializer;
     }
 
+    /** #5484: require {@code Authorization: Bearer <token>} on every gRPC call. */
+    public EventMeshGrpcServer withToken(String token) {
+        this.token = token;
+        return this;
+    }
+
+    /**
+     * #5484: install the deny-by-default webhook URL policy (SSRF). Without a guard, webhook
+     * subscriptions are refused — a subscriber-chosen URL is attacker-controlled input.
+     */
+    public EventMeshGrpcServer withWebhookGuard(UrlGuard guard) {
+        this.webhookGuard = guard;
+        return this;
+    }
+
+    /** #5484: serve the bridge over TLS with the given server context; default is plaintext. */
+    public EventMeshGrpcServer withTls(io.grpc.netty.shaded.io.netty.handler.ssl.SslContext tlsContext) {
+        this.tlsContext = tlsContext;
+        return this;
+    }
+
     /** Bind and start serving. Returns the actual bound port. */
     public int start() throws IOException {
-        server = ServerBuilder.forPort(port)
-            .addService(new PublisherImpl())
-            .addService(new ConsumerImpl())
-            .addService(new HeartbeatImpl())
+        io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder builder =
+            io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder.forPort(port)
+                .addService(new PublisherImpl())
+                .addService(new ConsumerImpl())
+                .addService(new HeartbeatImpl());
+        if (token != null && !token.isEmpty()) {
+            builder.intercept(new GrpcAuthInterceptor(token));
+        } else {
+            log.warn("legacy gRPC bridge starting WITHOUT a token (eventmesh.grpc.token unset): "
+                + "every publish/subscribe is open — dev-only configuration");
+        }
+        if (tlsContext != null) {
+            // #5484: TLS on the bridge (grpc-netty's SslContext; built by the caller from the
+            // shared eventmesh.tls.* material via TlsContextFactory/GrpcSslContexts).
+            builder.sslContext(tlsContext);
+        }
+        server = builder
             .build()
             .start();
         // Eviction reaper: same TTL model as the agent plane; unsubscribe dead gRPC clients.
@@ -228,19 +279,49 @@ public class EventMeshGrpcServer {
                     }
                     return;
                 }
-                String topic = GrpcCloudEventMapper.topicOf(request.getEvents(0));
-                if (topic.isEmpty()) {
+                // #5484: a batch is only uniform if every event targets the same subject — the
+                // old code published the WHOLE batch under getEvents(0)'s topic, silently
+                // misrouting events whose subjects differed.
+                List<io.cloudevents.CloudEvent> events = new ArrayList<>(request.getEventsCount());
+                List<String> topics = new ArrayList<>(request.getEventsCount());
+                for (CloudEvent proto : request.getEventsList()) {
+                    events.add(GrpcCloudEventMapper.toV2(proto));
+                    topics.add(GrpcCloudEventMapper.topicOf(proto));
+                }
+                if (topics.contains("")) {
+                    // Any event without a subject would be misrouted by a batch publish.
                     if (!oneWay) {
                         responseObserver.onNext(GrpcCloudEventMapper.errorResponse(
-                            StatusCode.EVENTMESH_PROTOCOL_BODY_ERR, "missing subject(topic)"));
+                            StatusCode.EVENTMESH_PROTOCOL_BODY_ERR,
+                            "batch contains events with missing subject(topic)"));
                         responseObserver.onCompleted();
                     }
                     return;
                 }
-                List<io.cloudevents.CloudEvent> events = request.getEventsList().stream()
-                    .map(GrpcCloudEventMapper::toV2)
-                    .collect(java.util.stream.Collectors.toList());
-                CompletableFuture<Void> done = ingress.publishBatch(topic, events);
+                String firstTopic = topics.get(0);
+                boolean mixed = false;
+                for (String t : topics) {
+                    if (!t.equals(firstTopic)) {
+                        mixed = true;
+                        break;
+                    }
+                }
+                CompletableFuture<Void> done;
+                if (!mixed) {
+                    done = ingress.publishBatch(firstTopic, events);
+                } else {
+                    // #5484: mixed-topic batches are split into one publishBatch per topic
+                    // (order preserved), chained so the response covers the whole request.
+                    LinkedHashMap<String, List<io.cloudevents.CloudEvent>> byTopic = new LinkedHashMap<>();
+                    for (int i = 0; i < events.size(); i++) {
+                        byTopic.computeIfAbsent(topics.get(i), k -> new ArrayList<>()).add(events.get(i));
+                    }
+                    CompletableFuture<Void> all = CompletableFuture.completedFuture(null);
+                    for (Map.Entry<String, List<io.cloudevents.CloudEvent>> entry : byTopic.entrySet()) {
+                        all = all.thenCompose(v -> ingress.publishBatch(entry.getKey(), entry.getValue()));
+                    }
+                    done = all;
+                }
                 if (oneWay) {
                     return;
                 }
@@ -313,9 +394,32 @@ public class EventMeshGrpcServer {
                     responseObserver.onCompleted();
                     return;
                 }
+                // #5484: the subscriber-chosen URL is attacker-controlled — validate it before any
+                // delivery can reach it. Without a configured allow-list the guard refuses.
+                UrlGuard guard = webhookGuard;
+                if (guard == null) {
+                    responseObserver.onNext(GrpcCloudEventMapper.errorResponse(
+                        StatusCode.EVENTMESH_SUBSCRIBE_ERR,
+                        "webhook url rejected: no allow-list configured (eventmesh.grpc.webhook.allowHosts)"));
+                    responseObserver.onCompleted();
+                    return;
+                }
+                try {
+                    guard.validate(java.net.URI.create(url));
+                } catch (RuntimeException e) {
+                    responseObserver.onNext(GrpcCloudEventMapper.errorResponse(
+                        StatusCode.EVENTMESH_SUBSCRIBE_ERR, "webhook url rejected: " + e.getMessage()));
+                    responseObserver.onCompleted();
+                    return;
+                }
+                String secret = webhookSecret();
                 String clientId = subscribeAll(request, new WebHookChannel(
-                    url, webhookSecret(), httpCaller, serializer));
-                responseObserver.onNext(GrpcCloudEventMapper.okResponse());
+                    url, secret, httpCaller, serializer));
+                // #5484: the fresh random secret rides back on the subscribe response so the
+                // receiver can verify X-Em-Signature on every push. (Legacy SDKs ignore the
+                // extra attribute; webhook receivers read it from the envelope directly.)
+                responseObserver.onNext(GrpcCloudEventMapper.withAttribute(
+                    GrpcCloudEventMapper.okResponse(), WEBHOOK_SECRET_ATTR, secret));
                 responseObserver.onCompleted();
                 log.info("grpc webhook subscriber: clientId={} url={}", clientId, url);
             } catch (RuntimeException e) {
@@ -512,9 +616,20 @@ public class EventMeshGrpcServer {
         }
     }
 
-    /** Webhook signing secret (fixed default; per-URL secrets are a follow-up like 1.x). */
+    /**
+     * #5484: a fresh 256-bit random secret per webhook subscription (hex, 64 chars) — the constant
+     * "eventmesh-grpc-webhook" let anyone forge deliveries to any receiver that verified
+     * signatures with the published default. Generated here; the caller is expected to hand it to
+     * the receiver out-of-band (the SDK does not carry it back over the wire).
+     */
     private String webhookSecret() {
-        return "eventmesh-grpc-webhook";
+        byte[] raw = new byte[32];
+        webhookRandom.nextBytes(raw);
+        StringBuilder hex = new StringBuilder(raw.length * 2);
+        for (byte b : raw) {
+            hex.append(String.format("%02x", b));
+        }
+        return hex.toString();
     }
 
     // ---- test accessors ----

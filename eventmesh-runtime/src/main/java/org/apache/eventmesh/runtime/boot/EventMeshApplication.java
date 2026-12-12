@@ -445,14 +445,37 @@ public class EventMeshApplication {
         }
         // #5411: optional legacy SDK gRPC bridge, started after the core servers so the ingress
         // it bridges onto is fully up. Pushes share the v2 delivery engine (WAL + retry/DLQ).
+        // #5484: the bridge is no longer an unauthenticated SSRF-grade open plane — a token is
+        // required and the webhook URL policy is deny-by-default.
         if (grpcPort >= 0) {
+            String grpcToken = System.getProperty("eventmesh.grpc.token", "");
+            if (grpcToken.isEmpty()) {
+                throw new IllegalStateException("eventmesh.grpc.port=" + grpcPort
+                    + " requires -Deventmesh.grpc.token=<secret>: the legacy gRPC bridge must not"
+                    + " start as an unauthenticated publish/subscribe plane");
+            }
+            // #5484: webhook URL policy from -Deventmesh.grpc.webhook.allowHosts / .allowPorts /
+            // .allowPrivate (deny-by-default like the agent tool's UrlGuard).
+            org.apache.eventmesh.common.util.UrlGuard webhookGuard = new org.apache.eventmesh.common.util.UrlGuard(
+                splitCsv(System.getProperty("eventmesh.grpc.webhook.allowHosts", "")),
+                Boolean.parseBoolean(System.getProperty("eventmesh.grpc.webhook.allowPrivate", "false")),
+                parseIntCsv(System.getProperty("eventmesh.grpc.webhook.allowPorts", "80,443"),
+                    java.util.Set.of(80, 443)),
+                "eventmesh.grpc.webhook.allowHosts");
             grpcBridge = new org.apache.eventmesh.runtime.grpc.EventMeshGrpcServer(
                 runtime.ingress(), grpcPort,
                 (url, body, headers) -> {
                     try {
-                        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                        // #5484: re-validate on every POST — the URL is only as trustworthy as the
+                        // subscribe-time check, and a per-call guard also covers config changes.
+                        // Redirects are never followed: a public URL must not bounce the push to an
+                        // internal address the policy would have rejected.
+                        webhookGuard.validate(java.net.URI.create(url));
+                        java.net.HttpURLConnection conn =
+                            (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
                         conn.setRequestMethod("POST");
                         conn.setDoOutput(true);
+                        conn.setInstanceFollowRedirects(false);
                         conn.setConnectTimeout(3_000);
                         conn.setReadTimeout(10_000);
                         for (java.util.Map.Entry<String, String> h : headers.entrySet()) {
@@ -466,9 +489,18 @@ public class EventMeshApplication {
                         throw new IllegalStateException("webhook POST failed: " + e.getMessage(), e);
                     }
                 },
-                event -> event.getData() == null ? new byte[0] : event.getData().toBytes());
+                event -> event.getData() == null ? new byte[0] : event.getData().toBytes())
+                .withToken(grpcToken)
+                .withWebhookGuard(webhookGuard);
+            // #5484: the bridge shares the traffic port's TLS material when configured — the
+            // bearer token rides plaintext HTTP/2 otherwise, which is only acceptable inside a
+            // trusted network or over TLS.
+            if (sslContext != null) {
+                grpcBridge.withTls(grpcTlsContext());
+            }
             grpcBridge.start();
-            log.info("legacy gRPC bridge started: port={}", grpcBridge.port());
+            log.info("legacy gRPC bridge started: port={} auth=bearer token webhookAllowHosts={}",
+                grpcBridge.port(), System.getProperty("eventmesh.grpc.webhook.allowHosts", ""));
         }
         log.info("EventMeshApplication started: traffic port={} admin port={} ws port={} a2a={} grpc={}",
             trafficBoundPort, adminBoundPort, wsBoundPort, a2aGateway != null, grpcBridge != null);
@@ -558,6 +590,90 @@ public class EventMeshApplication {
      */
     public int wsPort() {
         return wsBoundPort;
+    }
+
+    /** Split a comma-separated system property into a trimmed, empty-entry-free Set. */
+    private static java.util.Set<String> splitCsv(String value) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (value == null || value.isBlank()) {
+            return out;
+        }
+        for (String part : value.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                out.add(trimmed);
+            }
+        }
+        return out;
+    }
+
+    /** Split a comma-separated ports property; empty/blank entries fall back to the default. */
+    private static java.util.Set<Integer> parseIntCsv(String value, java.util.Set<Integer> defaults) {
+        java.util.Set<Integer> out = new java.util.LinkedHashSet<>();
+        if (value != null && !value.isBlank()) {
+            for (String part : value.split(",")) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                try {
+                    out.add(Integer.parseInt(trimmed));
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException(
+                        "port allow-list contains a non-numeric entry: " + trimmed, e);
+                }
+            }
+        }
+        return out.isEmpty() ? defaults : out;
+    }
+
+    /**
+     * #5484: netty SslContext for the gRPC bridge, rebuilt from the same
+     * {@code eventmesh.tls.keystore} material the traffic port uses (grpc-netty needs a netty
+     * SslContext, not a javax SSLContext).
+     */
+    private io.grpc.netty.shaded.io.netty.handler.ssl.SslContext grpcTlsContext() {
+        String keystore = System.getProperty("eventmesh.tls.keystore", "");
+        if (keystore.isEmpty()) {
+            return null;
+        }
+        try {
+            char[] pass = System.getProperty("eventmesh.tls.keystore.password", "").toCharArray();
+            // The shared eventmesh.tls.* material is a PKCS12/JKS keystore; netty's
+            // SslContextBuilder only accepts PEM pairs or a KeyManagerFactory, so build the
+            // KMF from the keystore exactly like TlsContextFactory does for the traffic port.
+            java.security.KeyStore keyStore = java.security.KeyStore.getInstance("PKCS12");
+            try (java.io.InputStream is = new java.io.FileInputStream(keystore)) {
+                keyStore.load(is, pass);
+            }
+            javax.net.ssl.KeyManagerFactory kmf =
+                javax.net.ssl.KeyManagerFactory.getInstance(
+                    javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(keyStore, pass);
+
+            io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder builder =
+                io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.configure(
+                    io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(kmf));
+
+            String trust = System.getProperty("eventmesh.tls.truststore", "");
+            if (!trust.isEmpty()) {
+                char[] trustPass = System.getProperty("eventmesh.tls.truststore.password", "")
+                    .toCharArray();
+                java.security.KeyStore trustStore = java.security.KeyStore.getInstance("PKCS12");
+                try (java.io.InputStream is = new java.io.FileInputStream(trust)) {
+                    trustStore.load(is, trustPass);
+                }
+                javax.net.ssl.TrustManagerFactory tmf =
+                    javax.net.ssl.TrustManagerFactory.getInstance(
+                        javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init(trustStore);
+                builder.trustManager(tmf);
+            }
+            return builder.build();
+        } catch (Exception e) {
+            throw new IllegalStateException("cannot build gRPC TLS context from "
+                + "eventmesh.tls.keystore=" + keystore + ": " + e.getMessage(), e);
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -723,10 +839,17 @@ public class EventMeshApplication {
 
         // Legacy SDK gRPC bridge (optional, issue #5411): -Deventmesh.grpc.port=10205 (0 = auto,
         // omit/negative = disabled - opt-in like the WS port; keeps the 1.x default warm).
+        // #5484: the bridge now REQUIRES -Deventmesh.grpc.token — it publishes/subscribes through
+        // the same ingress as the HTTP plane, so an unauthenticated port is an open plane.
         int grpcPort = Integer.getInteger("eventmesh.grpc.port", -1);
         if (grpcPort >= 0) {
+            if (System.getProperty("eventmesh.grpc.token", "").isEmpty()) {
+                throw new IllegalStateException("eventmesh.grpc.port=" + grpcPort
+                    + " requires -Deventmesh.grpc.token=<secret>: the legacy gRPC bridge must not"
+                    + " start as an unauthenticated publish/subscribe plane");
+            }
             app.withGrpcBridge(grpcPort);
-            log.info("legacy gRPC bridge enabled on port {}", grpcPort);
+            log.info("legacy gRPC bridge enabled on port {} (bearer token required)", grpcPort);
         }
 
         // A2A gateway (optional, issue #5405): -Deventmesh.a2a.enabled=true, port 10108 by

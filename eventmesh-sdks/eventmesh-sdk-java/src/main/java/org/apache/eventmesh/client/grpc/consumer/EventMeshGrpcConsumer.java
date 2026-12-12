@@ -22,6 +22,7 @@ import static java.util.stream.Collectors.toList;
 
 import org.apache.eventmesh.client.grpc.config.EventMeshGrpcClientConfig;
 import org.apache.eventmesh.client.grpc.util.EventMeshCloudEventBuilder;
+import org.apache.eventmesh.client.grpc.util.GrpcClientTokenInterceptor;
 import org.apache.eventmesh.client.tcp.common.EventMeshCommon;
 import org.apache.eventmesh.common.enums.EventMeshDataContentType;
 import org.apache.eventmesh.common.enums.EventMeshProtocolType;
@@ -88,9 +89,12 @@ public class EventMeshGrpcConsumer implements AutoCloseable {
 
     public void init() {
         this.channel = ManagedChannelBuilder.forAddress(clientConfig.getServerAddr(), clientConfig.getServerPort()).usePlaintext().build();
-        this.consumerClient = ConsumerServiceGrpc.newBlockingStub(channel);
-        this.consumerAsyncClient = ConsumerServiceGrpc.newStub(channel);
-        this.heartbeatClient = HeartbeatServiceGrpc.newBlockingStub(channel);
+        // #5484: attach Authorization: Bearer <token> when the config carries one.
+        io.grpc.Channel authed = GrpcClientTokenInterceptor.on(
+            channel, clientConfig.getToken());
+        this.consumerClient = ConsumerServiceGrpc.newBlockingStub(authed);
+        this.consumerAsyncClient = ConsumerServiceGrpc.newStub(authed);
+        this.heartbeatClient = HeartbeatServiceGrpc.newBlockingStub(authed);
         heartBeat();
     }
 
