@@ -27,7 +27,6 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 
@@ -44,8 +43,8 @@ class RocksDBOffsetStoreEncodingTest {
     void nonAsciiAndHashIdsRoundTrip(@TempDir Path tmp) throws Exception {
         Path dbDir = Files.createDirectory(tmp.resolve("offsets"));
         RocksDBOffsetStore store = new RocksDBOffsetStore(dbDir.toString());
-        String topic = "订单_#带#号"; // '#' AND non-ASCII in one topic
-        String clientId = "客户#01";
+        String topic = "\u8ba2\u5355_#\u5e26#\u53f7"; // '#' AND non-ASCII in one topic
+        String clientId = "\u5ba2\u6237#01";
         assertTrue(store.writeOffset(topic, clientId, 3, 111L));
         store.flush();
 

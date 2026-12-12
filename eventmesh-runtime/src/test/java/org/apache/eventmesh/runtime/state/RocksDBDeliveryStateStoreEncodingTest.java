@@ -27,7 +27,6 @@ import java.nio.file.Path;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 
@@ -48,8 +47,8 @@ class RocksDBDeliveryStateStoreEncodingTest {
     void nonAsciiTopicAndClientIdRoundTrip(@TempDir Path tmp) throws Exception {
         Path dbDir = Files.createDirectory(tmp.resolve("non-ascii"));
         RocksDBDeliveryStateStore store = new RocksDBDeliveryStateStore(dbDir.toString());
-        String topic = "订单-_TOPIC";
-        String clientId = "客户端-01";
+        String topic = "\u8ba2\u5355-_TOPIC"; // non-ASCII topic (CJK), kept as escapes for the ASCII-only source rule
+        String clientId = "\u5ba2\u6237\u7aef-01"; // non-ASCII clientId (CJK)
         store.put(record("d-1", topic, clientId));
         store.flush();
 
