@@ -226,7 +226,7 @@ class GrpcBridgeSecurityTest {
 
     /** Item 5 acceptance: a mixed-topic batch is split and each event lands on its own subject. */
     @Test
-    void mixedTopicBatchIsSplitPerTopic() {
+    void mixedTopicBatchIsSplitPerTopic() throws Exception {
         Metadata good = new Metadata();
         good.put(GrpcAuthInterceptor.AUTHORIZATION, "Bearer " + TOKEN);
         PublisherServiceGrpc.PublisherServiceBlockingStub stub =
