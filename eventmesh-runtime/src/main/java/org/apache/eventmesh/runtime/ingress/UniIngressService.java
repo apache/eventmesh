@@ -182,6 +182,12 @@ public class UniIngressService {
      * acknowledges the write.
      */
     public CompletableFuture<Void> publish(String topic, CloudEvent event) {
+        if (!validateIdSegment(topic, "topic")) {
+            CompletableFuture<Void> rejected = new CompletableFuture<>();
+            rejected.completeExceptionally(
+                new IllegalArgumentException("invalid topic: " + describeRejected(topic)));
+            return rejected;
+        }
         if (loadMeter != null && event.getData() != null) {
             loadMeter.recordInflow(event.getData().toBytes().length);
         }
@@ -225,6 +231,12 @@ public class UniIngressService {
      * MeshMessage TCP path via {@code MeshMessageFrameCodec}). Completes when storage acks the write.
      */
     public CompletableFuture<Void> publish(String topic, org.apache.eventmesh.common.wire.EventMeshFrame frame) {
+        if (!validateIdSegment(topic, "topic")) {
+            CompletableFuture<Void> rejected = new CompletableFuture<>();
+            rejected.completeExceptionally(
+                new IllegalArgumentException("invalid topic: " + describeRejected(topic)));
+            return rejected;
+        }
         if (loadMeter != null && frame.data() != null) {
             loadMeter.recordInflow(frame.data().length);
         }
@@ -311,6 +323,13 @@ public class UniIngressService {
      * @return the subscription id
      */
     public String subscribe(String topic, String clientId, DistributionMode mode, CloudEventFilter filter) {
+        // #5481: the state stores key on topic/clientId — reject characters that the legacy
+        // encodings could not represent safely (the V2 encodings are lossless, but admission
+        // keeps the id space sane and catches accidental separators early).
+        if (!validateIdSegment(topic, "topic") || !validateIdSegment(clientId, "clientId")) {
+            throw new IllegalArgumentException("invalid topic or clientId: "
+                + describeRejected(topic) + " / " + describeRejected(clientId));
+        }
         pushService.register(clientId);
         String subId = subscriptionManager.subscribe(topic, clientId, mode, filter, event -> {
             // No-op: the reliability layer (ReliableDispatcher) owns delivery, not this fire-and-
@@ -797,6 +816,20 @@ public class UniIngressService {
     }
 
     /**
+     * Subscriber negatively acknowledges a delivery (#5482): the delivery is not dropped — it
+     * is retried with backoff (and eventually dead-lettered) by the reliability layer. Used by
+     * subscribers that cannot currently process an event (e.g. no callback is registered yet)
+     * instead of silently acking it away.
+     *
+     * @param deliveryId the delivery to nack
+     * @param reason     the reason for the negative acknowledgement (logged by the dispatcher)
+     * @return {@code true} when the delivery was known and nacked
+     */
+    public boolean nack(String deliveryId, Throwable reason) {
+        return pushService.nack(deliveryId, reason);
+    }
+
+    /**
      * #5453: the client an in-flight delivery belongs to, or {@code null} when the delivery is
      * unknown here. The HTTP ACK edge compares it with the caller's client id so a third party
      * cannot complete (and thereby silently drop) another client's delivery.
@@ -807,9 +840,71 @@ public class UniIngressService {
 
     /**
      * Drive retry / DLQ. Call periodically from a scheduler.
+     *
+     * <p>#5481: scheduled via {@code ScheduledExecutorService.scheduleAtFixedRate}, whose contract
+     * silently CANCELS all later executions after the first thrown exception — one failing tick
+     * used to stop retries and DLQ forever (no error, no log). This entry point now catches
+     * {@code Throwable}, logs, counts the failure, and returns {@code -1} so the periodic task
+     * keeps running. Direct callers that want the raw behavior still have
+     * {@link #dispatcherTickUnchecked()}.</p>
      */
     public int dispatcherTick() {
+        try {
+            return dispatcher.tick();
+        } catch (Throwable t) {
+            tickFailures.incrementAndGet();
+            log.warn("dispatcher tick failed (failures={}) — later ticks continue",
+                tickFailures.get(), t);
+            return -1;
+        }
+    }
+
+    /** #5481: the unwrapped {@link #dispatcherTick()} — for tests / direct callers. */
+    public int dispatcherTickUnchecked() {
         return dispatcher.tick();
+    }
+
+    /** #5481: cumulative dispatcher-tick failures (the scheduler silently swallowing them). */
+    private final java.util.concurrent.atomic.AtomicLong tickFailures =
+        new java.util.concurrent.atomic.AtomicLong();
+
+    /** #5481: diagnostic counter of tick failures. */
+    public long dispatcherTickFailures() {
+        return tickFailures.get();
+    }
+
+    /**
+     * #5481: admission check for topic/clientId segments. These ids become RocksDB keys and
+     * pipe-encoded record fields in the state stores; the V2 encodings are lossless, but the
+     * characters below are still rejected so that (a) pre-upgrade stores on mixed-version
+     * clusters never see an unrepresentable id, and (b) an accidental separator or control
+     * character fails fast at the API edge instead of corrupting a persisted record.
+     *
+     * <p>Allowed: any printable non-ISO-control Unicode character except {@code |} and {@code #},
+     * length 1..255, no leading/trailing whitespace.</p>
+     */
+    static boolean validateIdSegment(String s, String what) {
+        if (s == null || s.isEmpty() || s.length() > 255) {
+            return false;
+        }
+        if (s.charAt(0) == ' ' || s.charAt(s.length() - 1) == ' ') {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '|' || c == '#' || c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** #5481: short, log-safe description of a rejected id (never dumps the raw value). */
+    static String describeRejected(String s) {
+        if (s == null) {
+            return "null";
+        }
+        return "len=" + s.length() + (s.isEmpty() ? " (empty)" : "");
     }
 
     /**
