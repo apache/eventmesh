@@ -42,7 +42,7 @@ jobs:
           echo
           docker logs em-smoke 2>&1 | tail -20
 
-      - name: Subscribe / publish / poll round trip
+      - name: Subscribe / publish / poll round trip (BROADCAST)
         run: |
           # subscribe BEFORE publish (same order as the runtime ITs; the pull-loop
           # covers offset 0 for pre-existing subscribers)
@@ -60,6 +60,54 @@ jobs:
 
           curl -s "http://localhost:10105/events/poll?clientId=smoke-client&topics=smoke&timeout=10000" | tee poll.json
           grep -q "smoke-1" poll.json && echo "POLL: event delivered"
+
+      - name: Load-balanced round trip (LOAD_BALANCE, two subscribers)
+        run: |
+          # two clients subscribe the SAME topic in LOAD_BALANCE mode: each event
+          # must be delivered to exactly ONE of them (not broadcast), none lost.
+          for c in a b; do
+            code=$(curl -s -o sub-lb-$c.json -w "%{http_code}" -X POST http://localhost:10105/events/subscribe \
+              -H "Content-Type: application/json" \
+              -d "{\"clientId\":\"smoke-lb-$c\",\"topic\":\"smoke-lb\",\"mode\":\"LOAD_BALANCE\"}")
+            echo "subscribe $c http=$code body=$(cat sub-lb-$c.json)"
+            [ "$code" = "200" ] || [ "$code" = "202" ]
+          done
+
+          for i in 1 2 3 4; do
+            code=$(curl -s -o pub-lb-$i.json -w "%{http_code}" -X POST "http://localhost:10105/events/publish?topic=smoke-lb" \
+              -H "Content-Type: application/cloudevents+json" \
+              -d "{\"specversion\":\"1.0\",\"id\":\"smoke-lb-$i\",\"source\":\"/smoke\",\"type\":\"smoke.event\",\"datacontenttype\":\"application/json\",\"data\":{\"n\":$i}}")
+            echo "publish $i http=$code body=$(cat pub-lb-$i.json)"
+            [ "$code" = "200" ] || [ "$code" = "202" ]
+          done
+
+          # poll both clients (separately, so per-subscriber attribution is kept)
+          # until every published id has been observed
+          : > lb-a.txt
+          : > lb-b.txt
+          for round in 1 2 3 4 5; do
+            curl -s "http://localhost:10105/events/poll?clientId=smoke-lb-a&topics=smoke-lb&timeout=3000" >> lb-a.txt
+            curl -s "http://localhost:10105/events/poll?clientId=smoke-lb-b&topics=smoke-lb&timeout=3000" >> lb-b.txt
+            found=$(cat lb-a.txt lb-b.txt | grep -o 'smoke-lb-[0-9]' | sort -u | wc -l)
+            echo "round $round: distinct ids = $found/4"
+            [ "$found" -ge 4 ] && break
+          done
+
+          a_ids=$(grep -o 'smoke-lb-[0-9]' lb-a.txt | sort -u)
+          b_ids=$(grep -o 'smoke-lb-[0-9]' lb-b.txt | sort -u)
+          distinct=$(printf '%s\n%s\n' "$a_ids" "$b_ids" | sort -u | grep -c 'smoke-lb-[0-9]')
+          duplicates=$(printf '%s\n%s\n' "$a_ids" "$b_ids" | sort | uniq -d | wc -l)
+          a_n=$(printf '%s' "$a_ids" | grep -c 'smoke-lb-' || true)
+          b_n=$(printf '%s' "$b_ids" | grep -c 'smoke-lb-' || true)
+          echo "clientA got: $(echo $a_ids | tr '\n' ' ')  clientB got: $(echo $b_ids | tr '\n' ' ')"
+          echo "distinct=$distinct duplicates=$duplicates a_n=$a_n b_n=$b_n"
+          # not lost
+          [ "$distinct" = "4" ]
+          # not duplicated (no id handed to both consumers, none re-delivered)
+          [ "$duplicates" = "0" ]
+          # the load actually spread: neither subscriber starved
+          [ "$a_n" -gt 0 ] && [ "$b_n" -gt 0 ]
+          echo "LB: 4 events split $a_n/$b_n across two subscribers, none lost, none duplicated"
 
       - name: Dump logs on failure
         if: failure()
