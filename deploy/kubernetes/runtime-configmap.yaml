@@ -33,3 +33,10 @@ data:
     # itself is selected by EVENTMESH_STORAGE_TYPE on the pod).
     eventMesh.server.kafka.namesrvAddr=my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
     eventMesh.server.rocketmq.namesrvAddr=my-rocketmq-name-server.rocketmq.svc.cluster.local:9876
+    #
+    # Secure-by-default posture (#5487a): containers default to
+    # eventmesh.security.mode=required — the runtime REFUSES to start with no credential
+    # source. The runtime StatefulSet supplies the token from the eventmesh-admin-token
+    # Secret (see runtime-statefulset.yaml + runtime-secret.yaml); override the mode here
+    # only when you deliberately run a dev-only, unauthenticated instance.
+    eventmesh.security.mode=required

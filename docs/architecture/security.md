@@ -60,6 +60,25 @@ When no gate is installed the runtime behaves as before (open) — but new
 endpoints are expected to install one, and embedders can fail closed at boot
 before serving traffic.
 
+## Container / deployment posture: secure-by-default (issue #5487a)
+
+The **image and Kubernetes manifests default to `eventmesh.security.mode=required`** —
+the runtime refuses to start unless a credential source is configured. This
+reverses the old dev-friendly posture (default `warn` = start unauthenticated and
+log a banner) for packaged deployments; a single-tenant development instance can
+still opt out by setting `eventmesh.security.mode=warn` (or `disabled`) explicitly.
+
+- `deploy/kubernetes/runtime-configmap.yaml` sets `eventmesh.security.mode=required`.
+- `deploy/kubernetes/runtime-secret.yaml` carries a `security` value; the StatefulSet
+  injects it as `-Deventmesh.security.tokens=$(EVENTMESH_SECURITY_TOKEN)`.
+- The image tag is pinned (not `latest`) so a registry push cannot silently change
+  the security posture of an already-deployed cluster.
+
+An embedder that starts its own `EventMeshApplication` keeps the `warn` default —
+`required` is a deployment-time choice, enforced via
+`SecurityProfile.from(props)` → `IllegalStateException` when the mode is `required`
+and no tokens are set.
+
 ## Rate limiting (per-topic)
 
 `UniIngressService` enforces an optional per-topic token bucket
