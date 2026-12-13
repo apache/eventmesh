@@ -96,6 +96,10 @@ public class UniHttpServer {
      */
     private static final String ADMIN_TOKEN_PROPERTY = "eventmesh.security.adminToken";
 
+    /** #5480: accepted shape of a mode-2 (free-form, capability-style) session key. */
+    private static final java.util.regex.Pattern MODE2_SESSION_KEY =
+        java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{15,127}");
+
     private final UniIngressService ingress;
     private final UniAdminService admin;
     private final ObjectMapper mapper = new ObjectMapper();
@@ -459,8 +463,19 @@ public class UniHttpServer {
         throws IOException {
         GateTarget target = resolver.resolve(exchange);
         if (isControlPlanePath(exchange.getRequestURI().getPath())) {
-            if (!authenticateControlPlane(exchange, target)) {
+            // #5454/#5480: fail-closed control-plane authentication, checked before the
+            // data-plane gate (whose token must NOT grant control-plane access). Two credential
+            // classes: the admin token (isAdmin, full control) or a bound identity credential
+            // (the caller is that principal). The resolved identity is attached to the target so
+            // participant checks derive from the authenticated principal.
+            ControlPlaneCredential credential = resolveControlPlaneCredential(exchange);
+            if (credential == null) {
                 return;
+            }
+            if (credential.identity() == null) {
+                target.isAdmin = true;
+            } else {
+                target.identity = credential.identity();
             }
             handler.handle(exchange, target);
             return;
@@ -483,73 +498,111 @@ public class UniHttpServer {
     }
 
     /**
-     * #5454 / #5480: fail-closed control-plane authentication. Accepts either the administrative
-     * token ({@code target.isAdmin = true}) or a bound participant credential resolved via
-     * {@link IdentityResolver} ({@code target.identity != null}). When neither is configured,
-     * answers 503 so an operator can never expose the agent registry or another party's session.
+     * #5480: the resolved control-plane credential. {@code identity == null} means the
+     * administrative token (full control, trusted operator); otherwise the credential is bound in
+     * the identity map and the caller <i>is</i> that principal — it may only act as itself.
      */
-    private boolean authenticateControlPlane(HttpExchange exchange, GateTarget target) throws IOException {
+    private record ControlPlaneCredential(
+        org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity) {
+    }
+
+    /**
+     * #5454/#5480: fail-closed control-plane authentication. Two credential classes are accepted:
+     * <ol>
+     *   <li>the administrative token — full control, trusted operator;</li>
+     *   <li>a credential bound in the {@code -Deventmesh.security.identities} map — a per-client /
+     *       per-agent credential whose principal is the bound {@code clientId}. This is what
+     *       first-party SDK clients and agent runtimes present, so end users never need the admin
+     *       token to open a session or register an agent.</li>
+     * </ol>
+     * Anything else is rejected; when no control-plane credential is configured at all the plane
+     * is fail-closed (503). Comparisons are constant-time.
+     *
+     * @return the credential, or {@code null} when the request was rejected (response written)
+     */
+    private ControlPlaneCredential resolveControlPlaneCredential(HttpExchange exchange) throws IOException {
         String header = exchange.getRequestHeaders().getFirst("Authorization");
-        String token = adminToken;
-        if (token != null && !token.isEmpty() && constantTimeEquals("Bearer " + token, header)) {
-            target.isAdmin = true;
-            return true;
+        if (adminToken != null && !adminToken.isEmpty()
+            && constantTimeEquals("Bearer " + adminToken, header)) {
+            return new ControlPlaneCredential(null);
         }
         if (identityResolver != null) {
             org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity =
                 identityResolver.resolve(header);
-            if (identity == null) {
-                log.warn("control-plane request rejected from {}: {} requires a valid Bearer credential",
-                    exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
-                writeJson(exchange, 401, error("unauthorized: valid Bearer credential required"));
-                return false;
+            if (identity != null) {
+                return new ControlPlaneCredential(identity);
             }
-            target.identity = identity;
-            return true;
         }
-        if (token == null || token.isEmpty()) {
-            writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
-                + ADMIN_TOKEN_PROPERTY + "=<secret> or -Deventmesh.security.identities=... to enable it"));
-            return false;
+        if (adminToken == null || adminToken.isEmpty()) {
+            if (identityResolver == null) {
+                writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
+                    + ADMIN_TOKEN_PROPERTY + "=<secret> or -D"
+                    + org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY
+                    + "=token=tenant[:client],... to enable it"));
+                return null;
+            }
+            // Per-client credentials are configured; an unknown one is simply unauthenticated.
+            writeJson(exchange, 401, error("unauthorized: unknown control-plane credential"));
+            return null;
         }
         log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
             exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
         writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
-            + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + ">"));
-        return false;
+            + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + "> or a credential bound in "
+            + org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY));
+        return null;
     }
 
     /**
-     * #5454 / #5480: a session may only be read, written or torn down by an admin or one of its
-     * participants ({@code clientId} / {@code agentId} from the session record). For non-admin
-     * callers, the participant identity is derived strictly from the authenticated principal
-     * ({@code target.identityClientId()}), never from untrusted request parameters alone.
+     * #5454/#5480: a session may only be read, written or torn down by one of its participants
+     * ({@code clientId} / {@code agentId} from the session record). Holding a valid control-plane
+     * credential is not enough — otherwise any caller could replay another party's persisted
+     * session chunks or inject into its stream.
+     *
+     * <p>#5480 mode-2 keys are capabilities, not owned sessions. A mode-2 pub/sub key is never opened
+     * through the matchmaker, and its publisher and subscriber are deliberately different
+     * principals, so ownership cannot be derived from the first caller — recording one would lock
+     * the legitimate counterparty out. Any authenticated control-plane caller that knows the key may
+     * use it, nothing is persisted, and the key must therefore be unguessable
+     * ({@link #isMode2SessionKey}). Mode-1 paths (stream/close) keep #5454's strict 404.</p>
      *
      * @return true when the caller may proceed; otherwise the response has been written
      */
     private boolean verifySessionParticipant(HttpExchange exchange, GateTarget target, String sessionId)
         throws IOException {
+        String caller = target.identityClientId();
+        String claimed = participantOf(exchange, target);
+        // #5480: a bound credential *is* its principal — declaring a different id in the body or
+        // query is a spoof attempt on every session path, mode 1 and mode 2 alike.
+        if (caller != null && !caller.isEmpty() && claimed != null && !claimed.equals(caller)) {
+            log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
+                caller, claimed, sessionId);
+            writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
+            return false;
+        }
         org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta meta = sessionMeta(sessionId);
         if (meta == null) {
+            String path = exchange.getRequestURI().getPath();
+            if (path.startsWith("/session/publish/") || path.startsWith("/session/subscribe/")) {
+                if (!isMode2SessionKey(sessionId)) {
+                    writeJson(exchange, 400, error("mode-2 session key must be 16-128 characters of "
+                        + "[A-Za-z0-9._-], starting with a letter or digit"));
+                    return false;
+                }
+                // Capability semantics: the key is the shared secret between the two parties, so no
+                // owner is recorded and nothing is written to the session store.
+                return true;
+            }
             writeJson(exchange, 404, error("no such session"));
             return false;
         }
-        String caller = target.identityClientId();
         if (caller == null || caller.isEmpty()) {
             // #5454 invariant: an admin (unbound) credential is still not a free pass — it may
             // only act on behalf of a participant asserted in the body/query, exactly like the
             // legacy admin path. A bound credential never reaches this branch.
-            caller = target.isAdmin ? participantOf(exchange, target) : null;
+            caller = target.isAdmin ? claimed : null;
             if (caller == null) {
                 writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
-                return false;
-            }
-        } else {
-            String claimed = participantOf(exchange, target);
-            if (claimed != null && !claimed.equals(caller)) {
-                log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
-                    caller, claimed, sessionId);
-                writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
                 return false;
             }
         }
@@ -559,6 +612,16 @@ public class UniHttpServer {
             return false;
         }
         return true;
+    }
+
+    /**
+     * #5480: a mode-2 session key doubles as the shared secret between its publisher and
+     * subscriber, and it is also a segment of the lite topic name — so it must be unguessable and
+     * free of path characters: 16-128 characters from {@code [A-Za-z0-9._-]}, starting with a letter
+     * or digit.
+     */
+    private static boolean isMode2SessionKey(String sessionId) {
+        return sessionId != null && MODE2_SESSION_KEY.matcher(sessionId).matches();
     }
 
     /** The participant the caller claims to be: body {@code clientId}/{@code agentId}/{@code participantId}, else query. */

@@ -116,6 +116,9 @@ class StreamingSdkE2ETest {
 
         static final long AWAIT_SEC = 30L;
 
+        /** #5480: deterministic control-plane credential for this test runtime. */
+        static final String CONTROL_TOKEN = "test-admin-token";
+
         final String agentParent = "em5-agent-sdk-" + System.nanoTime();
         final String clientParent = "em5-client-sdk-" + System.nanoTime();
         /** Captures each mock-LLM request body (for model/context assertions). */
@@ -186,15 +189,19 @@ class StreamingSdkE2ETest {
                 ? new SessionRouter(ingress, sessionRegistry, strategy, 120_000L)
                 : new SessionRouter(ingress, sessionRegistry, strategy, 120_000L, 300_000L, ssp);
             app.withAgentRegistrar(agentRegistrar).withMatchmaker(matchmaker).withSessionRouter(sessionRouter);
+            // #5480: a deterministic control-plane credential so the /agent/* + /session/* plane is
+            // not fail-closed in this test JVM (no global system property is set).
+            app.withControlPlaneToken(CONTROL_TOKEN);
             app.start();
             trafficPort = app.trafficPort();
 
             // Register the agent over the HTTP control plane (subscribe its channel next).
             agentId = "agent-sdk-" + System.nanoTime();
-            control = new AgentControlClient("http://localhost:" + trafficPort);
+            control = new AgentControlClient("http://localhost:" + trafficPort, CONTROL_TOKEN);
             control.register(agentId, List.of(TEST_MODEL), 100);
             agentClient = CloudEventsClient.builder()
-                .runtimeUrl("http://localhost:" + trafficPort).clientId(agentId).build();
+                .runtimeUrl("http://localhost:" + trafficPort).clientId(agentId)
+                .bearerToken(CONTROL_TOKEN).build();
 
             // LLM: real gateway (E2EConfig) for useRealLlm modes; else in-process mock (Ev/ent/Mesh/[DONE]).
             OpenAiLlmClient llm = buildLlm();
@@ -217,10 +224,11 @@ class StreamingSdkE2ETest {
             });
             Thread.sleep(500L); // let the agent's poll loop start
 
-            // The SDK client UNDER TEST (the caller).
+            // The SDK client UNDER TEST (the caller) — carries the control-plane credential (#5480).
             sdkClient = CloudEventsClient.builder()
                 .runtimeUrl("http://localhost:" + trafficPort)
                 .clientId("sdk-caller-" + System.nanoTime())
+                .bearerToken(CONTROL_TOKEN)
                 .pollIntervalMs(100L).build();
             log.info("StreamingSdkE2ETest booted: trafficPort={} agentId={} broker={}",
                 trafficPort, agentId, namesrv);
@@ -388,6 +396,7 @@ class StreamingSdkE2ETest {
             HttpURLConnection conn = (HttpURLConnection) new URL("http://localhost:" + trafficPort + path)
                 .openConnection();
             conn.setRequestMethod("POST");
+            conn.setRequestProperty("Authorization", "Bearer " + CONTROL_TOKEN);
             int code = conn.getResponseCode();
             conn.disconnect();
             return code;
@@ -546,7 +555,8 @@ class StreamingSdkE2ETest {
             // Publish from a second client (same runtime) — the cross-process/cross-time value of MQ.
             CloudEventsClient pubClient = CloudEventsClient.builder()
                 .runtimeUrl("http://localhost:" + trafficPort)
-                .clientId("ps-pub-" + System.nanoTime()).build();
+                .clientId("ps-pub-" + System.nanoTime())
+                .bearerToken(CONTROL_TOKEN).build();
             try {
                 SessionPublisher pub = pubClient.openSessionPublisher(sessionId);
                 pub.publish("alpha", false);
@@ -580,7 +590,17 @@ class StreamingSdkE2ETest {
         void demoMainRunsWithoutError() throws Exception {
             // The demo's main() exercises a single-turn forEach call + a multi-turn session.
             // It returns normally on success; any failure (timeout, stream error) throws.
-            StreamingCallDemo.main(new String[] {"http://localhost:" + trafficPort, "hello"});
+            // #5480: supply the demo's bearer token (system property) for the closed control plane.
+            String prev = System.setProperty("eventmesh.demo.token", CONTROL_TOKEN);
+            try {
+                StreamingCallDemo.main(new String[] {"http://localhost:" + trafficPort, "hello"});
+            } finally {
+                if (prev == null) {
+                    System.clearProperty("eventmesh.demo.token");
+                } else {
+                    System.setProperty("eventmesh.demo.token", prev);
+                }
+            }
         }
     }
 }

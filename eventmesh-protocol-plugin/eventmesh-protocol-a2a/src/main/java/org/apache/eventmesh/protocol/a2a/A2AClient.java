@@ -366,18 +366,22 @@ public class A2AClient implements AutoCloseable {
         HttpResponse response = executeWithAuth(get);
         String respBody = response.getEntity() != null
             ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "[]";
-        List<Map<String, Object>> cards = objectMapper.readValue(respBody,
-            new com.fasterxml.jackson.core.type.TypeReference<List<Map<String, Object>>>() {
+            : "{}";
+        // #5482: the gateway returns an {"agents": [...]} envelope, not a bare array.
+        java.util.Map<String, Object> envelope = objectMapper.readValue(respBody,
+            new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {
             });
+        Object agents = envelope.get("agents");
         List<String> names = new ArrayList<>();
-        for (Map<String, Object> card : cards) {
-            Object name = card.get("name");
-            if (name == null) {
-                name = card.get("id");
-            }
-            if (name != null) {
-                names.add(name.toString());
+        if (agents instanceof List) {
+            for (Object o : (List<?>) agents) {
+                if (o instanceof Map) {
+                    Map<?, ?> card = (Map<?, ?>) o;
+                    Object name = card.get("agentId") != null ? card.get("agentId") : card.get("name");
+                    if (name != null) {
+                        names.add(name.toString());
+                    }
+                }
             }
         }
         return names;

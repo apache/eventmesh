@@ -65,6 +65,9 @@ public class CloudEventsClient {
 
     private final String baseUrl;
     private final String clientId;
+    /** #5480: optional control-plane bearer token. When set, every HTTP call attaches
+     *  {@code Authorization: Bearer <token>} so the SDK can authenticate against a runtime
+     *  whose agent/session control plane is fail-closed. Null = unauthenticated (open dev runtime). */
     /** Base URL of the runtime's WebSocket push server (separate port from {@link #baseUrl}); null
      *  means subscribeWs falls back to {@link #baseUrl}. */
     private final String wsBaseUrl;
@@ -87,8 +90,9 @@ public class CloudEventsClient {
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean> liteSubs =
         new java.util.concurrent.ConcurrentHashMap<>();
 
-    CloudEventsClient(String runtimeUrl, String clientId, long pollIntervalMs, String wsUrl) {
-        this(runtimeUrl, clientId, pollIntervalMs, wsUrl, null);
+    CloudEventsClient(String runtimeUrl, String clientId, long pollIntervalMs, String wsUrl, String bearerToken) {
+        this(runtimeUrl, clientId, pollIntervalMs, wsUrl,
+            (bearerToken == null || bearerToken.isEmpty()) ? null : () -> bearerToken);
     }
 
     CloudEventsClient(String runtimeUrl, String clientId, long pollIntervalMs, String wsUrl,
@@ -123,7 +127,7 @@ public class CloudEventsClient {
      * not long-poll subscriptions, so it never submits to the executor).
      */
     public CloudEventsClient withBaseUrl(String url) {
-        return new CloudEventsClient(url, this.clientId, this.pollIntervalMs, this.wsBaseUrl);
+        return new CloudEventsClient(url, this.clientId, this.pollIntervalMs, this.wsBaseUrl, this.tokenSupplier);
     }
 
     public static CloudEventsClientBuilder builder() {
@@ -395,9 +399,14 @@ public class CloudEventsClient {
         return resp.forEach(handler).whenComplete((v, ex) -> resp.close());
     }
 
-    /** {@code POST /session/close/{sessionId}} — drop the session (best-effort). */
+    /**
+     * {@code POST /session/close/{sessionId}} — drop the session (best-effort). The body carries
+     * this client's {@code clientId} so the control plane can verify it is a participant even for
+     * unbound (admin-token) callers (#5480).
+     */
     public void closeSession(String sessionId) {
-        postBytes(baseUrl + "/session/close/" + enc(sessionId), new byte[0], "application/json");
+        postBytes(baseUrl + "/session/close/" + enc(sessionId),
+            json(mapper.createObjectNode().put("clientId", clientId)), "application/json");
     }
 
     /** This client's configured clientId (used by one-shot calls). */
@@ -428,8 +437,11 @@ public class CloudEventsClient {
      */
     public StreamingResponse openStreamResponse(String sessionId, String agentId,
                                                 StreamRequest req, Runnable onClose) {
+        // #5480: stamp the caller's clientId into the turn body so the control plane can verify
+        // the participant even when the caller holds an unbound (admin) credential.
+        StreamRequest stamped = clientId == null ? req : req.toBuilder().clientId(clientId).build();
         return DefaultStreamingResponse.start(baseUrl, mapper, sessionId, agentId,
-            req.toJsonString(), DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, onClose, tokenSupplier);
+            stamped.toJsonString(), DefaultStreamingResponse.DEFAULT_QUEUE_CAPACITY, onClose, tokenSupplier);
     }
 
     /**
@@ -527,7 +539,7 @@ public class CloudEventsClient {
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + "/events/stream?clientId=" + enc(clientId)).openConnection();
                 conn.setRequestProperty("Accept", "text/event-stream");
-                applyAuth(conn);
+                applyAuth(conn); // #5480: the SSE stream may sit behind the gate
                 conn.setReadTimeout(0); // long-lived stream
                 try (java.io.BufferedReader reader = new java.io.BufferedReader(
                     new java.io.InputStreamReader(conn.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
@@ -581,7 +593,14 @@ public class CloudEventsClient {
                 return t;
             }))
             .build();
-        java.util.concurrent.CompletableFuture<java.net.http.WebSocket> wsConnect = wsHttpClient.newWebSocketBuilder()
+        // #5480: the WS handshake carries the bearer credential when one is configured, so the
+        // push plane authenticates the same client the gate already authenticated on subscribe.
+        java.net.http.WebSocket.Builder wb = wsHttpClient.newWebSocketBuilder();
+        String wsToken = tokenSupplier == null ? null : tokenSupplier.get();
+        if (wsToken != null && !wsToken.isBlank()) {
+            wb.header("Authorization", "Bearer " + wsToken);
+        }
+        java.util.concurrent.CompletableFuture<java.net.http.WebSocket> wsConnect = wb
             .buildAsync(java.net.URI.create(wsUrl), new java.net.http.WebSocket.Listener() {
                 @Override
                 public java.util.concurrent.CompletionStage<?> onText(java.net.http.WebSocket ws, CharSequence data, boolean last) {
@@ -755,7 +774,6 @@ public class CloudEventsClient {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", contentType);
-            applyAuth(conn);
             applyAuth(conn);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(60000);

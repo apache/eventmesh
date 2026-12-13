@@ -103,6 +103,19 @@ public class EventMeshApplication {
         return this;
     }
 
+    /**
+     * #5480: explicit control-plane credential for the {@code /agent/*} + {@code /session/*}
+     * endpoints — overrides {@code -Deventmesh.security.adminToken} for embedders that boot the
+     * session layer programmatically (tests / in-process apps) without touching global system
+     * properties. Null keeps the system-property behaviour (unset = fail-closed 503).
+     */
+    public EventMeshApplication withControlPlaneToken(String token) {
+        this.controlPlaneToken = token;
+        return this;
+    }
+
+    private String controlPlaneToken;
+
     /** Wire the v2 session matchmaker (enables {@code POST /session/open|close}, §5②⑤). */
     public EventMeshApplication withMatchmaker(org.apache.eventmesh.runtime.session.Matchmaker matchmaker) {
         this.matchmaker = matchmaker;
@@ -391,13 +404,21 @@ public class EventMeshApplication {
                 org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY,
                 org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY);
         }
-        // #5454: the agent/session control plane needs its own credential; without one every
+        // #5454/#5480: the agent/session control plane needs its own credential — either the
+        // administrative token or per-client/agent identity-map credentials; without either every
         // /agent/* and /session/* endpoint answers 503.
         if ((agentRegistrar != null || matchmaker != null || sessionRouter != null)
+            && controlPlaneToken == null
             && System.getProperty("eventmesh.security.adminToken") == null
-            && System.getProperty("eventmesh.admin.token") == null) {
+            && System.getProperty("eventmesh.admin.token") == null
+            && System.getProperty(
+                org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY) == null) {
             log.error("agent/session control plane is LOCKED: set -Deventmesh.security.adminToken=<secret> "
-                + "to enable /agent/* and /session/*");
+                + "or -D{}=token=tenant[:client],... to enable /agent/* and /session/*",
+                org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY);
+        }
+        if (controlPlaneToken != null) {
+            httpServer.withAdminToken(controlPlaneToken);
         }
         if (agentRegistrar != null) {
             httpServer.withAgentRegistrar(agentRegistrar);
