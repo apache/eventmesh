@@ -33,17 +33,20 @@ import lombok.extern.slf4j.Slf4j;
  * <p>This is a pure HTTP client demo that connects to a running A2A Gateway Server.
  * It does NOT depend on any runtime server-side classes.
  *
- * <p>Prerequisites:
- * <ol>
- *   <li>Start the A2A Gateway Server first:
- *       <pre>java org.apache.eventmesh.runtime.a2a.A2AGatewayServer</pre>
- *       (server listens on port 10108 by default, with a pre-registered weather-agent)</li>
- *   <li>Then run this client demo.</li>
- * </ol>
+ * <p>Prerequisites (#5482): start the runtime with the A2A gateway enabled first:
+ * <pre>java -Deventmesh.a2a.enabled=true -Deventmesh.a2a.port=10108 \
+ *      -Deventmesh.storage.type=memory org.apache.eventmesh.runtime.boot.EventMeshApplication</pre>
+ * The gateway does NOT pre-register any mock agent — before this demo can submit tasks,
+ * register a real agent first (see the E2E test / docs/feature/a2a.md), e.g.:
+ * <pre>curl -X POST http://localhost:10108/a2a/agents \
+ *      -H 'Content-Type: application/json' \
+ *      -d '{"name":"weather-agent","description":"weather","version":"1.0.0"}'</pre>
+ * and run an agent process that subscribes to its request topic and replies on
+ * {@code .../response/{gatewayId}/{taskId}}.</p>
  *
  * <p>Flow:
  * <pre>
- *   Client -HTTP-&gt; Gateway Server -InMemory-&gt; Weather Agent -&gt; Gateway -&gt; Client
+ *   Client -HTTP-&gt; Gateway (EventMeshApplication) -CloudEvents-over-MQ-&gt; Agent -&gt; Gateway -&gt; Client
  * </pre>
  */
 @Slf4j

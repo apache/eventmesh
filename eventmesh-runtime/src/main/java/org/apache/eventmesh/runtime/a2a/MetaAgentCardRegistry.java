@@ -86,6 +86,10 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
         applyChange(key, value, false);
     }
 
+    // #5482: the Meta registry holds the card durably cluster-wide; liveness TTL is not part
+    // of the Meta key-value model, so a TTL registration degrades to a plain registration
+    // (the default method's behaviour). Heartbeat is likewise a live-check no-op.
+
     @Override
     public boolean removeCard(AgentIdentity id) {
         if (id == null || id.getAgentId() == null) {

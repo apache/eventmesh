@@ -110,9 +110,9 @@ The core protocol logic resides in the `eventmesh-protocol-plugin` module.
 *   **`A2AProtocolConstants`**: Defines standard operations like `task/get`, `message/sendStream`.
 *   **`JsonRpc*` Models**: Strictly typed POJOs for JSON-RPC 2.0 compliance.
 *   **`AgentCard` / `AgentSkill` / `AgentInterface`**: Agent capability discovery models.
-*   **`A2ATopicFactory`**: Topic naming and parsing utility (request/response/status topics).
+*   **`A2ATopicFactory`**: Topic naming and parsing utility (request/response/status topics). Topics use the `/` path convention (Pulsar/MQTT style); Kafka's legal charset `[a-zA-Z0-9._-]` does not include `/` — the memory storage (default) and Pulsar-style backends accept these names as-is, other backends must translate at the plugin boundary (#5482).
 *   **`A2AClient`**: Java SDK for agent developers — AgentCard registration, task submission (sync/async), task status query, heartbeat, and transport-based request handling. Returns typed `TaskResult` objects.
-*   **`A2AMessageTransport`**: Transport-agnostic pub/sub interface (InMemory implementation for dev/testing).
+*   **`A2AMessageTransport`**: Transport-agnostic pub/sub interface. The runtime transport is `EventMeshA2ATransport` (bridged onto the uni ingress, exact-topic routing); in-process tests use fakes.
 
 ### 3.3 Gateway Runtime Architecture (`eventmesh-runtime`)
 
@@ -123,15 +123,17 @@ graph TD
     Client["Client / A2AClient SDK"] -- "HTTP REST" --> Server["A2AGatewayServer<br/>(Netty HTTP)"]
     Server --> Handler["A2AGatewayHttpHandler"]
     Handler --> GwService["A2AGatewayService"]
-    GwService --> Registry["TaskRegistry<br/>(state machine + TTL)"]
-    GwService --> Transport["InMemoryA2AMessageTransport"]
-    GwService --> PubSub["A2APublishSubscribeService<br/>(AgentCard discovery)"]
-    Transport -- "publish/subscribe" --> Agent["Target Agent"]
-    Agent -- "response event" --> Transport
+    GwService --> Store["TaskStore<br/>(RocksDB / Meta, epoch-protected)"]
+    GwService --> Cards["AgentCardRegistry<br/>(InMemory TTL / Meta)"]
+    GwService --> Transport["EventMeshA2ATransport<br/>(exact-topic routing, #5482)"]
+    Transport -- "publish/subscribe (CloudEvents-over-MQ)" --> Ingress["UniIngressService"]
+    Ingress -- "agent request topic" --> Agent["Target Agent"]
+    Agent -- "per-task response topic" --> Ingress
+    Ingress --> Transport
     Transport --> GwService
 
     style Server fill:#f9f,stroke:#333,stroke-width:2px
-    style Registry fill:#cfc,stroke:#333
+    style Store fill:#cfc,stroke:#333
     style Transport fill:#ccf,stroke:#333
 ```
 
@@ -139,13 +141,11 @@ graph TD
 
 | Component | Module | Responsibility |
 | :--- | :--- | :--- |
-| `A2AGatewayServer` | runtime | Standalone Netty HTTP server entry point. Pre-registers mock agents, wires all components. |
-| `A2AGatewayHttpHandler` | runtime | HTTP request router. Maps REST endpoints to service calls. Supports SSE streaming. |
-| `A2AGatewayService` | runtime | Core orchestration: task submission, response handling, status subscription, SSE push. |
-| `TaskRegistry` | runtime | In-memory task lifecycle state machine with TTL auto-cleanup. |
-| `A2APublishSubscribeService` | runtime | AgentCard registration, discovery, and heartbeat management. |
-| `InMemoryA2AMessageTransport` | runtime | In-memory pub/sub implementation (replaceable by EventMesh broker). |
-| `A2ACardHttpHandler` | runtime | AgentCard CRUD REST endpoints (`/a2a/cards/*`). |
+| `A2AGatewayServer` | runtime | Standalone Netty HTTP server entry point (`/a2a/*`). Wires the gateway service + handler + registry. |
+| `A2AGatewayHttpHandler` | runtime | HTTP request router. Maps REST endpoints to service calls. Supports SSE streaming, bearer auth, quota gate. |
+| `A2AGatewayService` | runtime | Core orchestration: task submission, per-task reply routing, response handling, status subscription, SSE push. |
+| `EventMeshA2ATransport` | runtime | Bridges A2A onto the runtime ingress (CloudEvents-over-MQ): exact-topic subscribe + poll loop (#5482). |
+| `AgentCardRegistry` | runtime | AgentCard registration/discovery contract; `InMemoryAgentCardRegistry` (TTL liveness) and `MetaAgentCardRegistry` (cluster-shared). |
 | `A2AClient` | protocol-a2a | Java SDK for agent developers (HTTP + transport). |
 
 #### Task Lifecycle State Machine
@@ -156,23 +156,32 @@ SUBMITTED → WORKING → COMPLETED
                     ↘ CANCELLED
 ```
 
-*   **TaskRegistry TTL Cleanup**: Terminal-state tasks (COMPLETED/FAILED/CANCELLED) are automatically removed after a configurable TTL (default: 5 minutes). A daemon `ScheduledExecutorService` runs cleanup every 60 seconds, preventing memory leaks from accumulated historical tasks.
-*   **Race Condition Prevention**: In `A2AGatewayService.submitTask()`, the pending future is registered (`pendingTasks.put()`) **before** `transport.publish()`. This ordering is critical because `InMemoryTransport` delivers messages synchronously — if publish happened first, `handleResponse()` could execute before `put()` and the future would never complete.
+*   **Task TTL Cleanup**: Terminal-state tasks (COMPLETED/FAILED/CANCELLED) are swept by `TaskExpirer` after the configured TTL; task state is held durably in `TaskStore` (`RocksDBTaskStore` locally, `MetaBackedTaskStore` in clustered mode).
+*   **Race Condition Prevention**: In `A2AGatewayService.submitTask()`, the pending future is registered (`pendingTasks.put()`) **before** `transport.publish()`. This ordering is critical because a synchronous transport could deliver the response before `put()` runs and the future would never complete.
 
 #### REST API
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `POST` | `/a2a/tasks?mode=sync` | Submit task synchronously (wait for result, 30s timeout) |
-| `POST` | `/a2a/tasks?mode=async` | Submit task asynchronously (return taskId immediately) |
+| `POST` | `/a2a/tasks` | Submit task. Body `{"targetAgent","message","sync":bool,"parentTaskId"?,"contextId"?}` — `"sync": true` waits up to 10s for the result, default (async) returns `202` + `taskId` |
 | `GET` | `/a2a/tasks/{taskId}` | Get task status and result |
 | `DELETE` | `/a2a/tasks/{taskId}` | Cancel a task |
 | `GET` | `/a2a/tasks/{taskId}/wait` | Long-poll wait for task result (configurable timeout) |
 | `GET` | `/a2a/tasks/{taskId}/stream` | **SSE** stream of task status updates (`text/event-stream`) |
-| `GET` | `/a2a/agents` | List all registered agents |
-| `POST` | `/a2a/heartbeat` | Agent heartbeat (keeps AgentCard alive) |
-| `GET` | `/a2a/cards/list` | List all AgentCards |
-| `POST` | `/a2a/cards/card/{org}/{unit}/{agent}` | Register an AgentCard |
+| `GET` | `/a2a/tasks` | List tasks (supports `status`/`agent`/`limit` filters) |
+| `POST` | `/a2a/agents` | Register an `AgentCard` (body = card JSON, id = `card.name`; optional wrapper `{"card":{...},"ttlMs":n}`); idempotent (#5482) |
+| `GET` | `/a2a/agents` | List live agent ids (only cards within their liveness TTL) |
+| `GET` | `/a2a/agents/{agentId}` | Get one agent card |
+| `DELETE` | `/a2a/agents/{agentId}` | Deregister an agent (also `DELETE /a2a/agents?agentId=x`) |
+| `POST` | `/a2a/agents/{agentId}/heartbeat` | Refresh the agent's liveness window (body may carry `{"ttlMs":n}`); 404 when unknown or stale — re-register (#5482) |
+| `GET` | `/a2a/health` | Health probe |
+
+> **#5482 note:** the wildcard subscriptions (`.../response/{gatewayId}/+`) documented in earlier
+> drafts never matched a real reply on the stock runtime — the uni ingress routes by the literal
+> topic key. Reply routing is per task: the gateway subscribes to the exact
+> `.../{gatewayId}/{taskId}` response/status topics of each in-flight task before publishing and
+> unsubscribes on terminal state. The `+/` wildcard-style routes `/a2a/cards/*` and
+> `/a2a/heartbeat` listed in older drafts never existed in the shipped handler.
 
 #### SSE Streaming
 
@@ -195,6 +204,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
+    .token(token)              // #5482: optional bearer token (Authorization header)
     .heartbeatInterval(30_000)
     .build();
 client.start();
@@ -256,14 +266,14 @@ To support MCP on an Event Bus, synchronous RPC concepts are mapped to asynchron
 *   **Implementation**: Handler writes `DefaultHttpContent` chunks directly to the Netty channel, bypassing the standard `FullHttpResponse` path.
 
 #### E. Task TTL Auto-Cleanup (Gateway)
-*   **Problem**: Completed/failed tasks accumulate in `TaskRegistry` indefinitely, causing memory leaks.
-*   **Solution**: A daemon `ScheduledExecutorService` (`a2a-task-ttl-cleanup` thread) runs every 60 seconds, removing terminal-state tasks older than the TTL (default: 5 minutes).
-*   **Configuration**: `TaskRegistry(taskTtlMs, cleanupIntervalMs)` constructor allows custom tuning.
+*   **Problem**: Completed/failed tasks accumulate in the task store indefinitely, causing leaks.
+*   **Solution**: `TaskExpirer` sweeps terminal-state tasks older than the configured TTL; `RocksDBTaskStore`/`MetaBackedTaskStore` back the state durably.
 
 #### F. AgentCard Discovery & Heartbeat (Gateway)
-*   **Registration**: `POST /a2a/cards/card/{org}/{unit}/{agent}` registers an `AgentCard`.
-*   **Heartbeat**: `POST /a2a/heartbeat` refreshes the agent's last-seen timestamp. Cards expire after 60 seconds without heartbeat.
-*   **Discovery**: `GET /a2a/agents` returns all live agent cards.
+*   **Registration**: `POST /a2a/agents` registers an `AgentCard` (agent id = `card.name`; idempotent — re-registering replaces the card and resets the liveness window). Default liveness TTL 90s (2× the SDK's 30s heartbeat interval).
+*   **Heartbeat**: `POST /a2a/agents/{agentId}/heartbeat` refresh the agent's liveness window (body may carry `{"ttlMs":n}`). A heartbeat arriving after expiry is rejected with 404 — the agent must re-register.
+*   **Discovery**: `GET /a2a/agents` lists live agent ids (only cards within their liveness TTL); `GET /a2a/agents/{agentId}` returns one card.
+*   **Registry backend**: `-Deventmesh.a2a.registry=memory` (default, TTL liveness) or `-Deventmesh.a2a.registry=meta` (cluster-shared `MetaAgentCardRegistry`, requires a wired MetaStore — fails fast otherwise).
 
 ## 5. Usage Examples
 
@@ -401,9 +411,9 @@ The A2A Gateway provides a REST API for external clients and non-Java agents.
 #### 5.3.1 Submit Task (Sync)
 
 ```bash
-curl -X POST 'http://localhost:10108/a2a/tasks?mode=sync' \
+curl -X POST 'http://localhost:10108/a2a/tasks' \
   -H 'Content-Type: application/json' \
-  -d '{"targetAgent":"weather-agent","message":"Beijing"}'
+  -d '{"targetAgent":"weather-agent","message":"Beijing","sync":true}'
 ```
 
 Response:
@@ -418,7 +428,7 @@ Response:
 #### 5.3.2 Submit Task (Async)
 
 ```bash
-curl -X POST 'http://localhost:10108/a2a/tasks?mode=async' \
+curl -X POST 'http://localhost:10108/a2a/tasks' \
   -H 'Content-Type: application/json' \
   -d '{"targetAgent":"weather-agent","message":"Shanghai"}'
 ```
@@ -461,6 +471,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
+    .token(token)              // #5482: optional bearer token (Authorization header)
     .heartbeatInterval(30_000)
     .build();
 
@@ -530,39 +541,38 @@ A2A 协议已成功重构为采用 **MCP (Model Context Protocol)** 架构，将
 
 | 组件 | 职责 |
 | :--- | :--- |
-| `A2AGatewayServer` | Netty HTTP 服务器入口，预注册 mock agent，组装所有组件 |
-| `A2AGatewayHttpHandler` | HTTP 请求路由，支持 SSE 流式响应 |
-| `A2AGatewayService` | 核心编排：任务提交、响应处理、状态订阅、SSE 推送 |
-| `TaskRegistry` | 内存任务状态机 + TTL 自动清理 |
-| `A2APublishSubscribeService` | AgentCard 注册、发现、心跳管理 |
-| `InMemoryA2AMessageTransport` | 内存 pub/sub 实现（可替换为 EventMesh broker） |
-| `A2ACardHttpHandler` | AgentCard CRUD REST 端点 |
+| `A2AGatewayServer` | Netty HTTP 服务器入口（`/a2a/*`），组装 gateway service + handler + registry |
+| `A2AGatewayHttpHandler` | HTTP 请求路由，支持 SSE 流式响应、Bearer 鉴权、配额门 |
+| `A2AGatewayService` | 核心编排：任务提交、按任务回复路由、响应处理、状态订阅、SSE 推送 |
+| `EventMeshA2ATransport` | 将 A2A 桥接到 runtime ingress（CloudEvents-over-MQ）：精确 topic 订阅 + 拉取循环 (#5482) |
+| `AgentCardRegistry` | AgentCard 注册/发现契约；`InMemoryAgentCardRegistry`（TTL 存活）与 `MetaAgentCardRegistry`（集群共享） |
 | `A2AClient` | Java SDK，提供类型化 API |
 
 #### REST API
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| `POST` | `/a2a/tasks?mode=sync` | 同步提交任务 |
-| `POST` | `/a2a/tasks?mode=async` | 异步提交任务 |
+| `POST` | `/a2a/tasks` | 提交任务，body `{"targetAgent","message","sync":bool,...}`；`"sync": true` 最多等 10s 返回结果，默认异步返回 `202` + `taskId` |
 | `GET` | `/a2a/tasks/{taskId}` | 查询任务状态 |
 | `DELETE` | `/a2a/tasks/{taskId}` | 取消任务 |
 | `GET` | `/a2a/tasks/{taskId}/wait` | 长轮询等待结果 |
 | `GET` | `/a2a/tasks/{taskId}/stream` | SSE 流式推送状态更新 |
-| `GET` | `/a2a/agents` | 列出已注册 agents |
-| `POST` | `/a2a/heartbeat` | Agent 心跳 |
-| `GET` | `/a2a/cards/list` | 列出所有 AgentCard |
-| `POST` | `/a2a/cards/card/{org}/{unit}/{agent}` | 注册 AgentCard |
+| `GET` | `/a2a/tasks` | 任务列表（支持 `status`/`agent`/`limit` 过滤） |
+| `POST` | `/a2a/agents` | 注册 AgentCard（body 即卡 JSON，id 取 `card.name`；可选 `{"card":{...},"ttlMs":n}` 包装）；幂等 (#5482) |
+| `GET` | `/a2a/agents` | 列出存活 agents（仅 TTL 内的卡） |
+| `GET` | `/a2a/agents/{agentId}` | 查询单个 agent 卡 |
+| `DELETE` | `/a2a/agents/{agentId}` | 注销 agent（也支持 `DELETE /a2a/agents?agentId=x`） |
+| `POST` | `/a2a/agents/{agentId}/heartbeat` | 刷新 agent 存活窗口（body 可带 `{"ttlMs":n}`）；未知/过期返回 404，需重新注册 (#5482) |
+| `GET` | `/a2a/health` | 健康探测 |
 
 ### 5. 关键改进
 
-#### 5.1 TaskRegistry TTL 自动清理
-- **问题**: 终态任务（COMPLETED/FAILED/CANCELLED）无限累积导致内存泄漏。
-- **方案**: 守护线程 `ScheduledExecutorService` 每 60 秒扫描一次，清理超过 TTL（默认 5 分钟）的终态任务。
-- **配置**: `TaskRegistry(taskTtlMs, cleanupIntervalMs)` 构造函数支持自定义调优。
+#### 5.1 任务 TTL 自动清理
+- **问题**: 终态任务（COMPLETED/FAILED/CANCELLED）无限累积导致泄漏。
+- **方案**: `TaskExpirer` 周期清理超过 TTL 的终态任务；状态由 `RocksDBTaskStore`/`MetaBackedTaskStore` 持久化。
 
 #### 5.2 竞态条件修复
-- **问题**: `InMemoryTransport` 同步投递消息，若 `transport.publish()` 在 `pendingTasks.put()` 之前执行，`handleResponse()` 会先于 `put()` 运行，导致 future 永不完成。
+- **问题**: 同步投递的 transport 上，若 `transport.publish()` 在 `pendingTasks.put()` 之前执行，`handleResponse()` 会先于 `put()` 运行，导致 future 永不完成。
 - **方案**: 严格保证 `pendingTasks.put(taskId, future)` 在 `transport.publish()` 之前执行，并添加注释说明顺序重要性。
 
 #### 5.3 A2AClient 类型化返回
@@ -577,60 +587,61 @@ A2A 协议已成功重构为采用 **MCP (Model Context Protocol)** 架构，将
 - 新建 `eventmesh-examples/.../demo/README.md`，包含架构图、API 表、curl 示例、SDK 用法、运行方式。
 
 ### 6. 测试与质量
-- **协议层单元测试**: `EnhancedA2AProtocolAdaptorTest` 覆盖请求/响应循环、错误处理、通知和批处理。
-- **Topic 工具测试**: `A2ATopicFactoryTest` 覆盖 topic 生成与解析。
-- **Gateway 运行时测试**:
-    - `TaskRegistryTest` — 任务状态机 + TTL 清理验证
-    - `InMemoryA2AMessageTransportTest` — 内存传输投递
-    - `A2AGatewayServiceTest` — Gateway 服务层
-    - `A2AGatewayEndToEndTest` — 进程内全链路
-    - `A2AClientServerIntegrationTest` — 真实 HTTP 客户端-服务端集成测试
+- **协议层单元测试**: `EnhancedA2AProtocolAdaptorTest` 覆盖请求/响应循环、错误处理、通知和批处理；`A2ATopicFactoryTest` 覆盖 topic 生成与解析。
+- **Gateway 运行时测试**（`eventmesh-runtime`）:
+    - `A2AGatewayServiceTest` — Gateway 服务层（任务提交/响应/取消）
+    - `A2AGatewayWiringTest` — 装配冒烟
+    - `A2AGatewaySmokeTest` / `A2AGatewayFailureModeTest` — 冒烟与故障路径
+    - `A2ATransportIngressIntegrationTest` — 真实 ingress + 内存存储上的 transport 契约（精确订阅投递、精确退订、subject 往返）(#5482)
+    - `A2AEndToEndIntegrationTest` — stock runtime 全链路验收：注册 → 提交 → agent 回复 → COMPLETED (#5482)
+    - `MetaAgentCardRegistryTest` / `TaskExpirerTest` — 注册表与过期清理
 - **集成演示**: `McpIntegrationDemoTest`、`McpPatternsIntegrationTest`、`McpComprehensiveDemoTest`、`CloudEventsComprehensiveDemoTest`
-- **总计**: 73 个测试场景，全部通过。
+> 早期草稿列出的 `TaskRegistryTest`、`InMemoryA2AMessageTransportTest`、`A2AGatewayEndToEndTest`、
+> `A2AClientServerIntegrationTest` 与 "Total Scenarios: 73 (All Passed)" 报告对应的代码已不存在（#5482 文档对齐）。
 
 ## 下一步计划
 
-1. **EventMesh Broker 集成**: 用真实 EventMesh broker 替换 `InMemoryA2AMessageTransport`，实现生产级部署。
-2. **路由集成**: 更新 EventMesh Runtime Router，利用 `targetagent` 和 `a2amethod` 扩展属性实现高级路由规则。
-3. **Schema 注册中心**: 实现"注册中心智能体 (Registry Agent)"，允许智能体动态发布 MCP 能力 (`methods/list`)。
-4. **Sidecar 支持**: 将 A2A 适配器逻辑暴露在 Sidecar 代理中，允许非 Java 智能体通过 HTTP/JSON 交互。
-5. **WebSocket 流式**: 将 SSE 扩展为双向 WebSocket，支持实时 agent 对话。
-6. **任务持久化**: 将 `TaskRegistry` 状态持久化到 Redis/DB，支持崩溃恢复。
-7. **认证授权**: 为 Gateway REST API 添加 API Key / JWT 认证。
+1. **路由集成**: 更新 EventMesh Runtime Router，利用 `targetagent` 和 `a2amethod` 扩展属性实现高级路由规则。
+2. **Schema 注册中心**: 实现"注册中心智能体 (Registry Agent)"，允许智能体动态发布 MCP 能力 (`methods/list`)。
+3. **Sidecar 支持**: 将 A2A 适配器逻辑暴露在 Sidecar 代理中，允许非 Java 智能体通过 HTTP/JSON 交互。
+4. **WebSocket 流式**: 将 SSE 扩展为双向 WebSocket，支持实时 agent 对话。
 
 ---
 
 
 **Date**: 2026-06-19
 **Version**: v2.0.0 (MCP Edition + Gateway Runtime)
-**Status**: ✅ **PASS**
+**Status**: maintained (#5482 aligned the report with the codebase)
 
 ## Test Suite Summary
 
-The test suite provides comprehensive coverage across two layers: the **Protocol Adaptor** (JSON-RPC 2.0 & Native CloudEvents) and the **Gateway Runtime** (HTTP REST API, Task lifecycle, SSE streaming, AgentCard discovery).
+The test suite provides coverage across two layers: the **Protocol Adaptor** (JSON-RPC 2.0 & Native CloudEvents) and the **Gateway Runtime** (HTTP REST API, Task lifecycle, SSE streaming, AgentCard discovery, ingress transport contract).
 
 ### Protocol Adaptor Tests
 
-| Test Class | Scenarios | Result | Description |
-| :--- | :--- | :--- | :--- |
-| `EnhancedA2AProtocolAdaptorTest` | 12 | **PASS** | Unit tests covering core protocol logic, MCP parsing, Batching, Error handling, and A2A Standard Ops. |
-| `McpIntegrationDemoTest` | 1 | **PASS** | End-to-end RPC demo using MCP (JSON-RPC). |
-| `McpPatternsIntegrationTest` | 2 | **PASS** | End-to-end Pub/Sub and Streaming demos using MCP (JSON-RPC). |
-| `McpComprehensiveDemoTest` | 3 | **PASS** | Validation of all 3 patterns in MCP mode. |
-| `CloudEventsComprehensiveDemoTest` | 3 | **PASS** | Validation of all 3 patterns in Native CloudEvents mode. |
-| `A2ATopicFactoryTest` | 8 | **PASS** | Topic naming and parsing (request/response/status topics). |
+| Test Class | Scenarios | Description |
+| :--- | :--- | :--- |
+| `EnhancedA2AProtocolAdaptorTest` | 11 | Unit tests covering core protocol logic, MCP parsing, Batching, Error handling, and A2A Standard Ops. |
+| `McpIntegrationDemoTest` | 1 | End-to-end RPC demo using MCP (JSON-RPC). |
+| `McpPatternsIntegrationTest` | 2 | End-to-end Pub/Sub and Streaming demos using MCP (JSON-RPC). |
+| `McpComprehensiveDemoTest` | 4 | Validation of all 3 patterns in MCP mode. |
+| `CloudEventsComprehensiveDemoTest` | 3 | Validation of all 3 patterns in Native CloudEvents mode. |
+| `A2ATopicFactoryTest` | 39 | Topic naming and parsing (request/response/status topics). |
 
 ### Gateway Runtime Tests
 
-| Test Class | Scenarios | Result | Description |
-| :--- | :--- | :--- | :--- |
-| `TaskRegistryTest` | 6 | **PASS** | Task state machine transitions, parent-child relationships, TTL auto-cleanup. |
-| `InMemoryA2AMessageTransportTest` | 4 | **PASS** | In-memory pub/sub delivery, subscribe/unsubscribe, wildcard topics. |
-| `A2AGatewayServiceTest` | 8 | **PASS** | Gateway service layer: task submission (sync/async), response handling, cancel, status subscription. |
-| `A2AGatewayEndToEndTest` | 6 | **PASS** | In-process end-to-end: client → gateway → transport → agent → response → client. |
-| `A2AClientServerIntegrationTest` | 20 | **PASS** | Real HTTP client-server integration: AgentCard registration, sync/async tasks, status query, cancel, list agents, SSE streaming. |
+| Test Class | Scenarios | Description |
+| :--- | :--- | :--- |
+| `A2AGatewayServiceTest` | 6 | Gateway service layer: task submission (sync/async), response handling, cancel, status subscription. |
+| `A2AGatewayWiringTest` | 3 | Assembly smoke: boot → gateway wiring → teardown. |
+| `A2AGatewaySmokeTest` / `A2AGatewayFailureModeTest` | 1+2 | REST smoke and failure paths. |
+| `A2ATransportIngressIntegrationTest` | 4 | Real `UniIngressService` + memory storage: exact-topic routing, precise unsubscribe, subject round-trip (#5482). |
+| `A2AEndToEndIntegrationTest` | 1 | Stock-runtime E2E: register → submit → agent reply → COMPLETED (#5482). |
+| `MetaAgentCardRegistryTest` / `TaskExpirerTest` | 5+6 | Registry backend and terminal-state expiry. |
 
-**Total Scenarios**: 73 (All Passed)
+> The older `TaskRegistryTest`, `InMemoryA2AMessageTransportTest`, `A2AGatewayEndToEndTest` and
+> `A2AClientServerIntegrationTest` classes (and the "Total Scenarios: 73" report) referenced code
+> that no longer exists in this tree.
 
 ## Detailed Test Cases
 
@@ -644,57 +655,37 @@ The test suite provides comprehensive coverage across two layers: the **Protocol
 ### 2. `A2ATopicFactoryTest` (Unit)
 - Validated topic generation for request, response, and status topics.
 - Validated topic parsing (extracting namespace, agent name, task ID, topic type).
-- Verified wildcard topic patterns for gateway subscriptions.
 
-### 3. `TaskRegistryTest` (Unit)
-- **State Machine**: SUBMITTED → WORKING → COMPLETED/FAILED/CANCELLED transitions.
-- **Parent-Child**: Task hierarchy tracking and child task listing.
-- **TTL Cleanup**: Verified that terminal-state tasks are removed after TTL expires.
-- **Concurrency**: Thread-safe state transitions under concurrent access.
-
-### 4. `InMemoryA2AMessageTransportTest` (Unit)
-- Publish/subscribe message delivery.
-- Multiple subscribers on the same topic.
-- Unsubscribe behavior.
-- Wildcard topic matching.
-
-### 5. `A2AGatewayServiceTest` (Integration)
+### 3. `A2AGatewayServiceTest` (Integration)
 - **Sync Task**: submitTask → publish → handleResponse → future.complete.
 - **Async Task**: submitTask returns immediately, status queried separately.
 - **Cancel**: cancelTask transitions state and completes future with CANCELLED.
 - **Race Condition**: Verified put-before-publish ordering prevents lost responses.
 - **Status Subscription**: StatusSubscriber receives state transition callbacks.
 
-### 6. `A2AGatewayEndToEndTest` (Integration)
-- Full flow: A2AClient → Gateway HTTP → GatewayService → Transport → Agent → Response → Client.
-- Verified task ID correlation across all components.
-- Multiple concurrent tasks.
-- Error scenarios (unknown agent, task not found).
+### 4. `A2ATransportIngressIntegrationTest` (Real-ingress integration, #5482)
+- Exact-topic subscription delivers a reply routed via the stamped CE subject over the real `UniIngressService` (memory storage).
+- `unsubscribe` removes only the requested subscription (not the client's whole set).
+- The publish-side subject stamp survives the `EventMeshFrame` round-trip.
+- Publishing on an unsubscribed topic does not throw (the gateway subscribes per task BEFORE publishing).
 
-### 7. `A2AClientServerIntegrationTest` (HTTP Integration)
-- **Real HTTP**: Uses Apache HttpClient to hit the real Netty server.
-- **AgentCard**: Registration and heartbeat via REST API.
-- **Sync Task**: `POST /a2a/tasks?mode=sync` returns completed result.
-- **Async Task**: `POST /a2a/tasks?mode=async` returns taskId, then `GET /a2a/tasks/{taskId}` polls status.
-- **Cancel**: `DELETE /a2a/tasks/{taskId}` cancels the task.
-- **List Agents**: `GET /a2a/agents` returns registered agent list.
-- **Typed Returns**: `A2AClient.getTaskStatus()` returns `TaskResult`, `listAgents()` returns `List<String>`.
-- **SSE Stream**: `GET /a2a/tasks/{taskId}/stream` receives real-time state updates via `text/event-stream`.
+### 5. `A2AEndToEndIntegrationTest` (Stock-runtime E2E, #5482)
+- Register via `POST /a2a/agents`, submit via `POST /a2a/tasks`, agent replies on the per-task response topic, task reaches `COMPLETED` with the echoed output — full wire path over `UniIngressService` + `EventMeshA2ATransport`.
 
-### 8. `McpIntegrationDemoTest` (Integration - RPC)
+### 6. `McpIntegrationDemoTest` (Integration - RPC)
 - Simulated Client → EventMesh → Server flow.
 - Verified correlation ID linking (`req-id` <-> `collaborationid`).
 
-### 9. `McpPatternsIntegrationTest` (Integration - Advanced)
+### 7. `McpPatternsIntegrationTest` (Integration - Advanced)
 - **Pub/Sub**: Verified `_topic` -> `subject` mapping for Broadcast.
 - **Streaming**: Verified `_seq` -> `seq` mapping for ordered chunks.
 
-### 10. `McpComprehensiveDemoTest` (Protocol: JSON-RPC)
+### 8. `McpComprehensiveDemoTest` (Protocol: JSON-RPC)
 - **RPC**: Request/Response flow verification.
 - **Pub/Sub**: Broadcast to Topic routing verification.
 - **Streaming**: Sequence ID preservation verification.
 
-### 11. `CloudEventsComprehensiveDemoTest` (Protocol: Native CloudEvents)
+### 9. `CloudEventsComprehensiveDemoTest` (Protocol: Native CloudEvents)
 - **RPC**: Verified manual construction of `.req` / `.resp` CloudEvents works.
 - **Pub/Sub**: Verified manual setting of `subject` works.
 - **Streaming**: Verified manual setting of `seq` extension works.
@@ -707,10 +698,10 @@ The test suite provides comprehensive coverage across two layers: the **Protocol
 
 ## Conclusion
 
-The A2A Protocol v2.0 implementation is stable, functionally complete, and ready for production deployment. It successfully supports:
+The A2A Protocol v2.0 implementation provides:
 - **Hybrid Architecture** (MCP & CloudEvents) with all three interaction patterns (RPC, Pub/Sub, Streaming)
-- **Gateway Runtime** with full REST API, SSE streaming, task lifecycle management, TTL auto-cleanup, and typed Java SDK
-- **73 test scenarios** across protocol and runtime layers, all passing
+- **Gateway Runtime** with full REST API, SSE streaming, task lifecycle management, TTL auto-cleanup, and typed Java SDK, bridged onto the runtime ingress via `EventMeshA2ATransport` (per-task reply routing, #5482)
+- Coverage by the unit/integration suites listed above (see the repo's test sources; the historical "73 scenarios" report referenced code that no longer exists)
 
 ---
 
@@ -825,13 +816,13 @@ JSON-RPC 与 CloudEvent 之间转换时由适配器补上的（见
 A2A Gateway 提供完整的 REST API，支持非 Java 客户端通过 HTTP 交互：
 
 ```bash
-# 同步提交 task
-curl -X POST 'http://localhost:10108/a2a/tasks?mode=sync' \
+# 同步提交 task（body 中 "sync": true，最多等 10s）
+curl -X POST 'http://localhost:10108/a2a/tasks' \
   -H 'Content-Type: application/json' \
-  -d '{"targetAgent":"weather-agent","message":"Beijing"}'
+  -d '{"targetAgent":"weather-agent","message":"Beijing","sync":true}'
 
-# 异步提交 task
-curl -X POST 'http://localhost:10108/a2a/tasks?mode=async' \
+# 异步提交 task（默认，返回 202 + taskId）
+curl -X POST 'http://localhost:10108/a2a/tasks' \
   -H 'Content-Type: application/json' \
   -d '{"targetAgent":"weather-agent","message":"Shanghai"}'
 
@@ -849,23 +840,35 @@ curl http://localhost:10108/a2a/health
 
 # 列出 agents
 curl http://localhost:10108/a2a/agents
+
+# 注册 AgentCard（body 即卡 JSON，id 取 card.name；可选 {"card":{...},"ttlMs":n} 包装）
+curl -X POST 'http://localhost:10108/a2a/agents' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"my-agent","description":"echo","version":"1.0.0"}'
+
+# Agent 心跳（默认 TTL 90s；未知/过期返回 404，需重新注册）
+curl -X POST 'http://localhost:10108/a2a/agents/my-agent/heartbeat'
 ```
 
 #### REST API 端点列表
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/a2a/tasks?mode=sync` | 同步提交 task（等待结果） |
-| POST | `/a2a/tasks?mode=async` | 异步提交 task（立即返回 taskId） |
+| POST | `/a2a/tasks` | 提交 task；`"sync": true` 同步等待结果（≤10s），默认异步返回 `202` + `taskId` |
 | GET | `/a2a/tasks?state=&limit=&offset=` | 分页列出 tasks，可按状态过滤 |
 | GET | `/a2a/tasks/{taskId}` | 查询 task 状态 |
 | DELETE | `/a2a/tasks/{taskId}` | 取消 task |
 | GET | `/a2a/tasks/{taskId}/wait` | 长轮询等待 task 结果 |
 | GET | `/a2a/tasks/{taskId}/stream` | SSE 流式推送 task 状态更新 |
-| GET | `/a2a/agents` | 列出所有已注册 agents |
-| POST | `/a2a/heartbeat` | Agent 心跳 |
-| GET | `/a2a/cards/list` | 列出所有 AgentCard |
-| POST | `/a2a/cards/card/{org}/{unit}/{agent}` | 注册 AgentCard |
+| GET | `/a2a/agents` | 列出存活 agents（仅 TTL 内的卡） |
+| POST | `/a2a/agents` | 注册 AgentCard（幂等；id = `card.name`） |
+| GET | `/a2a/agents/{agentId}` | 查询单个 agent 卡 |
+| DELETE | `/a2a/agents/{agentId}` | 注销 agent（也支持 `?agentId=x`） |
+| POST | `/a2a/agents/{agentId}/heartbeat` | Agent 心跳（刷新存活窗口） |
+| GET | `/a2a/health` | 健康检查 |
+
+> 旧草稿中的 `POST /a2a/tasks?mode=sync|async`（query 方式）、`POST /a2a/heartbeat`、
+> `GET /a2a/cards/list`、`POST /a2a/cards/card/{org}/{unit}/{agent}` 路由在交付的 handler 中并不存在。
 
 ### 4. 使用 A2AClient Java SDK
 
@@ -875,6 +878,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
+    .token(token)              // #5482: optional bearer token (Authorization header)
     .heartbeatInterval(30_000)
     .build();
 
@@ -918,12 +922,12 @@ A2A 协议不限制 method 的名称。您可以定义自己的业务方法，�
 
 - **v2.1.0**: Gateway 运行时架构
   - 新增 `A2AGatewayServer` (Netty HTTP) 独立 Gateway 服务。
-  - 实现 `TaskRegistry` 任务状态机 + TTL 自动清理（5 分钟）。
+  - 任务状态机 + 终态 TTL 清理（`TaskExpirer`），状态由 `TaskStore` 持久化（RocksDB / Meta）。
   - 支持 SSE 流式响应 (`GET /a2a/tasks/{taskId}/stream`)。
   - `A2AClient` SDK 返回类型化对象 (`TaskResult`, `List<String>`)。
   - 修复 `pendingTasks` 竞态条件（put-before-publish）。
-  - AgentCard 注册、发现、心跳管理。
-  - 73 个测试场景全部通过。
+  - AgentCard 注册、发现、心跳管理（`POST /a2a/agents` + heartbeat，#5482）。
+  - 按任务精确订阅回复路由（替代不可路由的 `+` 通配，#5482）。
 
 ## 贡献指南
 

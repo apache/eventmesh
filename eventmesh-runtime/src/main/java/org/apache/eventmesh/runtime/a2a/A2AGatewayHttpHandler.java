@@ -31,6 +31,7 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
@@ -42,7 +43,7 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Netty HTTP handler for the A2A Gateway REST + SSE API.
  *
- * <p>Endpoints (issue #5302 D1 scope):
+ * <p>Endpoints (issue #5302 D1 scope; #5482 adds the agent registration contract):
  *
  * <pre>
  *   POST   /a2a/tasks              - submit task (sync/async)
@@ -51,6 +52,11 @@ import lombok.extern.slf4j.Slf4j;
  *   DELETE /a2a/tasks/{taskId}      - cancel task
  *   GET    /a2a/tasks/{taskId}/wait - wait for result (long-poll)
  *   GET    /a2a/tasks/{taskId}/stream - SSE stream of task status updates
+ *   POST   /a2a/agents              - register an AgentCard (#5482; idempotent, ttlMs optional)
+ *   GET    /a2a/agents              - list live agent ids (#5482)
+ *   GET    /a2a/agents/{agentId}    - get one agent card (#5482)
+ *   DELETE /a2a/agents/{agentId}    - deregister an agent (#5482)
+ *   POST   /a2a/agents/{agentId}/heartbeat - refresh agent liveness (#5482)
  *   GET    /a2a/health              - health check
  * </pre>
  *
@@ -127,6 +133,25 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 } else {
                     handleList(ctx, req);
                 }
+            } else if (uri.equals("/a2a/agents") || uri.startsWith("/a2a/agents?")) {
+                // #5482: agent registration contract. POST registers an AgentCard (idempotent),
+                // GET lists live agent ids. Heartbeat/DELETE are handled by the more specific
+                // branches below.
+                if ("POST".equalsIgnoreCase(req.method().name())) {
+                    handleRegisterAgent(ctx, req);
+                } else if ("DELETE".equalsIgnoreCase(req.method().name())) {
+                    handleDeregisterAgent(ctx, req);
+                } else {
+                    handleListAgents(ctx);
+                }
+            } else if (uri.startsWith("/a2a/agents/") && uri.endsWith("/heartbeat")) {
+                handleAgentHeartbeat(ctx, req);
+            } else if (uri.startsWith("/a2a/agents/")) {
+                if ("DELETE".equalsIgnoreCase(req.method().name())) {
+                    handleDeregisterAgent(ctx, req);
+                } else {
+                    handleGetAgent(ctx, req);
+                }
             } else if (uri.equals("/a2a/health") || uri.startsWith("/a2a/health?")) {
                 handleHealth(ctx);
             } else {
@@ -135,7 +160,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         } catch (Exception e) {
             log.error("Error handling {} {}", req.method(), uri, e);
             writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
-                "{\"error\":\"internal\",\"message\":\"" + e.getMessage() + "\"}");
+                errJson("internal", String.valueOf(e.getMessage())));
         }
     }
 
@@ -165,6 +190,12 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             return "POST".equalsIgnoreCase(method)
                 ? org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation.SUBMIT
                 : org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation.GET;
+        }
+        // #5482: agent registration endpoints — small-throughput operations; classify them as
+        // GET (throughput) rather than leaving them null (a null A2aOperation for Operation.A2A
+        // would skip the quota resource selection).
+        if (uri.startsWith("/a2a/agents")) {
+            return org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation.GET;
         }
         return null;
     }
@@ -244,51 +275,138 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     private void handleSubmit(ChannelHandlerContext ctx, FullHttpRequest req) throws Exception {
         String body = req.content().toString(StandardCharsets.UTF_8);
-        @SuppressWarnings("unchecked")
-        Map<String, Object> payload = objectMapper.readValue(body, Map.class);
-        String targetAgent = (String) payload.get("targetAgent");
-        String message = (String) payload.get("message");
-        String parentTaskId = (String) payload.get("parentTaskId");
-        String contextId = (String) payload.get("contextId");
-        Boolean sync = (Boolean) payload.getOrDefault("sync", Boolean.FALSE);
+        Map<String, Object> payload;
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> parsed = objectMapper.readValue(body, Map.class);
+            payload = parsed;
+        } catch (Exception e) {
+            // #5483: malformed JSON is a 400, not a 500 from ClassCastException
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "malformed JSON body"));
+            return;
+        }
+        // #5483: type-check the string/boolean fields up front; wrong-typed values used to
+        // surface as ClassCastException (500) deep inside the handler.
+        String targetAgent = stringField(payload, "targetAgent");
+        String message = stringField(payload, "message");
+        String parentTaskId = stringField(payload, "parentTaskId");
+        String contextId = stringField(payload, "contextId");
+        Boolean sync = booleanField(payload, "sync");
 
         if (targetAgent == null || message == null) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
-                "{\"error\":\"bad_request\",\"message\":\"targetAgent and message are required\"}");
+                errJson("bad_request", "targetAgent and message are required"));
             return;
         }
 
-        A2AGatewayService.TaskResult result;
         try {
             if (Boolean.TRUE.equals(sync)) {
-                result = gatewayService.submitTask(targetAgent, message, parentTaskId)
-                    .get(10, TimeUnit.SECONDS);
-            } else {
-                // Async: return 202 with taskId
-                String taskId = "task-async-" + System.nanoTime();
-                gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
-                writeJson(ctx, HttpResponseStatus.ACCEPTED,
-                    "{\"taskId\":\"" + taskId + "\",\"state\":\"SUBMITTED\"}");
+                // #5483: a sync submit used to call .get(10s) right here — blocking the Netty
+                // event loop for up to 10 seconds per slow agent and stalling every other
+                // connection multiplexed on that same loop. Complete the response from the
+                // future instead: Netty schedules writes from foreign threads back onto the
+                // event loop, so the reply semantics are unchanged while the loop stays free.
+                gatewayService.submitTask(targetAgent, message, parentTaskId)
+                    .orTimeout(10, TimeUnit.SECONDS)
+                    .whenComplete((result, ex) -> {
+                        if (ex != null) {
+                            Throwable cause = ex instanceof java.util.concurrent.CompletionException
+                                && ex.getCause() != null ? ex.getCause() : ex;
+                            if (cause instanceof java.util.concurrent.TimeoutException) {
+                                writeJson(ctx, HttpResponseStatus.GATEWAY_TIMEOUT,
+                                    errJson("timeout", "task timed out"));
+                            } else {
+                                writeSubmitFailure(ctx, cause);
+                            }
+                            return;
+                        }
+                        writeJson(ctx, HttpResponseStatus.OK, toJson(result));
+                    });
                 return;
             }
-        } catch (java.util.concurrent.TimeoutException e) {
-            writeJson(ctx, HttpResponseStatus.GATEWAY_TIMEOUT,
-                "{\"error\":\"timeout\",\"message\":\"" + e.getMessage() + "\"}");
-            return;
+            // Async: return 202 with taskId
+            String taskId = "task-async-" + System.nanoTime();
+            // #5483: the future carries the failure (agent not registered, duplicate id,
+            // store error); swallowing it returned 202 SUBMITTED for a task that was never
+            // created and 404 on the subsequent GET. Complete the listener before answering.
+            java.util.concurrent.CompletableFuture<A2AGatewayService.TaskResult> submitFuture =
+                gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
+            submitFuture.whenComplete((r, ex) -> {
+                if (ex != null) {
+                    log.warn("async submit failed for {}: {}", taskId, ex.toString());
+                }
+            });
+            // A synchronous rejection (registration/store failure) completes the future
+            // immediately — surface it instead of acking a task that doesn't exist.
+            if (submitFuture.isCompletedExceptionally()) {
+                try {
+                    submitFuture.getNow(null);
+                } catch (java.util.concurrent.CompletionException e) {
+                    writeSubmitFailure(ctx, e.getCause() != null ? e.getCause() : e);
+                    return;
+                }
+            }
+            writeJson(ctx, HttpResponseStatus.ACCEPTED,
+                "{\"taskId\":\"" + escapeJson(taskId) + "\",\"state\":\"SUBMITTED\"}");
         } catch (Exception e) {
+            // submitTask can still throw synchronously on its non-future paths (event build,
+            // id generation) — map those to the same failure envelope as a failed future.
+            writeSubmitFailure(ctx, e);
+        }
+    }
+
+    /** #5483: map a submit failure to the right status instead of a blanket 400/500. */
+    private void writeSubmitFailure(ChannelHandlerContext ctx, Throwable e) {
+        if (e instanceof IllegalArgumentException || e instanceof IllegalStateException) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
-                "{\"error\":\"bad_request\",\"message\":\"" + e.getMessage() + "\"}");
+                errJson("bad_request", String.valueOf(e.getMessage())));
             return;
         }
+        writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
+            errJson("internal", "task submission failed"));
+    }
 
-        writeJson(ctx, HttpResponseStatus.OK, toJson(result));
+    /** #5483: JSON string escaping for values embedded into hand-built JSON. */
+    private static String escapeJson(String s) {
+        if (s == null) {
+            return "";
+        }
+        try {
+            String quoted = objectMapper.writeValueAsString(s);
+            return quoted.substring(1, quoted.length() - 1);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** #5483: build an error envelope via Jackson (message is escaped, not concatenated). */
+    private static String errJson(String error, String message) {
+        try {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("error", error);
+            m.put("message", message);
+            return objectMapper.writeValueAsString(m);
+        } catch (Exception e) {
+            return "{\"error\":\"" + error + "\"}";
+        }
+    }
+
+    private static String stringField(Map<String, Object> payload, String name) {
+        Object v = payload.get(name);
+        return v instanceof String ? (String) v : null;
+    }
+
+    private static Boolean booleanField(Map<String, Object> payload, String name) {
+        Object v = payload.get(name);
+        return v instanceof Boolean ? (Boolean) v : null;
     }
 
     private void handleGet(ChannelHandlerContext ctx, String taskId) {
         A2AGatewayService.TaskSnapshot snap = gatewayService.getTaskStatus(taskId);
         if (snap == null) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
-                "{\"error\":\"not_found\",\"taskId\":\"" + taskId + "\"}");
+                errJson("not_found", "unknown task: " + taskId));
             return;
         }
         writeJson(ctx, HttpResponseStatus.OK, snapshotJson(snap));
@@ -298,10 +416,11 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         boolean ok = gatewayService.cancelTask(taskId);
         if (!ok) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
-                "{\"error\":\"not_cancellable\",\"taskId\":\"" + taskId + "\"}");
+                errJson("not_cancellable", "task not found or already terminal: " + taskId));
             return;
         }
-        writeJson(ctx, HttpResponseStatus.OK, "{\"taskId\":\"" + taskId + "\",\"state\":\"CANCELLED\"}");
+        writeJson(ctx, HttpResponseStatus.OK,
+            "{\"taskId\":\"" + escapeJson(taskId) + "\",\"state\":\"CANCELLED\"}");
     }
 
     private void handleList(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -327,12 +446,13 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             }
         }
 
-        // Build a synthetic list. The persistent store indexes by agent; the gateway filters
-        // its known tasks by state. D2 (issue #5302) will introduce a global index.
-        StringBuilder sb = new StringBuilder("{\"tasks\":[");
-        int count = 0;
+        // #5483: build the list JSON via Jackson so task ids / states are escaped properly.
+        // Query by client (the gateway id is the submitter of every task) — listByAgent with
+        // the gateway id always returned an empty list (agentId on the record is the TARGET
+        // agent, never the gateway).
+        java.util.List<Map<String, Object>> tasks = new java.util.ArrayList<>(limit);
         int skipped = 0;
-        for (var entry : gatewayService.getTaskStore().listByAgent(
+        for (var entry : gatewayService.getTaskStore().listByClient(
                 gatewayService.getGatewayId(), null).stream()
             .sorted((a, b) -> Long.compare(b.createdAtMs, a.createdAtMs))
             .toList()) {
@@ -344,20 +464,23 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 skipped++;
                 continue;
             }
-            if (count >= limit) {
+            if (tasks.size() >= limit) {
                 break;
             }
-            if (count > 0) {
-                sb.append(',');
-            }
-            sb.append("{\"taskId\":\"").append(entry.taskId).append("\",")
-              .append("\"state\":\"").append(A2AGatewayService.toLegacyState(entry.status)).append("\",")
-              .append("\"createdAt\":").append(entry.createdAtMs).append('}');
-            count++;
+            Map<String, Object> t = new java.util.LinkedHashMap<>();
+            t.put("taskId", entry.taskId);
+            t.put("state", A2AGatewayService.toLegacyState(entry.status).name());
+            t.put("createdAt", entry.createdAtMs);
+            tasks.add(t);
         }
-        sb.append("],\"totalListed\":").append(count).append('}');
-
-        writeJson(ctx, HttpResponseStatus.OK, sb.toString());
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("tasks", tasks);
+        out.put("totalListed", tasks.size());
+        try {
+            writeJson(ctx, HttpResponseStatus.OK, objectMapper.writeValueAsString(out));
+        } catch (Exception e) {
+            writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, errJson("internal", "list failed"));
+        }
     }
 
     private void handleLongPoll(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -366,16 +489,26 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         A2AGatewayService.TaskSnapshot snap = gatewayService.getTaskStatus(taskId);
         if (snap == null) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
-                "{\"error\":\"not_found\",\"taskId\":\"" + taskId + "\"}");
+                errJson("not_found", "unknown task: " + taskId));
             return;
         }
         if (snap.getRecord().status.ordinal() >= 2) { // COMPLETED, FAILED, CANCELED
             writeJson(ctx, HttpResponseStatus.OK, snapshotJson(snap));
             return;
         }
-        // For long-poll, the SSE endpoint is the more general solution; redirect to it
-        writeJson(ctx, HttpResponseStatus.SEE_OTHER,
-            "{\"hint\":\"use /a2a/tasks/" + taskId + "/stream for live updates\"}");
+        // #5483: a redirect must carry a Location header, otherwise the client has nothing to
+        // follow. Point at the SSE stream, which is the general solution.
+        FullHttpResponse resp = new DefaultFullHttpResponse(
+            HttpVersion.HTTP_1_1, HttpResponseStatus.SEE_OTHER, Unpooled.buffer(0));
+        resp.headers().set(HttpHeaderNames.LOCATION, "/a2a/tasks/" + escapeUrl(taskId) + "/stream");
+        resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+        resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 0);
+        ctx.writeAndFlush(resp);
+    }
+
+    /** #5483: percent-encode a path segment for the Location header. */
+    private static String escapeUrl(String s) {
+        return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
     private void handleSse(ChannelHandlerContext ctx, FullHttpRequest req) {
@@ -384,48 +517,279 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         A2AGatewayService.TaskSnapshot snap = gatewayService.getTaskStatus(taskId);
         if (snap == null) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
-                "{\"error\":\"not_found\",\"taskId\":\"" + taskId + "\"}");
+                errJson("not_found", "unknown task: " + taskId));
             return;
         }
 
+        // #5483: the SSE stream is one chunked HTTP response, not a bare full response followed
+        // by raw ByteBufs. Writing raw buffers after a DefaultFullHttpResponse leaves the
+        // HttpResponseEncoder in an undefined state (HttpObjectEncoder expects either a
+        // chunked stream with HttpContent parts or one complete full response). Use
+        // HttpChunkedInput over the response so every subsequent write is a valid HTTP chunk.
         DefaultFullHttpResponse headers = new DefaultFullHttpResponse(
             HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
-            Unpooled.buffer(0));
+            Unpooled.wrappedBuffer(sseFrame(snapshotJson(snap))));
         headers.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/event-stream");
         headers.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-cache");
-        headers.headers().set(HttpHeaderNames.CONNECTION, "keep-alive");
+        headers.headers().set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
         ctx.writeAndFlush(headers);
 
-        // Send current state immediately
-        ctx.writeAndFlush(Unpooled.wrappedBuffer(
-            ("data: " + snapshotJson(snap) + "\n\n").getBytes(StandardCharsets.UTF_8)));
+        // #5483: subscriber registered BEFORE re-reading the snapshot is not enough — the
+        // opposite order races a terminal transition between snapshot and register. Register
+        // first, then re-read: if the task went terminal in the window, the registered
+        // subscriber may already have been notified; a second terminal push is idempotent for
+        // SSE clients (they stop at the first terminal event), and the re-read guarantees the
+        // terminal event is delivered at least once.
+        A2AGatewayService.StatusSubscriber subscriber = (id, state, data) -> {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("taskId", id);
+            m.put("state", state);
+            if (data != null) {
+                m.put("data", data);
+            }
+            String line = "data: " + safeJson(m) + "\n\n";
+            ChannelFuture f = ctx.writeAndFlush(Unpooled.wrappedBuffer(
+                line.getBytes(StandardCharsets.UTF_8)));
+            if ("completed".equals(state) || "failed".equals(state) || "cancelled".equals(state)) {
+                f.addListener(ChannelFutureListener.CLOSE);
+            }
+        };
+        gatewayService.registerStatusSubscriber(taskId, subscriber);
+        // #5483: the subscriber is pinned to this channel — release it when the channel goes
+        // away, otherwise every SSE request leaks a subscriber entry (and the ChannelHandlerContext
+        // it captures) forever.
+        ctx.channel().closeFuture().addListener(f ->
+            gatewayService.unregisterStatusSubscriber(taskId, subscriber));
 
-        // If terminal, close immediately
+        // If terminal, close immediately (the snapshot frame above already carried the state)
         if (snap.getRecord().status.ordinal() >= 2) {
             ctx.writeAndFlush(Unpooled.wrappedBuffer(
                 "event: end\ndata: {}\n\n".getBytes(StandardCharsets.UTF_8)))
                 .addListener(ChannelFutureListener.CLOSE);
             return;
         }
+        // Re-read after registering: covers a terminal transition in the register window.
+        A2AGatewayService.TaskSnapshot after = gatewayService.getTaskStatus(taskId);
+        if (after != null && after.getRecord().status.ordinal() >= 2) {
+            ctx.writeAndFlush(Unpooled.wrappedBuffer(
+                ("data: " + snapshotJson(after) + "\n\nevent: end\ndata: {}\n\n")
+                    .getBytes(StandardCharsets.UTF_8)))
+                .addListener(ChannelFutureListener.CLOSE);
+        }
+    }
 
-        // Register subscriber for live updates
-        gatewayService.registerStatusSubscriber(taskId, (id, state, data) -> {
-            String line = "data: {\"taskId\":\"" + id + "\",\"state\":\"" + state + "\"";
-            if (data != null) {
-                line += ",\"data\":" + objectMapper.valueToTree(data).toString();
-            }
-            line += "}\n\n";
-            ChannelFuture f = ctx.writeAndFlush(Unpooled.wrappedBuffer(
-                line.getBytes(StandardCharsets.UTF_8)));
-            if ("completed".equals(state) || "failed".equals(state) || "cancelled".equals(state)) {
-                f.addListener(ChannelFutureListener.CLOSE);
-            }
-        });
+    private static byte[] sseFrame(String json) {
+        return ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** #5483: serialize a map to JSON, never failing the stream. */
+    private static String safeJson(Object o) {
+        try {
+            return objectMapper.writeValueAsString(o);
+        } catch (Exception e) {
+            return "{}";
+        }
     }
 
     private void handleHealth(ChannelHandlerContext ctx) {
-        writeJson(ctx, HttpResponseStatus.OK,
-            "{\"status\":\"ok\",\"gatewayId\":\"" + gatewayService.getGatewayId() + "\"}");
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("status", "ok");
+        m.put("gatewayId", gatewayService.getGatewayId());
+        writeJson(ctx, HttpResponseStatus.OK, safeJson(m));
+    }
+
+    // =========================================================================
+    // #5482: agent registration endpoints
+    // =========================================================================
+
+    /** Default liveness TTL for an agent card registered without one (2× the SDK's 30s heartbeat). */
+    private static final long DEFAULT_AGENT_TTL_MS = 90_000L;
+
+    /**
+     * #5482: POST /a2a/agents — register an AgentCard. Body is the AgentCard JSON; the agent
+     * id is the card's {@code name}. Optional {@code "ttlMs"} field overrides the liveness
+     * window. Idempotent: re-registering replaces the card and resets liveness.
+     */
+    private void handleRegisterAgent(ChannelHandlerContext ctx, FullHttpRequest req) throws Exception {
+        String body = req.content().toString(StandardCharsets.UTF_8);
+        org.apache.eventmesh.protocol.a2a.model.AgentCard card;
+        long ttlMs = DEFAULT_AGENT_TTL_MS;
+        try {
+            card = objectMapper.readValue(body,
+                org.apache.eventmesh.protocol.a2a.model.AgentCard.class);
+            // A wrapped "card" object is also accepted for convenience
+            // ({"card": {...}, "ttlMs": 60000}).
+            if (card.getName() == null) {
+                Map<String, Object> raw = objectMapper.readValue(body, Map.class);
+                Object wrapped = raw.get("card");
+                Object ttl = raw.get("ttlMs");
+                if (wrapped instanceof Map) {
+                    card = objectMapper.convertValue(wrapped,
+                        org.apache.eventmesh.protocol.a2a.model.AgentCard.class);
+                }
+                if (ttl instanceof Number) {
+                    ttlMs = ((Number) ttl).longValue();
+                }
+            }
+        } catch (Exception e) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "malformed AgentCard body: " + e.getMessage()));
+            return;
+        }
+        if (card == null || card.getName() == null || card.getName().isEmpty()) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "AgentCard.name is required"));
+            return;
+        }
+        try {
+            gatewayService.getAgentCardRegistry().registerCard(
+                org.apache.eventmesh.protocol.a2a.AgentIdentity.builder()
+                    .orgId("default").unitId("default").agentId(card.getName()).build(),
+                card, ttlMs);
+        } catch (RuntimeException e) {
+            writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
+                errJson("internal", "registration failed: " + e.getMessage()));
+            return;
+        }
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("agentId", card.getName());
+        m.put("ttlMs", ttlMs);
+        writeJson(ctx, HttpResponseStatus.OK, safeJson(m));
+    }
+
+    /**
+     * #5482: DELETE /a2a/agents/{agentId} (also DELETE /a2a/agents with ?agentId=) — remove
+     * an agent registration.
+     */
+    private void handleDeregisterAgent(ChannelHandlerContext ctx, FullHttpRequest req) {
+        String agentId = agentIdFromUri(req.uri());
+        if (agentId == null) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "agentId is required"));
+            return;
+        }
+        boolean removed = gatewayService.getAgentCardRegistry().removeCard(
+            org.apache.eventmesh.protocol.a2a.AgentIdentity.builder()
+                .orgId("default").unitId("default").agentId(agentId).build());
+        if (!removed) {
+            writeJson(ctx, HttpResponseStatus.NOT_FOUND,
+                errJson("not_found", "unknown agent: " + agentId));
+            return;
+        }
+        writeJson(ctx, HttpResponseStatus.OK, "{\"agentId\":\"" + escapeJson(agentId) + "\"}");
+    }
+
+    /** #5482: GET /a2a/agents — list live agent ids (name + version + description). */
+    private void handleListAgents(ChannelHandlerContext ctx) {
+        java.util.List<String> ids = gatewayService.getAgentCardRegistry().listAgentIds();
+        java.util.List<Map<String, Object>> agents = new java.util.ArrayList<>(ids.size());
+        for (String id : ids) {
+            org.apache.eventmesh.protocol.a2a.model.AgentCard card =
+                gatewayService.getAgentCardRegistry().getCard(id);
+            Map<String, Object> a = new java.util.LinkedHashMap<>();
+            a.put("agentId", id);
+            if (card != null) {
+                a.put("name", card.getName());
+                if (card.getVersion() != null) {
+                    a.put("version", card.getVersion());
+                }
+                if (card.getDescription() != null) {
+                    a.put("description", card.getDescription());
+                }
+            }
+            agents.add(a);
+        }
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("agents", agents);
+        out.put("total", agents.size());
+        writeJson(ctx, HttpResponseStatus.OK, safeJson(out));
+    }
+
+    /** #5482: GET /a2a/agents/{agentId} — one agent card. */
+    private void handleGetAgent(ChannelHandlerContext ctx, FullHttpRequest req) {
+        String agentId = agentIdFromUri(req.uri());
+        if (agentId == null) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "agentId is required"));
+            return;
+        }
+        org.apache.eventmesh.protocol.a2a.model.AgentCard card =
+            gatewayService.getAgentCardRegistry().getCard(agentId);
+        if (card == null) {
+            writeJson(ctx, HttpResponseStatus.NOT_FOUND,
+                errJson("not_found", "unknown agent: " + agentId));
+            return;
+        }
+        try {
+            writeJson(ctx, HttpResponseStatus.OK, objectMapper.writeValueAsString(card));
+        } catch (Exception e) {
+            writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, errJson("internal", "serialize failed"));
+        }
+    }
+
+    /**
+     * #5482: POST /a2a/agents/{agentId}/heartbeat — refresh the agent's liveness window. 404
+     * for an unknown or stale agent (re-register via POST /a2a/agents).
+     */
+    private void handleAgentHeartbeat(ChannelHandlerContext ctx, FullHttpRequest req) {
+        String agentId = agentIdFromHeartbeatUri(req.uri());
+        if (agentId == null) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
+                errJson("bad_request", "agentId is required"));
+            return;
+        }
+        // TTL can also be supplied in the body ({"ttlMs": 60000}); default above.
+        long ttlMs = DEFAULT_AGENT_TTL_MS;
+        String body = req.content().toString(StandardCharsets.UTF_8);
+        if (body != null && !body.isEmpty()) {
+            try {
+                Map<String, Object> parsed = objectMapper.readValue(body, Map.class);
+                Object ttl = parsed.get("ttlMs");
+                if (ttl instanceof Number) {
+                    ttlMs = ((Number) ttl).longValue();
+                }
+            } catch (Exception ignored) {
+                // body is optional — a malformed one keeps the default TTL
+            }
+        }
+        boolean ok = gatewayService.getAgentCardRegistry().heartbeat(agentId, ttlMs);
+        if (!ok) {
+            writeJson(ctx, HttpResponseStatus.NOT_FOUND,
+                errJson("not_found", "unknown or expired agent: " + agentId));
+            return;
+        }
+        writeJson(ctx, HttpResponseStatus.OK, "{\"agentId\":\"" + escapeJson(agentId) + "\"}");
+    }
+
+    /** Extract the agentId path segment from /a2a/agents/{agentId}. */
+    private static String agentIdFromUri(String uri) {
+        if (uri == null) {
+            return null;
+        }
+        String rest = uri.startsWith("/a2a/agents/") ? uri.substring("/a2a/agents/".length()) : "";
+        int q = rest.indexOf('?');
+        if (q >= 0) {
+            String query = rest.substring(q + 1);
+            rest = rest.substring(0, q);
+            // also accept ?agentId=... for DELETE /a2a/agents?agentId=x
+            for (Map.Entry<String, List<String>> e
+                : new QueryStringDecoder("?" + query).parameters().entrySet()) {
+                if ("agentId".equalsIgnoreCase(e.getKey()) && !e.getValue().isEmpty()) {
+                    return e.getValue().get(0);
+                }
+            }
+        }
+        return rest.isEmpty() ? null : rest;
+    }
+
+    /** Extract the agentId from /a2a/agents/{agentId}/heartbeat. */
+    private static String agentIdFromHeartbeatUri(String uri) {
+        String rest = agentIdFromUri(uri);
+        if (rest == null) {
+            return null;
+        }
+        int cut = rest.lastIndexOf("/heartbeat");
+        return cut > 0 ? rest.substring(0, cut) : rest;
     }
 
     // =========================================================================
@@ -433,43 +797,51 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     // =========================================================================
 
     private void writeJson(ChannelHandlerContext ctx, HttpResponseStatus status, String json) {
+        // #5483: Content-Length must be the UTF-8 byte length, not the char count — a non-ASCII
+        // payload (e.g. Chinese task output in an error message) would otherwise be truncated or
+        // produce an invalid response.
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
         FullHttpResponse resp = new DefaultFullHttpResponse(
             HttpVersion.HTTP_1_1, status,
-            Unpooled.wrappedBuffer(json.getBytes(StandardCharsets.UTF_8)));
+            Unpooled.wrappedBuffer(body));
         resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
         resp.headers().set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-        resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, json.length());
+        resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
         ctx.writeAndFlush(resp);
     }
 
     private String snapshotJson(A2AGatewayService.TaskSnapshot snap) {
-        return "{"
-            + "\"taskId\":\"" + snap.getRecord().taskId + "\","
-            + "\"state\":\"" + snap.getState() + "\","
-            + "\"targetAgent\":\"" + snap.getRecord().agentId + "\","
-            + "\"createdAt\":" + snap.getRecord().createdAtMs + ","
-            + "\"updatedAt\":" + snap.getRecord().updatedAtMs
-            + (snap.getRecord().output != null
-                ? ",\"output\":" + objectMapper.valueToTree(snap.getRecord().output).toString()
-                : "")
-            + (snap.getParentTaskId() != null
-                ? ",\"parentTaskId\":\"" + snap.getParentTaskId() + "\""
-                : "")
-            + (snap.getRecord().contextId != null
-                ? ",\"contextId\":\"" + snap.getRecord().contextId + "\""
-                : "")
-            + "}";
+        // #5483: built via Jackson so task ids / agent ids / context ids are JSON-escaped —
+        // hand concatenation produced malformed or injectable output.
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("taskId", snap.getRecord().taskId);
+        m.put("state", snap.getState());
+        m.put("targetAgent", snap.getRecord().agentId);
+        m.put("createdAt", snap.getRecord().createdAtMs);
+        m.put("updatedAt", snap.getRecord().updatedAtMs);
+        if (snap.getRecord().output != null) {
+            m.put("output", snap.getRecord().output);
+        }
+        if (snap.getParentTaskId() != null) {
+            m.put("parentTaskId", snap.getParentTaskId());
+        }
+        if (snap.getRecord().contextId != null) {
+            m.put("contextId", snap.getRecord().contextId);
+        }
+        return safeJson(m);
     }
 
     private String toJson(A2AGatewayService.TaskResult r) {
-        return "{\"state\":\"" + r.getState() + "\","
-            + (r.getData() != null
-                ? "\"data\":" + objectMapper.valueToTree(r.getData()).toString() + ","
-                : "")
-            + (r.getErrorMessage() != null
-                ? "\"errorMessage\":\"" + r.getErrorMessage() + "\""
-                : "")
-            + "}";
+        // #5483: Jackson-built so data / errorMessage are JSON-escaped.
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("state", r.getState());
+        if (r.getData() != null) {
+            m.put("data", r.getData());
+        }
+        if (r.getErrorMessage() != null) {
+            m.put("errorMessage", r.getErrorMessage());
+        }
+        return safeJson(m);
     }
 
     @Override

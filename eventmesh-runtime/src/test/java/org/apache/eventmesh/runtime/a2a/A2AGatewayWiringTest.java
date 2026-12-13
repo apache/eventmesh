@@ -186,7 +186,10 @@ class A2AGatewayWiringTest {
         @Override
         public void send(String topic, org.apache.eventmesh.common.wire.EventMeshFrame frame,
                 org.apache.eventmesh.api.SendCallback callback) {
-            // no-op
+            // #5482: the transport publish path now JOINS the send future (10s) — a no-op send
+            // that never fires the callback would time out every submit. Acknowledge
+            // synchronously so the wiring test keeps testing registration, not timeouts.
+            callback.onSuccess(new org.apache.eventmesh.api.SendResult());
         }
 
         @Override

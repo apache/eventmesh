@@ -124,6 +124,19 @@ public interface TaskStore {
     List<TaskRecord> listByAgent(String agentId, Status statusFilter);
 
     /**
+     * #5483: all tasks created by one submitting client (the gateway id), filtered by status
+     * (any status if {@code statusFilter} is null). The gateway's task list is keyed by the
+     * client (submitter), not the target agent — {@code listByAgent(gatewayId)} returned an
+     * always-empty list because {@code agentId} on the record is the TARGET agent.
+     *
+     * <p>The default implementation returns an empty list; concrete backends should override
+     * it with a real index/scan.</p>
+     */
+    default List<TaskRecord> listByClient(String clientId, Status statusFilter) {
+        return java.util.Collections.emptyList();
+    }
+
+    /**
      * Remove every task idle for longer than {@code olderThanMs}. Returns the expired
      * taskIds so the caller can release any associated resources.
      */

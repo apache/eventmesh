@@ -33,6 +33,13 @@ package org.apache.eventmesh.protocol.a2a;
  *
  * <p>When namespace is {@link AgentIdentity#GLOBAL_NAMESPACE} ("global"), the
  * namespace prefix is omitted (matching {@link AgentIdentity#discoveryTopic()}).
+ *
+ * <p><b>#5482 storage compatibility:</b> topics use the {@code /} path convention (Pulsar /
+ * MQTT style). Storage backends with a restricted legal-topic charset — Kafka only accepts
+ * {@code [a-zA-Z0-9._-]} — reject these names at the broker. The memory storage (default) and
+ * Pulsar-style backends accept them as-is. Backends that cannot represent {@code /} topics
+ * must translate at the plugin boundary; no translation is performed here on purpose (the
+ * literal topic is the routing key of the uni ingress, see {@code EventMeshA2ATransport}).
  */
 public final class A2ATopicFactory {
 

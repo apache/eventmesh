@@ -77,20 +77,86 @@ public class A2AGatewayService {
     private final ConcurrentHashMap<String, CompletableFuture<TaskResult>> pendingTasks = new ConcurrentHashMap<>();
     // SSE subscribers for status updates (runtime-only; rebuilt on stream start)
     private final ConcurrentHashMap<String, List<StatusSubscriber>> statusSubscribers = new ConcurrentHashMap<>();
-    // Parent task id cache (TaskStore does not model parent links; rebuilt on recovery)
-    private final ConcurrentHashMap<String, String> parentTaskIdCache = new ConcurrentHashMap<>();
-    // Per-task epoch cache (TaskStore.updateStatus requires the epoch set at createTask; we
-    // remember it so transition methods don't have to re-read the record)
-    private final ConcurrentHashMap<String, Long> taskEpochCache = new ConcurrentHashMap<>();
+    // Parent/epoch caches moved to the #5483 BoundedTaskCache declarations below (bounded).
 
     private volatile boolean started = false;
-    private String responseSubscriptionId;
-    private String statusSubscriptionId;
+
+    /**
+     * #5482: per-task exact-topic subscriptions. The ingress routes by the literal topic key
+     * (wildcard {@code .../response/{gw}/+} patterns never match a concrete
+     * {@code .../{gw}/{taskId}} publish and are never polled), so the gateway now subscribes to
+     * the exact response + status topic of each in-flight task and unsubscribes on terminal
+     * state. topic → subscription id.
+     */
+    private final ConcurrentHashMap<String, String> taskResponseSubIds = new ConcurrentHashMap<>();
+    /** #5482: per-task status subscription ids (topic → subscription id). */
+    private final ConcurrentHashMap<String, String> taskStatusSubIds = new ConcurrentHashMap<>();
 
     // Task timeout: tasks that don't receive a response within this duration are auto-failed
     private static final long DEFAULT_TASK_TIMEOUT_MS = 120_000L; // 2 minutes
     private final long taskTimeoutMs;
     private ScheduledExecutorService taskTimeoutScheduler;
+
+    /**
+     * #5483: cap for the two runtime caches ({@code parentTaskIdCache}, {@code taskEpochCache}).
+     * The persistent store is the source of truth; an evicted entry only costs a snapshot's
+     * parentTaskId field (null) — so a hard cap replaces unbounded growth for long-lived
+     * gateways. 100k tasks × ~16 bytes/entry stays under ~5 MB.
+     */
+    static final int RUNTIME_TASK_CACHE_MAX = 100_000;
+
+    /**
+     * #5483: an arbitrarily-evicting bounded cache. Reads (the hot path) are lock-free
+     * {@link ConcurrentHashMap} gets; only {@link #put} evicts when the cap is reached
+     * (any one entry — task entries are interchangeable because the store is the durable
+     * source of truth, so no recency ordering is kept). All existing call sites stay
+     * unchanged; the only observable difference is that memory stops growing without bound.
+     */
+    static final class BoundedTaskCache<V> {
+        private final ConcurrentHashMap<String, V> outer = new ConcurrentHashMap<>();
+        private final int maxSize;
+
+        BoundedTaskCache(int maxSize) {
+            this.maxSize = maxSize;
+        }
+
+        V get(String key) {
+            return outer.get(key);
+        }
+
+        V put(String key, V value) {
+            if (outer.size() >= maxSize && !outer.containsKey(key)) {
+                // Evict one arbitrary entry: task entries are interchangeable (no ordering
+                // guarantee is required — the store is the durable source of truth), so
+                // LinkedHashMap-style recency is unnecessary bookkeeping. Removing any entry
+                // below the cap keeps the cache from growing without bound.
+                java.util.Iterator<String> it = outer.keySet().iterator();
+                if (it.hasNext()) {
+                    outer.remove(it.next());
+                }
+            }
+            return outer.put(key, value);
+        }
+
+        V remove(String key) {
+            return outer.remove(key);
+        }
+
+        void clear() {
+            outer.clear();
+        }
+
+        /** Iterable view for scans (e.g. {@link #getChildTasks}). */
+        java.util.Set<java.util.Map.Entry<String, V>> entrySet() {
+            return outer.entrySet();
+        }
+    }
+
+    // Parent task id cache (TaskStore does not model parent links; rebuilt on recovery)
+    private final BoundedTaskCache<String> parentTaskIdCache = new BoundedTaskCache<>(RUNTIME_TASK_CACHE_MAX);
+    // Per-task epoch cache (TaskStore.updateStatus requires the epoch set at createTask; we
+    // remember it so transition methods don't have to re-read the record)
+    private final BoundedTaskCache<Long> taskEpochCache = new BoundedTaskCache<>(RUNTIME_TASK_CACHE_MAX);
 
     public A2AGatewayService(String namespace, String gatewayId,
                              A2AMessageTransport transport,
@@ -143,13 +209,11 @@ public class A2AGatewayService {
             return t;
         });
 
-        // Subscribe to all responses for this gateway
-        String responseTopic = A2ATopicFactory.gatewayResponseWildcardTopic(namespace, gatewayId);
-        responseSubscriptionId = transport.subscribe(responseTopic, this::handleResponse);
-
-        // Subscribe to all status updates for this gateway
-        String statusTopic = A2ATopicFactory.gatewayStatusWildcardTopic(namespace, gatewayId);
-        statusSubscriptionId = transport.subscribe(statusTopic, this::handleStatus);
+        // #5482: the response/status wildcard subscriptions (.../response/{gw}/+) are GONE —
+        // the uni ingress routes by the literal topic key, so a '+' pattern never matched a
+        // concrete .../{gw}/{taskId} publish and replies never reached the gateway. Reply
+        // routing is now per task: submitTaskInternal subscribes to the exact response and
+        // status topics of each in-flight task (see taskResponseSubIds / taskStatusSubIds).
 
         started = true;
         if (taskExpirer != null) {
@@ -162,12 +226,25 @@ public class A2AGatewayService {
         if (!started) {
             return;
         }
-        if (responseSubscriptionId != null) {
-            transport.unsubscribe(responseSubscriptionId);
+        // #5482: per-task subscriptions were left behind on shutdown (or worse, removed via
+        // the transport's old unsubscribeByClient semantics that also killed the wildcard
+        // routes). Unsubscribe each exactly, then clear the maps.
+        for (String subId : taskResponseSubIds.values()) {
+            try {
+                transport.unsubscribe(subId);
+            } catch (Exception e) {
+                log.warn("failed to unsubscribe response topic on shutdown: {}", e.toString());
+            }
         }
-        if (statusSubscriptionId != null) {
-            transport.unsubscribe(statusSubscriptionId);
+        for (String subId : taskStatusSubIds.values()) {
+            try {
+                transport.unsubscribe(subId);
+            } catch (Exception e) {
+                log.warn("failed to unsubscribe status topic on shutdown: {}", e.toString());
+            }
         }
+        taskResponseSubIds.clear();
+        taskStatusSubIds.clear();
         if (taskTimeoutScheduler != null) {
             taskTimeoutScheduler.shutdownNow();
             taskTimeoutScheduler = null;
@@ -266,6 +343,31 @@ public class A2AGatewayService {
         CompletableFuture<TaskResult> future = new CompletableFuture<>();
         pendingTasks.put(taskId, future);
 
+        // #5482: subscribe to the EXACT response + status topics of this task BEFORE publishing
+        // the request. The ingress routes by literal topic key — the wildcard
+        // .../response/{gw}/+ subscription set up in start() never matched a concrete
+        // .../{gw}/{taskId} publish on a real backend, so replies never reached the gateway.
+        // Subscribing per task routes the reply deterministically; the subscriptions are
+        // removed on terminal state (handleResponse / cancel / timeout / shutdown).
+        future.whenComplete((r, ex) -> cleanupTaskSubscriptions(taskId));
+        try {
+            String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
+            taskResponseSubIds.put(respTopic, transport.subscribe(respTopic, this::handleResponse));
+            String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
+            taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic, this::handleStatus));
+        } catch (Exception e) {
+            // Roll back the half-registered subscriptions + pending future; the task stays
+            // FAILED in the store so the caller sees a real error, not a silent hang.
+            cleanupTaskSubscriptions(taskId);
+            pendingTasks.remove(taskId);
+            Long epoch = taskEpochCache.remove(taskId);
+            if (epoch != null) {
+                taskStore.updateStatus(taskId, epoch, Status.FAILED, "subscribe failed: " + e.getMessage());
+            }
+            future.completeExceptionally(e);
+            return future;
+        }
+
         // Schedule timeout: if no response within taskTimeoutMs, auto-fail the task
         if (taskTimeoutScheduler != null) {
             taskTimeoutScheduler.schedule(() -> {
@@ -360,6 +462,33 @@ public class A2AGatewayService {
         return children;
     }
 
+    /**
+     * #5482: drop the per-task response/status subscriptions. Called whenever a task leaves the
+     * in-flight set (completion, failure, cancellation, timeout, publish failure, shutdown) so
+     * a per-task subscription never outlives its task (otherwise the subscription table grows
+     * with every completed task).
+     */
+    private void cleanupTaskSubscriptions(String taskId) {
+        String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
+        String respSub = taskResponseSubIds.remove(respTopic);
+        if (respSub != null) {
+            try {
+                transport.unsubscribe(respSub);
+            } catch (Exception e) {
+                log.warn("failed to unsubscribe response topic for {}: {}", taskId, e.toString());
+            }
+        }
+        String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
+        String statusSub = taskStatusSubIds.remove(statusTopic);
+        if (statusSub != null) {
+            try {
+                transport.unsubscribe(statusSub);
+            } catch (Exception e) {
+                log.warn("failed to unsubscribe status topic for {}: {}", taskId, e.toString());
+            }
+        }
+    }
+
     // =========================================================================
     // SSE Status Subscription
     // =========================================================================
@@ -424,6 +553,13 @@ public class A2AGatewayService {
         TaskRecord rec = taskStore.getTask(taskId);
         if (rec == null) {
             log.warn("Response received for unknown task: {}", taskId);
+            return;
+        }
+        // #5483: never let a late response overwrite a terminal state. A duplicate response or a
+        // reply that races a FAILED/CANCELED transition must not flip the record back to
+        // COMPLETED — the store's terminal-state guard is the source of truth here.
+        if (rec.status == Status.COMPLETED || rec.status == Status.FAILED || rec.status == Status.CANCELED) {
+            log.debug("response for terminal task {} ignored (status={})", taskId, rec.status);
             return;
         }
 

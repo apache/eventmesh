@@ -197,6 +197,13 @@ public class RocksDBTaskStore implements TaskStore {
             if (cur.taskEpoch != expectedTaskEpoch) {
                 return false;
             }
+            // #5483: terminal states are final — a late response (duplicate delivery, race with
+            // FAILED/CANCELED) must never overwrite a terminal record. An explicit CANCELED is
+            // also refused here so a concurrent cancel wins over a completing response.
+            if (cur.status == Status.COMPLETED || cur.status == Status.FAILED
+                    || (cur.status == Status.CANCELED && newStatus != Status.CANCELED)) {
+                return false;
+            }
             TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
                 cur.createdAtMs, System.currentTimeMillis(), cur.input, output, cur.taskEpoch, cur.contextId);
             db.put(k, encode(next).getBytes(StandardCharsets.UTF_8));
@@ -217,6 +224,26 @@ public class RocksDBTaskStore implements TaskStore {
             for (it.seekToFirst(); it.isValid(); it.next()) {
                 TaskRecord r = decode(new String(it.value(), StandardCharsets.UTF_8));
                 if (r != null && agentId.equals(r.agentId)
+                        && (statusFilter == null || r.status == statusFilter)) {
+                    out.add(r);
+                }
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public List<TaskRecord> listByClient(String clientId, Status statusFilter) {
+        // #5483: the gateway lists the tasks IT submitted — the record's clientId is the
+        // submitter (gatewayId), so filter on that (not agentId, which is the target).
+        List<TaskRecord> out = new ArrayList<>();
+        if (clientId == null) {
+            return out;
+        }
+        try (RocksIterator it = db.newIterator()) {
+            for (it.seekToFirst(); it.isValid(); it.next()) {
+                TaskRecord r = decode(new String(it.value(), StandardCharsets.UTF_8));
+                if (r != null && clientId.equals(r.clientId)
                         && (statusFilter == null || r.status == statusFilter)) {
                     out.add(r);
                 }
