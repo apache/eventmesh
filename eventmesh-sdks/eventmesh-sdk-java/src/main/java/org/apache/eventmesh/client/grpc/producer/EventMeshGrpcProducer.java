@@ -18,6 +18,7 @@
 package org.apache.eventmesh.client.grpc.producer;
 
 import org.apache.eventmesh.client.grpc.config.EventMeshGrpcClientConfig;
+import org.apache.eventmesh.client.grpc.util.GrpcClientTokenInterceptor;
 import org.apache.eventmesh.client.tcp.common.EventMeshCommon;
 import org.apache.eventmesh.common.EventMeshMessage;
 import org.apache.eventmesh.common.protocol.grpc.cloudevents.PublisherServiceGrpc;
@@ -55,7 +56,10 @@ public class EventMeshGrpcProducer implements AutoCloseable {
     public EventMeshGrpcProducer(EventMeshGrpcClientConfig clientConfig) {
         this.clientConfig = clientConfig;
         this.channel = ManagedChannelBuilder.forAddress(clientConfig.getServerAddr(), clientConfig.getServerPort()).usePlaintext().build();
-        this.publisherClient = PublisherServiceGrpc.newBlockingStub(channel);
+        // #5484: attach Authorization: Bearer <token> when the config carries one.
+        io.grpc.Channel authed = GrpcClientTokenInterceptor.on(
+            channel, clientConfig.getToken());
+        this.publisherClient = PublisherServiceGrpc.newBlockingStub(authed);
         this.cloudEventProducer = new CloudEventProducer(clientConfig, publisherClient);
         this.eventMeshMessageProducer = new EventMeshMessageProducer(clientConfig, publisherClient);
     }

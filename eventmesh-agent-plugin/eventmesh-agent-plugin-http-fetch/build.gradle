@@ -17,6 +17,8 @@
 
 dependencies {
     implementation project(':eventmesh-agent-runtime')
+    // #5484: UrlGuard lives in eventmesh-common now (shared with the runtime's webhook paths).
+    implementation project(':eventmesh-common')
     implementation 'com.fasterxml.jackson.core:jackson-databind'
 
     testImplementation 'org.assertj:assertj-core'

@@ -159,6 +159,16 @@ public final class GrpcCloudEventMapper {
         return response(code.getRetCode(), code.getErrMsg() + (detail == null ? "" : detail));
     }
 
+    /**
+     * Copy a response envelope with one extra string attribute attached (e.g. the per-subscription
+     * webhook secret, #5484 item 3 — legacy SDKs ignore attributes they do not know).
+     */
+    public static CloudEvent withAttribute(CloudEvent envelope, String key, String value) {
+        return CloudEvent.newBuilder(envelope)
+            .putAttributes(key, CloudEventAttributeValue.newBuilder().setCeString(value).build())
+            .build();
+    }
+
     private static void putAttr(CloudEvent.Builder builder, String key, String value) {
         if (key == null || value == null) {
             return;

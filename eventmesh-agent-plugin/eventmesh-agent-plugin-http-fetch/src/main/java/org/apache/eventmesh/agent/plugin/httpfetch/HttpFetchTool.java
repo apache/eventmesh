@@ -18,6 +18,7 @@
 package org.apache.eventmesh.agent.plugin.httpfetch;
 
 import org.apache.eventmesh.agent.tool.AgentTool;
+import org.apache.eventmesh.common.util.UrlGuard;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

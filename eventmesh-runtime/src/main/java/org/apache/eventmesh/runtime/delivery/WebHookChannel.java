@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.LongSupplier;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -37,9 +38,12 @@ import lombok.extern.slf4j.Slf4j;
  * — a non-2xx response (or thrown exception) {@code nack}s the delivery, triggering the
  * {@code ReliableDispatcher}'s exponential-backoff retry and eventual DLQ.
  *
- * <p>Each POST carries {@code X-Em-Signature} (HMAC-SHA256 of the body, hex), {@code X-Em-Timestamp}
- * (replay protection), and {@code X-Em-Delivery-Id} (dedup). The receiver verifies the signature and
- * must be idempotent on {@code X-Em-Delivery-Id} (at-least-once redelivery).</p>
+ * <p>Each POST carries {@code X-Em-Signature} (HMAC-SHA256 over {@code timestamp + "." + body},
+ * hex), {@code X-Em-Timestamp} (epoch-millis, taken per delivery) and {@code X-Em-Delivery-Id}
+ * (dedup). The receiver verifies the signature <b>including the timestamp</b> and rejects stale
+ * values outside its tolerance window, then rejects duplicates it has already seen — that is the
+ * replay protection. The receiver must be idempotent on {@code X-Em-Delivery-Id}
+ * (at-least-once redelivery).</p>
  */
 @Slf4j
 public class WebHookChannel implements PushChannel {
@@ -52,20 +56,25 @@ public class WebHookChannel implements PushChannel {
     private final byte[] secret;
     private final HttpCaller http;
     private final CloudEventSerializer serializer;
-    private final long timestampMs;
+    /**
+     * #5484: the timestamp is stamped per delivery (was captured once at construction, freezing it
+     * for the channel's lifetime — receivers with a tolerance window rejected everything after it,
+     * receivers without one got no replay protection at all).
+     */
+    private final LongSupplier clock;
 
     public WebHookChannel(String deliveryUrl, String secret, HttpCaller http, CloudEventSerializer serializer) {
-        this(deliveryUrl, secret, http, serializer, System.currentTimeMillis());
+        this(deliveryUrl, secret, http, serializer, System::currentTimeMillis);
     }
 
     /** Test constructor with an injectable clock for the timestamp header. */
     public WebHookChannel(String deliveryUrl, String secret, HttpCaller http, CloudEventSerializer serializer,
-        long timestampMs) {
+        LongSupplier clock) {
         this.deliveryUrl = deliveryUrl;
         this.secret = secret.getBytes(StandardCharsets.UTF_8);
         this.http = http;
         this.serializer = serializer;
-        this.timestampMs = timestampMs;
+        this.clock = clock;
     }
 
     @Override
@@ -87,8 +96,10 @@ public class WebHookChannel implements PushChannel {
             callback.nack(e);
             return;
         }
+        // #5484: fresh timestamp per delivery — a stale/frozen one breaks replay detection.
+        long timestampMs = clock.getAsLong();
         Map<String, String> headers = new HashMap<>();
-        headers.put(HEADER_SIGNATURE, sign(body));
+        headers.put(HEADER_SIGNATURE, sign(body, timestampMs));
         headers.put(HEADER_TIMESTAMP, Long.toString(timestampMs));
         headers.put(HEADER_DELIVERY_ID, deliveryId);
 
@@ -105,13 +116,36 @@ public class WebHookChannel implements PushChannel {
     }
 
     /**
-     * Compute the HMAC-SHA256 signature over {@code body} — also used by receivers/tests to verify.
+     * Compute the HMAC-SHA256 signature over {@code timestamp + "." + body} — the receiver
+     * verifies the same way (so a tampered timestamp breaks the signature) and applies its
+     * tolerance window, e.g. {@code org.apache.eventmesh.common.util.WebHookSignatureVerifier}.
+     *
+     * @param timestampMs the epoch-millis carried in {@link #HEADER_TIMESTAMP}
      */
+    public String sign(byte[] body, long timestampMs) {
+        byte[] ts = Long.toString(timestampMs).getBytes(StandardCharsets.UTF_8);
+        byte[] message = new byte[ts.length + 1 + body.length];
+        message[ts.length] = '.';
+        System.arraycopy(ts, 0, message, 0, ts.length);
+        System.arraycopy(body, 0, message, ts.length + 1, body.length);
+        return hmac(message);
+    }
+
+    /**
+     * @deprecated the signature must cover the timestamp to make replays detectable (#5484);
+     * use {@link #sign(byte[], long)} with the value sent in {@link #HEADER_TIMESTAMP}. Kept for
+     * one release so receivers verifying the body-only form keep working while they migrate.
+     */
+    @Deprecated
     public String sign(byte[] body) {
+        return hmac(body);
+    }
+
+    private String hmac(byte[] message) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret, "HmacSHA256"));
-            return toHex(mac.doFinal(body));
+            return toHex(mac.doFinal(message));
         } catch (Exception e) {
             throw new IllegalStateException("HmacSHA256 unavailable", e);
         }
