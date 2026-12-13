@@ -1,0 +1,345 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.eventmesh.runtime.a2a;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.apache.eventmesh.protocol.a2a.A2AMessageTransport;
+import org.apache.eventmesh.protocol.a2a.AgentIdentity;
+import org.apache.eventmesh.protocol.a2a.model.AgentCard;
+import org.apache.eventmesh.runtime.state.TaskStore;
+import org.apache.eventmesh.runtime.state.TaskStore.Status;
+import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpVersion;
+
+/**
+ * Issue #5483: the sync submit path must never block the Netty event loop.
+ *
+ * <p>The old handler called {@code future.get(10s)} directly on the I/O thread —
+ * a slow agent stalled every other connection multiplexed on that loop. The
+ * rewritten path completes the HTTP response from the future's callback
+ * instead; Netty schedules cross-thread writes back onto the event loop, so
+ * the client-visible semantics are unchanged while the I/O thread stays free.
+ * </p>
+ *
+ * <p>This test pins the contract at the handler level with an
+ * {@link EmbeddedChannel}: submitting before the agent replies must return
+ * control to the caller immediately (no 10-second {@code .get}), and the 200
+ * response appears only after the agent reply completes the future.</p>
+ */
+class A2AGatewaySyncSubmitNonBlockingTest {
+
+    private ManualReplyTransport transport;
+    private A2AGatewayService gateway;
+    private EmbeddedChannel channel;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        InMemoryAgentCardRegistry cardRegistry = new InMemoryAgentCardRegistry();
+        cardRegistry.registerCard(new AgentIdentity("org-1", "unit-1", "agent-A"),
+            AgentCard.builder().name("agent-A").description("test").version("1.0").build());
+        transport = new ManualReplyTransport();
+        TaskStore taskStore = new InProcessTaskStore();
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, taskStore, cardRegistry);
+        gateway.start();
+        channel = new EmbeddedChannel(new A2AGatewayHttpHandler(gateway));
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (channel != null) {
+            channel.finishAndReleaseAll();
+            channel.close();
+        }
+        if (gateway != null) {
+            gateway.shutdown();
+        }
+    }
+
+    private FullHttpRequest submitRequest(String agent, boolean sync) {
+        String body = "{\"targetAgent\":\"" + agent + "\",\"message\":\"ping\",\"sync\":" + sync + "}";
+        return new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/a2a/tasks",
+            Unpooled.wrappedBuffer(body.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private FullHttpResponse soleResponse() {
+        FullHttpResponse resp = channel.readOutbound();
+        if (resp == null) {
+            return null;
+        }
+        assertNull(channel.readOutbound(), "exactly one response expected");
+        return resp;
+    }
+
+    private static String bodyOf(FullHttpResponse resp) {
+        byte[] bytes = new byte[resp.content().readableBytes()];
+        resp.content().readBytes(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void syncSubmitDoesNotBlockUntilAgentReplies() throws Exception {
+        // 1. The submit arrives while the agent has NOT replied yet. The old
+        // implementation blocked the event loop here for up to 10 seconds
+        // (future.get) — this assertion fails against the old code and only
+        // passes against the callback-based rewrite.
+        long start = System.nanoTime();
+        channel.writeInbound(submitRequest("agent-A", true));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsedMs < 5_000,
+            "writeInbound must return before the agent replies (took " + elapsedMs + "ms)");
+        // No response yet: the future is pending, so nothing has been written.
+        assertNull(channel.readOutbound(),
+            "no HTTP response may be written while the task is pending");
+
+        // 2. The agent's reply completes the future — delivered from the test
+        // thread, a foreign thread with respect to the EmbeddedChannel, which
+        // is exactly the production threading model.
+        String taskId = transport.awaitTaskId(2, TimeUnit.SECONDS);
+        assertNotNull(taskId, "submit must publish the request event");
+        CloudEvent reply = CloudEventBuilder.v1()
+            .withId(taskId)
+            .withType("org.apache.eventmesh.a2a.task.response")
+            .withSource(java.net.URI.create("agent/agent-A"))
+            .withDataContentType("application/json")
+            .withData("\"pong\"".getBytes(StandardCharsets.UTF_8))
+            .build();
+        transport.deliverResponse(reply);
+
+        // 3. The 200 + COMPLETED appears (embedded event loop runs writes
+        // inline from the calling thread).
+        FullHttpResponse resp = soleResponse();
+        assertNotNull(resp, "the completed task must produce an HTTP response");
+        assertEquals(HttpResponseStatus.OK, resp.status());
+        assertTrue(bodyOf(resp).contains("COMPLETED"),
+            "sync response body must carry the COMPLETED state: " + bodyOf(resp));
+    }
+
+    @Test
+    void syncSubmitFailureAnswersWithoutBlocking() {
+        // A rejected submit (unknown agent) completes the future exceptionally.
+        // The old path called .get() on the event loop, the raw ExecutionException
+        // fell into the generic 500 branch; the callback path unwraps the cause
+        // and maps IllegalArgumentException to 400 — same behavior as async.
+        channel.writeInbound(submitRequest("agent-X", true));
+        FullHttpResponse resp = soleResponse();
+        assertNotNull(resp, "a rejected submit must answer, not hang");
+        assertEquals(HttpResponseStatus.BAD_REQUEST, resp.status(),
+            "unknown-agent rejection must surface as 400, not 500/hang");
+        assertTrue(bodyOf(resp).contains("agent-X"),
+            "the 400 must name the unknown agent: " + bodyOf(resp));
+    }
+
+    @Test
+    void asyncSubmitStillAnswers202Immediately() {
+        channel.writeInbound(submitRequest("agent-A", false));
+        FullHttpResponse resp = soleResponse();
+        assertNotNull(resp, "async submit must answer immediately");
+        assertEquals(HttpResponseStatus.ACCEPTED, resp.status());
+        assertTrue(bodyOf(resp).contains("task-async-"),
+            "async ack body must carry the taskId: " + bodyOf(resp));
+    }
+
+    @Test
+    void boundedTaskCacheEvictsWhenCapReached() {
+        // #5483: parentTaskIdCache/taskEpochCache used to be unbounded ConcurrentHashMaps —
+        // a long-lived gateway leaked one entry per submitted task forever. The bounded
+        // replacement caps memory; eviction of one entry is harmless (the store is the
+        // source of truth).
+        A2AGatewayService.BoundedTaskCache<String> cache =
+            new A2AGatewayService.BoundedTaskCache<>(3);
+        cache.put("t1", "p1");
+        cache.put("t2", "p2");
+        cache.put("t3", "p3");
+        assertEquals("p1", cache.get("t1"));
+        // The fourth insert trips the cap: some entry is evicted, the cache never exceeds 3.
+        cache.put("t4", "p4");
+        int surviving = 0;
+        for (String id : new String[] {"t1", "t2", "t3", "t4"}) {
+            if (cache.get(id) != null) {
+                surviving++;
+            }
+        }
+        assertEquals(3, surviving, "cache must hold at most 3 entries after eviction");
+        assertEquals("p4", cache.get("t4"), "the newly inserted entry must survive");
+    }
+
+    /**
+     * Transport that publishes nothing and delivers nothing on its own: the
+     * response callback for the gateway's per-task response topic is parked,
+     * and the test triggers the delivery manually at the moment of its
+     * choosing. The reply is delivered from the test thread — a foreign
+     * thread with respect to the EmbeddedChannel, which is exactly the
+     * production threading model.
+     */
+    static final class ManualReplyTransport implements A2AMessageTransport {
+        private final ConcurrentHashMap<String, MessageCallback> subs = new ConcurrentHashMap<>();
+        private volatile String lastPublishedTaskId;
+
+        @Override
+        public void publish(String topic, CloudEvent event) {
+            lastPublishedTaskId = event.getId();
+        }
+
+        @Override
+        public String subscribe(String topicPattern, MessageCallback callback) {
+            subs.put(topicPattern, callback);
+            return "sub-" + topicPattern;
+        }
+
+        @Override
+        public void unsubscribe(String subscriptionId) {
+            if (subscriptionId != null && subscriptionId.startsWith("sub-")) {
+                subs.remove(subscriptionId.substring("sub-".length()));
+            }
+        }
+
+        String awaitTaskId(long timeout, TimeUnit unit) throws InterruptedException {
+            long deadlineNanos = System.nanoTime() + unit.toNanos(timeout);
+            String id = lastPublishedTaskId;
+            while (id == null && System.nanoTime() < deadlineNanos) {
+                Thread.sleep(10);
+                id = lastPublishedTaskId;
+            }
+            return id;
+        }
+
+        void deliverResponse(CloudEvent reply) {
+            // The response topic ends with /response/{gatewayId}/{taskId}; the
+            // status topic ends with /status/{gatewayId}/{taskId} — both end with
+            // the taskId, so match on the exact response topic segment, not the suffix.
+            for (java.util.Map.Entry<String, MessageCallback> e : subs.entrySet()) {
+                if (e.getKey().contains("/response/") && e.getKey().endsWith("/" + reply.getId())) {
+                    e.getValue().onMessage(e.getKey(), reply);
+                    return;
+                }
+            }
+            throw new IllegalStateException("no response subscription for task " + reply.getId());
+        }
+    }
+
+    /** In-process TaskStore mirroring the A2AGatewayServiceTest stub. */
+    static final class InProcessTaskStore implements TaskStore {
+        private final ConcurrentHashMap<String, TaskRecord> table = new ConcurrentHashMap<>();
+        private final AtomicLong epoch = new AtomicLong();
+
+        @Override
+        public TaskRecord createTask(String taskId, String agentId, String clientId, String input) {
+            long now = System.currentTimeMillis();
+            long e = epoch.incrementAndGet();
+            TaskRecord rec = new TaskRecord(taskId, agentId, clientId, Status.PENDING,
+                now, now, input, null, e);
+            return table.putIfAbsent(taskId, rec) == null ? rec : null;
+        }
+
+        @Override
+        public TaskRecord getTask(String taskId) {
+            return table.get(taskId);
+        }
+
+        @Override
+        public boolean updateStatus(String taskId, long expectedTaskEpoch, Status newStatus, String output) {
+            TaskRecord rec = table.get(taskId);
+            if (rec == null || rec.taskEpoch != expectedTaskEpoch) {
+                return false;
+            }
+            rec.status = newStatus;
+            rec.updatedAtMs = System.currentTimeMillis();
+            rec.output = output;
+            return true;
+        }
+
+        @Override
+        public List<TaskRecord> listByAgent(String agentId, Status statusFilter) {
+            List<TaskRecord> out = new ArrayList<>();
+            for (TaskRecord r : table.values()) {
+                if (!r.agentId.equals(agentId)) {
+                    continue;
+                }
+                if (statusFilter != null && r.status != statusFilter) {
+                    continue;
+                }
+                out.add(r);
+            }
+            return out;
+        }
+
+        @Override
+        public List<TaskRecord> listByClient(String clientId, Status statusFilter) {
+            List<TaskRecord> out = new ArrayList<>();
+            for (TaskRecord r : table.values()) {
+                if (!r.clientId.equals(clientId)) {
+                    continue;
+                }
+                if (statusFilter != null && r.status != statusFilter) {
+                    continue;
+                }
+                out.add(r);
+            }
+            return out;
+        }
+
+        @Override
+        public List<String> expireStale(long olderThanMs) {
+            long deadline = System.currentTimeMillis() - olderThanMs;
+            List<String> expired = new ArrayList<>();
+            for (TaskRecord r : table.values()) {
+                if (r.updatedAtMs < deadline) {
+                    expired.add(r.taskId);
+                }
+            }
+            for (String id : expired) {
+                table.remove(id);
+            }
+            return expired;
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+            table.clear();
+        }
+    }
+}
