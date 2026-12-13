@@ -18,6 +18,8 @@
 package org.apache.eventmesh.runtime.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
@@ -231,34 +233,81 @@ class UniHttpServerPerClientCredentialTest {
             "{\"agentId\":\"agent1\"}", "Bearer " + ADMIN_TOKEN));
     }
 
-    // ---- 5. mode-2 lazy ownership: first bound caller claims a free-form sessionId ----
+    // ---- 5. mode-2 free-form keys are capabilities shared by both parties, not owned sessions ----
 
     @Test
-    void mode2SessionIsLazilyClaimedByFirstBoundCaller() throws Exception {
+    void mode2KeyIsUsableByBothParties() throws Exception {
         boot();
-        String freeform = "ps-session-" + System.nanoTime();
+        String key = "ps-session-" + System.nanoTime();
 
-        // unknown session + admin (unbound) → 404 (an admin never claims a session)
-        assertEquals(404, call("POST", "/session/close/" + freeform,
+        // The publisher and the subscriber are different principals by design: neither may be
+        // locked out by the other, and neither may claim the key for itself.
+        int publishA = call("POST", "/session/publish/" + key, "{\"chunk\":\"hi\"}", "Bearer " + TOKEN_A);
+        assertTrue(passesParticipantCheck(publishA),
+            "clientA must pass the participant check on a mode-2 key (status=" + publishA + ")");
+        int subscribeB = call("GET", "/session/subscribe/" + key, null, "Bearer " + TOKEN_B);
+        assertTrue(passesParticipantCheck(subscribeB),
+            "clientB must pass the participant check on the same key (status=" + subscribeB + ")");
+        int publishAdmin = call("POST", "/session/publish/" + key,
+            "{\"clientId\":\"clientA\",\"chunk\":\"again\"}", "Bearer " + ADMIN_TOKEN);
+        assertTrue(passesParticipantCheck(publishAdmin),
+            "the admin credential keeps full control of a mode-2 key (status=" + publishAdmin + ")");
+
+        // No ownership is recorded, so nothing is persisted for a free-form key.
+        assertNull(registry.session(key), "a mode-2 key must not be written to the session store");
+    }
+
+    @Test
+    void mode2RejectsWeakOrMalformedKeys() throws Exception {
+        boot();
+        // Too short to be unguessable.
+        assertEquals(400, call("POST", "/session/publish/short-key", "{\"chunk\":\"hi\"}",
+            "Bearer " + TOKEN_A));
+        assertEquals(400, call("GET", "/session/subscribe/short-key", null, "Bearer " + TOKEN_B));
+        // Path / topic-name characters are refused so the key stays one lite-topic segment.
+        assertEquals(400, call("POST", "/session/publish/ps-session-1234567890/../etc",
+            "{\"chunk\":\"hi\"}", "Bearer " + TOKEN_A));
+        assertEquals(400, call("POST", "/session/publish/" + "k".repeat(129), "{\"chunk\":\"hi\"}",
+            "Bearer " + TOKEN_A));
+        // A 16-character key is the accepted minimum.
+        assertTrue(passesParticipantCheck(call("POST", "/session/publish/" + "k".repeat(16),
+            "{\"chunk\":\"hi\"}", "Bearer " + TOKEN_A)));
+    }
+
+    @Test
+    void boundCredentialCannotSpoofIdOnMode2Key() throws Exception {
+        boot();
+        String key = "ps-session-" + System.nanoTime();
+        assertEquals(403, call("POST", "/session/publish/" + key,
+            "{\"clientId\":\"clientB\",\"chunk\":\"injected\"}", "Bearer " + TOKEN_A),
+            "clientA's credential must not act as clientB on a mode-2 key");
+        assertEquals(403, call("GET", "/session/subscribe/" + key + "?clientId=clientB",
+            null, "Bearer " + TOKEN_A));
+        assertTrue(passesParticipantCheck(call("POST", "/session/publish/" + key,
+            "{\"clientId\":\"clientA\",\"chunk\":\"ok\"}", "Bearer " + TOKEN_A)));
+    }
+
+    @Test
+    void mode1UnknownSessionStaysStrict() throws Exception {
+        boot();
+        String unknown = "s-never-opened-" + System.nanoTime();
+        // Anonymous is rejected at the credential check.
+        assertEquals(401, call("POST", "/session/close/" + unknown, "{}", null));
+        // Mode-1 paths never create a session: unknown means 404 for bound and admin callers.
+        assertEquals(404, call("POST", "/session/close/" + unknown,
+            "{\"clientId\":\"clientA\"}", "Bearer " + TOKEN_A));
+        assertEquals(404, call("POST", "/session/close/" + unknown,
             "{\"clientId\":\"clientA\"}", "Bearer " + ADMIN_TOKEN));
-        // unknown session + anonymous → 404 (rejected even before, at the credential check)
-        assertEquals(401, call("POST", "/session/close/" + freeform, "{}", null));
+        assertEquals(404, call("POST", "/session/stream/" + unknown,
+            "{\"clientId\":\"clientA\",\"prompt\":\"hi\"}", "Bearer " + TOKEN_A));
+        // A bound credential may not act as another principal even on an unknown session.
+        assertEquals(403, call("POST", "/session/close/" + unknown,
+            "{\"clientId\":\"clientB\"}", "Bearer " + TOKEN_A));
+    }
 
-        // first *bound* caller claims it: the participant check claims and proceeds (the boot wires
-        // no session router, so the handler answers 503 — but the claim itself already happened)
-        call("POST", "/session/publish/" + freeform, "{\"chunk\":\"hi\"}", "Bearer " + TOKEN_A);
-        // clientB (a different principal) is now refused on the claimed key
-        assertEquals(403, call("POST", "/session/publish/" + freeform,
-            "{\"clientId\":\"clientB\",\"chunk\":\"injected\"}", "Bearer " + TOKEN_B),
-            "after clientA claimed the mode-2 key, clientB must be refused");
-        assertEquals(403, call("GET", "/session/subscribe/" + freeform + "?clientId=clientB",
-            null, "Bearer " + TOKEN_B));
-        // clientA (the owner) passes the participant check (proceeds to the 503 router-less answer)
-        int ownerStatus = call("POST", "/session/publish/" + freeform,
-            "{\"chunk\":\"again\"}", "Bearer " + TOKEN_A);
-        org.junit.jupiter.api.Assertions.assertTrue(
-            ownerStatus == 503 || ownerStatus == 501 || ownerStatus == 201,
-            "the owner passes the participant check (status=" + ownerStatus + ")");
+    /** The participant check passed when the request reached the handler (which answers 501/503 without a router). */
+    private static boolean passesParticipantCheck(int status) {
+        return status != 400 && status != 401 && status != 403 && status != 404;
     }
 
     private String openSessionId(String body, String auth) throws IOException {

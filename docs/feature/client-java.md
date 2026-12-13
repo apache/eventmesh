@@ -367,12 +367,12 @@ Lite Topic.
 
 ```java
 // consumer side
-StreamingResponse sub = client.subscribeSession("my-session-id");
+StreamingResponse sub = client.subscribeSession("session-9f2c41ab7d6e4c10");
 sub.forEach(chunk -> System.out.println("[" + chunk.getSeq() + "] " + chunk.getChunk())).join();
 sub.close();
 
 // producer side
-SessionPublisher pub = client.openSessionPublisher("my-session-id");
+SessionPublisher pub = client.openSessionPublisher("session-9f2c41ab7d6e4c10");
 pub.publish("Hello", false);   // non-terminal frame
 pub.publish(" world", false);
 pub.publish("", true);         // terminal frame — consumer's forEach completes
@@ -457,10 +457,14 @@ token on the SSE connection (`DefaultStreamingResponse`) and chunk publishes
 (`SessionPublisher`) automatically, and the caller's `clientId` is stamped into
 every turn / close request so the runtime can verify the participant.
 
-> **Mode-2 session ownership.** A mode-2 pub/sub session key (`/session/publish` +
-> `/session/subscribe`) is free-form — no matchmaker is involved. The runtime
-> claims such a key for the first *identity-bound* caller and refuses every
-> other principal afterwards (403). An admin credential retains full control.
+> **Mode-2 session keys are capabilities.** A mode-2 pub/sub key (`/session/publish` +
+> `/session/subscribe`) is free-form — no matchmaker is involved, and the publisher and the
+> subscriber are normally different principals. The runtime records no owner and persists
+> nothing: any caller with a valid control-plane credential that knows the key may publish or
+> subscribe. Treat the key as a shared secret and generate it randomly — 16 to 128 characters
+> from `[A-Za-z0-9._-]`, starting with a letter or digit; shorter or malformed keys are rejected
+> with `400`. Mode-1 sessions (`/session/open` → `/session/stream`, `/session/close`) stay
+> strictly participant-bound: an unknown session is `404` and a non-participant is `403`.
 
 ---
 

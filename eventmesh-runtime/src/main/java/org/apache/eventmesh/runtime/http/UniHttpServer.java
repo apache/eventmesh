@@ -96,6 +96,10 @@ public class UniHttpServer {
      */
     private static final String ADMIN_TOKEN_PROPERTY = "eventmesh.security.adminToken";
 
+    /** #5480: accepted shape of a mode-2 (free-form, capability-style) session key. */
+    private static final java.util.regex.Pattern MODE2_SESSION_KEY =
+        java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{15,127}");
+
     private final UniIngressService ingress;
     private final UniAdminService admin;
     private final ObjectMapper mapper = new ObjectMapper();
@@ -555,52 +559,50 @@ public class UniHttpServer {
      * credential is not enough — otherwise any caller could replay another party's persisted
      * session chunks or inject into its stream.
      *
-     * <p>#5480 lazy ownership for mode 2: a sessionId that was never opened through the matchmaker
-     * (mode-2 pub/sub keys are free-form) is claimed by its first *identity-bound* caller — the
-     * lite topic is also created lazily, so ownership follows the same pattern. Anonymous and
-     * admin callers never claim a session.</p>
+     * <p>#5480 mode-2 keys are capabilities, not owned sessions. A mode-2 pub/sub key is never opened
+     * through the matchmaker, and its publisher and subscriber are deliberately different
+     * principals, so ownership cannot be derived from the first caller — recording one would lock
+     * the legitimate counterparty out. Any authenticated control-plane caller that knows the key may
+     * use it, nothing is persisted, and the key must therefore be unguessable
+     * ({@link #isMode2SessionKey}). Mode-1 paths (stream/close) keep #5454's strict 404.</p>
      *
      * @return true when the caller may proceed; otherwise the response has been written
      */
     private boolean verifySessionParticipant(HttpExchange exchange, GateTarget target, String sessionId)
         throws IOException {
-        String path = exchange.getRequestURI().getPath();
-        // #5480: mode-2 session keys are free-form routing keys (lite topic created lazily), so a
-        // key that was never opened through the matchmaker is claimed by its first identity-bound
-        // caller; an admin (unbound) caller has full control over it. Mode-1 paths (stream/close)
-        // keep #5454's strict 404 — a session must have been opened by the matchmaker.
-        boolean mode2Path = path.startsWith("/session/publish/") || path.startsWith("/session/subscribe/");
+        String caller = target.identityClientId();
+        String claimed = participantOf(exchange, target);
+        // #5480: a bound credential *is* its principal — declaring a different id in the body or
+        // query is a spoof attempt on every session path, mode 1 and mode 2 alike.
+        if (caller != null && !caller.isEmpty() && claimed != null && !claimed.equals(caller)) {
+            log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
+                caller, claimed, sessionId);
+            writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
+            return false;
+        }
         org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta meta = sessionMeta(sessionId);
         if (meta == null) {
-            if (mode2Path) {
-                String identityClient = target.identityClientId();
-                if (identityClient != null && registryForLazyClaim() != null) {
-                    registryForLazyClaim().putSession(sessionId, identityClient, null);
-                    log.info("mode-2 session lazily claimed: sessionId={} owner={}",
-                        sessionId, identityClient);
+            String path = exchange.getRequestURI().getPath();
+            if (path.startsWith("/session/publish/") || path.startsWith("/session/subscribe/")) {
+                if (!isMode2SessionKey(sessionId)) {
+                    writeJson(exchange, 400, error("mode-2 session key must be 16-128 characters of "
+                        + "[A-Za-z0-9._-], starting with a letter or digit"));
+                    return false;
                 }
-                // admin (unbound) full control over mode-2 free-form keys
+                // Capability semantics: the key is the shared secret between the two parties, so no
+                // owner is recorded and nothing is written to the session store.
                 return true;
             }
             writeJson(exchange, 404, error("no such session"));
             return false;
         }
-        String caller = target.identityClientId();
         if (caller == null || caller.isEmpty()) {
             // #5454 invariant: an admin (unbound) credential is still not a free pass — it may
             // only act on behalf of a participant asserted in the body/query, exactly like the
             // legacy admin path. A bound credential never reaches this branch.
-            caller = target.isAdmin ? participantOf(exchange, target) : null;
+            caller = target.isAdmin ? claimed : null;
             if (caller == null) {
                 writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
-                return false;
-            }
-        } else {
-            String claimed = participantOf(exchange, target);
-            if (claimed != null && !claimed.equals(caller)) {
-                log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
-                    caller, claimed, sessionId);
-                writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
                 return false;
             }
         }
@@ -612,9 +614,14 @@ public class UniHttpServer {
         return true;
     }
 
-    /** The registry to lazily register mode-2 session ownership into, or null when none is wired. */
-    private org.apache.eventmesh.runtime.session.SessionRegistry registryForLazyClaim() {
-        return matchmaker != null ? matchmaker.registry() : null;
+    /**
+     * #5480: a mode-2 session key doubles as the shared secret between its publisher and
+     * subscriber, and it is also a segment of the lite topic name — so it must be unguessable and
+     * free of path characters: 16-128 characters from {@code [A-Za-z0-9._-]}, starting with a letter
+     * or digit.
+     */
+    private static boolean isMode2SessionKey(String sessionId) {
+        return sessionId != null && MODE2_SESSION_KEY.matcher(sessionId).matches();
     }
 
     /** The participant the caller claims to be: body {@code clientId}/{@code agentId}/{@code participantId}, else query. */
