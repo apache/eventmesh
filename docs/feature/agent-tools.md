@@ -63,10 +63,13 @@ mechanism (same as storage/connector plugins):
 2. In your jar add a service file
    `META-INF/eventmesh/org.apache.eventmesh.agent.tool.AgentTool` containing
    `mytool=com.example.MyTool`.
-3. Drop the jar into the agent's `plugin/agent/` directory (the launcher
-   puts every jar there on the classpath) and enable it with
-   `AGENT_TOOLS_SPI=mytool` (i.e. `-Dagent.tools.spi=mytool`; comma-list
-   supported).
+3. Drop the jar under the agent's `plugin/agent/` directory and enable it
+   with `AGENT_TOOLS_SPI=mytool` (i.e. `-Dagent.tools.spi=mytool`; comma-list
+   supported). The launcher walks that directory **recursively**, so a jar in a
+   per-plugin subdirectory — which is where `dist-agent` installs them,
+   `plugin/agent/<name>/` — is picked up like one placed at the top level.
+   (It did not before #5524: the guard matched only `plugin/agent/*.jar`, so
+   every SPI tool was silently missing from the classpath.)
 
 Resolution goes through `EventMeshExtensionFactory` — the same loader that
 serves storage and connector plugins, so singleton semantics and the

@@ -80,6 +80,29 @@ Edit `runtime-configmap.yaml` (storage endpoints) and `runtime-secret.yaml`
 in `JAVA_OPTS` — see the manifests README. A Helm chart and a decision on the
 legacy operator path (#3327) are planned follow-ups.
 
+### Connector HA
+
+The Deployment above runs a **single** connector pod with a static topology, so
+its connectors stop until Kubernetes restarts it. For several workers with the
+runtime assigning connectors to them, apply
+[`connector-statefulset-ha.yaml`](../../deploy/kubernetes/connector-statefulset-ha.yaml)
+**instead** (the two are alternatives — running both runs every connector twice):
+
+```shell
+kubectl -n eventmesh-system create secret generic eventmesh-connector-admin-token \
+  --from-literal=token=<secret>
+kubectl apply -f deploy/kubernetes/connector-statefulset-ha.yaml
+```
+
+It is a StatefulSet rather than a scaled Deployment because a worker's id and
+address must be stable and unique: the scheduler pushes to
+`http://<address>/control/*`, and pods sharing one Service address would make
+the assignment meaningless. The manifest sets the four things a push needs — a
+fixed `CONNECTOR_ADMIN_PORT`, `connector.admin.bind` on the pod IP, the
+fail-closed `connector.admin.token`, and per-pod worker id/address. See
+[Connector HA](../../deploy/kubernetes/README.md#connector-ha-multiple-workers)
+for the assignment mechanism and how to verify a worker registered.
+
 ## Single-instance vs multi-instance
 
 The delivery topology (`-Deventmesh.delivery.topology`, see
@@ -169,6 +192,9 @@ integration tests remain the GA gate.
   tracked as deferred coverage, not as passing guarantees
   ([HA plan](../architecture/review/production-ha-plan.md)).
 - Nacos watch timing can fluctuate under churn; multi-instance watch-suite
-  runs are occasionally flaky (timing, not correctness).
+  runs against a real Nacos can still be flaky (timing, not correctness). The
+  in-memory store the unit tests use now serializes a mutation with its
+  notification fan-out, so its watchers see every change in the same order
+  (#5525).
 - A2A gateway and v2 streaming sessions need a dedicated launcher (see
   deployment modes above).
