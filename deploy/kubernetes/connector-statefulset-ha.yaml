@@ -1,0 +1,187 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# HA variant of connector-deployment.yaml: several connector-runtime workers,
+# each a dynamic-mode worker of the runtime's ConnectorScheduler.
+#
+# Why a StatefulSet rather than scaling the Deployment:
+#   - a worker's id and address must be STABLE and UNIQUE. The runtime records
+#     them in Meta and pushes /control/start|stop to "http://<address>/control/*",
+#     so two pods sharing an address (a Deployment behind one Service) would
+#     make the scheduler's assignment meaningless.
+#   - StatefulSet gives each pod a stable identity (eventmesh-connector-0, -1, …)
+#     and a stable DNS name via the headless Service below.
+#
+# What the scheduler does with them (ConnectorScheduler):
+#   - every worker registers + heartbeats through /admin/connector-workers; a
+#     worker whose heartbeat is older than the TTL (15s) drops out of the live set
+#   - each connector definition is assigned to workers[floorMod(id.hashCode(), n)]
+#     — the same deterministic hashing as the runtime's PartitionAssigner — so
+#     every runtime instance computes the same owner without leader election
+#   - losing a worker re-hashes its connectors onto the survivors on the next tick
+#   - every assignment carries a fencing generation (#5382/#5445), so a delayed
+#     start/stop from a superseded assignment cannot start or kill the wrong one
+#
+# Requirements for this to actually work — all four are set below:
+#   1. CONNECTOR_ADMIN_PORT must be a fixed port (0 = auto-select would change on
+#      every restart, and the runtime pushes to a recorded address).
+#   2. connector.admin.bind must NOT be the 127.0.0.1 default — the runtime pushes
+#      from another pod, so the control plane has to listen on the pod IP.
+#   3. connector.admin.token must be set: the worker control plane is fail-closed
+#      and answers 503 on every endpoint without a bearer token.
+#   4. worker id/address must be per-pod (the downward-API values below).
+#
+# Apply the Secret first (see runtime-secret.yaml for the token conventions):
+#   kubectl -n eventmesh-system create secret generic eventmesh-connector-admin-token \
+#     --from-literal=token=<secret>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eventmesh-connector-headless
+  namespace: eventmesh-system
+  labels:
+    app.kubernetes.io/name: eventmesh
+    app.kubernetes.io/component: connector
+spec:
+  # Headless: this exists for stable per-pod DNS, not for load balancing.
+  # The runtime addresses workers individually, so it must never round-robin.
+  #
+  # publishNotReadyAddresses stays false: a pod whose control plane is not up
+  # must not be addressable, otherwise the scheduler can push /control/start to
+  # a worker that answers 503. DNS for a starting pod resolves once readiness
+  # passes (the readinessProbe below).
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: eventmesh
+    app.kubernetes.io/component: connector
+  ports:
+    - name: control
+      port: 8083
+      targetPort: control
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: eventmesh-connector
+  namespace: eventmesh-system
+  labels:
+    app.kubernetes.io/name: eventmesh
+    app.kubernetes.io/component: connector
+spec:
+  serviceName: eventmesh-connector-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: eventmesh
+      app.kubernetes.io/component: connector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: eventmesh
+        app.kubernetes.io/component: connector
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        runAsGroup: 10002
+        fsGroup: 10002
+      # A connector restart re-registers under the same stable id, so the
+      # scheduler's assignment cache does not churn across restarts.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: connector
+          image: apache/eventmesh-connector:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: control
+              containerPort: 8083
+          env:
+            - name: EVENTMESH_RUNTIME_URL
+              value: http://eventmesh-runtime.eventmesh-system.svc.cluster.local:10105
+            - name: CONNECTOR_OFFSET_MODE
+              value: remote
+            # Fixed control port — see requirement 1.
+            - name: CONNECTOR_ADMIN_PORT
+              value: "8083"
+            # Per-pod worker identity — see requirement 4. POD_NAME and POD_IP
+            # come from the downward API, so they are correct without a
+            # lookup and stay stable for the pod's lifetime.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CONNECTOR_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eventmesh-connector-admin-token
+                  key: token
+            # Worker id/address + the control-plane bind/token (requirements 2-4).
+            # The address is the pod IP with the fixed control port, which is what
+            # the scheduler POSTs /control/start|stop to.
+            - name: JAVA_OPTS
+              value: >-
+                -Dconnector.worker.id=$(POD_NAME)
+                -Dconnector.worker.address=$(POD_IP):8083
+                -Dconnector.admin.bind=$(POD_IP)
+                -Dconnector.admin.token=$(CONNECTOR_ADMIN_TOKEN)
+          envFrom:
+            - configMapRef:
+                name: eventmesh-connector-conf
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          # The control plane is up on a fixed port and /health requires the bearer
+          # token, so this probes the real endpoint instead of pgrep: a live JVM
+          # says nothing about whether the worker registered or can receive pushes.
+          #
+          # No curl in the image (eclipse-temurin:21-jre + procps/findutils), so
+          # this uses bash /dev/tcp the same way the runtime image HEALTHCHECK does.
+          # It also asserts the token is set — a worker without one answers 503 on
+          # every endpoint and would never receive an assignment.
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - >-
+                  exec 3<>/dev/tcp/127.0.0.1/8083
+                  && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n\r\n' "$CONNECTOR_ADMIN_TOKEN" >&3
+                  && head -n1 <&3 | grep -q ' 200 ' || exit 1
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - >-
+                  exec 3<>/dev/tcp/127.0.0.1/8083
+                  && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n\r\n' "$CONNECTOR_ADMIN_TOKEN" >&3
+                  && head -n1 <&3 | grep -q ' 200 ' || exit 1
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 5
