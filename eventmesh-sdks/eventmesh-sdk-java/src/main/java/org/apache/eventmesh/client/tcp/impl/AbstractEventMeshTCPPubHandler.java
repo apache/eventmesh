@@ -52,7 +52,12 @@ public abstract class AbstractEventMeshTCPPubHandler<ProtocolMessage> extends Si
                 sendResponse(MessageUtils.responseToClientAck(msg));
                 break;
             case SERVER_GOODBYE_REQUEST:
-                // TODO
+                // Command.SERVER_GOODBYE_REQUEST ("notify client when server actively
+                // disconnects") is declared in Command and decoded by Codec, but no runtime
+                // path sends it — this branch is unreachable today. When a server-initiated
+                // disconnect lands, handle it here (close the channel, fail in-flight
+                // requests) instead of dropping the frame silently.
+                log.warn("received unhandled SERVER_GOODBYE_REQUEST from {}: {}", ctx.channel().remoteAddress(), msg);
                 break;
             default:
                 break;
