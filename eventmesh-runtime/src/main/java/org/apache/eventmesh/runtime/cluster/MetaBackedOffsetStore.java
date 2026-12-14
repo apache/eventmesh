@@ -123,8 +123,14 @@ public class MetaBackedOffsetStore implements OffsetStore {
         }
         for (Map.Entry<String, Long> e : dirty.entrySet()) {
             try {
-                meta.put(e.getKey(), Long.toString(e.getValue()));
-                dirty.remove(e.getKey());
+                long flushed = e.getValue();
+                meta.put(e.getKey(), Long.toString(flushed));
+                // Two-arg remove: only clear the entry when it still holds the value we just
+                // flushed. A concurrent writeOffset() between the read above and this point
+                // replaces the entry with a newer offset; a one-arg remove would drop that
+                // newer value's dirty mark and the offset would never reach Meta again (it
+                // would stay at the older value until the next write to the same key).
+                dirty.remove(e.getKey(), flushed);
             } catch (Exception ex) {
                 // keep dirty — retry next cycle. Meta being down doesn't block local writes.
                 log.debug("offset meta flush retry for {}: {}", e.getKey(), ex.toString());
