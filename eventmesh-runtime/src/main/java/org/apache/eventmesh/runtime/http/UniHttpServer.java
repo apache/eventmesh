@@ -1225,9 +1225,7 @@ public class UniHttpServer {
     }
 
     private static Map<String, Object> ack(String msg) {
-        Map<String, Object> m = new HashMap<>();
-        m.put("status", msg);
-        return m;
+        return HttpJson.ack(msg);
     }
 
     private void poll(HttpExchange exchange, GateTarget target) throws IOException {
@@ -1551,85 +1549,64 @@ public class UniHttpServer {
         return principal;
     }
 
+    // ---- /agent/* (see AgentEndpoints) ----
+    //
+    // The family lives in AgentEndpoints; these adapt the gated (exchange, target) shape to it.
+    // The participant check stays here behind AgentEndpoints.Support — it is the security-critical
+    // part and must not be duplicated per family.
+
+    private AgentEndpoints agentEndpoints;
+
+    private AgentEndpoints agentEndpoints() {
+        if (agentEndpoints == null) {
+            agentEndpoints = new AgentEndpoints(new AgentEndpoints.Support() {
+                @Override
+                public void writeJson(HttpExchange exchange, int status, Object body) throws IOException {
+                    UniHttpServer.this.writeJson(exchange, status, body);
+                }
+
+                @Override
+                public String resolveParticipant(AgentEndpoints.Request request, String claimed,
+                    String fieldName) throws IOException {
+                    return resolveAuthorizedParticipant(request.exchange(), targetOf(request),
+                        claimed, fieldName);
+                }
+
+                /** The gate target this request was resolved with — carried on the Request. */
+                private GateTarget targetOf(AgentEndpoints.Request request) {
+                    return request instanceof UniHttpServer.AgentRequest
+                        ? ((UniHttpServer.AgentRequest) request).target : null;
+                }
+            }, () -> agentRegistrar);
+        }
+        return agentEndpoints;
+    }
+
+    /** An {@link AgentEndpoints.Request} that also carries the gate target for the participant check. */
+    private static final class AgentRequest extends AgentEndpoints.Request {
+
+        private final GateTarget target;
+
+        AgentRequest(HttpExchange exchange, GateTarget target) {
+            super(exchange, target == null ? null : target.json());
+            this.target = target;
+        }
+    }
+
     private void agentRegister(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (agentRegistrar == null) {
-            writeJson(exchange, 503, error("agent registrar not configured"));
-            return;
-        }
-        JsonNode body = target.json();
-        String agentId = resolveAuthorizedParticipant(exchange, target, text(body, "agentId"), "agentId");
-        if (agentId == null) {
-            return;
-        }
-        int capacity = body.has("capacity") ? body.get("capacity").asInt() : 100;
-        List<String> caps = new java.util.ArrayList<>();
-        if (body.has("capabilities") && body.get("capabilities").isArray()) {
-            body.get("capabilities").forEach(n -> caps.add(n.asText()));
-        }
-        try {
-            var res = agentRegistrar.register(agentId, caps, capacity);
-            java.util.Map<String, Object> out = new java.util.HashMap<>();
-            out.put("parent", res.parent());
-            out.put("clientParent", res.clientParent());
-            writeJson(exchange, 200, out);
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("register failed: " + e.getMessage()));
-        }
+        agentEndpoints().register(new AgentRequest(exchange, target));
     }
 
     private void agentReady(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (agentRegistrar == null) {
-            writeJson(exchange, 503, error("agent registrar not configured"));
-            return;
-        }
-        String agentId = resolveAuthorizedParticipant(exchange, target, text(target.json(), "agentId"), "agentId");
-        if (agentId == null) {
-            return;
-        }
-        writeJson(exchange, agentRegistrar.ready(agentId) ? 200 : 404, ack("ok"));
+        agentEndpoints().ready(new AgentRequest(exchange, target));
     }
 
     private void agentHeartbeat(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (agentRegistrar == null) {
-            writeJson(exchange, 503, error("agent registrar not configured"));
-            return;
-        }
-        JsonNode body = target.json();
-        String agentId = resolveAuthorizedParticipant(exchange, target, text(body, "agentId"), "agentId");
-        if (agentId == null) {
-            return;
-        }
-        int activeSessions = body.has("activeSessions") ? body.get("activeSessions").asInt() : 0;
-        writeJson(exchange, agentRegistrar.heartbeat(agentId, activeSessions) ? 200 : 404, ack("ok"));
+        agentEndpoints().heartbeat(new AgentRequest(exchange, target));
     }
 
     private void agentUnregister(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (agentRegistrar == null) {
-            writeJson(exchange, 503, error("agent registrar not configured"));
-            return;
-        }
-        String agentId = resolveAuthorizedParticipant(exchange, target, text(target.json(), "agentId"), "agentId");
-        if (agentId == null) {
-            return;
-        }
-        agentRegistrar.unregister(agentId);
-        writeJson(exchange, 200, ack("ok"));
+        agentEndpoints().unregister(new AgentRequest(exchange, target));
     }
 
     private void sessionOpen(HttpExchange exchange, GateTarget target) throws IOException {
@@ -2105,9 +2082,7 @@ public class UniHttpServer {
     }
 
     private static Map<String, Object> error(String msg) {
-        Map<String, Object> m = new HashMap<>();
-        m.put("error", msg);
-        return m;
+        return HttpJson.error(msg);
     }
 
     private byte[] readAll(HttpExchange exchange) throws IOException {
@@ -2133,7 +2108,7 @@ public class UniHttpServer {
     }
 
     private static String text(JsonNode node, String field) {
-        return node != null && node.has(field) ? node.get(field).asText() : null;
+        return HttpJson.text(node, field);
     }
 
     /**
