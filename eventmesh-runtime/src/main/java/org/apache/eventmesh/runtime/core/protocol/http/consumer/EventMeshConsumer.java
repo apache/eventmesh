@@ -79,7 +79,7 @@ public class EventMeshConsumer {
 
     private final AtomicBoolean inited4Broadcast = new AtomicBoolean(Boolean.FALSE);
 
-    private volatile ConsumerGroupConf consumerGroupConf;
+    private ConsumerGroupConf consumerGroupConf;
 
     private final MQConsumerWrapper persistentMqConsumer;
 
@@ -105,7 +105,6 @@ public class EventMeshConsumer {
         persistentMqConsumer.init(keyValue);
 
         EventListener clusterEventListener = (event, context) -> {
-            final ConsumerGroupConf currentGroupConfig = consumerGroupConf;
             String protocolVersion =
                 Objects.requireNonNull(event.getSpecVersion()).toString();
 
@@ -134,7 +133,7 @@ public class EventMeshConsumer {
                 if (topicNameHelper.isPresent() && topicNameHelper.get().isRetryTopic(topic)) {
                     topic = String.valueOf(event.getExtension(ProtocolKey.TOPIC));
                 }
-                ConsumerGroupTopicConf currentTopicConfig = MapUtils.getObject(currentGroupConfig.getConsumerGroupTopicConf(),
+                ConsumerGroupTopicConf currentTopicConfig = MapUtils.getObject(consumerGroupConf.getConsumerGroupTopicConf(),
                     topic, null);
                 EventMeshAsyncConsumeContext eventMeshAsyncConsumeContext = (EventMeshAsyncConsumeContext) context;
 
@@ -142,22 +141,23 @@ public class EventMeshConsumer {
                     try {
                         sendMessageBack(event, uniqueId, bizSeqNo);
                         log.warn("no ConsumerGroupTopicConf found, sendMessageBack success, consumerGroup:{}, topic:{}, bizSeqNo={}, uniqueId={}",
-                            currentGroupConfig.getConsumerGroup(), topic, bizSeqNo, uniqueId);
+                            consumerGroupConf.getConsumerGroup(), topic, bizSeqNo, uniqueId);
                     } catch (Exception ex) {
                         log.warn("sendMessageBack fail, consumerGroup:{}, topic:{}, bizSeqNo={}, uniqueId={}",
-                            currentGroupConfig.getConsumerGroup(), topic, bizSeqNo, uniqueId, ex);
+                            consumerGroupConf.getConsumerGroup(), topic, bizSeqNo, uniqueId, ex);
                     }
                     eventMeshAsyncConsumeContext.commit(EventMeshAction.CommitMessage);
                     return;
                 }
 
-                SubscriptionItem subscriptionItem = currentTopicConfig.getSubscriptionItem();
+                SubscriptionItem subscriptionItem =
+                    consumerGroupConf.getConsumerGroupTopicConf().get(topic).getSubscriptionItem();
                 HandleMsgContext handleMsgContext = new HandleMsgContext(
                     EventMeshUtil.buildPushMsgSeqNo(),
-                    currentGroupConfig.getConsumerGroup(),
+                    consumerGroupConf.getConsumerGroup(),
                     EventMeshConsumer.this,
                     topic, event, subscriptionItem, eventMeshAsyncConsumeContext.getAbstractContext(),
-                    currentGroupConfig, eventMeshHTTPServer, bizSeqNo, uniqueId, currentTopicConfig);
+                    consumerGroupConf, eventMeshHTTPServer, bizSeqNo, uniqueId, currentTopicConfig);
 
                 if (httpMessageHandler.handle(handleMsgContext)) {
                     eventMeshAsyncConsumeContext.commit(EventMeshAction.ManualAck);
@@ -186,7 +186,7 @@ public class EventMeshConsumer {
         broadcastMqConsumer.init(broadcastKeyValue);
 
         EventListener broadcastEventListener = (event, context) -> {
-            final ConsumerGroupConf currentGroupConfig = consumerGroupConf;
+
             String protocolVersion =
                 Objects.requireNonNull(event.getSpecVersion()).toString();
 
@@ -213,29 +213,31 @@ public class EventMeshConsumer {
                 }
 
                 ConsumerGroupTopicConf currentTopicConfig = MapUtils.getObject(
-                    currentGroupConfig.getConsumerGroupTopicConf(), topic, null);
+                    consumerGroupConf.getConsumerGroupTopicConf(), topic, null);
                 EventMeshAsyncConsumeContext eventMeshAsyncConsumeContext =
                     (EventMeshAsyncConsumeContext) context;
 
                 if (currentTopicConfig == null) {
                     log.error("no topicConfig found, consumerGroup:{} topic:{}",
-                        currentGroupConfig.getConsumerGroup(), topic);
+                        consumerGroupConf.getConsumerGroup(), topic);
                     try {
                         sendMessageBack(event, uniqueId, bizSeqNo);
+                        eventMeshAsyncConsumeContext.commit(EventMeshAction.CommitMessage);
+                        return;
                     } catch (Exception ex) {
                         // ignore
                     }
-                    eventMeshAsyncConsumeContext.commit(EventMeshAction.CommitMessage);
-                    return;
                 }
 
-                SubscriptionItem subscriptionItem = currentTopicConfig.getSubscriptionItem();
+                SubscriptionItem subscriptionItem =
+                    consumerGroupConf.getConsumerGroupTopicConf().get(topic)
+                        .getSubscriptionItem();
                 HandleMsgContext handleMsgContext =
                     new HandleMsgContext(EventMeshUtil.buildPushMsgSeqNo(),
-                        currentGroupConfig.getConsumerGroup(), EventMeshConsumer.this,
+                        consumerGroupConf.getConsumerGroup(), EventMeshConsumer.this,
                         topic, event, subscriptionItem,
                         eventMeshAsyncConsumeContext.getAbstractContext(),
-                        currentGroupConfig, eventMeshHTTPServer, bizSeqNo, uniqueId,
+                        consumerGroupConf, eventMeshHTTPServer, bizSeqNo, uniqueId,
                         currentTopicConfig);
 
                 if (httpMessageHandler.handle(handleMsgContext)) {
