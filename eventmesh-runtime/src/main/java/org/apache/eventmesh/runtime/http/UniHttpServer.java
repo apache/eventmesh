@@ -444,7 +444,7 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
-            long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
+            long allowance = BoundedBodyReader.maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
                 writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
                 return;
