@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.cluster;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.common.util.ThrottledLog;
 
 import java.util.Collections;
 import java.util.List;
@@ -77,6 +78,9 @@ public class PartitionOwnership {
     private final FencingToken fencingToken;
 
     private final ConcurrentHashMap<String, List<Integer>> owned = new ConcurrentHashMap<>();
+    /** Meta read failures repeat per cycle per key — report them without flooding the log. */
+    private final ThrottledLog metaReadFailures = new ThrottledLog();
+    private final ThrottledLog metaReleaseFailures = new ThrottledLog();
     private final ConcurrentHashMap<String, FencingToken> myGen = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
     /**
@@ -216,7 +220,13 @@ public class PartitionOwnership {
                 }
             }
         } catch (Exception e) {
-            log.debug("assignment read failed for {}: {}", key, e.toString());
+            // A failed read means this cycle skips the partition (we cannot tell whether it is
+            // claimed), so a persistent Meta outage is operationally significant — but it repeats
+            // every cycle for every key, hence the throttled warn.
+            if (metaReadFailures.shouldLog()) {
+                log.warn("assignment read failed for {} ({} more suppressed): {}",
+                    key, metaReadFailures.suppressed(), e.toString());
+            }
         }
 
         FencingToken myToken = fencingToken.next();
@@ -303,14 +313,22 @@ public class PartitionOwnership {
             try {
                 rec = metaStore.get(key);
             } catch (Exception e) {
-                log.debug("assignment read failed for {}: {}", key, e.toString());
+                if (metaReadFailures.shouldLog()) {
+                    log.warn("assignment read failed for {} ({} more suppressed): {}",
+                        key, metaReadFailures.suppressed(), e.toString());
+                }
             }
             if (selfInstanceId.equals(ownerOf(rec))) {
                 boolean released = false;
                 try {
                     released = metaStore.tryAcquire(key, rec, RELEASED);
                 } catch (Exception e) {
-                    log.debug("assignment release failed for {}: {}", key, e.toString());
+                    // A failed release keeps the record naming us, which fences the plan's new
+                    // owner until it succeeds — worth seeing.
+                    if (metaReleaseFailures.shouldLog()) {
+                        log.warn("assignment release failed for {} ({} more suppressed): {}",
+                            key, metaReleaseFailures.suppressed(), e.toString());
+                    }
                 }
                 if (released) {
                     log.info("released assignment {} — the plan moved the partition to a peer", key);
