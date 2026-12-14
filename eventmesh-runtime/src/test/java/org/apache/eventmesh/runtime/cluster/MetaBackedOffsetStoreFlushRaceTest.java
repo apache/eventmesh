@@ -17,6 +17,9 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
 import java.util.Map;
@@ -24,9 +27,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The flush path must not lose a dirty mark written concurrently with the flush.
