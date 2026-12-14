@@ -82,6 +82,21 @@ class GrpcLegacyBridgeIntegrationTest {
         }
     }
 
+    /**
+     * Wait until the runtime has the subscription for {@code topic}. Bounded so a genuine
+     * registration failure still fails the test instead of hanging.
+     */
+    private void awaitSubscriptionRegistered(String topic) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            if (!runtime.ingress().getSubscriptionManager().activeSubscriptions(topic).isEmpty()) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("subscription for " + topic + " was not registered within 30s");
+    }
+
     private EventMeshGrpcClientConfig config() {
         return EventMeshGrpcClientConfig.builder()
             .serverAddr("127.0.0.1")
@@ -148,6 +163,12 @@ class GrpcLegacyBridgeIntegrationTest {
         });
         consumer.subscribe(List.of(new SubscriptionItem(topic,
             SubscriptionMode.CLUSTERING, SubscriptionType.ASYNC)));
+
+        // The subscription is registered asynchronously, and the publish below would race it:
+        // an event published before the runtime knows about the subscriber is simply never
+        // delivered, so this failed intermittently (15s await timing out on macOS) rather
+        // than reporting the real cause. Wait for the registration to be visible first.
+        awaitSubscriptionRegistered(topic);
 
         try (EventMeshGrpcProducer producer = new EventMeshGrpcProducer(config())) {
             CloudEvent event = CloudEventBuilder.v1()
