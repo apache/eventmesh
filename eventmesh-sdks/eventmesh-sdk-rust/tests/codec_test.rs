@@ -200,6 +200,32 @@ mod webhook_messages {
 
     #[cfg(feature = "cloud_events")]
     #[test]
+    fn rejects_grpc_webhook_data_even_if_it_looks_like_a_cloud_event() {
+        let nested_event = serde_json::json!({
+            "specversion": "1.0", "id": "inner", "source": "urn:orders", "type": "order.created"
+        })
+        .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert("protocoltype", "cloudevents".parse().unwrap());
+        headers.insert("protocoldesc", "grpc-cloud-event".parse().unwrap());
+        let mut body = push(&nested_event, None);
+        assert!(matches!(
+            body.to_message(&headers),
+            Err(Error::Unsupported(_))
+        ));
+
+        body.extfields = Some(
+            serde_json::json!({"protocoltype": "cloudevents", "protocoldesc": "grpc-cloud-event"})
+                .to_string(),
+        );
+        assert!(matches!(
+            body.to_message(&HeaderMap::new()),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
     fn rejects_malformed_cloud_event_payload() {
         assert!(matches!(
             push("invalid JSON", Some("cloudevents")).to_message(&HeaderMap::new()),

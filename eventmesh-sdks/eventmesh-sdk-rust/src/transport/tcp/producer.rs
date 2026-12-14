@@ -108,7 +108,10 @@ impl TcpProducer {
     ///
     /// The returned variant follows the reply's wire protocol, independently
     /// of the request variant. CloudEvents have the same content-type
-    /// constraint as [`Self::publish`].
+    /// constraint as [`Self::publish`]. Integer CloudEvent `ttl` extensions
+    /// are encoded as decimal strings for the Java Runtime's request path.
+    /// A boolean or a string that cannot be parsed as an `i64` millisecond
+    /// count returns [`Error::InvalidMessage`] before sending the request.
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
         self.request_reply_with_timeout(message, self.request_timeout)
             .await
@@ -118,6 +121,7 @@ impl TcpProducer {
     ///
     /// The reply preserves its wire dialect and payload without converting
     /// between native messages and CloudEvents. A zero timeout is rejected.
+    /// CloudEvent requirements are the same as for [`Self::request_reply`].
     pub async fn request_reply_with_timeout(
         &self,
         message: Message,

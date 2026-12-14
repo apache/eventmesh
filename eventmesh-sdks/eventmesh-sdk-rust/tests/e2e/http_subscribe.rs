@@ -24,6 +24,7 @@ use eventmesh::{
     message::{EventMeshMessage, Message},
     subscription::Subscription,
     webhook::WebhookOptions,
+    Error,
 };
 
 use crate::harness::{
@@ -47,15 +48,37 @@ async fn http_subscribe_and_receive() {
     require_runtime!();
     let topic = unique_topic("http-sub-recv");
     ensure_topic(&topic).await;
-    let (_handle, mut receiver) = http_warm_topic(&topic).await;
+    let (consumer, mut receiver) = http_warm_topic(&topic).await;
 
-    http_producer()
+    let producer = http_producer();
+    producer
         .publish(Message::from(
             EventMeshMessage::new(&topic, "delivered-via-http").unwrap(),
         ))
         .await
         .expect("HTTP publish");
     assert_eq!(receive(&mut receiver).await.content(), "delivered-via-http");
+    consumer
+        .subscribe(Subscription::new(&topic))
+        .await
+        .expect("identical registration is a local no-op");
+    assert!(matches!(
+        consumer
+            .subscribe(Subscription::new(unique_topic("http-extra")))
+            .await,
+        Err(Error::Unsupported(_))
+    ));
+    producer
+        .publish(Message::from(
+            EventMeshMessage::new(&topic, "after-registration-attempts").unwrap(),
+        ))
+        .await
+        .expect("HTTP publish to original subscription");
+    assert_eq!(
+        receive(&mut receiver).await.content(),
+        "after-registration-attempts"
+    );
+    consumer.close().await.expect("close HTTP consumer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -98,13 +121,12 @@ async fn http_unsubscribe_stops_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a Runtime with the HTTP partial-unsubscribe fix; the pinned 1.12.0 image removes the entire group"]
-async fn http_unsubscribe_preserves_other_topics() {
+async fn http_rejects_partial_unsubscribe_and_keeps_both_topics() {
     require_runtime!();
-    let removed_topic = unique_topic("http-unsub-removed");
+    let requested_topic = unique_topic("http-unsub-requested");
     let retained_topic = unique_topic("http-unsub-retained");
     let consumer_group = unique_topic("http-unsub-group");
-    ensure_topic(&removed_topic).await;
+    ensure_topic(&requested_topic).await;
     ensure_topic(&retained_topic).await;
     let (listener, mut receiver) = CollectingListener::new();
     let port = free_port();
@@ -115,7 +137,7 @@ async fn http_unsubscribe_preserves_other_topics() {
                 format!("http://{}:{port}/eventmesh/callback", webhook_host()),
             ),
             [
-                Subscription::new(&removed_topic),
+                Subscription::new(&requested_topic),
                 Subscription::new(&retained_topic),
             ],
             listener,
@@ -135,19 +157,24 @@ async fn http_unsubscribe_preserves_other_topics() {
         "before-partial-unsubscribe"
     );
 
-    consumer
-        .unsubscribe(Subscription::new(&removed_topic))
-        .await
-        .expect("unsubscribe only the first topic");
+    assert!(matches!(
+        consumer
+            .unsubscribe(Subscription::new(&requested_topic))
+            .await,
+        Err(Error::Unsupported(_))
+    ));
     wait_for_client_group("http", &consumer_group, true).await;
-    producer
-        .publish(Message::from(
-            EventMeshMessage::new(&retained_topic, "after-partial-unsubscribe").unwrap(),
-        ))
-        .await
-        .expect("publish to retained subscription");
-    let received = receive(&mut receiver).await;
-    assert_eq!(received.topic(), retained_topic);
-    assert_eq!(received.content(), "after-partial-unsubscribe");
+    for topic in [&requested_topic, &retained_topic] {
+        producer
+            .publish(Message::from(
+                EventMeshMessage::new(topic, "after-rejected-unsubscribe").unwrap(),
+            ))
+            .await
+            .expect("publish to each active subscription");
+        let received = receive(&mut receiver).await;
+        assert_eq!(received.topic(), topic);
+        assert_eq!(received.content(), "after-rejected-unsubscribe");
+    }
     consumer.close().await.expect("close HTTP consumer");
+    wait_for_client_group("http", &consumer_group, false).await;
 }

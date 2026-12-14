@@ -31,6 +31,7 @@ use crate::common::constants::{DataContentType, DEFAULT_MESSAGE_TTL, SDK_STREAM_
 use crate::common::{ProtocolKey, RandomStringUtils};
 use crate::config::GrpcConfig;
 use crate::error::{Error, Result};
+use crate::message::Message;
 use crate::model::{EventMeshMessage, EventMeshProtocolType, PublishResponse};
 use crate::proto_gen::{
     attr_as_str, attr_int, attr_str, PbAttr, PbCloudEvent, PbCloudEventAttributeValue, PbData,
@@ -198,6 +199,74 @@ pub(crate) fn from_event_mesh_message(
     Ok(base_event(attrs, data))
 }
 
+/// Both stream deliveries and unary replies carry their own dialect.
+pub(super) fn decode_message(event: &PbCloudEvent) -> Result<Message> {
+    let protocol_type = event
+        .attributes
+        .get(ProtocolKey::PROTOCOL_TYPE)
+        .map(attr_as_str)
+        .unwrap_or_default();
+    if protocol_type == EventMeshProtocolType::CloudEvents.as_str() {
+        #[cfg(feature = "cloud_events")]
+        return to_cloudevent(event.clone()).map(Message::CloudEvent);
+
+        #[cfg(not(feature = "cloud_events"))]
+        return Err(Error::Unsupported(
+            "received a CloudEvent without the 'cloud_events' feature enabled".into(),
+        ));
+    }
+    if !protocol_type.is_empty()
+        && protocol_type != EventMeshProtocolType::EventMeshMessage.as_str()
+    {
+        return Err(Error::Protocol {
+            transport: "grpc",
+            message: format!("unsupported protocoltype {protocol_type:?}"),
+        });
+    }
+    to_event_mesh_message(event).map(Message::EventMesh)
+}
+
+/// A subscription response has no delivery IDs. A rejected reply echoes
+/// both its original IDs and the reply marker, with a Runtime status added.
+/// An ordinary delivery can have an extension named `statuscode` on its own.
+pub(super) fn decode_stream_frame(event: &PbCloudEvent) -> Result<Option<Message>> {
+    let has_id = !get_seq_num(event).is_empty() || !get_unique_id(event).is_empty();
+    let has_status = event
+        .attributes
+        .contains_key(ProtocolKey::GRPC_RESPONSE_CODE);
+    let reply_response = has_status
+        && event
+            .attributes
+            .get(ProtocolKey::SUB_MESSAGE_TYPE)
+            .is_some_and(|value| attr_as_str(value) == ProtocolKey::SUBSCRIPTION_REPLY);
+    if has_id && !reply_response {
+        return decode_message(event).map(Some);
+    }
+    if has_status {
+        let response = to_response(event);
+        let code = response
+            .code
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| Error::Protocol {
+                transport: "grpc",
+                message: "invalid stream response statuscode".into(),
+            })?;
+        if code != 0 {
+            return Err(Error::Server {
+                code,
+                message: response.message.unwrap_or_else(|| {
+                    if reply_response {
+                        "stream reply rejected".into()
+                    } else {
+                        "stream subscription rejected".into()
+                    }
+                }),
+            });
+        }
+    }
+    Ok(None)
+}
+
 /// Decode a delivered CloudEvent back into an [`EventMeshMessage`].
 pub(crate) fn to_event_mesh_message(cloud_event: &PbCloudEvent) -> Result<EventMeshMessage> {
     let mut props = HashMap::with_capacity(cloud_event.attributes.len());
@@ -240,7 +309,6 @@ pub(crate) fn get_seq_num(cloud_event: &PbCloudEvent) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(feature = "cloud_events")]
 pub(crate) fn get_unique_id(cloud_event: &PbCloudEvent) -> String {
     cloud_event
         .attributes
@@ -498,12 +566,12 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
     // Preserve the native data variant. ProtoData becomes the complete encoded
     // `google.protobuf.Any` (including `type_url`), rather than lossy-decoding
     // only its value bytes as UTF-8.
-    let data = match &cloud_event.data {
+    let data = match cloud_event.data {
         Some(PbData::TextData(text)) if is_json_content_type(&content_type) => {
-            Some(Data::Json(serde_json::from_str(text)?))
+            Some(Data::Json(serde_json::from_str(&text)?))
         }
-        Some(PbData::TextData(text)) => Some(Data::String(text.clone())),
-        Some(PbData::BinaryData(bytes)) => Some(Data::Binary(bytes.clone())),
+        Some(PbData::TextData(text)) => Some(Data::String(text)),
+        Some(PbData::BinaryData(bytes)) => Some(Data::Binary(bytes)),
         Some(PbData::ProtoData(any)) => Some(Data::Binary(any.encode_to_vec())),
         None => None,
     };
@@ -623,6 +691,81 @@ mod tests {
     fn cfg() -> GrpcConfig {
         GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
             .with_identity(Identity::default().with_env("env").with_idc("idc"))
+    }
+
+    #[test]
+    fn stream_rejections_are_not_deliveries_even_when_reply_ids_are_echoed() {
+        let mut reply = from_event_mesh_message(
+            &EventMeshMessage::new("orders", "").unwrap(),
+            &cfg(),
+            PRODUCER_GROUP,
+        )
+        .unwrap();
+        mark_as_reply(&mut reply);
+        let subscription = build_subscription_event(
+            &cfg(),
+            CONSUMER_GROUP,
+            EventMeshProtocolType::EventMeshMessage,
+            None,
+            &[Subscription::new("orders")],
+        )
+        .unwrap();
+        for mut frame in [reply, subscription] {
+            frame.attributes.insert("statuscode".into(), attr_str("7"));
+            frame
+                .attributes
+                .insert("responsemessage".into(), attr_str("invalid body"));
+            assert!(matches!(
+                decode_stream_frame(&frame),
+                Err(Error::Server { code: 7, message }) if message == "invalid body"
+            ));
+            frame.attributes.insert("statuscode".into(), attr_int(0));
+            assert!(decode_stream_frame(&frame).unwrap().is_none());
+            frame
+                .attributes
+                .insert("statuscode".into(), attr_str("bad"));
+            assert!(matches!(
+                decode_stream_frame(&frame),
+                Err(Error::Protocol { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn stream_delivery_accepts_either_id_and_a_status_extension() {
+        let mut delivery = from_event_mesh_message(
+            &EventMeshMessage::new("orders", "created").unwrap(),
+            &cfg(),
+            PRODUCER_GROUP,
+        )
+        .unwrap();
+        delivery.attributes.insert("statuscode".into(), attr_int(3));
+        for key in ["uniqueid", "seqnum"] {
+            let mut frame = delivery.clone();
+            frame.attributes.remove(key);
+            let message = decode_stream_frame(&frame).unwrap().unwrap();
+            assert_eq!(message.into_event_mesh().unwrap().content(), "created");
+        }
+    }
+
+    #[test]
+    fn binary_cloud_event_never_decodes_as_native_text() {
+        let mut event = base_event(HashMap::new(), Some(PbData::BinaryData(vec![0, 128, 255])));
+        for (key, value) in [
+            ("protocoltype", "cloudevents"),
+            ("subject", "orders"),
+            ("datacontenttype", "application/octet-stream"),
+        ] {
+            event.attributes.insert(key.into(), attr_str(value));
+        }
+        #[cfg(feature = "cloud_events")]
+        assert!(matches!(
+            decode_message(&event),
+            Ok(Message::CloudEvent(event))
+                if event.data() == Some(&cloudevents::Data::Binary(vec![0, 128, 255]))
+        ));
+        #[cfg(not(feature = "cloud_events"))]
+        assert!(matches!(decode_message(&event), Err(Error::Unsupported(_))));
     }
 
     #[test]

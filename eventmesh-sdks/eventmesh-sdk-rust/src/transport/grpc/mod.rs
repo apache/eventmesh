@@ -37,3 +37,6 @@ pub use consumer::{GrpcStreamConsumer, GrpcWebhookConsumer};
 pub use producer::GrpcProducer;
 
 mod subscription;
+
+#[cfg(test)]
+mod tests;

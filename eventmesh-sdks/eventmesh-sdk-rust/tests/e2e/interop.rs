@@ -66,17 +66,22 @@ fn peer_jar() -> &'static PathBuf {
 
 async fn peer(operation: &str, topic: &str, argument: Option<&str>) -> tokio::process::Child {
     let mut command = TokioCommand::new("java");
-    command.args([
-        "-jar",
-        peer_jar().to_str().expect("utf-8 Java peer jar path"),
-        operation,
-        crate::runtime::host(),
-        topic,
-    ]);
+    if let Some(classpath) = std::env::var_os("EVENTMESH_E2E_JAVA_CLASSPATH") {
+        // The checkout peer uses the SDK and transitive dependencies from Gradle.
+        // Keep the Maven release jar off this classpath, including on failure.
+        command
+            .arg("-cp")
+            .arg(classpath)
+            .arg("org.apache.eventmesh.interop.JavaInteropPeer");
+    } else {
+        command.arg("-jar").arg(peer_jar());
+    }
+    command.args([operation, crate::runtime::host(), topic]);
     if let Some(argument) = argument {
         command.arg(argument);
     }
     command
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()

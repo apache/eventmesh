@@ -134,6 +134,8 @@ axum = { version = "0.7", optional = true }
 tonic-build = { version = "0.12", optional = true }
 
 [dev-dependencies]
+# Exercise HTTP/2 response framing and flow control against a local gRPC peer.
+h2 = "0.4"
 tokio = { version = "1", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # e2e test harness (only referenced under the `e2e` feature):

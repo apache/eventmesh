@@ -25,6 +25,11 @@
 pub struct ProtocolKey;
 impl ProtocolKey {
     pub const TTL: &str = "ttl";
+    #[cfg(any(
+        feature = "grpc",
+        all(feature = "http-client", feature = "cloud_events")
+    ))]
+    pub const PROTOCOL_DESC_GRPC_CLOUD_EVENT: &str = "grpc-cloud-event";
 }
 
 #[cfg(feature = "grpc")]
@@ -43,7 +48,6 @@ impl ProtocolKey {
     pub const PROTOCOL_TYPE: &str = "protocoltype";
     pub const PROTOCOL_VERSION: &str = "protocolversion";
     pub const PROTOCOL_DESC: &str = "protocoldesc";
-    pub const PROTOCOL_DESC_GRPC_CLOUD_EVENT: &str = "grpc-cloud-event";
     #[cfg(feature = "cloud_events")]
     pub const CLOUD_EVENTS_PROTOCOL_NAME: &str = "cloudevents";
 

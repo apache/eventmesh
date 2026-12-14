@@ -19,7 +19,7 @@
 //!
 //! Corresponds to the Java SDK's `TcpClient` abstract base: manages the TCP
 //! socket, the read/write loop, heartbeat, and request-response correlation
-//! via a driver-owned, `seq`-keyed pending map of `oneshot` channels.
+//! via a driver-owned map keyed by socket generation, response command and `seq`.
 //!
 //! ## Reconnect
 //!
@@ -42,7 +42,7 @@ use crate::config::ReconnectPolicy;
 use crate::error::{Error, Result};
 use crate::transport::task::BackgroundTask;
 
-use super::frame::Package;
+use super::frame::{Command, Package};
 use super::message;
 
 mod dispatcher;
@@ -188,8 +188,8 @@ impl TcpConnection {
             .ok_or_else(|| Error::InvalidArgument("TCP timeout is too large".into()))
     }
 
-    /// Request-response: register a pending context keyed by `seq`, send the
-    /// package, and wait for the matching reply within `timeout`.
+    /// Send a request and await a matching response command and sequence on
+    /// the same socket within `timeout`.
     ///
     /// Corresponds to Java `TcpClient.io()`.
     pub async fn io(&self, pkg: Package, timeout: Duration) -> Result<Package> {
@@ -212,11 +212,22 @@ impl TcpConnection {
         expected: Option<u64>,
     ) -> Result<Package> {
         let deadline = Self::deadline_after(timeout)?;
-        // Client-originated frames always carry a seq (see `message::package`),
-        // so this is `Some` in practice. A `None` would mean a programming
-        // error; we coalesce it to an empty string so the `pending` lookup
-        // (keyed by `String`) stays consistent with the run loop below.
-        let seq = pkg.header.seq.clone().unwrap_or_default();
+        let response_cmd = match pkg.header.cmd {
+            Command::AsyncMessageToServer => Command::AsyncMessageToServerAck,
+            Command::RequestToServer => Command::ResponseToClient,
+            Command::ListenRequest => Command::ListenResponse,
+            Command::SubscribeRequest => Command::SubscribeResponse,
+            Command::UnsubscribeRequest => Command::UnsubscribeResponse,
+            cmd => {
+                return Err(Error::InvalidArgument(format!(
+                    "unexpected TCP RPC: {cmd:?}"
+                )))
+            }
+        };
+        let seq =
+            pkg.header.seq.clone().ok_or_else(|| {
+                Error::InvalidArgument("TCP RPC requires a request sequence".into())
+            })?;
         let (tx, rx) = oneshot::channel();
 
         // Reserve capacity first, then commit the pending registration and
@@ -229,7 +240,7 @@ impl TcpConnection {
             return Err(Self::inactive_error());
         }
         let permit = self.reserve_outbound(deadline, timeout).await?;
-        let pending_key = (generation, seq);
+        let pending_key = (generation, response_cmd, seq);
         {
             let state = self.state.lock().await;
             if self.cancel.is_cancelled() || !state.active || state.generation != generation {
@@ -295,17 +306,21 @@ impl TcpConnection {
             .await
     }
 
-    /// A reply or ACK may only be queued on the socket that delivered it.
-    pub(super) async fn send_in_generation(&self, pkg: Package, generation: u64) -> Result<()> {
-        let timeout = self.outbound_timeout;
-        let deadline = Self::deadline_after(timeout)?;
-        self.enqueue_send(
-            OutboundCommand::Send(pkg),
-            deadline,
-            timeout,
-            Some(generation),
-        )
-        .await
+    /// Flush the optional reply before its ACK on the original socket. Both
+    /// writes and any queue waits share one control timeout.
+    pub(super) async fn finish_delivery(
+        &self,
+        generation: u64,
+        reply: Option<Package>,
+        ack: Package,
+    ) -> Result<()> {
+        let deadline = Self::deadline_after(self.outbound_timeout)?;
+        if let Some(reply) = reply {
+            self.send_and_flush_until(reply, Some(generation), deadline)
+                .await?;
+        }
+        self.send_and_flush_until(ack, Some(generation), deadline)
+            .await
     }
 
     pub(super) async fn is_generation_active(&self, generation: u64) -> bool {
@@ -317,8 +332,17 @@ impl TcpConnection {
     /// waiting for a server ACK. Queueing and write completion share one
     /// timeout budget. A timeout during a write leaves delivery uncertain.
     pub async fn send_and_flush(&self, pkg: Package) -> Result<()> {
+        let deadline = Self::deadline_after(self.outbound_timeout)?;
+        self.send_and_flush_until(pkg, None, deadline).await
+    }
+
+    async fn send_and_flush_until(
+        &self,
+        pkg: Package,
+        generation: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let timeout = self.outbound_timeout;
-        let deadline = Self::deadline_after(timeout)?;
         let (completion_tx, completion_rx) = oneshot::channel();
         self.enqueue_send(
             OutboundCommand::SendAndFlush {
@@ -327,7 +351,7 @@ impl TcpConnection {
             },
             deadline,
             timeout,
-            None,
+            generation,
         )
         .await?;
 
@@ -704,6 +728,33 @@ mod tests {
         assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn delivery_ack_uses_the_reply_write_deadline() {
+        let timeout = Duration::from_millis(100);
+        let (conn, mut outbound_rx) = blocked_test_connection_with_timeout(timeout);
+        let _occupied = outbound_rx.recv().await.unwrap();
+        let sender = tokio::spawn(async move {
+            conn.finish_delivery(
+                0,
+                Some(message::package(Command::ResponseToServer)),
+                message::package(Command::RequestToClientAck),
+            )
+            .await
+        });
+        let OutboundCommand::SendAndFlush { completion_tx, .. } = outbound_rx.recv().await.unwrap()
+        else {
+            panic!("expected reply flush");
+        };
+        tokio::time::advance(Duration::from_millis(60)).await;
+        completion_tx.send(Ok(())).unwrap();
+        let _ack = outbound_rx.recv().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(45), sender)
+            .await
+            .expect("ACK must not start a fresh timeout")
+            .unwrap();
+        assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
+    }
+
     #[tokio::test]
     async fn shutdown_wakes_a_sender_waiting_for_write_completion() {
         let (conn, mut outbound_rx) = blocked_test_connection();
@@ -913,6 +964,19 @@ mod tests {
             let req = framed.next().await.unwrap().unwrap();
             assert_eq!(req.header.cmd, Command::RequestToServer);
             let seq = req.header.seq.clone().unwrap_or_default();
+            // Late publish ACKs and unsolicited broadcast ACKs belong to no
+            // push handler. Even a matching seq must not steal this reply.
+            for i in 0..=CHANNEL_CAPACITY {
+                let cmd = if i % 2 == 0 {
+                    Command::BroadcastMessageToServerAck
+                } else {
+                    Command::AsyncMessageToServerAck
+                };
+                framed
+                    .feed(Package::new(Header::new(cmd, seq.clone())))
+                    .await
+                    .unwrap();
+            }
             let body = PackageBody::Text(
                 serde_json::json!({
                     "topic": "reply",

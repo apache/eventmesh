@@ -20,12 +20,15 @@
 use std::time::Duration;
 
 use eventmesh::{
+    config::GrpcConsumerOptions,
     message::{EventMeshMessage, Message},
     subscription::Subscription,
+    Error, GrpcStreamConsumer,
 };
 
 use crate::harness::{
-    ensure_topic, grpc_producer, unique_topic, wait_for_client_group, warm_topic, warm_topic_as,
+    ensure_topic, grpc_channel, grpc_producer, let_stream_settle, unique_topic,
+    wait_for_client_group, warm_topic, warm_topic_as, CollectingListener,
 };
 use crate::require_runtime;
 
@@ -118,4 +121,60 @@ async fn unsubscribe_stops_delivery() {
         ),
         "delivery leaked after unsubscribe"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
+    require_runtime!();
+    let first = unique_topic("grpc-first");
+    let second = unique_topic("grpc-second");
+    ensure_topic(&first).await;
+    ensure_topic(&second).await;
+    let (listener, mut rx) = CollectingListener::new();
+    let group = unique_topic("grpc-multi-group");
+    let consumer = GrpcStreamConsumer::open(
+        grpc_channel().await,
+        GrpcConsumerOptions::new(&group),
+        [Subscription::new(&first), Subscription::new(&second)],
+        listener,
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+    let producer = grpc_producer().await;
+    for topic in [&first, &second] {
+        producer
+            .publish(Message::from(
+                EventMeshMessage::new(topic, "before").unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut rx).await.topic(), topic);
+    }
+    assert!(matches!(
+        consumer.unsubscribe(Subscription::new(&first)).await,
+        Err(Error::Unsupported(_))
+    ));
+    for topic in [&first, &second] {
+        producer
+            .publish(Message::from(
+                EventMeshMessage::new(topic, "after").unwrap(),
+            ))
+            .await
+            .unwrap();
+        let received = receive(&mut rx).await;
+        assert_eq!(received.topic(), topic);
+        assert_eq!(received.content(), "after");
+    }
+    wait_for_client_group("grpc", &group, true).await;
+    consumer.unsubscribe_all().await.unwrap();
+    wait_for_client_group("grpc", &group, false).await;
+    tokio::time::timeout(Duration::from_secs(10), consumer.join())
+        .await
+        .expect("stream did not stop")
+        .unwrap();
+    assert!(matches!(
+        consumer.subscribe(Subscription::new(&first)).await,
+        Err(Error::ChannelClosed(_))
+    ));
 }

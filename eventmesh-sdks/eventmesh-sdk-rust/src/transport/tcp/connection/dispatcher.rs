@@ -23,9 +23,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Result;
 
-use super::super::frame::Package;
+use super::super::frame::{Command, Package};
 
-pub(super) type PendingKey = (u64, String);
+/// Socket generation, expected response command, and request sequence.
+pub(super) type PendingKey = (u64, Command, String);
 
 pub(super) enum OutboundCommand {
     Send(Package),
@@ -71,9 +72,10 @@ impl RpcDispatcher {
     pub(super) fn take_response(
         &mut self,
         generation: u64,
+        command: Command,
         seq: String,
     ) -> Option<oneshot::Sender<Package>> {
-        self.pending.remove(&(generation, seq))
+        self.pending.remove(&(generation, command, seq))
     }
 
     pub(super) fn cancel(&mut self, key: &PendingKey) {

@@ -145,6 +145,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
         .expect("first consumer must receive the original delivery")
         .expect("failed delivery channel closed");
     assert_eq!(failed.unique_id(), original.unique_id());
+    assert_eq!(failed.ttl_millis(), Some(60_000));
 
     // Add the other session after the first handler has received the message,
     // so the failure is deterministic while Runtime still has a retry target.
@@ -214,11 +215,12 @@ async fn tcp_handler_error_redelivers_and_recovers_subscriptions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a Runtime built with the lowercase TTL fix"]
+#[ignore = "Runtime 1.12.0 and master da665d1d3 ignore lowercase ttl for TCP delivery expiry"]
 async fn tcp_explicit_ttl_keeps_delivery_unacked_past_default_timeout() {
-    // Without the Runtime TTL fix, the 3-second fallback expires this delivery
-    // on the next 5-second cleaner tick. Nine seconds covers that entire window.
-    handler_failure_redelivers_and_recovers(HandlerFailure::Panic, Duration::from_secs(9)).await;
+    // A Runtime that reads "TTL" instead of "ttl" expires the delivery after
+    // 3 seconds. Allow two full 5-second cleaner periods before disconnecting,
+    // well within the 60-second TTL confirmed on the original delivery.
+    handler_failure_redelivers_and_recovers(HandlerFailure::Panic, Duration::from_secs(14)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

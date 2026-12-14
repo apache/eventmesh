@@ -65,6 +65,26 @@ impl WebhookOptions {
     }
 }
 
+/// Both registration transports deliver through the same asynchronous HTTP
+/// callback. Validate the whole batch before registering any of its topics.
+#[cfg(any(feature = "grpc", feature = "http-client"))]
+pub(crate) fn validate_registration(items: &[crate::Subscription], url: &str) -> crate::Result<()> {
+    if items.is_empty() {
+        return Err(crate::Error::InvalidArgument(
+            "subscription items must not be empty".into(),
+        ));
+    }
+    for item in items {
+        item.validate()?;
+        if item.delivery_type == crate::DeliveryType::Sync {
+            return Err(crate::Error::Unsupported(
+                "webhooks cannot deliver request/reply responses; use a gRPC stream or TCP".into(),
+            ));
+        }
+    }
+    validate_webhook_url(url)
+}
+
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub(crate) fn validate_webhook_url(url: &str) -> crate::Result<()> {
     let uri = url

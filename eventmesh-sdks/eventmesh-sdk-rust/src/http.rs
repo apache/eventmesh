@@ -67,6 +67,10 @@ impl HttpClient {
     /// heartbeat task as one lifecycle.
     /// Requires the `http-server` feature (also included by `http`).
     ///
+    /// Register all topics for this group together. Runtime can stop delivering
+    /// to the group if it receives a second registration on the same node.
+    /// Use a dedicated consumer group per handle.
+    ///
     /// Cancelling startup stops the local callback server and heartbeat task.
     /// A registration already accepted by the runtime is not rolled back by
     /// cancellation.
@@ -134,6 +138,7 @@ impl HttpClient {
     }
 
     /// Create a registration manager for an application-owned HTTP endpoint.
+    /// Register multiple topics together with [`WebhookRegistration::subscribe_all`].
     pub fn webhook_registration(&self, options: ConsumerOptions) -> Result<WebhookRegistration> {
         WebhookRegistration::new(self.clone(), options, CancellationToken::new())
     }
@@ -151,6 +156,11 @@ pub struct HttpConsumer {
 #[cfg(feature = "http-server")]
 impl HttpConsumer {
     /// Add a subscription to this consumer's callback URL.
+    ///
+    /// Exact repeats are local no-ops. New topics require an unused Runtime
+    /// endpoint. If none is available or an existing topic's mode changes,
+    /// this returns [`Error::Unsupported`] without contacting Runtime.
+    /// Pass all topics to [`HttpClient::consumer`] at startup when possible.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         self.registration
             .subscribe(subscription, self.webhook_url.clone())
@@ -158,6 +168,10 @@ impl HttpConsumer {
     }
 
     /// Remove a subscription from this consumer's callback URL.
+    ///
+    /// If the same Runtime endpoint owns multiple topics for this handle,
+    /// returns [`Error::Unsupported`] without contacting Runtime. Use
+    /// [`close`](Self::close) to unregister the entire group.
     pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
         self.registration
             .unsubscribe(subscription, self.webhook_url.clone())
@@ -677,34 +691,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_close_attempts_every_webhook_url() {
-        let (client, codes, runtime) = mock_runtime(false, 1).await;
+    async fn same_node_registration_changes_do_not_interrupt_delivery() {
+        use crate::common::status_code::RequestCode;
+        use crate::subscription::DeliveryMode;
+
+        let (client, codes, runtime) = mock_runtime(false, 0).await;
         let registration = client
             .webhook_registration(ConsumerOptions::new("consumer-group"))
             .unwrap();
-        registration
-            .subscribe(Subscription::new("orders"), "http://127.0.0.1:30001/orders")
-            .await
-            .unwrap();
-        registration
-            .subscribe(
-                Subscription::new("payments"),
-                "http://127.0.0.1:30002/payments",
-            )
-            .await
-            .unwrap();
-
+        let url = "http://127.0.0.1:30001/orders";
+        let orders = Subscription::new("orders");
+        registration.subscribe(orders.clone(), url).await.unwrap();
+        registration.subscribe(orders.clone(), url).await.unwrap();
         assert!(matches!(
-            registration.close().await,
-            Err(Error::Server { code: 17, .. })
+            registration
+                .subscribe(
+                    orders.clone().with_delivery_mode(DeliveryMode::Broadcast),
+                    url
+                )
+                .await,
+            Err(Error::Unsupported(_))
         ));
-        let unsubscribe_count = codes
-            .lock()
-            .await
-            .iter()
-            .filter(|code| **code == crate::common::status_code::RequestCode::UNSUBSCRIBE)
-            .count();
-        assert_eq!(unsubscribe_count, 2);
+        assert!(matches!(
+            registration
+                .subscribe_all([orders.clone(), Subscription::new("payments")], url)
+                .await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            registration
+                .subscribe(
+                    Subscription::new("payments"),
+                    "http://127.0.0.1:30002/payments"
+                )
+                .await,
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(*codes.lock().await, [RequestCode::SUBSCRIBE]);
+
+        registration.unsubscribe(orders.clone(), url).await.unwrap();
+        registration.subscribe(orders.clone(), url).await.unwrap();
+        registration.close().await.unwrap();
+        assert!(matches!(
+            registration.subscribe(orders, url).await,
+            Err(Error::ChannelClosed(_))
+        ));
+        assert_eq!(
+            *codes.lock().await,
+            [
+                RequestCode::SUBSCRIBE,
+                RequestCode::UNSUBSCRIBE,
+                RequestCode::SUBSCRIBE,
+                RequestCode::UNSUBSCRIBE,
+            ]
+        );
         runtime.abort();
     }
 }

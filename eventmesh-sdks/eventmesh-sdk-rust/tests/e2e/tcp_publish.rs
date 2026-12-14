@@ -18,15 +18,18 @@
 //! E2e: TCP producer operations through the v2 facade.
 
 use eventmesh::{
+    config::{Credentials, Endpoint, ReconnectPolicy, TcpConfig},
     message::{EventMeshMessage, Message},
     subscription::{DeliveryMode, Subscription},
+    TcpClient,
 };
 
 use crate::harness::{
-    consumer_options, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
-    tcp_producer, tcp_warm_topic, unique_topic, CollectingListener,
+    consumer_options, ensure_topic, let_tcp_subscription_settle, producer_options,
+    serialize_tcp_e2e, tcp_client, tcp_producer, tcp_warm_topic, unique_topic, CollectingListener,
 };
 use crate::require_runtime;
+use crate::runtime::{host, TCP_PORT};
 use std::time::Duration;
 
 async fn receive(
@@ -59,6 +62,42 @@ async fn tcp_publish_single() {
         "hello from rust TCP e2e"
     );
     producer.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_broadcast_300() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-broadcast-acks");
+    ensure_topic(&topic).await;
+    let client = TcpClient::new(
+        TcpConfig::new(Endpoint::new(host(), TCP_PORT).unwrap())
+            .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"))
+            .with_reconnect(ReconnectPolicy::default().with_enabled(false)),
+    )
+    .unwrap();
+    let producer = client
+        .producer(producer_options())
+        .await
+        .expect("open TCP producer without reconnect");
+    let message = EventMeshMessage::new(topic, "broadcast").unwrap();
+    // Runtime sends an ACK for each broadcast. Pace the writes to give the
+    // driver time to read more ACKs than its 256-slot push queue could hold.
+    for index in 1..=300 {
+        producer
+            .broadcast(message.clone().into())
+            .await
+            .unwrap_or_else(|error| panic!("broadcast #{index} failed: {error}"));
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    // A normal publish waits for its own ACK on the same connection.
+    let receipt = producer
+        .publish(message.into())
+        .await
+        .expect("publish after 300 broadcasts");
+    assert_eq!(receipt.code, 0);
+    producer.shutdown().await;
+    producer.join().await.expect("join TCP producer");
 }
 
 #[tokio::test(flavor = "multi_thread")]

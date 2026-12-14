@@ -18,8 +18,8 @@
 //! Native TCP transport for the EventMesh Rust SDK.
 //!
 //! The TCP transport uses the EventMesh binary wire protocol (length-prefixed
-//! frames with a `"EventMesh"` magic prefix) and is fully interoperable with
-//! the Java runtime's TCP endpoint (default port `10000`).
+//! frames with a `"EventMesh"` magic prefix) to communicate with the Java
+//! runtime's TCP endpoint (default port `10000`).
 //!
 //! Producers provide publishing, request/reply, and broadcast operations.
 //! Consumers decode deliveries into [`crate::Message`] and dispatch them to

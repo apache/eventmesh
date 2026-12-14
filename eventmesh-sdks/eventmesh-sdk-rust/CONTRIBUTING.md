@@ -7,7 +7,7 @@ This guide covers `eventmesh-sdks/eventmesh-sdk-rust`. Repository-wide Apache Ev
 - Rust 1.86.0 or newer (the crate MSRV)
 - `protoc` on `PATH` for builds that enable `grpc`, `full`, or `e2e`
 - Docker and a compatible EventMesh runtime only for live end-to-end tests
-- Java 8 or newer and Maven for the optional cross-SDK interop tests
+- Java 8 and either Maven (published Java SDK) or the Gradle wrapper (checkout Java SDK) for the optional cross-SDK tests
 
 `build.rs` invokes `tonic-build`; generated protobuf code lives in `OUT_DIR` and must not be edited or committed.
 
@@ -55,22 +55,28 @@ The bundled compose file pins the Runtime to `apache/eventmesh:v1.12.0`. Run the
 cargo test --features interop_e2e --test e2e interop
 ```
 
-Those tests build `interop/java-peer` with Maven on first use. The standalone peer depends on `org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`; it does not compile or load the Java SDK source tree from this repository.
+By default the tests build `interop/java-peer` with Maven against `org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`. To test the Java SDK from this checkout, start the Runtime you want to verify with RocketMQ and run the following from the repository root with JDK 8 active.
 
-The gRPC CloudEvent regressions check the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials against the real Runtime. The forwarding regression receives via gRPC, republishes via HTTP, and verifies an HTTP webhook delivery. Runtime 1.12.0 cannot directly deliver an HTTP CloudEvent publish to a gRPC subscriber: its push path casts an HTTP command to a gRPC wrapper. This SDK-side test does not claim that Runtime route works.
+```bash
+./gradlew -I eventmesh-sdks/eventmesh-sdk-rust/interop/java-peer/checkout.gradle rustInteropPeer
+cd eventmesh-sdks/eventmesh-sdk-rust
+EVENTMESH_E2E_EXTERNAL=1 \
+EVENTMESH_E2E_JAVA_CLASSPATH="$(cat interop/java-peer/target/checkout/classpath.txt)" \
+cargo test --features interop_e2e --test e2e
+```
+
+The init script builds only the peer and its SDK dependencies. It does not launch or replace the Runtime. The classpath override bypasses Maven entirely, so a missing class fails the test. The six `interop` cases cover native publish and consume in both directions. Other cases exercise the Rust client against the Runtime.
+
+The gRPC CloudEvent regressions check the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials against the real Runtime. The forwarding regression receives via gRPC, republishes via HTTP, and verifies an HTTP webhook delivery. Both Runtime 1.12.0 and upstream `da665d1d3` fail to deliver an HTTP CloudEvent directly to a gRPC stream. The Runtime attempts to cast `HttpCommand` to `EventMeshCloudEventWrapper`. An HTTP publish receipt alone cannot verify this route.
+
+The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream and HTTP tests exercise partial unsubscribe rejection, continued delivery of both topics and whole-group cleanup.
 
 The TCP reconnect test runs in the normal e2e suite. It uses a unique client subsystem and the Runtime admin API to disconnect only its own TCP sessions, so it does not restart or disrupt the shared Runtime container.
 
-TCP handler failure tests verify real redelivery to another active session after a panic or returned error, followed by reconnect and replay of all subscriptions. The explicit TTL regression waits past the Runtime's old 3-second fallback and cleaner interval. It is ignored for the pinned release image, which predates the lowercase TTL fix. Run it against a Runtime containing that fix:
+TCP handler failure tests verify redelivery to another session after a prompt failure, followed by reconnect and replay. One optional capability probe checks whether a long TTL keeps an unacknowledged delivery eligible for retry past the default expiry. It is expected to fail on 1.12.0 and upstream `da665d1d3`, which look up `TTL` instead of `ttl`. Run it separately when evaluating other Runtime versions.
 
 ```bash
 EVENTMESH_E2E_EXTERNAL=1 cargo test --features e2e --test e2e tcp_explicit_ttl -- --ignored
-```
-
-HTTP partial-unsubscribe is also ignored for the pinned release image: that Runtime removes the whole consumer group when its last callback for one topic is removed. Run the regression against a Runtime containing this branch's per-topic unsubscribe fix:
-
-```bash
-EVENTMESH_E2E_EXTERNAL=1 cargo test --features e2e --test e2e http_unsubscribe_preserves_other_topics -- --ignored
 ```
 
 Each test uses a unique topic and consumer group. gRPC and HTTP cases may run in parallel; TCP cases are serialized because Runtime route refresh and RocketMQ rebalance state are shared. The harness creates and warms topics through the admin API before publishing.

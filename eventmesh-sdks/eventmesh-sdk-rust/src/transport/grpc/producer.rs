@@ -24,7 +24,7 @@ use tracing::debug;
 use crate::config::{GrpcConfig, ProducerOptions};
 use crate::error::{Error, Result};
 use crate::grpc::GrpcChannel;
-use crate::message::{Message, MessageKind, PublishReceipt};
+use crate::message::{Message, PublishReceipt};
 use crate::model::PublishResponse;
 use crate::proto_gen::{PbCloudEvent, PbCloudEventBatch};
 use crate::transport::grpc::client::ChannelClient;
@@ -89,7 +89,10 @@ impl GrpcProducer {
         publish_receipt(&response, "batch publish failed")
     }
 
-    /// Send an event and await a reply in the same message dialect.
+    /// Send an event and await its reply using the configured request timeout.
+    ///
+    /// The returned variant follows the reply's wire protocol, independently
+    /// of the request variant. Receiving a CloudEvent requires `cloud_events`.
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
         self.request_reply_with_timeout(message, self.config.request_timeout())
             .await
@@ -97,7 +100,8 @@ impl GrpcProducer {
 
     /// Send an event and await its reply with a per-operation gRPC deadline.
     ///
-    /// Expiry is reported as [`Error::Timeout`](crate::Error::Timeout).
+    /// The reply is decoded as in [`Self::request_reply`]. Expiry is reported
+    /// as [`Error::Timeout`](crate::Error::Timeout).
     pub async fn request_reply_with_timeout(
         &self,
         message: Message,
@@ -108,17 +112,10 @@ impl GrpcProducer {
                 "request/reply timeout must be greater than zero".into(),
             ));
         }
-        let kind = message.kind();
         let event = self.encode_publish(&message)?;
         let response = self.client.request_reply(event, timeout).await?;
         ensure_request_reply_success(codec::to_response(&response), "request/reply failed")?;
-        match kind {
-            MessageKind::EventMesh => {
-                codec::to_event_mesh_message(&response).map(Message::EventMesh)
-            }
-            #[cfg(feature = "cloud_events")]
-            MessageKind::CloudEvent => codec::to_cloudevent(response).map(Message::CloudEvent),
-        }
+        codec::decode_message(&response)
     }
 
     fn encode_publish(&self, message: &Message) -> Result<PbCloudEvent> {

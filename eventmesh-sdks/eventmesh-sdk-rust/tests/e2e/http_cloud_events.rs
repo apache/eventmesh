@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: HTTP CloudEvents publishing, consumed by a real gRPC stream.
+//! E2e: HTTP CloudEvents publishing and delivery to the managed HTTP webhook.
 
 use std::{net::SocketAddr, time::Duration};
 

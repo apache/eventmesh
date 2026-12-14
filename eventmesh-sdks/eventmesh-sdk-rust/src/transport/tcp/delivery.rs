@@ -189,22 +189,27 @@ pub(super) async fn dispatch<H: MessageHandler>(
             return Err(Error::Tcp(format!("TCP handler panicked: {reason}")));
         }
     };
-    // A handler may outlive its socket. Its result belongs to that old delivery,
-    // so let the consumer observe the pending reconnect rather than use a new socket.
+    // A handler may outlive its socket. Report the failed write even during
+    // shutdown, without closing a replacement session or sending on it.
     if !connection.is_generation_active(delivery.generation).await {
-        return Ok(());
+        return Err(Error::ChannelClosed(
+            "TCP delivery socket closed while handling message".into(),
+        ));
     }
-    if let Some(mut reply) = reply {
+    let reply = if let Some(mut reply) = reply {
         if let Some(request) = request.as_ref() {
             inherit_request_metadata(&mut reply, request)?;
         }
-        let package = encode_reply(&reply)?;
-        connection
-            .send_in_generation(package, delivery.generation)
-            .await?;
-    }
+        Some(encode_reply(&reply)?)
+    } else {
+        None
+    };
     connection
-        .send_in_generation(message::ack(ack, &delivery.package), delivery.generation)
+        .finish_delivery(
+            delivery.generation,
+            reply,
+            message::ack(ack, &delivery.package),
+        )
         .await
 }
 

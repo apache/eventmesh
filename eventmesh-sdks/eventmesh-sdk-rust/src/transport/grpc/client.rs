@@ -76,10 +76,7 @@ impl ChannelClient {
         })
     }
 
-    /// Publish one event. The timeout is applied per request via tonic's
-    /// gRPC deadline (`grpc-timeout`); tonic enforces it locally in its
-    /// channel `GrpcTimeout` layer and servers may enforce it too, so an
-    /// expired deadline surfaces as [`Error::Timeout`].
+    /// Publish one event with a gRPC deadline and a local timeout.
     pub(crate) async fn publish(
         &self,
         event: PbCloudEvent,
@@ -130,7 +127,12 @@ impl ChannelClient {
     where
         F: std::future::Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        match call.await {
+        // tonic's channel timeout ends at the HTTP/2 response headers.
+        // Also bound readiness, response body and trailers locally.
+        match tokio::time::timeout(timeout, call)
+            .await
+            .map_err(|_| Error::Timeout(timeout))?
+        {
             Ok(response) => Ok(response.into_inner()),
             Err(status) if Self::is_deadline_expiration(&status) => Err(Error::Timeout(timeout)),
             Err(status) => Err(Error::from(status)),
@@ -232,6 +234,13 @@ mod tests {
         )
         .await;
 
+        assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_unary_call_times_out_even_without_a_tonic_status() {
+        let timeout = Duration::from_millis(25);
+        let result: Result<()> = ChannelClient::finish_unary(std::future::pending(), timeout).await;
         assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
     }
 

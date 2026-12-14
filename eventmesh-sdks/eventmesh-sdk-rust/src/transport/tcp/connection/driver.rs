@@ -97,8 +97,7 @@ impl SocketDriver {
                             }
                         }
                         Some(OutboundCommand::SendAndFlush { package, completion_tx }) => {
-                            // Do not write a queued broadcast whose caller was
-                            // cancelled or timed out before the driver reached it.
+                            // Skip queued writes cancelled before reaching the socket.
                             if completion_tx.is_closed() {
                                 continue;
                             }
@@ -192,7 +191,7 @@ impl SocketDriver {
         }
 
         let seq = package.header.seq.clone().unwrap_or_default();
-        if let Some(response_tx) = dispatcher.take_response(generation, seq) {
+        if let Some(response_tx) = dispatcher.take_response(generation, package.header.cmd, seq) {
             if package.header.cmd == Command::ResponseToClient {
                 let ack = message::response_to_client_ack(&package);
                 if let Err((reason, _)) =
@@ -206,11 +205,19 @@ impl SocketDriver {
             return None;
         }
 
-        if package.header.cmd == Command::ResponseToClient
-            && !deliver_orphan_responses.load(Ordering::Acquire)
-        {
-            debug!("dropping orphan RESPONSE_TO_CLIENT");
-            return None;
+        // A plain producer has no push reader. In particular, Runtime ACKs
+        // each broadcast even though no RPC is waiting for those frames.
+        match package.header.cmd {
+            Command::AsyncMessageToClient
+            | Command::BroadcastMessageToClient
+            | Command::RequestToClient
+            | Command::ServerGoodbyeRequest
+            | Command::RedirectToClient => {}
+            Command::ResponseToClient if deliver_orphan_responses.load(Ordering::Acquire) => {}
+            cmd => {
+                debug!(?cmd, "dropping unmatched TCP response");
+                return None;
+            }
         }
 
         match inbound_tx.try_send(InboundPackage {

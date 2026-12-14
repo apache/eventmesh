@@ -19,17 +19,51 @@
 
 use std::time::{Duration, Instant};
 
+use axum::{http::HeaderMap, routing::post, Json, Router};
+use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
     grpc::GrpcWebhookConsumer,
+    http::codec::{parse_push_body, WebhookReply},
     message::{EventMeshMessage, Message},
     subscription::Subscription,
+    Error,
 };
+use tokio::{net::TcpListener, sync::mpsc};
 
 use crate::harness::{
     consumer_options, ensure_topic, grpc_channel, grpc_producer, let_stream_settle,
     start_webhook_server, unique_topic,
 };
 use crate::require_runtime;
+use crate::runtime::webhook_host;
+
+async fn register_webhook(topic: &str, url: &str) -> GrpcWebhookConsumer {
+    let webhook = GrpcWebhookConsumer::new(grpc_channel().await, consumer_options())
+        .await
+        .expect("build gRPC webhook consumer");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match webhook.subscribe([Subscription::new(topic)], url).await {
+            Ok(()) => break,
+            Err(error) if Instant::now() < deadline => {
+                tracing::debug!(%error, "gRPC webhook registration is waiting for runtime routes");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => panic!("register gRPC webhook: {error}"),
+        }
+    }
+    let_stream_settle().await;
+    webhook
+}
+
+async fn unregister_webhook(webhook: GrpcWebhookConsumer, topic: &str, url: &str) {
+    webhook
+        .unsubscribe([Subscription::new(topic)], url)
+        .await
+        .expect("unregister gRPC webhook");
+    webhook.shutdown();
+    webhook.join().await.expect("join gRPC webhook consumer");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grpc_webhook_consumer_receives_delivery() {
@@ -40,27 +74,8 @@ async fn grpc_webhook_consumer_receives_delivery() {
     // The server is deliberately not registered through the HTTP client: this
     // leaves gRPC as the only component that owns the runtime subscription.
     let (webhook_server, mut receiver) = start_webhook_server().await;
-    let webhook = GrpcWebhookConsumer::new(grpc_channel().await, consumer_options())
-        .await
-        .expect("build gRPC webhook consumer");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        match webhook
-            .subscribe([Subscription::new(&topic)], webhook_server.webhook_url())
-            .await
-        {
-            Ok(()) => break,
-            Err(error) if Instant::now() < deadline => {
-                tracing::debug!(%error, "gRPC webhook registration is waiting for runtime routes");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(error) => panic!("register gRPC webhook: {error}"),
-        }
-    }
-    let_stream_settle().await;
+    let webhook = register_webhook(&topic, webhook_server.webhook_url()).await;
 
-    // Keep this test on the gRPC-origin path. The Runtime cannot currently
-    // adapt an HTTP-origin CloudEvent into its gRPC push representation.
     grpc_producer()
         .await
         .publish(Message::from(
@@ -72,7 +87,55 @@ async fn grpc_webhook_consumer_receives_delivery() {
         .await
         .expect("timed out waiting for gRPC webhook callback")
         .expect("webhook handler channel closed");
+    unregister_webhook(webhook, &topic, webhook_server.webhook_url()).await;
     assert_eq!(delivered.content(), "delivered-via-grpc-webhook");
-    webhook.shutdown();
-    webhook.join().await.expect("join gRPC webhook consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_webhook_rejects_data_only_cloud_event() {
+    require_runtime!();
+    let topic = unique_topic("grpc-webhook-ce");
+    ensure_topic(&topic).await;
+
+    // Capture a real callback before decoding. An absent delivery or a timeout
+    // must never count as evidence that the SDK rejected an incomplete event.
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://{}:{port}/eventmesh/callback", webhook_host());
+    let (tx, mut rx) = mpsc::channel(1);
+    let app = Router::new().route(
+        "/eventmesh/callback",
+        post(move |headers: HeaderMap, body: String| async move {
+            let _ = tx.try_send((headers, body));
+            Json(WebhookReply::ok())
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let webhook = register_webhook(&topic, &url).await;
+    let data = serde_json::json!({"order": 1});
+    let event = EventBuilderV10::new()
+        .id("outer")
+        .source("urn:orders")
+        .ty("order.created")
+        .subject(&topic)
+        .data("application/json", data.clone())
+        .build()
+        .unwrap();
+    grpc_producer().await.publish(event.into()).await.unwrap();
+    let (headers, body) = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("timed out waiting for gRPC CloudEvent webhook")
+        .expect("webhook capture channel closed");
+    unregister_webhook(webhook, &topic, &url).await;
+    server.abort();
+
+    let push = parse_push_body(&body).expect("decode webhook form");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&push.content).unwrap(),
+        data
+    );
+    assert!(matches!(
+        push.to_message(&headers),
+        Err(Error::Unsupported(_))
+    ));
 }

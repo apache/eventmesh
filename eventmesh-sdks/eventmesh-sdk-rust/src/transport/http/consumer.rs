@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -30,8 +30,8 @@ use crate::common::status_code::RequestCode;
 use crate::config::ConsumerOptions;
 use crate::error::{Error, Result};
 use crate::model::EventMeshProtocolType;
-use crate::subscription::{DeliveryType, Subscription};
-use crate::transport::http::client::HttpClient;
+use crate::subscription::{DeliveryMode, Subscription};
+use crate::transport::http::client::{HttpClient, RuntimeEndpoint};
 use crate::transport::http::codec::{self, uri};
 use crate::transport::task::BackgroundTask;
 
@@ -51,7 +51,21 @@ enum Phase {
 #[derive(Default)]
 struct Registrations {
     phase: Phase,
-    items: HashMap<(String, String), Subscription>,
+    // A second SUBSCRIBE for the same group on a Runtime node can stop
+    // RocketMQ delivery for the whole group, even when Runtime returns success.
+    batches: HashMap<RuntimeEndpoint, RegistrationBatch>,
+}
+
+struct RegistrationBatch {
+    url: String,
+    topics: HashMap<String, DeliveryMode>,
+}
+
+impl RegistrationBatch {
+    fn unsubscribe_body(&self, group: &str) -> Vec<(String, String)> {
+        let topics: Vec<_> = self.topics.keys().cloned().collect();
+        codec::encode_unsubscribe(&topics, &self.url, group)
+    }
 }
 
 impl Registrations {
@@ -101,43 +115,84 @@ impl WebhookRegistration {
     }
 
     /// Register a subscription to an application-owned callback URL.
+    ///
+    /// Use [`subscribe_all`](Self::subscribe_all) for multiple topics. The same
+    /// restrictions on changing an existing registration apply here.
     pub async fn subscribe(
         &self,
         subscription: Subscription,
         webhook_url: impl Into<String>,
     ) -> Result<()> {
-        self.subscribe_all(vec![subscription], webhook_url.into())
-            .await
+        self.subscribe_all([subscription], webhook_url).await
     }
 
-    /// Register webhook subscriptions and commit only confirmed registrations.
-    pub(crate) async fn subscribe_all(&self, items: Vec<Subscription>, url: String) -> Result<()> {
-        if items.is_empty() {
-            return Err(Error::InvalidArgument(
-                "subscription items must not be empty".into(),
-            ));
-        }
-        if items
-            .iter()
-            .any(|item| item.delivery_type == DeliveryType::Sync)
-        {
-            return Err(Error::Unsupported(
-                "HTTP request/reply subscriptions".into(),
-            ));
-        }
+    /// Register all topics for one callback in a single HTTP request.
+    ///
+    /// Supply distinct asynchronous topics. Each Runtime endpoint can accept
+    /// one active batch per handle. A second registration on the same node can
+    /// stop delivery for the entire group. Use a dedicated consumer group per
+    /// handle, and list each Runtime node only once in the client configuration.
+    ///
+    /// Repeating an already confirmed topic, URL and mode succeeds locally.
+    /// New topics go to an unused endpoint. Changing an existing mode or adding
+    /// topics without an unused endpoint returns [`Error::Unsupported`] before
+    /// sending any request. Heartbeats and cleanup use the accepting node.
+    pub async fn subscribe_all(
+        &self,
+        subscriptions: impl IntoIterator<Item = Subscription>,
+        webhook_url: impl Into<String>,
+    ) -> Result<()> {
+        let mut items: Vec<_> = subscriptions.into_iter().collect();
+        let url = webhook_url.into();
+        crate::webhook::validate_registration(&items, &url)?;
+        let mut topics = HashMap::with_capacity(items.len());
         for item in &items {
-            item.validate()?;
+            if topics
+                .insert(item.topic.clone(), item.delivery_mode)
+                .is_some()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "duplicate topic {:?} in HTTP registration",
+                    item.topic,
+                )));
+            }
         }
-        crate::webhook::validate_webhook_url(&url)?;
+
         let mut registrations = self.registrations.lock().await;
         registrations.ensure_running(&self.shutdown)?;
-        let body = codec::encode_subscribe(&items, &url, self.options.group());
-        control_request(&self.client, RequestCode::SUBSCRIBE, &body).await?;
-        for item in items {
-            registrations
-                .items
-                .insert((item.topic.clone(), url.clone()), item);
+        for batch in registrations
+            .batches
+            .values()
+            .filter(|batch| batch.url == url)
+        {
+            for item in &items {
+                if let Some(mode) = batch.topics.get(&item.topic) {
+                    if *mode != item.delivery_mode {
+                        return Err(Error::Unsupported(format!(
+                            "cannot change HTTP delivery mode for active topic {:?}",
+                            item.topic,
+                        )));
+                    }
+                    topics.remove(&item.topic);
+                }
+            }
         }
+        if topics.is_empty() {
+            return Ok(());
+        }
+        let endpoint = self
+            .client
+            .registration_candidates()
+            .find(|endpoint| !registrations.batches.contains_key(endpoint))
+            .ok_or_else(|| Error::Unsupported(
+                "incremental HTTP registration can stop delivery; register topics together or use a separate consumer group".into(),
+            ))?;
+        items.retain(|item| topics.contains_key(&item.topic));
+        let body = codec::encode_subscribe(&items, &url, self.options.group());
+        control_request(&self.client, &endpoint, RequestCode::SUBSCRIBE, &body).await?;
+        registrations
+            .batches
+            .insert(endpoint, RegistrationBatch { url, topics });
         Ok(())
     }
 
@@ -160,6 +215,12 @@ impl WebhookRegistration {
     }
 
     /// Remove a registration using the same URL supplied to [`subscribe`](Self::subscribe).
+    ///
+    /// If this handle tracks another registration on the same Runtime endpoint,
+    /// returns [`Error::Unsupported`] without sending a request. Runtime can drop
+    /// the entire group when the last callback for one topic is removed. Use
+    /// [`close`](Self::close) for all registrations or separate consumer groups
+    /// for independent lifecycles. Other handles' registrations are not visible.
     pub async fn unsubscribe(
         &self,
         subscription: Subscription,
@@ -170,17 +231,25 @@ impl WebhookRegistration {
         crate::webhook::validate_webhook_url(&url)?;
         let mut registrations = self.registrations.lock().await;
         registrations.ensure_running(&self.shutdown)?;
-        let key = (subscription.topic, url.clone());
-        if !registrations.items.contains_key(&key) {
+        let Some((endpoint, batch)) = registrations
+            .batches
+            .iter()
+            .find(|(_, batch)| batch.url == url && batch.topics.contains_key(&subscription.topic))
+        else {
             return Err(Error::InvalidArgument(format!(
                 "topic {:?} is not subscribed to webhook URL {url:?}",
-                key.0,
+                subscription.topic,
             )));
+        };
+        if batch.topics.len() > 1 {
+            return Err(Error::Unsupported(
+                "HTTP partial unsubscribe can remove the entire group on this Runtime endpoint; use close() or separate consumer groups".into(),
+            ));
         }
-        let body =
-            codec::encode_unsubscribe(std::slice::from_ref(&key.0), &url, self.options.group());
-        control_request(&self.client, RequestCode::UNSUBSCRIBE, &body).await?;
-        registrations.items.remove(&key);
+        let endpoint = endpoint.clone();
+        let body = batch.unsubscribe_body(self.options.group());
+        control_request(&self.client, &endpoint, RequestCode::UNSUBSCRIBE, &body).await?;
+        registrations.batches.remove(&endpoint);
         Ok(())
     }
 
@@ -203,18 +272,13 @@ impl WebhookRegistration {
         let mut registrations = self.registrations.lock().await;
         registrations.phase = Phase::Closing;
         self.shutdown.cancel();
-        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-        for (topic, url) in registrations.items.keys() {
-            groups.entry(url.clone()).or_default().push(topic.clone());
-        }
+        let endpoints: Vec<_> = registrations.batches.keys().cloned().collect();
         let mut first_error = None;
-        for (url, topics) in groups {
-            let body = codec::encode_unsubscribe(&topics, &url, self.options.group());
-            match control_request(&self.client, RequestCode::UNSUBSCRIBE, &body).await {
+        for endpoint in endpoints {
+            let body = registrations.batches[&endpoint].unsubscribe_body(self.options.group());
+            match control_request(&self.client, &endpoint, RequestCode::UNSUBSCRIBE, &body).await {
                 Ok(_) => {
-                    for topic in topics {
-                        registrations.items.remove(&(topic, url.clone()));
-                    }
+                    registrations.batches.remove(&endpoint);
                 }
                 Err(error) if first_error.is_none() => first_error = Some(error),
                 Err(_) => {}
@@ -242,7 +306,12 @@ pub(crate) fn combine_cleanup_results(operation: Result<()>, shutdown: Result<()
     }
 }
 
-async fn control_request(client: &HttpClient, code: i32, body: &[(String, String)]) -> Result<()> {
+async fn control_request(
+    client: &HttpClient,
+    endpoint: &RuntimeEndpoint,
+    code: i32,
+    body: &[(String, String)],
+) -> Result<()> {
     let config = client.config();
     let headers = codec::build_headers(
         code,
@@ -256,7 +325,7 @@ async fn control_request(client: &HttpClient, code: i32, body: &[(String, String
         uri::ROOT
     };
     let text = client
-        .post_form(path, body, &headers, config.request_timeout())
+        .post_form_to(endpoint, path, body, &headers, config.request_timeout())
         .await?;
     let response = codec::parse_response(&text)?;
     if !response.is_success() {
@@ -291,14 +360,27 @@ fn spawn_heartbeat(
             if state.ensure_running(&shutdown).is_err() {
                 return;
             }
-            let items: Vec<_> = state.items.keys().cloned().collect();
-            if !items.is_empty() {
+            // A slow node must not delay heartbeats to other nodes. Keep the
+            // registration lock until all submitted requests have completed.
+            let mut requests = JoinSet::new();
+            for (endpoint, batch) in &state.batches {
+                let items: Vec<_> = batch
+                    .topics
+                    .keys()
+                    .map(|topic| (topic.clone(), batch.url.clone()))
+                    .collect();
                 let body = codec::encode_heartbeat(&items, options.group());
-                match control_request(&client, RequestCode::HEARTBEAT, &body).await {
-                    Ok(_) => debug!("heartbeat ok: {} items", items.len()),
-                    Err(error) => warn!(%error, "HTTP heartbeat failed"),
-                }
+                let client = client.clone();
+                let endpoint = endpoint.clone();
+                let count = items.len();
+                requests.spawn(async move {
+                    match control_request(&client, &endpoint, RequestCode::HEARTBEAT, &body).await {
+                        Ok(_) => debug!(?endpoint, count, "HTTP heartbeat ok"),
+                        Err(error) => warn!(?endpoint, %error, "HTTP heartbeat failed"),
+                    }
+                });
             }
+            requests.join_all().await;
             drop(state);
             tokio::select! {
                 _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
@@ -311,6 +393,172 @@ fn spawn_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscription::DeliveryType;
+
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn heartbeat_unsubscribe_and_close_retry_use_the_registering_node() {
+        use crate::config::{Endpoint, EndpointSet, HttpConfig, LoadBalance};
+        use crate::model::HeartbeatItem;
+        use axum::{http::HeaderMap, routing::post, Form, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::mpsc;
+
+        let mut endpoints = Vec::new();
+        let mut servers = Vec::new();
+        let (hits, mut requests) = mpsc::unbounded_channel();
+        for node in ["a", "b"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // The first two weighted picks both return A. The second new
+            // registration must therefore search for the unused node B.
+            endpoints.push(
+                Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port())
+                    .unwrap()
+                    .with_weight(if node == "a" { 3 } else { 1 })
+                    .unwrap(),
+            );
+            let reject_once = Arc::new(AtomicBool::new(node == "b"));
+            let hits = hits.clone();
+            let handler = move |headers: HeaderMap, Form(body): Form<HashMap<String, String>>| {
+                let hits = hits.clone();
+                let reject_once = reject_once.clone();
+                async move {
+                    let code = headers["code"].to_str().unwrap().parse::<i32>().unwrap();
+                    hits.send((node, code, body)).unwrap();
+                    if code == RequestCode::UNSUBSCRIBE
+                        && reject_once.swap(false, Ordering::Relaxed)
+                    {
+                        r#"{"retCode":17}"#
+                    } else {
+                        r#"{"retCode":0}"#
+                    }
+                }
+            };
+            let app = Router::new()
+                .route(uri::ROOT, post(handler.clone()))
+                .route(uri::HEARTBEAT, post(handler));
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+        }
+        let client = HttpClient::new(
+            HttpConfig::new(EndpointSet::new(endpoints).unwrap())
+                .with_load_balance(LoadBalance::WeightedRoundRobin),
+        )
+        .unwrap();
+        let registration = client
+            .webhook_registration(ConsumerOptions::new("group"))
+            .unwrap();
+        let url = "http://127.0.0.1:8080/callback";
+        registration
+            .subscribe(Subscription::new("orders"), url)
+            .await
+            .unwrap();
+        assert_eq!(requests.try_recv().unwrap().0, "a");
+        assert!(matches!(
+            registration
+                .subscribe_all(
+                    [
+                        Subscription::new("payments"),
+                        Subscription::new("orders").with_delivery_mode(DeliveryMode::Broadcast),
+                    ],
+                    url,
+                )
+                .await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(requests.try_recv().is_err());
+        registration
+            .subscribe_all(
+                [
+                    Subscription::new("orders"),
+                    Subscription::new("payments"),
+                    Subscription::new("receipts"),
+                ],
+                url,
+            )
+            .await
+            .unwrap();
+        let (node, code, body) = requests.try_recv().unwrap();
+        assert_eq!((node, code), ("b", RequestCode::SUBSCRIBE));
+        assert_eq!(
+            serde_json::from_str::<Vec<Subscription>>(&body["topic"]).unwrap(),
+            [Subscription::new("payments"), Subscription::new("receipts")]
+        );
+        // Re-registering must not send a second request to either node.
+        registration
+            .subscribe(Subscription::new("payments"), url)
+            .await
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+
+        tokio::time::pause();
+        tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
+        tokio::time::resume();
+        let mut heartbeats = HashMap::new();
+        for _ in 0..2 {
+            let (node, code, body) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(code, RequestCode::HEARTBEAT);
+            let items: Vec<HeartbeatItem> =
+                serde_json::from_str(&body["heartbeatEntities"]).unwrap();
+            let mut topics: Vec<_> = items.into_iter().map(|item| item.topic).collect();
+            topics.sort();
+            heartbeats.insert(node, topics);
+        }
+        assert_eq!(heartbeats["a"], ["orders"]);
+        assert_eq!(heartbeats["b"], ["payments", "receipts"]);
+
+        // Removing the last callback for payments would also drop receipts.
+        assert!(matches!(
+            registration
+                .unsubscribe(Subscription::new("payments"), url)
+                .await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(requests.try_recv().is_err());
+        // A separate node can still unregister its only topic independently.
+        registration
+            .unsubscribe(Subscription::new("orders"), url)
+            .await
+            .unwrap();
+        let (node, code, body) = requests.try_recv().unwrap();
+        assert_eq!((node, code), ("a", RequestCode::UNSUBSCRIBE));
+        assert_eq!(body["url"], url);
+        assert_eq!(body["topic"], r#"["orders"]"#);
+        let other_url = "http://127.0.0.1:8081/shipments";
+        registration
+            .subscribe(Subscription::new("shipments"), other_url)
+            .await
+            .unwrap();
+        assert_eq!(requests.try_recv().unwrap().0, "a");
+
+        let mut next_unsubscribe = || {
+            let (node, code, body) = requests.try_recv().unwrap();
+            assert_eq!(code, RequestCode::UNSUBSCRIBE);
+            assert_eq!(body["url"], if node == "a" { other_url } else { url });
+            let mut topics = serde_json::from_str::<Vec<String>>(&body["topic"]).unwrap();
+            topics.sort();
+            (node, topics)
+        };
+        assert!(matches!(
+            registration.close().await,
+            Err(Error::Server { code: 17, .. })
+        ));
+        let closed = HashMap::from([next_unsubscribe(), next_unsubscribe()]);
+        assert_eq!(closed["a"], ["shipments"]);
+        assert_eq!(closed["b"], ["payments", "receipts"]);
+        registration.close().await.unwrap();
+        let (node, topics) = next_unsubscribe();
+        assert_eq!(node, "b");
+        assert_eq!(topics, ["payments", "receipts"]);
+        assert!(requests.try_recv().is_err());
+        for task in servers {
+            task.abort();
+        }
+    }
 
     fn make_registration() -> WebhookRegistration {
         let endpoints =
@@ -372,7 +620,7 @@ mod tests {
             Subscription::new("sync-topic").with_delivery_type(DeliveryType::Sync),
         ];
         let result = consumer
-            .subscribe_all(items, "http://localhost:9999/cb".into())
+            .subscribe_all(items, "http://localhost:9999/cb")
             .await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Error::Unsupported(_)));
@@ -381,11 +629,21 @@ mod tests {
     #[tokio::test]
     async fn registration_rejects_empty_items() {
         let consumer = make_registration();
-        let result = consumer
-            .subscribe_all(vec![], "http://localhost:9999/cb".into())
-            .await;
+        let result = consumer.subscribe_all([], "http://localhost:9999/cb").await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Error::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_duplicate_topics_within_one_batch() {
+        let registration = make_registration();
+        let result = registration
+            .subscribe_all(
+                [Subscription::new("orders"), Subscription::new("orders")],
+                "http://localhost:9999/cb",
+            )
+            .await;
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
     }
 
     #[tokio::test]

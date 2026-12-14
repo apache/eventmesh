@@ -5,29 +5,17 @@
 
 ## 对比范围
 
-本次对比使用 2026-10-15 本地仓库的两个提交，直接比较分支端点，而非只比较共同祖先之后的改动：
+旧版取自 Apache EventMesh `master` 的 `da665d1d3`，新版以当前 Rust SDK 源码为准。
+互操作复查使用同一上游提交的 Runtime 和 Java SDK，无需修改 Java 代码。
 
 | 项目 | 旧版 | 新版 |
 | --- | --- | --- |
-| 分支 | `master` | `refactor/rust-sdk` |
-| 提交 | `09f9f8d7ddcf30b1e862545f897e86abd61226ad` | `e8d9cd317b3f358bb00b6722a4c88da40feba2ea` |
 | SDK `Cargo.toml` 版本 | `1.9.0` | `2.0.0` |
 | Rust 版本声明 | `msrv = "1.75.0"` | Cargo 标准字段 `rust-version = "1.86.0"` |
 | 协议实现 | gRPC | gRPC、HTTP、TCP |
 
-范围限于 `eventmesh-sdks/eventmesh-sdk-rust/`。本地 `master` 与 `origin/master` 的引用在对比时相同；
-本次没有更新远端引用。分支中的 `2.0.0` 是源码版本声明，不表示该版本已经发布到 crates.io，
-也不表示需要一个版本号为 2 的 EventMesh Runtime。
-
-在仓库根目录可复现对比：
-
-```bash
-git diff --stat 09f9f8d7ddcf30b1e862545f897e86abd61226ad e8d9cd317b3f358bb00b6722a4c88da40feba2ea -- eventmesh-sdks/eventmesh-sdk-rust
-git diff master HEAD -- eventmesh-sdks/eventmesh-sdk-rust
-```
-
-第一条命令固定本文快照；第二条命令会随本地分支继续变化。本文的旧版行为依据旧提交源码，
-新版行为依据当前公共 API 和传输实现；实时使用说明以 [README.md](README.md) 和 rustdoc 为准。
+`2.0.0` 是源码版本声明，不表示该版本已经发布到 crates.io，也不要求 Runtime 的版本号为 2。
+在仓库根目录运行 `git diff da665d1d3 -- eventmesh-sdks/eventmesh-sdk-rust` 可对比当前工作区和旧版源码。
 
 ## 1. 先调整工具链和 Cargo features
 
@@ -275,8 +263,8 @@ async fn main() -> eventmesh::Result<()> {
 ```
 
 `GrpcStreamConsumer::open` 要求至少一个初始订阅；`Subscription::new(topic)` 默认是集群、异步消费。
-新增或移除单个订阅分别使用 `subscribe(subscription).await?` 和 `unsubscribe(subscription).await?`，
-不再传 `Vec<SubscriptionItem>`。广播和同步类型使用 `with_delivery_mode(DeliveryMode::Broadcast)`、
+使用 `subscribe(subscription).await?` 追加订阅。单主题流可以调用 `unsubscribe(subscription).await?`，
+多主题流使用 `unsubscribe_all().await?` 整体退订。广播和同步类型使用 `with_delivery_mode(DeliveryMode::Broadcast)`、
 `with_delivery_type(DeliveryType::Sync)`。
 旧 `UNRECOGNIZED` 枚举值已移除；解析未知值会失败。新版枚举带 `non_exhaustive`，应用的 `match` 需要兜底分支。
 线上序列化值仍使用 `CLUSTERING` / `BROADCASTING` 和 `ASYNC` / `SYNC`。
@@ -291,19 +279,26 @@ async fn main() -> eventmesh::Result<()> {
 
 如果旧 handler 返回 `Some(msg)` 只是为了表示“处理成功”，迁移异步消费时改成 `Ok(None)`。
 同步订阅则返回 `Ok(Some(reply))`，SDK 自动恢复当前请求的关联和路由信息。
-gRPC 回复保留声明的内容类型和数据，不再把所有返回内容统一标成 JSON。
+gRPC 按回复自身声明的协议解码，即使请求是原生消息，回复也可以是 `Message::CloudEvent`。
+需要接收这类回复时启用 `cloud_events`，否则会得到 `Error::Unsupported`。
+原生消息和 CloudEvent 的回复都保留各自声明的内容类型。
 
 gRPC handler 默认串行执行；用 `GrpcConsumerOptions::with_max_concurrent_handlers(n)` 启用有界并发时，
-完成及回复顺序可能改变。HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定相同顺序。
+完成及回复顺序可能改变。串行模式先检查上一个 handler 的执行结果，再分派下一条消息。
+停机时等待已开始的 handler，回复入队最多等待一次请求超时。业务代码的执行时间需由应用自行限制。
+HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定相同顺序。
 
 ### 当前 gRPC 流订阅限制
 
 以下情况在本次重构后仍然存在，迁移不能把返回成功作为订阅已生效的证据：
 
-- `open()` 建立流、`subscribe()` 入队请求，都不等待 Runtime 接受订阅；没有 `seqnum` 的拒绝控制帧会被忽略。
-  Runtime 正常关闭流时 `join()` 也可能返回成功。排查 ACL 或校验拒绝需要查看 Runtime 日志。
-- 在同一流订阅 A、B 后取消 A，Java Runtime 可能关闭两者共享的流，导致 B 也停止消费。
-  SDK 不会自动重建流或重放 B；等待旧 consumer 结束并释放后，用剩余订阅显式 `open` 新 consumer。
+- `open()` 建立流、`subscribe()` 入队请求，都不等待 Runtime 接受订阅。
+  驱动收到的订阅或回复拒绝通过 `join()` 返回 `Error::Server`。仅有 `uniqueid` 的业务消息也会投递。
+  迁移时应处理 `join()` 的结果。
+- 多个主题共用一个流时，Runtime 会在退订任一主题时关闭整个流。
+  Rust 对部分退订返回 `Error::Unsupported`，已有订阅保持不变。
+  需要独立退订时请分开建流，或先 `unsubscribe_all().await?`、`join().await?`，再显式打开只含保留主题的新流。
+  重建期间投递会中断。
 
 流建立等待响应头最多 15 秒，这不是订阅成功确认，也不会把已建立流的寿命限制为 15 秒。
 详见 [gRPC 限制及实现依据](ARCHITECTURE.md#grpc-stream-subscription-limitations)。
@@ -336,7 +331,7 @@ async fn request_order(producer: &GrpcProducer) -> eventmesh::Result<EventMeshMe
 
 先启动 `DeliveryType::Sync` 的订阅者，handler 返回 `Ok(Some(reply))`；订阅路由就绪后再请求。
 上述辅助函数限定原生消息，CloudEvents 应直接处理 `Message::CloudEvent`。
-gRPC 发布、批量和 request/reply 使用每次 RPC 的 deadline，超时返回 `Error::Timeout`，
+gRPC 发布、批量和 request/reply 的 deadline 覆盖完整响应，包括正文和 trailers。超时返回 `Error::Timeout`，
 不会给长连接订阅统一套上业务请求超时。gRPC 连接建立另有 10 秒连接超时。
 
 SDK 的 `Result` 不再自动接收任意 `anyhow` 或第三方错误。应用顶层可以继续使用自己的 `anyhow::Result`；
@@ -414,6 +409,11 @@ TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevent
 旧 `subscribe_webhook(items, url)` 迁移到 `GrpcWebhookConsumer::new(channel, ConsumerOptions::new(group)).await?`
 再调用 `subscribe(items, url).await?`。该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
+HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `DeliveryType::Sync`，整批都会在本地返回 `Error::Unsupported`。
+gRPC 发布的 CloudEvent 不支持通过 webhook 还原。Runtime 回调仅携带业务数据，缺失事件标识、来源等必填属性。
+`PushMessageRequestBody::to_message` 返回 `Error::Unsupported`。请改用 `GrpcStreamConsumer`。
+原生消息的 gRPC webhook 和 HTTP 发布的 CloudEvent 回调仍可用。
+HTTP 发布的 CloudEvent 无法直接投递到 gRPC 流，即使发布成功也收不到消息。需要流消费时请使用 gRPC 发布。
 参见 [完整 gRPC webhook 注册及清理示例](examples/grpc/webhook_consumer.rs)。
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
@@ -436,16 +436,26 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 | broadcast 操作 | 无公开方法 | 无公开方法 | 支持；等待本地 socket 写完，不等待 Runtime ACK |
 | 默认业务请求超时 | 5 秒 | 15 秒 | 20 秒；另有连接 1 秒、控制操作 20 秒 |
 | 连接与重连 | channel 克隆共享连接；流结束不自动重建消费 | client 克隆及角色共享连接池和端点选择器 | 每个角色建立独立 session；自动重连并重放已确认订阅 |
-| 取消订阅 | 流有上述关闭整个 emitter 的限制 | 按 topic / webhook URL 管理 | Runtime 是 session 级取消，仅公开 `unsubscribe_all()` |
+| 取消订阅 | 流只支持整体退订 | 同一节点上的批量订阅用 `close()` 整体注销 | 会话级 `unsubscribe_all()` |
 
-HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
+HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
+用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 一次注册一个回调的所有主题。
+同一节点上分次注册可能使已有消费者停止收消息，部分退订可能删除整个组。
+完全相同的订阅在本地直接成功。已有主题变更投递模式、没有空闲端点时新增订阅，以及对同节点批次部分退订，
+都会返回 `Error::Unsupported`。使用独立消费组管理需要分别增删的主题。
+心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持。
+使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
-HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。按主题部分退订需要包含本分支 Runtime 修复的服务端；随附的 1.12.0 镜像会误删同组的其他主题。
+HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
 TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避从 1 秒到最多 30 秒；
 通过 `TcpConfig::with_reconnect(ReconnectPolicy::...)` 调整。handler 返回错误或发生可展开 panic 时，
 SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连成功后重放确认过的订阅并恢复 LISTEN。
 重试禁用/耗尽或订阅重放失败时角色停止，终止错误通过 `join()` 报告。
+TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
+TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。
+Runtime 计算下行未确认消息的到期时间时查找大写 `TTL`，无法识别小写 `ttl`。即使消息 TTL 更长，
+清理任务仍可能在默认的 3 秒期限后提前确认消息。慢处理失败后的重投没有保证。
 跨重连完成的旧 handler 不会向新 session 写入 ACK/reply；实际重投由 Runtime/存储及 TTL 决定，业务仍需幂等处理。
 HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复行为推广到 gRPC 或 HTTP。
 
@@ -478,13 +488,9 @@ cargo test --features interop_e2e --test e2e interop
 ```
 
 测试 harness 默认使用 SDK 自带 compose 的 RocketMQ profile，Runtime 镜像固定为 `apache/eventmesh:v1.12.0`；
-Java peer 使用已发布的 `eventmesh-sdk-java:1.12.0-release`，不代表当前仓库所有 Java 改动都已覆盖。
-standalone 存储不实现 request/reply，不适合作为同步消息迁移的完整验收环境。
-测试前提和外部 Runtime 配置参见 [CONTRIBUTING.md](CONTRIBUTING.md#end-to-end-tests)。
-
-本次文档验证使用 Rust 1.86.0：从本文提取的 5 段新版 Rust 示例编译通过，SDK 的格式检查、
-无默认 feature / `full` 的 Clippy 检查、`full` 测试和 API 文档构建均通过。
-网络示例只做编译校验，未执行 `e2e` 或 `interop_e2e` 现场测试；上面的现场命令供应用迁移验收时使用。
+Java peer 默认使用 Maven 发布的 `eventmesh-sdk-java:1.12.0-release`。
+使用当前源码构建的 Java SDK 和外部 Runtime 复验时，按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests)
+生成并设置 `EVENTMESH_E2E_JAVA_CLASSPATH`。standalone 存储不实现 request/reply，请用 RocketMQ 验证同步消息。
 
 ## 源码与示例索引
 

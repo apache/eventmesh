@@ -19,6 +19,7 @@
 
 use std::time::{Duration, Instant};
 
+use cloudevents::{Data, EventBuilder, EventBuilderV10};
 use eventmesh::{
     grpc::GrpcStreamConsumer,
     message::{EventMeshMessage, Message},
@@ -63,6 +64,86 @@ async fn request_reply_roundtrip() {
     }
     consumer.shutdown();
     consumer.join().await.expect("join gRPC consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
+    require_runtime!();
+    let topic = unique_topic("mixed-reply");
+    ensure_topic(&topic).await;
+    let consumer = GrpcStreamConsumer::open(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
+        |message: Message| async move {
+            let request = message.into_event_mesh()?;
+            let event = EventBuilderV10::new()
+                .id("binary-reply")
+                .source("urn:orders")
+                .ty("order.created")
+                .subject(request.topic())
+                .data("application/octet-stream", vec![0u8, 128, 255])
+                .build()
+                .unwrap();
+            Ok(Some(event.into()))
+        },
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+    let reply = grpc_producer()
+        .await
+        .request_reply(EventMeshMessage::new(topic, "ping").unwrap().into())
+        .await
+        .unwrap();
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+    let Message::CloudEvent(event) = reply else {
+        panic!("expected CloudEvent reply");
+    };
+    assert_eq!(event.data(), Some(&Data::Binary(vec![0, 128, 255])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_reply_is_reported_once_without_redispatch() {
+    require_runtime!();
+    let topic = unique_topic("rejected-reply");
+    ensure_topic(&topic).await;
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
+        move |message: Message| {
+            let tx = tx.clone();
+            async move {
+                let request = message.into_event_mesh()?;
+                tx.send(request.content().to_owned()).unwrap();
+                // Runtime rejects an empty text reply and echoes it with statuscode=7.
+                Ok(Some(EventMeshMessage::new(request.topic(), "")?.into()))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+    let response = grpc_producer()
+        .await
+        .request_reply_with_timeout(
+            EventMeshMessage::new(topic, "ping").unwrap().into(),
+            Duration::from_secs(3),
+        )
+        .await;
+    assert!(response.is_err());
+    let result = tokio::time::timeout(Duration::from_secs(5), consumer.join())
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(Error::Server { code: 7, .. })),
+        "{result:?}"
+    );
+    assert_eq!(received.try_recv().unwrap(), "ping");
+    assert!(received.try_recv().is_err());
 }
 
 /// A replying listener that sleeps before answering, so callers hit their

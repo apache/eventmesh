@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: TCP CloudEvents publishing through the v2 message enum.
+//! E2e: TCP CloudEvents publishing and request/reply through the v2 message enum.
 
 use std::time::Duration;
 
-use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV10};
-use eventmesh::{message::Message, MessageHandler, Result};
+use cloudevents::{event::ExtensionValue, AttributesReader, Event, EventBuilder, EventBuilderV10};
+use eventmesh::{message::Message, DeliveryType, MessageHandler, Result, Subscription};
 use tokio::sync::mpsc;
 
 use crate::harness::{
@@ -54,7 +54,7 @@ async fn tcp_publish_cloud_event() {
         .await
         .expect("open TCP CloudEvent consumer");
     consumer
-        .subscribe(eventmesh::subscription::Subscription::new(&topic))
+        .subscribe(Subscription::new(&topic))
         .await
         .expect("subscribe TCP CloudEvent consumer");
     let_tcp_subscription_settle().await;
@@ -85,6 +85,56 @@ async fn tcp_publish_cloud_event() {
     assert!(serde_json::to_string(&received)
         .expect("serialize received CloudEvent")
         .contains("hello from rust tcp cloudevents e2e"));
+
+    producer.shutdown().await;
+    consumer.shutdown();
+    consumer.join().await.expect("join TCP consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_cloud_event_numeric_ttl() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-ce-request-ttl");
+    ensure_topic(&topic).await;
+    let consumer = tcp_client()
+        .consumer(consumer_options(), |message: Message| async move {
+            Ok(Some(message))
+        })
+        .await
+        .expect("open TCP CloudEvent echo consumer");
+    consumer
+        .subscribe(Subscription::new(&topic).with_delivery_type(DeliveryType::Sync))
+        .await
+        .expect("subscribe TCP CloudEvent echo consumer");
+    let_tcp_subscription_settle().await;
+    let producer = tcp_producer().await;
+
+    for (id, ttl) in [
+        ("string-ttl", ExtensionValue::from("4000")),
+        ("integer-ttl", ExtensionValue::Integer(4000)),
+    ] {
+        let request = EventBuilderV10::new()
+            .id(id)
+            .source("urn:tcp:request")
+            .ty("order")
+            .subject(&topic)
+            .data(
+                "application/cloudevents+json",
+                serde_json::json!({"order": 1}),
+            )
+            .extension("ttl", ttl)
+            .build()
+            .expect("valid CloudEvent");
+        let reply = producer
+            .request_reply_with_timeout(request.into(), Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|error| panic!("TCP {id} request failed: {error}"));
+        let Message::CloudEvent(reply) = reply else {
+            panic!("expected CloudEvent echo for {id}");
+        };
+        assert_eq!(reply.id(), id);
+    }
 
     producer.shutdown().await;
     consumer.shutdown();

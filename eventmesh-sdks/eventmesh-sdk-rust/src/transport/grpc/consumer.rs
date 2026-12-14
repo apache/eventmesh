@@ -30,15 +30,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
-use tokio::sync::Semaphore;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tonic::codegen::tokio_stream::StreamExt;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::common::constants::SDK_STREAM_URL;
-use crate::common::protocol_key::ProtocolKey;
 use crate::config::{ConsumerOptions, GrpcConfig, GrpcConsumerOptions};
 use crate::error::{Error, Result};
 use crate::grpc::GrpcChannel;
@@ -46,6 +43,7 @@ use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
 use crate::model::{EventMeshProtocolType, PublishResponse};
+use crate::proto_gen::PbCloudEvent;
 use crate::subscription::Subscription;
 use crate::transport::grpc::client::ChannelClient;
 use crate::transport::grpc::codec;
@@ -58,45 +56,11 @@ use crate::MessageHandler;
 
 const DEFAULT_REPLY_PRODUCER_GROUP: &str = "DefaultProducerGroup";
 
-// ---------------------------------------------------------------------------
-// Shared types
-// ---------------------------------------------------------------------------
-
-fn decode_message(event: &crate::proto_gen::PbCloudEvent) -> Result<Message> {
-    let protocol_type = event
-        .attributes
-        .get(ProtocolKey::PROTOCOL_TYPE)
-        .map(crate::proto_gen::attr_as_str)
-        .unwrap_or_default();
-
-    match protocol_type.as_str() {
-        protocol if protocol == EventMeshProtocolType::CloudEvents.as_str() => {
-            #[cfg(feature = "cloud_events")]
-            return codec::to_cloudevent(event.clone()).map(Message::CloudEvent);
-
-            #[cfg(not(feature = "cloud_events"))]
-            return Err(Error::Unsupported(
-                "received a CloudEvent without the 'cloud_events' feature enabled".into(),
-            ));
-        }
-        "" => {}
-        protocol if protocol == EventMeshProtocolType::EventMeshMessage.as_str() => {}
-        protocol => {
-            return Err(Error::Protocol {
-                transport: "grpc",
-                message: format!("unsupported protocoltype {protocol:?}"),
-            });
-        }
-    }
-
-    Ok(Message::EventMesh(codec::to_event_mesh_message(event)?))
-}
-
 fn encode_message(
     message: &Message,
     config: &GrpcConfig,
     producer_group: &str,
-) -> Result<crate::proto_gen::PbCloudEvent> {
+) -> Result<PbCloudEvent> {
     match message {
         Message::EventMesh(message) => {
             codec::from_event_mesh_message(message, config, producer_group)
@@ -124,9 +88,8 @@ fn encode_message(
 /// concurrent handling and can reorder replies; each reply remains
 /// self-correlating through its request attributes.
 ///
-/// Subscribe and unsubscribe RPCs can be called at any time after construction
-/// — they are sent over the already-open stream (subscribe) or as independent
-/// unary RPCs (unsubscribe).
+/// Subscribe requests use the open stream. Unsubscribing ends the stream.
+/// Use separate consumers for topics that need independent lifecycles.
 ///
 /// # Example
 ///
@@ -174,12 +137,9 @@ impl GrpcStreamConsumer {
     /// running to drive the stream and its background tasks. Establishment
     /// waits at most 15 seconds for the server's response headers.
     ///
-    /// # Known limitation
-    ///
-    /// This does not await subscription acceptance. Runtime rejection control
-    /// frames, including ACL and validation errors, are currently ignored, so
-    /// both `open()` and [`join`](Self::join) can succeed for a rejected
-    /// subscription. Check Runtime logs to diagnose rejection.
+    /// Opening the stream does not await subscription acceptance. If the
+    /// driver receives a rejection, [`join`](Self::join) reports
+    /// [`Error::Server`](crate::Error::Server).
     pub async fn open<H: MessageHandler>(
         channel: GrpcChannel,
         options: GrpcConsumerOptions,
@@ -214,11 +174,10 @@ impl GrpcStreamConsumer {
 
         // Eagerly open the stream.
         let (reply_tx, stream) = client.subscribe_stream(event).await?;
-        let reply_tx = Arc::new(reply_tx);
 
         // Register the stream sender so heartbeat resubscribe can re-use it.
         {
-            *stream_tx.lock().await = Some((*reply_tx).clone());
+            *stream_tx.lock().await = Some(reply_tx.clone());
         }
 
         // Record the initial subscription.
@@ -249,7 +208,7 @@ impl GrpcStreamConsumer {
         let driver_handle = spawn_stream_driver(
             stream,
             reply_tx,
-            Arc::clone(&listener),
+            listener,
             config.clone(),
             options.max_concurrent_handlers(),
             stream_tx.clone(),
@@ -271,8 +230,8 @@ impl GrpcStreamConsumer {
     /// Add a subscription to the active stream.
     ///
     /// Success means the request was queued, not that the Runtime accepted it.
-    /// Subscription rejection control frames are currently ignored, as with
-    /// [`open`](Self::open). A closed or backpressured stream returns an error.
+    /// As with [`open`](Self::open), [`join`](Self::join) reports Runtime
+    /// rejections. A closed or backpressured stream returns an error here.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         let items = vec![subscription];
@@ -325,28 +284,72 @@ impl GrpcStreamConsumer {
         }
     }
 
-    /// Remove a stream subscription.
+    /// Remove the sole subscription and end this stream.
     ///
-    /// # Known limitation
-    ///
-    /// The Java Runtime closes the shared stream even when other topics remain
-    /// subscribed. This stops their delivery and heartbeat; this consumer does
-    /// not recreate the stream or replay the remaining subscriptions. After
-    /// teardown, [`subscribe`](Self::subscribe) returns
-    /// [`Error::ChannelClosed`](crate::Error::ChannelClosed). Wait for this
-    /// consumer to finish, drop it, and [`open`](Self::open) a new consumer with
-    /// the desired subscriptions to resume consumption.
+    /// The Runtime closes the shared stream when any topic is removed. If
+    /// other topics remain, this returns [`Error::Unsupported`] without
+    /// issuing the RPC. Use [`unsubscribe_all`](Self::unsubscribe_all) and
+    /// open a new stream for the remaining topics, or use separate consumers.
     pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
-        unsubscribe_stream_rpc(
-            &self.client,
+        self.end_subscriptions(Some(subscription)).await
+    }
+
+    /// Unregister all tracked topics in one RPC and end this stream.
+    ///
+    /// Call [`join`](Self::join) to wait for the driver and heartbeat to finish.
+    /// Opening a replacement stream can interrupt delivery.
+    pub async fn unsubscribe_all(&self) -> Result<()> {
+        self.end_subscriptions(None).await
+    }
+
+    async fn end_subscriptions(&self, requested: Option<Subscription>) -> Result<()> {
+        let mut guard = self.subscriptions.lock().await;
+        guard.ensure_open()?;
+        if let Some(item) = requested {
+            if !guard.entries.values().any(|entry| entry.item == item) {
+                return Err(Error::InvalidArgument(format!(
+                    "subscription {item} is not on this stream"
+                )));
+            }
+            if guard.entries.len() > 1 {
+                return Err(Error::Unsupported(
+                    "partial unsubscribe closes the entire gRPC stream; use unsubscribe_all() or separate consumers".into(),
+                ));
+            }
+        }
+
+        // Keep the snapshot and RPC under the control lock so a concurrent
+        // subscribe cannot add a topic between the check and stream closure.
+        let items: Vec<_> = guard
+            .entries
+            .values()
+            .map(|entry| entry.item.clone())
+            .collect();
+        let event = codec::build_subscription_event(
             &self.config,
-            self.options.consumer(),
-            &self.subscriptions,
-            vec![subscription],
+            self.options.consumer().group(),
+            EventMeshProtocolType::EventMeshMessage,
+            None,
+            &items,
+        )?;
+        let resp = timed(
+            self.config.request_timeout(),
+            self.client.unsubscribe(event),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        let response = codec::to_response(&resp);
+        if !response.is_success() {
+            return Err(Error::Server {
+                code: response.code.unwrap_or(-1) as i32,
+                message: response
+                    .message
+                    .unwrap_or_else(|| "unsubscribe failed".into()),
+            });
+        }
+        guard.entries.clear();
+        self.shutdown.cancel();
+        Ok(())
     }
 
     /// Signal the stream driver and heartbeat task to stop.
@@ -356,8 +359,12 @@ impl GrpcStreamConsumer {
 
     /// Wait for stream shutdown and report task or transport failures.
     ///
-    /// A successful return does not confirm subscription acceptance: rejection
-    /// control frames followed by normal stream closure are currently ignored.
+    /// The driver stops dispatching when it observes a handler error or a
+    /// Runtime rejection of a subscription or reply. It waits for handlers
+    /// already running. Each reply has up to the configured request timeout
+    /// to enter the outbound queue, including during shutdown. This does not
+    /// bound application handler time or confirm delivery to the Runtime.
+    ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
     pub async fn join(&self) -> Result<()> {
@@ -468,18 +475,20 @@ impl GrpcWebhookConsumer {
         })
     }
 
-    /// Register subscriptions to an HTTP webhook URL.
+    /// Register asynchronous subscriptions to an HTTP webhook URL.
+    ///
+    /// The Runtime cannot deliver webhook replies. Any synchronous subscription
+    /// rejects the whole registration with [`Error::Unsupported`](crate::Error::Unsupported).
+    /// The gRPC webhook sends only the data of a CloudEvent. To receive the
+    /// original event and its attributes, use [`GrpcStreamConsumer`].
     pub async fn subscribe(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
         webhook_url: impl Into<String>,
     ) -> Result<()> {
         let url = webhook_url.into();
-        crate::webhook::validate_webhook_url(&url)?;
         let items: Vec<_> = subscriptions.into_iter().collect();
-        for item in &items {
-            item.validate()?;
-        }
+        crate::webhook::validate_registration(&items, &url)?;
         subscribe_webhook_rpc(
             &self.client,
             &self.config,
@@ -564,11 +573,6 @@ async fn subscribe_webhook_rpc(
     url: impl Into<String>,
 ) -> Result<PublishResponse> {
     let url = url.into();
-    if items.is_empty() {
-        return Err(Error::InvalidArgument(
-            "subscription items must not be empty".into(),
-        ));
-    }
     let event = codec::build_subscription_event(
         config,
         consumer.group(),
@@ -597,52 +601,6 @@ async fn subscribe_webhook_rpc(
             message: response
                 .message
                 .unwrap_or_else(|| "subscribe failed".into()),
-        })
-    }
-}
-
-async fn unsubscribe_stream_rpc(
-    client: &ChannelClient,
-    config: &GrpcConfig,
-    consumer: &ConsumerOptions,
-    subscriptions: &Subscriptions,
-    items: Vec<Subscription>,
-) -> Result<PublishResponse> {
-    if items.is_empty() {
-        return Err(Error::InvalidArgument(
-            "unsubscribe items must not be empty".into(),
-        ));
-    }
-
-    // Stream subscriptions: the server matches stream clients by ip+pid,
-    // not by URL, so url=None is correct here.
-    let event = codec::build_subscription_event(
-        config,
-        consumer.group(),
-        EventMeshProtocolType::EventMeshMessage,
-        None,
-        &items,
-    )?;
-    let mut guard = subscriptions.lock().await;
-    guard.ensure_open()?;
-    let resp = timed(config.request_timeout(), client.unsubscribe(event)).await?;
-    let response = codec::to_response(&resp);
-    if response.is_success() {
-        // Only the requested topics are removed locally, although the Java
-        // Runtime closes their shared stream. Remaining entries do not imply
-        // active delivery; no stream recreation/replay is implemented here.
-        for item in &items {
-            guard
-                .entries
-                .remove(&(item.topic.clone(), SDK_STREAM_URL.to_string()));
-        }
-        Ok(response)
-    } else {
-        Err(Error::Server {
-            code: response.code.unwrap_or(-1) as i32,
-            message: response
-                .message
-                .unwrap_or_else(|| "unsubscribe failed".into()),
         })
     }
 }
@@ -700,176 +658,86 @@ async fn unsubscribe_webhook_rpc(
 // Stream receive-loop driver (spawned, not public)
 // ---------------------------------------------------------------------------
 
-/// Spawn the stream receive loop as a background task.
-///
-/// Dispatches delivered messages to the listener **concurrently** (up to
-/// the configured maximum number of handlers in flight at once) and sends
-/// back replies as each handler completes.  Concurrency is bounded by a
-/// `Semaphore`: when all permits are held by in-flight handlers, the loop
-/// stops pulling from the gRPC stream, which engages gRPC flow control and
-/// pauses the server — this is the backpressure path.
-///
-/// With a concurrency bound greater than one, replies are sent in
-/// handler-completion order rather than message-arrival order. Each reply
-/// carries the original request's attributes (see [`build_reply`]) so the
-/// broker can correlate it independently of ordering. The default bound of one
-/// preserves strict serial / in-order-reply semantics.
-///
-/// On shutdown (`shutdown` token cancelled or the stream ends) the loop stops
-/// accepting new messages and then **drains** all in-flight handlers to
-/// completion (mirroring axum's graceful-shutdown behaviour) before clearing
-/// `stream_tx` and returning.  `Drop` of the consumer aborts the driver task,
-/// which drops the `JoinSet` and aborts any remaining in-flight handlers.
-fn spawn_stream_driver<L>(
-    mut stream: tonic::Streaming<crate::proto_gen::PbCloudEvent>,
-    reply_tx: Arc<tokio::sync::mpsc::Sender<crate::proto_gen::PbCloudEvent>>,
+/// Stop reading when the set is full. A completed task still counts against
+/// the limit until its result has been checked, so a serial handler failure
+/// cannot release a slot for the next delivery.
+fn spawn_stream_driver<L: MessageHandler>(
+    mut stream: tonic::Streaming<PbCloudEvent>,
+    reply_tx: mpsc::Sender<PbCloudEvent>,
     listener: Arc<L>,
     config: GrpcConfig,
     max_concurrent_handlers: usize,
     stream_tx: StreamTx,
     shutdown: CancellationToken,
-) -> JoinHandle<Result<()>>
-where
-    L: MessageHandler,
-{
+) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let semaphore = Arc::new(Semaphore::new(max_concurrent_handlers));
-        let mut join_set: JoinSet<Result<()>> = JoinSet::new();
-        let mut terminal_error = None;
-
-        loop {
+        let config = Arc::new(config);
+        let mut handlers = JoinSet::new();
+        let mut result = loop {
             tokio::select! {
-                msg = stream.next() => match msg {
-                    None => {
-                        debug!("subscribe stream ended");
-                        // Cancel the token so join() unblocks
-                        // instead of waiting forever for an external signal.
-                        shutdown.cancel();
-                        break;
-                    }
-                    Some(Err(status)) => {
-                        warn!("stream receive error: {status}");
-                        terminal_error = Some(Error::from(status));
-                        shutdown.cancel();
-                        break;
-                    }
-                    Some(Ok(cloud_event)) => {
-                        if codec::get_seq_num(&cloud_event).is_empty() {
-                            // Known limitation: this also ignores subscription
-                            // rejection statuscode/responsemessage attributes.
-                            // Normal EOF then lets join() return success. The
-                            // Java SDK likewise does not propagate these
-                            // statuses; retained behavior is documented in
-                            // GrpcStreamConsumer::open and ARCHITECTURE.md.
-                            debug!("skipping control frame (no seqnum)");
-                            continue;
-                        }
-                        let message = match decode_message(&cloud_event) {
-                            Ok(message) => message,
-                            Err(error) => {
-                                terminal_error = Some(error);
-                                shutdown.cancel();
-                                break;
-                            }
-                        };
-                        // Acquire a permit (bounded concurrency) but allow
-                        // shutdown to interrupt the wait.  The permit lives
-                        // for the duration of the spawned handler task.
-                        let permit = tokio::select! {
-                            p = semaphore.clone().acquire_owned() => match p {
-                                Ok(p) => p,
-                                Err(_) => break, // semaphore closed
-                            },
-                            _ = shutdown.cancelled() => break,
-                        };
-                        join_set.spawn(handle_one(
-                            cloud_event,
-                            message,
-                            Arc::clone(&listener),
-                            Arc::clone(&reply_tx),
-                            config.clone(),
-                            permit,
-                        ));
-                    }
-                },
-                // Reap completed tasks so the JoinSet does not grow unbounded.
-                // Guard against busy-spinning: join_next() on an empty JoinSet
-                // returns Ready(None) immediately, which would make the select!
-                // fire on this branch every iteration.  The async block keeps the
-                // future Pending when the set is empty, so the loop only wakes
-                // when the stream delivers, a task completes, or shutdown fires.
-                completed = async {
-                    if !join_set.is_empty() {
-                        join_set.join_next().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    match completed {
-                        Some(Ok(Ok(()))) | None => {}
-                        Some(Ok(Err(error))) => {
-                            terminal_error = Some(error);
-                            shutdown.cancel();
-                            break;
-                        }
-                        Some(Err(error)) => {
-                            terminal_error = Some(Error::ChannelClosed(format!(
-                                "gRPC message handler task panicked: {error}"
-                            )));
-                            shutdown.cancel();
-                            break;
-                        }
+                biased;
+                _ = shutdown.cancelled() => break Ok(()),
+                Some(completed) = handlers.join_next(), if !handlers.is_empty() => {
+                    if let Err(error) = handler_result(completed) {
+                        break Err(error);
                     }
                 }
-                _ = shutdown.cancelled() => {
-                    debug!("subscribe stream shutting down");
-                    break;
+                frame = stream.message(), if handlers.len() < max_concurrent_handlers => {
+                    let event = match frame {
+                        Ok(Some(event)) => event,
+                        Ok(None) => break Ok(()),
+                        Err(status) => break Err(Error::from(status)),
+                    };
+                    match codec::decode_stream_frame(&event) {
+                        Ok(Some(message)) => {
+                            handlers.spawn(handle_one(
+                                event,
+                                message,
+                                Arc::clone(&listener),
+                                reply_tx.clone(),
+                                Arc::clone(&config),
+                            ));
+                        }
+                        Ok(None) => debug!("received stream control frame"),
+                        Err(error) => break Err(error),
+                    }
                 }
             }
-        }
+        };
 
-        // Drain: wait for all in-flight handlers to finish (mirrors axum's
-        // graceful-shutdown semantics).  `Drop` of the consumer aborts the
-        // driver task instead, cancelling these immediately.
-        while let Some(completed) = join_set.join_next().await {
-            if terminal_error.is_none() {
-                terminal_error = match completed {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(error),
-                    Err(error) => Some(Error::ChannelClosed(format!(
-                        "gRPC message handler task panicked: {error}"
-                    ))),
-                };
-            }
-        }
-
+        // Stop the heartbeat and new subscriptions before draining outstanding
+        // work. Dropping the consumer still aborts this task and its JoinSet.
+        shutdown.cancel();
         *stream_tx.lock().await = None;
-        terminal_error.map_or(Ok(()), Err)
+        while let Some(completed) = handlers.join_next().await {
+            result = result.and(handler_result(completed));
+        }
+        result
     })
 }
 
-/// Run a single message through the listener and send any reply.
-///
-/// The `_permit` is held for the lifetime of this future; dropping it (when
-/// the future completes or is cancelled) releases the concurrency slot back
-/// to the semaphore, allowing the receive loop to pull the next message.
+fn handler_result(completed: std::result::Result<Result<()>, JoinError>) -> Result<()> {
+    completed.map_err(|error| {
+        Error::ChannelClosed(format!("gRPC message handler task failed: {error}"))
+    })?
+}
+
+/// A graceful shutdown lets in-flight handlers finish and enqueue their replies.
+/// A stalled peer must not leave a handler waiting forever for queue capacity.
 async fn handle_one<L: MessageHandler>(
-    cloud_event: crate::proto_gen::PbCloudEvent,
+    request: PbCloudEvent,
     message: Message,
     listener: Arc<L>,
-    reply_tx: Arc<tokio::sync::mpsc::Sender<crate::proto_gen::PbCloudEvent>>,
-    config: GrpcConfig,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    reply_tx: mpsc::Sender<PbCloudEvent>,
+    config: Arc<GrpcConfig>,
 ) -> Result<()> {
-    match listener.handle(message).await? {
-        Some(reply) => {
-            let reply_event = build_reply(&reply, &cloud_event, &config)?;
-            reply_tx
-                .send(reply_event)
-                .await
-                .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
-        }
-        None => { /* async ack: nothing to send back */ }
+    if let Some(reply) = listener.handle(message).await? {
+        let event = build_reply(&reply, &request, &config)?;
+        let timeout = config.request_timeout();
+        tokio::time::timeout(timeout, reply_tx.send(event))
+            .await
+            .map_err(|_| Error::Timeout(timeout))?
+            .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
     }
     Ok(())
 }
@@ -883,9 +751,9 @@ async fn handle_one<L: MessageHandler>(
 /// authentication always come from this consumer's configuration.
 pub(crate) fn build_reply(
     reply: &Message,
-    request: &crate::proto_gen::PbCloudEvent,
+    request: &PbCloudEvent,
     config: &GrpcConfig,
-) -> Result<crate::proto_gen::PbCloudEvent> {
+) -> Result<PbCloudEvent> {
     let mut event = encode_message(reply, config, DEFAULT_REPLY_PRODUCER_GROUP)?;
     for (key, value) in &request.attributes {
         if crate::common::metadata::is_transport_property(key) {
@@ -907,9 +775,26 @@ pub(crate) fn build_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::ProtocolKey;
+    use crate::transport::grpc::codec::decode_message;
 
     fn config() -> GrpcConfig {
         GrpcConfig::new(crate::config::Endpoint::new("127.0.0.1", 10_205).unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_waiting_for_queue_capacity_reports_timeout() {
+        let config = Arc::new(config());
+        let timeout = config.request_timeout();
+        let message = Message::from(EventMeshMessage::new("orders", "request").unwrap());
+        let request = encode_message(&message, &config, "producer").unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(request.clone()).await.unwrap();
+        let listener = Arc::new(|message| async move { Ok(Some(message)) });
+        let result = handle_one(request, message, listener, tx, config).await;
+        assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

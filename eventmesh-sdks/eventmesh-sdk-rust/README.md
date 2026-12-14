@@ -6,7 +6,7 @@
 
 - Rust 1.86 or newer
 - `protoc` 3.15 or newer when enabling `grpc` (including `full` or `e2e`)
-- A compatible EventMesh runtime for network operations
+- A compatible EventMesh runtime for network operations. The [transport guide](#transport-guide) covers limitations observed on the 1.12.0 release and upstream `master` at `da665d1d3`.
 
 ## Features
 
@@ -22,11 +22,12 @@ The default feature set is empty. Enable the transport(s) your application uses;
 | `cloud_events` | `Message::CloudEvent(cloudevents::Event)` support |
 | `full` | All transports and CloudEvents support |
 | `e2e` | Live-runtime integration tests; implies all runtime features |
-| `interop_e2e` | Bidirectional Rust/Java gRPC, HTTP, and TCP tests against Java SDK 1.12.0; implies `e2e` |
+| `interop_e2e` | Bidirectional Rust/Java gRPC, HTTP, and TCP tests using the release or [checkout Java SDK](CONTRIBUTING.md#end-to-end-tests). Implies `e2e` |
 
 ```toml
 [dependencies]
 eventmesh = { version = "2", features = ["grpc"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## Quick start
@@ -78,15 +79,33 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 | HTTP | `HttpClient` | `consumer` binds and runs an axum callback server; `webhook_registration` supports application-owned endpoints | publish, weighted endpoint selection |
 | TCP | `TcpClient` | connected `consumer` invokes a `MessageHandler` | broadcast, request/reply, automatic reconnect |
 
-`HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registering subscriptions, then owns the axum server, heartbeat, and registration lifecycle. For an application-owned endpoint, use `HttpClient::webhook_registration` with `eventmesh::http::codec::{parse_push_body, WebhookReply}`; `http-client` suffices and does not enable axum. Client clones and their roles share one connection pool and endpoint selector. Decode each delivery with `parse_push_body(body)?.to_message(&headers)?`, passing its `http::HeaderMap`; this uses the same dialect detection as the built-in server and preserves CloudEvents when `cloud_events` is enabled. TCP unsubscribe is session-wide, so its API is `unsubscribe_all()`.
+### HTTP callbacks and registration
 
-Cancelling `HttpClient::consumer` during startup stops its local callback server and heartbeat task. A subscription already accepted by the Runtime is not rolled back by cancellation.
+`HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registration and owns the server, heartbeat and registration lifecycle. Cancelling startup stops local work. A subscription already accepted by the Runtime is not rolled back by cancellation.
 
-TCP `broadcast().await` waits for the local socket write before returning, so a subsequent `shutdown().await` does not discard the broadcast from the SDK queue. It does not wait for a Runtime acknowledgement or guarantee delivery. Queueing and writing share the TCP control timeout.
+For an application-owned endpoint, use `HttpClient::webhook_registration` with `eventmesh::http::codec::{parse_push_body, WebhookReply}`. The `http-client` feature suffices without axum. Decode deliveries with `parse_push_body(body)?.to_message(&headers)?`, passing the request's `http::HeaderMap`. The built-in server uses the same decoder.
+
+Register all topics for a callback together with `HttpClient::consumer` or `WebhookRegistration::subscribe_all`. Use a dedicated consumer group per registration handle. With RocketMQ, a second registration on the same Runtime can stop delivery even after a successful response. Removing one topic can remove the entire group.
+
+- An identical subscription succeeds locally. A new batch requires an unused Runtime endpoint. Changing an active mode, extending a batch on the same endpoint or removing one of its topics returns `Error::Unsupported`.
+- Use `close().await` for the whole registration. For independently managed topics, use separate groups. Another handle or process cannot see this handle's registrations.
+- HTTP publishes still use the shared load balancer. Heartbeats, unregisters and cleanup retries go back to the accepting endpoint. Use a distinct address for each node or configure session affinity at the proxy.
+
+### TCP delivery
+
+TCP unsubscribe is session-wide, so its API is `unsubscribe_all()`. TCP `broadcast().await` waits for the local socket write. A subsequent `shutdown().await` will not discard a completed broadcast from the SDK queue. Queueing and writing share the TCP control timeout. The SDK consumes Runtime broadcast ACKs without waiting for them.
+
+A TCP consumer finishing an in-flight handler during shutdown waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt.
 
 TCP consumers and publisher push handlers treat unwinding handler panics and returned errors alike: they log the failure, send no reply or ACK for that delivery, and close its failed session. With reconnect enabled, they reconnect using the configured backoff and retry limit; consumers restore confirmed subscriptions and re-issue LISTEN before processing deliveries again. Every delivery is bound to its socket generation. Buffered old deliveries and results of handlers that outlive that socket cannot send ACKs or replies on a replacement session; late failures also leave a healthy replacement session intact. Disabled or exhausted reconnect stops the role; a rejected subscription replay or LISTEN stops the consumer. `TcpProducer::join()` reports terminal socket/handler failures, including after `shutdown().await`. Redelivery depends on the Runtime and storage backend, including subscription mode, available sessions, and TTL. The SDK does not restore handler-owned state after a panic, and `panic = "abort"` cannot be caught.
 
-All consumers use the same local lifecycle contract: `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. HTTP consumers and webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, unregisters tracked remote subscriptions, and joins local work. Failed unregisters can be retried with another `close()`; subscription changes after shutdown/closing return `Error::ChannelClosed`.
+**A longer message TTL cannot guarantee TCP redelivery after a slow handler fails.** Runtime can expire and acknowledge an outstanding delivery after its 3-second default even when the received message carries a longer TTL. Use idempotent processing and an application-level recovery mechanism if a missed retry is unacceptable.
+
+### Consumer lifecycle
+
+All consumers use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. HTTP consumers and webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, unregisters tracked remote subscriptions, and joins local work. Failed unregisters can be retried with another `close()`; subscription changes after shutdown/closing return `Error::ChannelClosed`.
+
+### gRPC streams and webhooks
 
 Create each `GrpcChannel` inside the Tokio runtime that will drive it. Clone that
 channel to share one multiplexed HTTP/2 connection among producers and consumers
@@ -97,18 +116,22 @@ keep the owning runtime running to drive the channel and consumer tasks. Opening
 a subscription stream waits up to 15 seconds for response headers; this timeout
 does not limit the lifetime of an established stream.
 
-Known gRPC stream subscription limitations (retained in this SDK revision):
+- **Subscription acceptance is asynchronous.** `open()` waits for response headers and `subscribe()` queues a request. A subscription or reply rejection received by the driver ends the stream and surfaces through `join()` as `Error::Server`. A rejection never reaches the handler as a new delivery. The default serial driver checks each handler result before dispatching the next message. During shutdown, handlers already running can finish. A reply waiting for queue capacity has up to the configured request timeout. Handler execution itself has no SDK deadline.
+- **Partial stream unsubscribe is unsupported.** The Runtime closes the shared stream when removing one topic. If several topics share a stream, `unsubscribe(topic)` returns `Error::Unsupported` locally and leaves every subscription active. Call `unsubscribe_all().await`, wait for `join().await`, then open a new stream with the remaining topics. This interrupts delivery. Use separate consumers for independent lifecycles.
 
-- **Subscription rejection is not reported reliably.** `GrpcStreamConsumer::open()` establishes the stream without waiting for a successful subscription acknowledgement, and `subscribe()` queues the request without waiting for acceptance. The receive loop ignores control frames without `seqnum`, including Runtime ACL and validation errors carried in `statuscode` / `responsemessage`. If the Runtime then closes the stream normally, `join()` can return `Ok(())`. These successful returns do not prove that the subscription was accepted; check Runtime logs when diagnosing missing deliveries. The repository's Java SDK stream consumer also does not propagate these rejection statuses to the caller.
-- **Unsubscribing one topic can stop every topic on the stream.** With A and B on one stream, `unsubscribe(A)` removes A locally, but the Java Runtime closes their shared emitter. The Rust receive loop and heartbeat stop, B stops receiving, and subsequent `subscribe()` calls fail with `Error::ChannelClosed` once stream teardown is observed. There is no automatic stream recreation or replay of B. Treat unsubscribe as ending the current stream: wait for it to finish, drop the consumer, and explicitly open a new consumer with the desired remaining subscriptions. Delivery is interrupted during this transition. The repository's Java SDK also does not recreate the closed stream; its heartbeat may continue despite the loss of delivery.
-
-These are documented limitations, not fixes. See [ARCHITECTURE.md](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the Runtime and Java SDK paths behind them. They concern stream subscriptions; gRPC webhook registration uses unary responses.
+See [gRPC stream behavior](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the corresponding Runtime and Java SDK paths.
 
 `GrpcWebhookConsumer` does not automatically unregister remote webhook subscriptions when `shutdown()` or `join()` is called. Retain the subscriptions and webhook URL, call `unsubscribe(...).await` explicitly, and only then call `shutdown()` and `join().await`. See the `grpc_webhook_consumer` example.
 
-HTTP request/reply is not exposed because the current SDK and stock Runtime do not provide a complete HTTP responder path. Use gRPC or TCP for request/reply.
+Both HTTP and gRPC webhook registration reject `DeliveryType::Sync` with `Error::Unsupported` before registering any topic. Use a gRPC stream or TCP for request/reply. A gRPC reply can have a different message type from the request. Match on the returned `Message` and enable `cloud_events` to receive CloudEvent replies.
 
-`Message` is a public dialect envelope, not a wire format. The selected transport owns protobuf, HTTP form, or TCP frame serialization. With `cloud_events`, CloudEvents remain CloudEvents; `Message::into_event_mesh()` does not silently flatten them into the native EventMesh model.
+**gRPC CloudEvents cannot be decoded from webhook callbacks.** The Runtime sends the data without the required event attributes. The webhook decoder returns `Error::Unsupported` before the business handler runs. Use `GrpcStreamConsumer` to receive the full event. Native gRPC webhooks and HTTP-published CloudEvents delivered to HTTP webhooks remain supported.
+
+**HTTP CloudEvent → gRPC stream is also unsupported.** The HTTP publish can succeed before the Runtime fails to convert the event for the stream. Use an HTTP webhook for HTTP-origin events or publish via gRPC for stream delivery.
+
+### Message types and metadata
+
+`Message` distinguishes the two message types. The selected transport owns protobuf, HTTP form, or TCP frame serialization. With `cloud_events`, CloudEvents remain CloudEvents; `Message::into_event_mesh()` does not silently flatten them into the native EventMesh model.
 
 `EventMeshMessage` is a business model rather than a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Set TTL with `EventMeshMessageBuilder::ttl_millis` and content type with `data_content_type`; read them through the matching message accessors. Native decoders preserve numeric TTL and reject malformed or out-of-i64-range TTL. New native publishes, broadcasts, and outgoing requests apply producer content/TTL checks; handler reply encoding does not reapply them. CloudEvents retain their standard attributes and extensions on receive. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
 
@@ -139,7 +162,7 @@ All configurations require a validated `Endpoint`; HTTP uses a non-empty `Endpoi
 
 `GrpcConfig::new` supplies the Java SDK's `username` / `passwd` defaults because Runtime validates non-empty gRPC credentials even with authentication disabled. Explicit credentials replace them; HTTP, TCP, and generic `Credentials::default()` keep empty defaults. With RocketMQ storage, HTTP publishing also requires non-empty basic credentials because the storage client rejects empty user properties, even when authentication is disabled. Configure these explicitly for your deployment; the HTTP examples use the bundled Runtime credentials.
 
-Default request timeouts are 5 seconds (gRPC), 15 seconds (HTTP), and 20 seconds (TCP). `ClientOptions::with_request_timeout` changes a client's default; gRPC and TCP producers also have `request_reply_with_timeout` for one call. TCP separately has a 1-second connect timeout and a 20-second control timeout.
+Default request timeouts are 5 seconds (gRPC), 15 seconds (HTTP), and 20 seconds (TCP). `ClientOptions::with_request_timeout` changes a client's default; gRPC and TCP producers also have `request_reply_with_timeout` for one call. The gRPC deadline covers the entire unary call, including the response body and trailers. TCP separately has a 1-second connect timeout and a 20-second control timeout.
 
 Operations return the pattern-matchable `eventmesh::Error`; common variants include `Config`, `InvalidArgument`, `InvalidMessage`, `Timeout`, `Server`, `Protocol`, `Unsupported`, and transport-specific errors.
 

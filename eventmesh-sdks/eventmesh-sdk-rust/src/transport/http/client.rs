@@ -32,6 +32,10 @@ const DEFAULT_POOL_SIZE: usize = 30;
 /// Default idle connection eviction (seconds).
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 10;
 
+/// The selected Runtime base URL, distinct from an application's webhook URL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RuntimeEndpoint(Arc<str>);
+
 /// A pooled, load-balanced HTTP client connected to one or more EventMesh
 /// runtime nodes.
 ///
@@ -88,25 +92,29 @@ impl HttpClient {
         })
     }
 
-    /// Pick the next server node via the configured load-balance strategy.
-    fn select_node(&self) -> &ServerNode {
-        self.selector.select()
-    }
-
-    /// Build the base URL for the next request: `http(s)://host:port`.
-    fn base_url(&self) -> String {
-        let node = self.select_node();
+    fn runtime_endpoint(&self, authority: String) -> RuntimeEndpoint {
         let scheme = if self.config.tls_enabled() {
             "https"
         } else {
             "http"
         };
-        format!("{}://{}", scheme, node.addr())
+        RuntimeEndpoint(format!("{scheme}://{authority}").into())
     }
 
-    /// Build a full URL for the given path.
-    fn url_for(&self, path: &str) -> String {
-        format!("{}{}", self.base_url(), path)
+    fn select_endpoint(&self) -> RuntimeEndpoint {
+        self.runtime_endpoint(self.selector.select().addr())
+    }
+
+    /// Prefer the shared selector's choice. If this consumer already uses that
+    /// endpoint, consider the other configured nodes without spinning the selector.
+    pub(super) fn registration_candidates(&self) -> impl Iterator<Item = RuntimeEndpoint> + '_ {
+        std::iter::once(self.select_endpoint()).chain(
+            self.config
+                .endpoints()
+                .endpoints()
+                .iter()
+                .map(|endpoint| self.runtime_endpoint(endpoint.authority())),
+        )
     }
 
     /// Send a POST with form-urlencoded body and extra headers. Returns the
@@ -118,7 +126,19 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout: Duration,
     ) -> Result<String> {
-        let url = self.url_for(path);
+        self.post_form_to(&self.select_endpoint(), path, body, headers, timeout)
+            .await
+    }
+
+    pub(super) async fn post_form_to(
+        &self,
+        endpoint: &RuntimeEndpoint,
+        path: &str,
+        body: &[(String, String)],
+        headers: &[(&str, String)],
+        timeout: Duration,
+    ) -> Result<String> {
+        let url = format!("{}{path}", endpoint.0);
         tracing::debug!("HTTP POST {} (timeout={:?})", url, timeout);
 
         let mut req = self.inner.post(&url).form(body).timeout(timeout);

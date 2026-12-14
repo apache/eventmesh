@@ -335,8 +335,25 @@ pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Re
     // produces the canonical CloudEvents JSON format, matching what the Java
     // runtime's `EventFormatProvider.resolveFormat(JsonFormat.CONTENT_TYPE)`
     // expects on decode.
-    let outbound =
+    let mut outbound =
         crate::transport::metadata::outbound_cloud_event(event, cmd == Command::ResponseToServer);
+    // Java SessionSender uses Long.parseLong((String) ttl) only for requests.
+    if cmd == Command::RequestToServer {
+        use cloudevents::event::ExtensionValue;
+
+        match event.extension("ttl") {
+            None => {}
+            Some(ExtensionValue::Integer(ttl)) => {
+                outbound.set_extension("ttl", ttl.to_string());
+            }
+            Some(ExtensionValue::String(ttl)) if ttl.parse::<i64>().is_ok() => {}
+            Some(_) => {
+                return Err(Error::InvalidMessage(
+                    "TCP CloudEvent request ttl must be an integer number of milliseconds fitting in i64".into(),
+                ));
+            }
+        }
+    }
     let json = serde_json::to_vec(&outbound)?;
     pkg.body = PackageBody::Bytes(json);
 
@@ -563,6 +580,69 @@ mod tests {
         assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);
         // Body must be Bytes (raw JSON, not re-encoded).
         assert!(matches!(pkg.body, PackageBody::Bytes(_)));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn only_cloud_event_requests_encode_integer_ttl_as_text() {
+        use cloudevents::{event::ExtensionValue, EventBuilder, EventBuilderV10};
+
+        let event = EventBuilderV10::new()
+            .id("request")
+            .source("urn:test")
+            .ty("order")
+            .subject("orders")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "payload")
+            .extension("ttl", 4000_i64)
+            .extension("attempt", 2_i64)
+            .build()
+            .unwrap();
+
+        for (command, ttl) in [
+            (Command::RequestToServer, ExtensionValue::from("4000")),
+            (Command::AsyncMessageToServer, ExtensionValue::Integer(4000)),
+            (
+                Command::BroadcastMessageToServer,
+                ExtensionValue::Integer(4000),
+            ),
+            (Command::ResponseToServer, ExtensionValue::Integer(4000)),
+        ] {
+            let package = build_cloud_event_package(&event, command).unwrap();
+            let decoded = parse_cloud_event(&package.body).unwrap();
+            assert_eq!(decoded.extension("ttl"), Some(&ttl));
+            assert_eq!(
+                decoded.extension("attempt"),
+                Some(&ExtensionValue::Integer(2))
+            );
+        }
+        assert_eq!(event.extension("ttl"), Some(&ExtensionValue::Integer(4000)));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloud_event_request_rejects_unparseable_ttl_locally() {
+        use cloudevents::{event::ExtensionValue, EventBuilder, EventBuilderV10};
+
+        let mut event = EventBuilderV10::new()
+            .id("request")
+            .source("urn:test")
+            .ty("order")
+            .subject("orders")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "payload")
+            .build()
+            .unwrap();
+
+        for ttl in [
+            ExtensionValue::Boolean(true),
+            ExtensionValue::from("4000ms"),
+            ExtensionValue::from("9223372036854775808"),
+        ] {
+            event.set_extension("ttl", ttl);
+            assert!(matches!(
+                build_cloud_event_package(&event, Command::RequestToServer),
+                Err(Error::InvalidMessage(message)) if message.contains("ttl")
+            ));
+        }
     }
 
     #[cfg(feature = "cloud_events")]

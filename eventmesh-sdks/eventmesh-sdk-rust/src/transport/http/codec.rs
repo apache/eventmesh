@@ -18,7 +18,9 @@
 //! Codec for the EventMesh HTTP wire format.
 //!
 //! All HTTP request bodies are `application/x-www-form-urlencoded`. Native
-//! payloads are placed verbatim in `content`; CloudEvents use their JSON encoding.
+//! payloads are placed verbatim in `content`. HTTP-origin CloudEvents use
+//! structured JSON. gRPC webhooks carry only CloudEvent data, so use a gRPC
+//! stream for CloudEvents published over gRPC.
 //! This mirrors the Java SDK's `EventMeshMessageProducer` /
 //! `CloudEventProducer` / `EventMeshHttpConsumer` wire format.
 //!
@@ -46,7 +48,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use crate::common::status_code::RequestCode;
 use crate::common::util::RandomStringUtils;
-#[cfg(test)]
+#[cfg(any(test, feature = "cloud_events"))]
 use crate::common::ProtocolKey;
 use crate::common::DEFAULT_MESSAGE_TTL;
 use crate::config::{Credentials, Identity};
@@ -146,11 +148,11 @@ impl WebhookReply {
 
 /// The form-urlencoded body pushed by the runtime to a consumer's webhook URL.
 ///
-/// Mirrors `PushMessageRequestBody`. The `content` and `extFields` fields are
-/// themselves JSON strings embedded inside the form body.
+/// Mirrors `PushMessageRequestBody`. The form includes the payload in
+/// `content` and optional JSON-encoded metadata in `extFields`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PushMessageRequestBody {
-    /// Message payload (typically a JSON-serialized CloudEvent or EventMeshMessage).
+    /// Business payload, or a structured CloudEvent for HTTP-origin pushes.
     pub content: String,
     /// Optional business sequence number.
     #[serde(default)]
@@ -177,8 +179,10 @@ impl PushMessageRequestBody {
     /// treated as a native EventMesh message. This is the same decoder used
     /// by the built-in webhook server.
     ///
-    /// CloudEvents are preserved when the `cloud_events` feature is enabled;
-    /// otherwise a CloudEvent delivery returns [`crate::Error::Unsupported`].
+    /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
+    /// CloudEvents sent to a gRPC webhook return [`crate::Error::Unsupported`]
+    /// even with that feature enabled. The Runtime sends only the event data
+    /// and omits the original event ID, source, type and spec version.
     /// An invalid `protocoltype` header, malformed `extFields`, conflicting
     /// protocol sources, and unknown protocols return [`crate::Error::Protocol`]. Invalid
     /// CloudEvents JSON returns [`crate::Error::Codec`].
@@ -203,7 +207,7 @@ impl PushMessageRequestBody {
                 })
             })
             .transpose()?;
-        let extension_protocol_type = self
+        let extensions = self
             .extfields
             .as_deref()
             .filter(|fields| !fields.trim().is_empty())
@@ -215,12 +219,13 @@ impl PushMessageRequestBody {
                     }
                 })
             })
-            .transpose()?
-            .and_then(|fields| fields.get("protocoltype").cloned());
+            .transpose()?;
+        let extension_protocol_type = extensions
+            .as_ref()
+            .and_then(|fields| fields.get("protocoltype"))
+            .map(String::as_str);
 
-        if let (Some(header), Some(extension)) =
-            (header_protocol_type, extension_protocol_type.as_deref())
-        {
+        if let (Some(header), Some(extension)) = (header_protocol_type, extension_protocol_type) {
             if header != extension {
                 return Err(Error::Protocol {
                     transport: "http",
@@ -238,12 +243,26 @@ impl PushMessageRequestBody {
         // `protocoltype`, so consult that field before applying the legacy
         // native-message default.
         let protocol_type = header_protocol_type
-            .or(extension_protocol_type.as_deref())
+            .or(extension_protocol_type)
             .unwrap_or(EventMeshProtocolType::EventMeshMessage.as_str());
 
         if protocol_type == EventMeshProtocolType::CloudEvents.as_str() {
             #[cfg(feature = "cloud_events")]
             {
+                let grpc_push = headers
+                    .get("protocoldesc")
+                    .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT)
+                    || extensions
+                        .as_ref()
+                        .and_then(|fields| fields.get("protocoldesc"))
+                        .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT);
+                // The data can itself be a CloudEvent. Do not mistake a
+                // nested event for the missing outer envelope.
+                if grpc_push {
+                    return Err(Error::Unsupported(
+                        "gRPC webhooks omit CloudEvent attributes. Use a gRPC stream to receive the full event".into(),
+                    ));
+                }
                 return serde_json::from_str(&self.content)
                     .map(Message::CloudEvent)
                     .map_err(Error::Codec);

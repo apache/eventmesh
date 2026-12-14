@@ -30,7 +30,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.86.0`；该�
 
 Rust 的 HTTP/TCP 生产者没有 gRPC `publish_batch` 的对应方法。不要把多次 `publish` 当作一个批量 RPC。
 Java HTTP 虽然提供 `request` 方法，当前 Rust SDK 与 stock Runtime 并没有完整的 HTTP responder 路径；
-Rust HTTP 注册 API 会拒绝 `DeliveryType::Sync`，托管回调也不会把 handler 返回的业务回复发回请求方。
+Rust HTTP 和 gRPC webhook 注册都会在发出请求前拒绝含 `DeliveryType::Sync` 的整个批次。同步处理请用 gRPC 流或 TCP。
 
 `DeliveryMode::Broadcast` 是订阅分发模式；`TcpProducer::broadcast` 是专用 TCP 发送命令，迁移时分别选择。
 后者等待本地 socket 写入完成，不等待 Runtime ACK，也不保证消息已被消费者处理。
@@ -364,6 +364,10 @@ async fn main() -> eventmesh::Result<()> {
 
 gRPC webhook 注册同样需要一个 HTTP 回调服务。仅启用 `grpc` 不会启动服务器；
 若使用 SDK 的 `webhook::WebhookServer`，还需启用 `http-server`。
+**不支持用 gRPC webhook 接收完整 CloudEvent。** 1.12.0 和上游 `da665d1d3` 的回调都只保留数据，
+缺少顶层事件属性。Rust 解码时返回 `Error::Unsupported`，应用应改用 `GrpcStreamConsumer`。
+HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。Runtime 无法将 HTTP 发布的 CloudEvent 转换为 gRPC 流投递，
+即使 HTTP 发布返回成功也可能收不到消息。需要 gRPC 流时请使用 gRPC 发布。
 
 ### TCP：由角色创建完成握手和接收准备
 
@@ -389,6 +393,8 @@ Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败
 | 转发收到的 CloudEvent | gRPC 只在扩展缺失时补身份/认证，可能沿用原发送方的凭据和路由 | 新发布、广播、请求从副本中过滤已知传输/投递属性，使用目标客户端配置；需要另一身份时配置另一客户端 |
 | 将别处收到的消息作为当前请求回复 | gRPC 先合并请求属性，再用回复属性覆盖；TCP 保留已有回复扩展 | 已知内部路由以当前请求为准，显式回复业务扩展优先；不要靠外来 correlation 信息重定向回复 |
 | gRPC 回复纯文本或二进制 | `SubStreamHandler` 无条件标为 `application/json`，并未转换内容 | 保留声明的内容类型与 payload，按 Runtime 规则选择 protobuf oneof；Rust `Data` variant 可能归一化 |
+| gRPC 原生请求收到 CloudEvent 回复 | 原生 producer 按原生类型读取 | 按回复协议返回 `Message::CloudEvent`，需要 `cloud_events` feature |
+| TCP 请求的 CloudEvent 整数 TTL | 原样发送 JSON 数字，Runtime 上行路径要求字符串 | 仅在请求副本中改成十进制字符串，无法解析的 TTL 在本地报错 |
 | TCP handler 跨过一次重连后完成 | 回复使用回调 channel，ACK 使用客户端当前 channel，可能跨会话确认旧投递 | 投递绑定 socket generation，旧结果不会在新连接发送回复/ACK；旧 handler 失败也不关闭新的健康连接 |
 
 原生消息的 `DeliveryContext` 只读，生产者开启新操作时忽略它。不要把它复制到业务 properties；
@@ -401,7 +407,9 @@ CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 Ev
 新回复不会自动继承请求的全部标准 CloudEvent 属性。直接返回当前请求作为 echo reply 仍可使用。
 
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
-消费者不能再假设所有 gRPC 回复都标记为 JSON。gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
+Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。Rust 保留收到的标签与正文，不能仅凭标签推断正文可解析为 JSON。
+RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
+gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
 Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/plain` 不能替代此值。
@@ -418,13 +426,19 @@ Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/pla
 | `TcpProducer` | `shutdown().await`，再 `join().await` | 没有消费订阅；join 仍用于观察终止的连接/推送 handler 错误 |
 
 Java HTTP `close()` 只关闭本地资源和调度器，不自动注销订阅，也不等待已提交心跳。
-Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误；失败的注销仍被跟踪，可再次 `close()` 重试。
+Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败的注销仍被跟踪，可再次 `close()` 重试。
+各主题与 URL 的心跳、退订及重试都使用接受订阅的 Runtime 端点。若通过代理连接，应配置会话保持。
+每个注册对象使用独立消费组。用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 首次批量注册所有主题。
+同一节点上重复注册可能使整组停止接收，部分退订可能导致整组被删除。
+Rust 对相同订阅直接返回成功。修改已注册主题的投递模式、无空闲端点时追加主题，以及部分退订同节点的批量订阅，
+会在本地返回 `Error::Unsupported`。请用 `close()` 整体注销。
 若只想停止本地 HTTP 任务，使用 `shutdown()` 后 `join()`；关闭开始后或 shutdown 后不能再修改订阅，
 会返回 `Error::ChannelClosed`，重启须创建新角色。网络超时仍可能使远端是否已接受操作不确定。
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
 可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
-gRPC 优雅关闭会等待已开始的 handler 完成；TCP producer 的显式 shutdown 会取消进行中的推送 handler。
+gRPC 流会等待已开始的 handler，回复入队受请求超时限制。TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK。
+上述写操作失败时应检查 `join()`。TCP producer 的显式 shutdown 会取消进行中的推送 handler。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 
 Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`、`InvalidMessage`、`Timeout`、
@@ -433,14 +447,13 @@ Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响�
 
 ## 9. 仍需遵守的协议限制
 
-- **gRPC 流订阅成功返回不证明已接受。** `open()` 只建立流，`subscribe()` 只排队请求；
-  当前接收循环忽略无 `seqnum` 的控制帧，其中可能包含 ACL/参数拒绝。
-  Runtime 正常结束流后 `join()` 仍可返回 `Ok(())`，应结合实际收消息和 Runtime 日志核实。
-  仓库内 Java 流消费者也没有向调用方传播这些拒绝状态。
-- **gRPC 取消一个 topic 可能结束整个流。** A、B 共用流时，取消 A 可使 Runtime 关闭共享 emitter，
-  Rust 的接收循环与心跳结束，B 也停止接收。当前 SDK 不自动重建流或重放 B；
-  等待旧消费者结束并 drop，再显式打开包含剩余订阅的新消费者。
-  Java 同样不重建已关闭的流，而且其心跳可能继续，不能用心跳存活证明投递正常。
+- **gRPC 流订阅成功返回不证明已接受。** `open()` 只建立流，`subscribe()` 只排队请求。
+  Rust 接收循环会把收到的订阅或回复拒绝通过 `join()` 报告为 `Error::Server`。Java 流消费者不会向调用方传播这些状态。
+- **gRPC 流不支持部分退订。** Java Runtime 会在退订任一主题时结束共享流。
+  Rust 对多主题流的 `unsubscribe` 返回 `Error::Unsupported`，原订阅继续投递。
+  需要独立控制时分开建流，或调用 `unsubscribe_all().await?` 和 `join().await?` 后再建立新流。
+- **TCP 不支持用长 TTL 保证慢处理失败后重投。** Runtime 下行清理器读取大写 `TTL` 而非消息中的 `ttl`，
+  可能在默认 3 秒期限后确认仍在处理的消息。需要可靠恢复时请另行持久化处理进度。
 - **恢复连接不等于保证重投或恰好处理一次。** TCP 未 ACK 的消息是否重投取决于 Runtime、存储、
   订阅模式、可用会话和 TTL。重连、超时或广播完成都不能作为业务处理恰好一次的依据。
 
@@ -466,11 +479,10 @@ cargo test --features e2e
 cargo test --features interop_e2e --test e2e interop
 ```
 
-互操作测试覆盖 gRPC、HTTP、TCP 原生消息的双向发布/消费，Java peer 固定依赖 Maven artifact
-`org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`，并非编译本仓库 Java SDK 源码。
-它不能替代当前 Java 源码、CloudEvents、request/reply 和全部生命周期场景的验证。
-现场测试环境、固定 Runtime 镜像、standalone 存储限制及 TTL 回归条件见
-[CONTRIBUTING.md](CONTRIBUTING.md#end-to-end-tests)。
+双向用例覆盖 gRPC、HTTP、TCP 原生消息发布与消费。Java peer 默认使用 Maven 的
+`org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`。要验证当前 Java SDK 源码，
+按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests) 运行 Gradle 任务构建测试对端，并通过
+`EVENTMESH_E2E_JAVA_CLASSPATH` 指定它。使用 `EVENTMESH_E2E_EXTERNAL=1` 连接已启动的目标 Runtime。
 
 以下入口可用于复核本文对照，链接均指向本仓库源码：
 
