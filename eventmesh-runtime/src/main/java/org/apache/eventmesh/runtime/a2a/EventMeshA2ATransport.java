@@ -73,9 +73,13 @@ public class EventMeshA2ATransport implements A2AMessageTransport {
     /** topic → ingress subscription id (used for heartbeat refresh and precise unsubscribe). */
     private final ConcurrentHashMap<String, String> ingressSubIds = new ConcurrentHashMap<>();
 
+    /** Throttles the poll-loop failure warn: the loop retries on a fixed interval. */
+    private final org.apache.eventmesh.common.util.ThrottledLog pollFailures;
+
     public EventMeshA2ATransport(UniIngressService ingress, String clientId) {
         this.ingress = ingress;
         this.clientId = clientId;
+        this.pollFailures = new org.apache.eventmesh.common.util.ThrottledLog();
         this.pollExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "a2a-transport-poll");
             t.setDaemon(true);
@@ -185,7 +189,12 @@ public class EventMeshA2ATransport implements A2AMessageTransport {
                     ingress.ack(be.getDeliveryId());
                 }
             } catch (Exception e) {
-                log.debug("A2A poll loop: {}", e.toString());
+                // The loop keeps running, so a persistently failing poll (storage down, bad
+                // config) would be invisible at debug. Throttled warn keeps it observable.
+                if (pollFailures.shouldLog()) {
+                    log.warn("A2A poll loop failed ({} more suppressed): {}",
+                        pollFailures.suppressed(), e.toString());
+                }
             }
         }, POLL_INTERVAL_MS, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
     }

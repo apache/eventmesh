@@ -17,6 +17,7 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
+import org.apache.eventmesh.common.util.ThrottledLog;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 
 import java.util.Map;
@@ -57,6 +58,9 @@ public class MetaBackedOffsetStore implements OffsetStore {
     private final long flushIntervalMs;
     private final ScheduledExecutorService flusher;
     private final ConcurrentHashMap<String, Long> dirty = new ConcurrentHashMap<>();
+    /** Meta write/read failures repeat every flush cycle while Meta is unreachable. */
+    private final ThrottledLog flushFailures = new ThrottledLog();
+    private final ThrottledLog readFailures = new ThrottledLog();
 
     public MetaBackedOffsetStore(OffsetStore local, MetaStore meta, long flushIntervalMs) {
         this.local = local;
@@ -132,8 +136,13 @@ public class MetaBackedOffsetStore implements OffsetStore {
                 // would stay at the older value until the next write to the same key).
                 dirty.remove(e.getKey(), flushed);
             } catch (Exception ex) {
-                // keep dirty — retry next cycle. Meta being down doesn't block local writes.
-                log.debug("offset meta flush retry for {}: {}", e.getKey(), ex.toString());
+                // keep dirty — retry next cycle. Meta being down doesn't block local writes,
+                // but a persistently failing flush means cluster-wide progress stops advancing,
+                // so report it (throttled: it repeats every cycle).
+                if (flushFailures.shouldLog()) {
+                    log.warn("offset meta flush failed for {} ({} more suppressed): {}",
+                        e.getKey(), flushFailures.suppressed(), ex.toString());
+                }
             }
         }
     }
@@ -143,7 +152,10 @@ public class MetaBackedOffsetStore implements OffsetStore {
             String v = meta.get(metaKey(topic, clientId, partition));
             return v == null ? -1L : Long.parseLong(v);
         } catch (Exception e) {
-            log.debug("offset meta read failed for {}#{}#{}: {}", topic, clientId, partition, e.toString());
+            if (readFailures.shouldLog()) {
+                log.warn("offset meta read failed for {}#{}#{} ({} more suppressed): {}",
+                    topic, clientId, partition, readFailures.suppressed(), e.toString());
+            }
             return -1L;
         }
     }
