@@ -56,8 +56,13 @@ AGENT_OPTS="${AGENT_OPTS:-}"
 # SPI-deployed agent tools: every jar under plugin/agent/ joins the classpath (an AgentTool
 # implementation registers itself via META-INF/eventmesh/<AgentTool-FQCN> inside the jar; enable
 # with -Dagent.tools.spi=<name>).
+#
+# dist-agent installs each plugin into plugin/agent/<name>/, so the jars are one level down.
+# The old guard matched only plugin/agent/*.jar: with that layout compgen found nothing, the
+# find never ran, and PLUGIN_CP stayed empty — every SPI tool silently missing from the
+# classpath. Guard on the directory instead, and let find do the recursive walk it already did.
 PLUGIN_CP=""
-if compgen -G "$AGENT_HOME/plugin/agent/*.jar" > /dev/null; then
+if [ -d "$AGENT_HOME/plugin/agent" ]; then
     PLUGIN_CP="$(find "$AGENT_HOME/plugin/agent" -name '*.jar' | paste -sd ':' -)"
 fi
 
