@@ -101,9 +101,26 @@ class ClusterSubscriptionStoreConvergenceTest {
                 start.countDown();
                 assertTrue(done.await(30, TimeUnit.SECONDS), "round " + round + " must finish");
 
-                assertEquals(b.instanceOf("c"), a.instanceOf("c"),
-                    "round " + round + ": both instances must resolve the client to the same owner"
-                        + " (A=" + a.instanceOf("c") + " B=" + b.instanceOf("c") + ")");
+                // Both writers are done, so no further event can re-sync the caches: a
+                // disagreement here is permanent, which is what makes this a real assertion
+                // rather than a race we got lucky on. Poll briefly anyway so a notification
+                // still in flight on another thread is not mistaken for a divergence, and
+                // fail with both views when they never agree.
+                String ownerA = null;
+                String ownerB = null;
+                boolean agreed = false;
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline) {
+                    ownerA = a.instanceOf("c");
+                    ownerB = b.instanceOf("c");
+                    if (java.util.Objects.equals(ownerA, ownerB)) {
+                        agreed = true;
+                        break;
+                    }
+                    Thread.sleep(1);
+                }
+                assertTrue(agreed, "round " + round + ": both instances must resolve the client to the"
+                    + " same owner (A=" + ownerA + " B=" + ownerB + ")");
             }
         } finally {
             pool.shutdownNow();
