@@ -34,6 +34,17 @@ public class InMemoryMetaStore implements MetaStore {
     private final ConcurrentHashMap<String, String> kv = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<Watch> watches = new CopyOnWriteArrayList<>();
 
+    /**
+     * Serializes a mutation with its notification fan-out.
+     *
+     * <p>Without it, two concurrent writers can interleave inside {@link #notify}: writer 1
+     * notifies watcher A, writer 2 runs its whole put-and-notify (A and B), then writer 1
+     * notifies B — so A saw 1-then-2 and B saw 2-then-1. Both caches end on different values
+     * and no later event corrects them, because the fan-out already completed. That is a
+     * permanent divergence between instances sharing this store.</p>
+     */
+    private final Object writeLock = new Object();
+
     @Override
     public void watch(String prefix, MetaListener listener) {
         watches.add(new Watch(prefix, listener));
@@ -41,17 +52,21 @@ public class InMemoryMetaStore implements MetaStore {
 
     @Override
     public void put(String key, String value) {
-        kv.put(key, value);
-        notify(key, value, false);
+        synchronized (writeLock) {
+            kv.put(key, value);
+            notify(key, value, false);
+        }
     }
 
     @Override
     public boolean putIfAbsent(String key, String value) {
-        if (kv.putIfAbsent(key, value) == null) {
-            notify(key, value, false);
-            return true;
+        synchronized (writeLock) {
+            if (kv.putIfAbsent(key, value) == null) {
+                notify(key, value, false);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     @Override
@@ -72,29 +87,33 @@ public class InMemoryMetaStore implements MetaStore {
 
     @Override
     public boolean delete(String key) {
-        if (kv.remove(key) != null) {
-            notify(key, null, true);
-            return true;
-        }
-        return false;
-    }
-
-    @Override
-    public boolean tryAcquire(String key, String expectedOldValue, String newValue) {
-        if (expectedOldValue == null) {
-            // key must be absent → use putIfAbsent
-            if (kv.putIfAbsent(key, newValue) == null) {
-                notify(key, newValue, false);
+        synchronized (writeLock) {
+            if (kv.remove(key) != null) {
+                notify(key, null, true);
                 return true;
             }
             return false;
         }
-        // CAS on existing value — ConcurrentHashMap.replace(key, oldVal, newVal) is atomic
-        boolean ok = kv.replace(key, expectedOldValue, newValue);
-        if (ok) {
-            notify(key, newValue, false);
+    }
+
+    @Override
+    public boolean tryAcquire(String key, String expectedOldValue, String newValue) {
+        synchronized (writeLock) {
+            if (expectedOldValue == null) {
+                // key must be absent → use putIfAbsent
+                if (kv.putIfAbsent(key, newValue) == null) {
+                    notify(key, newValue, false);
+                    return true;
+                }
+                return false;
+            }
+            // CAS on existing value — ConcurrentHashMap.replace(key, oldVal, newVal) is atomic
+            boolean ok = kv.replace(key, expectedOldValue, newValue);
+            if (ok) {
+                notify(key, newValue, false);
+            }
+            return ok;
         }
-        return ok;
     }
 
     private void notify(String key, String value, boolean deleted) {

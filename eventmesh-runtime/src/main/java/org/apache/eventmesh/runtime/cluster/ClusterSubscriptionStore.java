@@ -127,21 +127,39 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
         String topic = rest.substring(0, sep);
         String clientId = rest.substring(sep + 1);
         if (deleted) {
-            ConcurrentHashMap<String, ClusterSub> subs = cache.get(topic);
-            if (subs != null) {
+            // Remove and drop the bucket inside compute(): ConcurrentHashMap serializes it per key
+            // against the concurrent put on the same topic below.
+            //
+            // As two steps it raced (#5522): a put landing between subs.isEmpty() and
+            // cache.remove(topic, subs) reuses the SAME inner map — the bucket is still mapped —
+            // so the two-arg remove still succeeded and took the freshly-put entry down with the
+            // bucket. This instance then lost a subscription Meta and every other instance still
+            // had, and instanceOf() — the forward-vs-local routing decision — answered
+            // differently on each side.
+            cache.compute(topic, (t, subs) -> {
+                if (subs == null) {
+                    return null;
+                }
                 subs.remove(clientId);
                 // Drop the topic bucket once the last subscriber leaves, so topics()
                 // reflects live topics only (StateStoreDurabilityTest Scenario 2; the
                 // poll loop iterates topics() every tick and must not retain ghosts).
-                if (subs.isEmpty()) {
-                    cache.remove(topic, subs);
-                }
-            }
+                return subs.isEmpty() ? null : subs;
+            });
             return;
         }
         try {
             ClusterSub sub = ClusterSub.decode(value);
-            cache.computeIfAbsent(topic, t -> new ConcurrentHashMap<>()).put(clientId, sub);
+            // Inside compute() for the same reason as the delete path: computeIfAbsent(...).put(...)
+            // is two steps, and a concurrent delete that dropped the bucket in between leaves this
+            // thread writing into a map no longer reachable from the cache — the entry is lost to
+            // this instance while Meta and every other instance keep it.
+            cache.compute(topic, (t, subs) -> {
+                ConcurrentHashMap<String, ClusterSub> bucket =
+                    subs == null ? new ConcurrentHashMap<>() : subs;
+                bucket.put(clientId, sub);
+                return bucket;
+            });
         } catch (RuntimeException e) {
             log.warn("ignoring malformed cluster subscription {}: {}", key, value);
         }
