@@ -400,9 +400,15 @@ public class EnhancedA2AProtocolAdaptor implements ProtocolAdaptor<ProtocolTrans
         if (cloudEventsAdaptor != null) {
             try {
                 return cloudEventsAdaptor.fromCloudEvent(cloudEvent);
-            } catch (Exception ignored) {
-                // ignore
+            } catch (Exception e) {
+                // Fall through to the raw-payload object below. The failure must stay visible:
+                // the runtime still gets a usable transport object, so nothing downstream
+                // reports the problem and a degraded conversion would otherwise be invisible.
+                log.warn("CloudEvents adaptor failed to convert the event for A2A egress ({}); "
+                    + "falling back to the raw payload", e.toString());
             }
+        } else {
+            log.warn("no CloudEvents protocol adaptor registered; A2A egress falls back to the raw payload");
         }
 
         byte[] data = cloudEvent.getData() != null ? cloudEvent.getData().toBytes() : new byte[0];
