@@ -64,8 +64,10 @@ class ClusterSubscriptionStoreConvergenceTest {
     @Test
     void instancesAgreeAfterRepeatedConcurrentPutAndRemove() throws Exception {
         InMemoryMetaStore meta = new InMemoryMetaStore();
-        ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
-        ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
+        // b must exist before the rounds: it learns through the Meta watch, which is what the
+        // per-round assertion is about. final satisfies VariableDeclarationUsageDistance.
+        final ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
@@ -116,8 +118,10 @@ class ClusterSubscriptionStoreConvergenceTest {
     @Test
     void instancesAgreeOnOwnerAfterRegisterUnregisterStorm() throws Exception {
         InMemoryMetaStore meta = new InMemoryMetaStore();
-        ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
-        ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
+        // b must exist before the storm: it learns through the Meta watch, which is what the
+        // assertion below is about. Declared final to satisfy VariableDeclarationUsageDistance.
+        final ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
 
         ExecutorService pool = Executors.newFixedThreadPool(8);
         CountDownLatch start = new CountDownLatch(1);
@@ -160,7 +164,7 @@ class ClusterSubscriptionStoreConvergenceTest {
     @Test
     void removingTheLastSubscriberStillDropsTheTopic() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
-        ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
 
         a.put("t1", "c1", "i", DistributionMode.BROADCAST, null);
         a.put("t1", "c2", "i", DistributionMode.BROADCAST, null);
@@ -181,7 +185,7 @@ class ClusterSubscriptionStoreConvergenceTest {
     @Test
     void removingAnAbsentSubscriberLeavesOtherSubscribersIntact() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
-        ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
 
         a.put("t1", "c1", "i", DistributionMode.BROADCAST, null);
         a.remove("t1", "no-such-client");
@@ -196,8 +200,8 @@ class ClusterSubscriptionStoreConvergenceTest {
     @Test
     void putIsVisibleOnBothInstances() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
-        ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
-        ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore a = new ClusterSubscriptionStore(meta);
+        final ClusterSubscriptionStore b = new ClusterSubscriptionStore(meta);
 
         a.put("t1", "c1", "instance-A", DistributionMode.BROADCAST, null);
 
