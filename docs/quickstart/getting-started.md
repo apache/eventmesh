@@ -53,6 +53,22 @@ dependency, ready for a smoke test as-is. For a real broker add
 `-e EVENTMESH_STORAGE_TYPE=kafka` (or `rocketmq` / `rocketmq5`) and the
 backend address keys shown below.
 
+> **The image starts unauthenticated.** `security.mode` defaults to `warn`: with no token
+> configured every endpoint accepts any caller, and the runtime prints an ERROR banner at boot
+> saying so. That is intended for this quick start and a local smoke test — do not expose the
+> container to a network you do not control. For anything shared, require a token:
+>
+> ```shell
+> sudo docker run -d --name eventmesh \
+>   -p 10105:10105 -p 10106:10106 \
+>   -e JAVA_OPTS="-Deventmesh.security.mode=required -Deventmesh.security.tokens=<your-token>" \
+>   apache/eventmesh:latest
+> ```
+>
+> With `mode=required` the runtime refuses to start unless a credential source is configured.
+> The Kubernetes manifests under `deploy/kubernetes` already ship this posture (a Secret-backed
+> token + `mode=required`).
+
 Ports: `10105` = traffic HTTP (`/events/*`), `10106` = admin HTTP (`/admin/*`). The WebSocket
 push port (`10107`) is opt-in, and the legacy SDK gRPC bridge (`10205`, for old
 `EventMeshGrpcProducer`/`EventMeshGrpcConsumer` clients) is opt-in since #5411.

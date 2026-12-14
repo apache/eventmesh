@@ -96,6 +96,14 @@ ENV CONFPATH=/data/app/eventmesh/conf
 # needed. Override with -e EVENTMESH_STORAGE_TYPE=kafka|rocketmq|rocketmq5 and
 # supply the backend address via conf/eventmesh.properties (mount a volume over
 ENV EVENTMESH_STORAGE_TYPE=memory
+# SECURITY POSTURE: with nothing set for eventmesh.security.*, the runtime starts
+# UNAUTHENTICATED (security.mode=warn, the documented dev default) and every endpoint accepts any
+# caller — it logs an ERROR banner at boot saying so. That is fine for the smoke test / quick
+# start this image targets, and NOT fine for anything shared or internet-facing. For a real
+# deployment require a token (start.sh maps JAVA_OPTS straight onto the JVM, so these -D flags
+# reach the runtime):
+#   -e JAVA_OPTS="-Deventmesh.security.mode=required -Deventmesh.security.tokens=<token>"
+# (the k8s manifests under deploy/kubernetes already ship mode=required + a Secret token).
 ENV EVENTMESH_HTTP_PORT=10105
 ENV EVENTMESH_ADMIN_PORT=10106
 ENV EVENTMESH_OFFSET_PATH=/data/app/eventmesh/data/offset
