@@ -92,6 +92,16 @@ public class A2AGatewayServer {
         gatewayHandler = new A2AGatewayHttpHandler(gatewayService);
         if (token != null) {
             gatewayHandler.withToken(token);
+        } else {
+            // The boot path (EventMeshApplication) refuses to enable the gateway without a
+            // token, so this only happens when an embedder wires A2AGatewayServer directly.
+            // The handler then accepts every caller — say so loudly instead of starting an
+            // open task-submission plane silently, which is what the field comment promised.
+            log.error("==================================================================");
+            log.error("A2A gateway starting WITHOUT a bearer token: every /a2a/* endpoint");
+            log.error("accepts any caller. Call withToken(<secret>) before start() unless");
+            log.error("this is a local development run.");
+            log.error("==================================================================");
         }
 
         // 2. Start Netty HTTP server
