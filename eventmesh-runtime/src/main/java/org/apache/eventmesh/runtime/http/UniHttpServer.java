@@ -67,13 +67,13 @@ import lombok.extern.slf4j.Slf4j;
 public class UniHttpServer {
 
     /** §13.8.2 max message size — payloads larger than this are rejected with 413. */
-    static final long MAX_MESSAGE_SIZE = 1024 * 1024;
+    static final long MAX_MESSAGE_SIZE = BoundedBodyReader.MAX_MESSAGE_SIZE;
 
     /**
      * #5458: total body budget for {@code POST /events/publish-batch} (a batch is several events,
      * so it gets a larger envelope than a single publish — but still bounded).
      */
-    static final long MAX_BATCH_BODY_SIZE = 4 * MAX_MESSAGE_SIZE;
+    static final long MAX_BATCH_BODY_SIZE = BoundedBodyReader.MAX_BATCH_BODY_SIZE;
 
     /** #5458: maximum number of elements in one {@code publish-batch} request. */
     static final int MAX_BATCH_ELEMENTS = 1000;
@@ -444,14 +444,14 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
-            long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
+            long allowance = BoundedBodyReader.maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
                 writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
                 return;
             }
             try {
                 handleGated(exchange, resolver, handler);
-            } catch (RequestBodyException e) {
+            } catch (BoundedBodyReader.RequestBodyException e) {
                 writeBestEffort(exchange, e.status(), error(e.getMessage()));
             } catch (IllegalArgumentException e) {
                 // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
@@ -716,20 +716,20 @@ public class UniHttpServer {
                 // #5458: a batch is bounded on three axes — total body (readBounded), element
                 // count, and the size of each individual element.
                 if (node.size() > MAX_BATCH_ELEMENTS) {
-                    throw new RequestBodyException(413,
+                    throw new BoundedBodyReader.RequestBodyException(413,
                         "too many events in one batch (max " + MAX_BATCH_ELEMENTS + ")");
                 }
                 frames = new java.util.ArrayList<>(node.size());
                 for (JsonNode el : node) {
                     byte[] encoded = mapper.writeValueAsBytes(el);
                     if (encoded.length > MAX_MESSAGE_SIZE) {
-                        throw new RequestBodyException(413,
+                        throw new BoundedBodyReader.RequestBodyException(413,
                             "event too large (max " + MAX_MESSAGE_SIZE + " bytes)");
                     }
                     frames.add(FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(encoded)));
                 }
             }
-        } catch (RequestBodyException e) {
+        } catch (BoundedBodyReader.RequestBodyException e) {
             throw e;
         } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException
             | com.fasterxml.jackson.core.JsonProcessingException ignored) {
@@ -770,7 +770,7 @@ public class UniHttpServer {
             }
             try {
                 internalForward(exchange);
-            } catch (RequestBodyException e) {
+            } catch (BoundedBodyReader.RequestBodyException e) {
                 writeJson(exchange, e.status(), error(e.getMessage()));
             } finally {
                 releaseBytes(MAX_MESSAGE_SIZE);
@@ -2111,59 +2111,8 @@ public class UniHttpServer {
     }
 
     private byte[] readAll(HttpExchange exchange) throws IOException {
-        return readBounded(exchange, maxBodyBytes(exchange.getRequestURI().getPath()));
-    }
-
-    /** #5458: the body allowance of a path — batch publish gets a larger envelope. */
-    private static long maxBodyBytes(String path) {
-        return path.startsWith("/events/publish-batch") ? MAX_BATCH_BODY_SIZE : MAX_MESSAGE_SIZE;
-    }
-
-    /**
-     * #5458: read the request body with a hard cap enforced <b>while reading</b>.
-     *
-     * <p>The old code inspected the {@code Content-Length} header and then called
-     * {@code readAllBytes()}, so the limit was advisory only: chunked encoding carries no
-     * {@code Content-Length} and was skipped entirely, a malformed header was swallowed, and a
-     * lying header was never compared with the bytes actually read — an unbounded {@code byte[]}
-     * either way.</p>
-     *
-     * @throws RequestBodyException 400 for a malformed / contradicted {@code Content-Length},
-     *         413 once {@code limit} bytes have been consumed
-     */
-    private static byte[] readBounded(HttpExchange exchange, long limit) throws IOException {
-        String header = exchange.getRequestHeaders().getFirst("Content-Length");
-        long declared = -1;
-        if (header != null) {
-            try {
-                declared = Long.parseLong(header.trim());
-            } catch (NumberFormatException e) {
-                throw new RequestBodyException(400, "malformed Content-Length header");
-            }
-            if (declared < 0) {
-                throw new RequestBodyException(400, "negative Content-Length header");
-            }
-            if (declared > limit) {
-                throw new RequestBodyException(413, "payload too large (max " + limit + " bytes)");
-            }
-        }
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        long total = 0;
-        try (java.io.InputStream in = exchange.getRequestBody()) {
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                total += n;
-                if (total > limit) {
-                    throw new RequestBodyException(413, "payload too large (max " + limit + " bytes)");
-                }
-                out.write(buf, 0, n);
-            }
-        }
-        if (declared >= 0 && total > declared) {
-            throw new RequestBodyException(400, "body is larger than the declared Content-Length");
-        }
-        return out.toByteArray();
+        return BoundedBodyReader.readBounded(exchange,
+            BoundedBodyReader.maxBodyBytes(exchange.getRequestURI().getPath()));
     }
 
     /** #5458: reserve {@code bytes} of the in-flight budget; false when the instance is saturated. */
@@ -2181,23 +2130,6 @@ public class UniHttpServer {
 
     private void releaseBytes(long bytes) {
         inFlightBytes.addAndGet(-bytes);
-    }
-
-    /** #5458: a body-level rejection carrying the HTTP status to answer with. */
-    private static final class RequestBodyException extends IOException {
-
-        private static final long serialVersionUID = 1L;
-
-        private final int status;
-
-        RequestBodyException(int status, String reason) {
-            super(reason);
-            this.status = status;
-        }
-
-        int status() {
-            return status;
-        }
     }
 
     private static String text(JsonNode node, String field) {
