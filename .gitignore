@@ -47,6 +47,7 @@ bld/
 # … but keep source service scripts shipped from module bin/ dirs (dist copies them to dist/bin).
 !eventmesh-runtime/bin/
 !eventmesh-connector-runtime/bin/
+!eventmesh-agent-runtime/bin/
 [Oo]bj/
 [Ll]og/
 [Ll]ogs/
