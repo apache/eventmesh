@@ -74,8 +74,8 @@ mod tests {
     use super::*;
     use crate::config::{Endpoint, ProducerOptions, TcpConfig};
     use crate::transport::tcp::codec::TcpCodec;
-    use crate::transport::tcp::delivery::decode_message;
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody};
+    use crate::transport::tcp::message::decode_message;
     use crate::{Error, Message};
     use futures::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
@@ -224,18 +224,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_reports_frame_encoding_failure() {
+    async fn local_encoding_errors_preserve_the_connection_and_pending_rpcs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (pending_tx, pending_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut framed = Framed::new(stream, TcpCodec::new());
-            let _hello = framed.next().await.unwrap().unwrap();
+            let hello = framed.next().await.unwrap().unwrap();
+            assert_eq!(hello.header.cmd, Command::HelloRequest);
             framed
                 .send(Package::new(Header::new(Command::HelloResponse, "hello")))
                 .await
                 .unwrap();
-            framed.next().await
+            let pending = framed.next().await.unwrap().unwrap();
+            assert_eq!(pending.header.cmd, Command::AsyncMessageToServer);
+            pending_tx.send(()).unwrap();
+            // Wait for the next valid message before acknowledging either RPC.
+            let next = framed.next().await.unwrap().unwrap();
+            assert_eq!(next.header.cmd, Command::AsyncMessageToServer);
+            assert_eq!(
+                decode_message(&next)
+                    .unwrap()
+                    .into_event_mesh()
+                    .unwrap()
+                    .content(),
+                "after"
+            );
+            for package in [next, pending] {
+                framed
+                    .send(Package::new(Header::new(
+                        Command::AsyncMessageToServerAck,
+                        package.header.seq.unwrap(),
+                    )))
+                    .await
+                    .unwrap();
+            }
+            while framed.next().await.is_some() {}
         });
         let client = TcpClient::new(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -243,22 +268,95 @@ mod tests {
         )
         .unwrap();
         let producer = client
-            .producer(ProducerOptions::new("broadcast-test"))
+            .producer(ProducerOptions::new("encoding-test"))
             .await
             .unwrap();
-        // Construction accepts this content, but the TCP codec rejects frames
-        // larger than 4 MiB. That driver-side error must reach the caller.
-        let message = crate::EventMeshMessage::new("orders", "x".repeat(4 * 1024 * 1024)).unwrap();
-        let result = producer.broadcast(Message::EventMesh(message)).await;
+        let send = |content| {
+            crate::EventMeshMessage::new("orders", content)
+                .unwrap()
+                .into()
+        };
+        let check = async {
+            pending_rx.await.unwrap();
+            // A 4 MiB body plus its envelope exceeds the frame limit.
+            let oversized = || send("x".repeat(4 * 1024 * 1024));
+            for result in [
+                producer.publish(oversized()).await.map(|_| ()),
+                producer.broadcast(oversized()).await,
+                producer.request_reply(oversized()).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(Error::InvalidArgument(reason))
+                    if reason.contains("exceeds limit")),
+                    "{result:?}"
+                );
+            }
+            producer.publish(send("after".into())).await.unwrap();
+        };
+        let (pending, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(producer.publish(send("before".into())), check)
+        })
+        .await
+        .unwrap();
+        pending.unwrap();
         producer.shutdown().await;
+        producer.join().await.unwrap();
+        server.await.unwrap();
+    }
 
-        assert!(matches!(result, Err(Error::InvalidArgument(message))
-            if message.contains("exceeds limit")));
-        assert!(tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none());
+    #[tokio::test]
+    async fn publisher_join_reports_redirect_with_and_without_a_push_handler() {
+        use crate::transport::tcp::frame::RedirectInfo;
+
+        for with_handler in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut framed = Framed::new(stream, TcpCodec::new());
+                let hello = framed.next().await.unwrap().unwrap();
+                assert_eq!(hello.header.cmd, Command::HelloRequest);
+                framed
+                    .send(Package::new(Header::new(Command::HelloResponse, "hello")))
+                    .await
+                    .unwrap();
+                let mut header = Header::new(Command::RedirectToClient, "redirect");
+                header.seq = None;
+                framed
+                    .send(
+                        Package::new(header).with_body(PackageBody::RedirectInfo(RedirectInfo {
+                            ip: "10.0.0.10".into(),
+                            port: 10000,
+                        })),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let client = TcpClient::new(
+                TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
+                    .with_reconnect(crate::config::ReconnectPolicy::default().with_enabled(false)),
+            )
+            .unwrap();
+            let options = ProducerOptions::new("publisher");
+            let producer = if with_handler {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                client
+                    .producer_with_handler(options, ResponseHandler(tx))
+                    .await
+                    .unwrap()
+            } else {
+                client.producer(options).await.unwrap()
+            };
+            server.await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(2), producer.join())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Tcp(message) if message.contains("10.0.0.10:10000")),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -318,6 +416,86 @@ mod tests {
         );
         producer.shutdown().await;
     }
+
+    async fn request_with_reply(request: Message, mut response: Package) -> Result<Message> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = Framed::new(stream, TcpCodec::new());
+            let hello = framed.next().await.unwrap().unwrap();
+            framed
+                .send(Package::new(Header::new(
+                    Command::HelloResponse,
+                    hello.header.seq.unwrap(),
+                )))
+                .await
+                .unwrap();
+            let request = framed.next().await.unwrap().unwrap();
+            assert_eq!(request.header.cmd, Command::RequestToServer);
+            response.header.seq = request.header.seq;
+            framed.send(response).await.unwrap();
+            let ack = framed.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::ResponseToClientAck);
+            while framed.next().await.is_some() {}
+        });
+        let producer = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
+            .unwrap()
+            .producer(ProducerOptions::new("reply-dialect"))
+            .await
+            .unwrap();
+        let result = producer.request_reply(request).await;
+        producer.shutdown().await;
+        server.await.unwrap();
+        result
+    }
+
+    async fn reply_error(protocol: &str, body: &str) -> Error {
+        let mut header = Header::new(Command::ResponseToClient, "reply");
+        header.set_property("protocoltype", protocol);
+        let response = Package::new(header).with_body(PackageBody::Text(body.into()));
+        let request = crate::EventMeshMessage::new("orders", "ping").unwrap();
+        request_with_reply(request.into(), response)
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn request_reply_preserves_json_decode_errors() {
+        let error = reply_error("eventmeshmessage", "{").await;
+        assert!(
+            matches!(&error, Error::Codec(source) if source.is_eof()),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_reply_reports_the_invalid_native_field() {
+        let error = reply_error(
+            "eventmeshmessage",
+            r#"{"topic":"orders","body":"payload","properties":{"ttl":"invalid"}}"#,
+        )
+        .await;
+        assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("ttl")));
+    }
+
+    #[tokio::test]
+    async fn request_reply_rejects_unknown_protocol_before_parsing_the_body() {
+        let error = reply_error("openmessage", "{").await;
+        assert!(
+            matches!(error, Error::Protocol { transport: "tcp", message } if message.contains("openmessage"))
+        );
+    }
+
+    #[tokio::test]
+    async fn request_reply_distinguishes_cloud_event_decode_and_feature_errors() {
+        let error = reply_error("cloudevents", "{").await;
+        #[cfg(feature = "cloud_events")]
+        assert!(matches!(error, Error::Codec(source) if source.is_eof()));
+        #[cfg(not(feature = "cloud_events"))]
+        assert!(matches!(error, Error::Unsupported(reason) if reason.contains("cloud_events")));
+    }
+
     #[cfg(feature = "cloud_events")]
     #[tokio::test]
     async fn request_reply_returns_the_reply_dialect_and_preserves_binary_data() {
@@ -325,8 +503,6 @@ mod tests {
         use cloudevents::{EventBuilder, EventBuilderV10};
 
         for cloud_request in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
             let native = crate::EventMeshMessage::new("orders", "native payload").unwrap();
             let event = EventBuilderV10::new()
                 .id("event")
@@ -346,37 +522,12 @@ mod tests {
             } else {
                 Message::CloudEvent(event.clone())
             };
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut framed = Framed::new(stream, TcpCodec::new());
-                let hello = framed.next().await.unwrap().unwrap();
-                framed
-                    .send(Package::new(Header::new(
-                        Command::HelloResponse,
-                        hello.header.seq.unwrap(),
-                    )))
-                    .await
-                    .unwrap();
-                let request = framed.next().await.unwrap().unwrap();
-                assert_eq!(request.header.cmd, Command::RequestToServer);
-                let mut response = if cloud_request {
-                    message::build_message_package(&native, Command::ResponseToClient).unwrap()
-                } else {
-                    message::build_cloud_event_package(&event, Command::ResponseToClient).unwrap()
-                };
-                response.header.seq = request.header.seq;
-                framed.send(response).await.unwrap();
-                let ack = framed.next().await.unwrap().unwrap();
-                assert_eq!(ack.header.cmd, Command::ResponseToClientAck);
-                while framed.next().await.is_some() {}
-            });
-            let producer =
-                TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
-                    .unwrap()
-                    .producer(ProducerOptions::new("reply-dialect"))
-                    .await
-                    .unwrap();
-            let reply = producer.request_reply(request).await.unwrap();
+            let response = if cloud_request {
+                message::build_message_package(&native, Command::ResponseToClient).unwrap()
+            } else {
+                message::build_cloud_event_package(&event, Command::ResponseToClient).unwrap()
+            };
+            let reply = request_with_reply(request, response).await.unwrap();
             match (reply, expected_reply) {
                 (Message::EventMesh(actual), Message::EventMesh(expected)) => {
                     assert_eq!(actual.topic(), expected.topic());
@@ -389,8 +540,6 @@ mod tests {
                     panic!("reply dialect mismatch: {actual:?}, expected {expected:?}")
                 }
             }
-            producer.shutdown().await;
-            server.await.unwrap();
         }
     }
 }

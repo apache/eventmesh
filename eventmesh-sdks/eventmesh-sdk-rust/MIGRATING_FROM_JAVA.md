@@ -149,7 +149,11 @@ Rust 所有传输统一使用公共 `EventMeshMessage`，由传输层负责 wire
 | `getProp("ttl")`；TCP properties 的 `ttl` | `ttl_millis()` / builder `ttl_millis(i64)` |
 | `getProp("datacontenttype")`；TCP headers 的同名键 | `data_content_type()` / builder `data_content_type(...)` |
 | 业务 `prop` / properties / headers | `properties()`、`get_prop(...)`、builder `prop(...)`、`set_prop(...)?` |
+| RocketMQ 的 `queueid`、`queueoffset`、`messageid`、`destination` | `delivery_context().and_then(|ctx| ctx.attribute("queueoffset"))` 等只读访问 |
 | 收到的协议描述、身份、内部路由属性 | `delivery_context()`，再读取 `protocol_description()` / `attribute(...)` |
+
+存储位置、Broker 消息 ID 和存储时间只描述原始投递。SDK 在重新发布和回复时过滤这些字段。
+原生消息的业务 ID 请继续使用 `unique_id()` 和 `biz_seq_no()`。
 
 Java TCP 的业务 headers 读取时合并到 Rust 业务属性中，没有独立的公共 headers map；重新发送时按 Rust 的字段规则编码。
 `EventMeshMessage` 不是可直接替换 Java JSON DTO 的稳定序列化契约，不要自行拼装它来代替传输层编码。
@@ -237,6 +241,8 @@ Java gRPC `ReceiveMsgHook<T>` 的 `Optional<T> handle(T)` 与 TCP `ReceiveMsgHoo
 
 Java gRPC 的 `getProtocolType()` 不再有对应方法，由收到的 `Message` variant 表达消息类型。
 handler 必须满足 `Send + Sync + 'static`，也可以使用符合约束的异步闭包。
+SDK 托管的 HTTP webhook 可使用 [`webhook::notification_handler`](examples/http/consumer_server.rs)
+包装返回 `Result<()>` 的异步闭包。成功时确认收到消息，失败时请求 Runtime 重投。
 
 异步原生消息消费者可以写成下面的完整程序。它同时等待消费任务结束与 Ctrl-C，避免后台已经失败却仍只等退出信号：
 
@@ -377,6 +383,10 @@ Java 的 `init → registerBusiHandler → subscribe → listen` 改为
 生产者也在 `client.producer(options).await` 时连接并握手。
 
 Rust 默认启用断线重连，重试次数不设上限，指数退避从 1 秒增长到最多 30 秒。
+TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 `Error::Protocol`，
+缺少 CloudEvents 功能会返回 `Error::Unsupported`。JSON 解码错误由 `Error::Codec` 保留，
+原生字段校验失败返回 `Error::InvalidMessage`。请求回复直接返回这些错误。
+推送解码失败时不调用 handler，也不发送 ACK。重连禁用或次数耗尽时，`join()` 返回原始解码错误。
 消费者重连后重放已确认订阅并再次 LISTEN，再恢复投递；重放或 LISTEN 失败会终止消费者。
 Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败只被吞掉，不能照搬其错误观察方式。
 
@@ -420,26 +430,36 @@ Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/pla
 | Rust 角色 | 推荐结束方式 | 远端订阅处理 |
 | --- | --- | --- |
 | `GrpcStreamConsumer` | `shutdown()`，再 `join().await` | 停止流和心跳，不调用逐项 unsubscribe RPC；流限制见下一节 |
-| `GrpcWebhookConsumer` | 先 `unsubscribe(items, url).await`，再 `shutdown()` / `join().await` | 必须显式注销，单独停止本地任务不注销远端 |
+| `GrpcWebhookConsumer` | `close().await` | 按 URL 注销已确认订阅，失败项可以重试。单独停止本地任务不注销远端 |
 | `HttpConsumer` / `WebhookRegistration` | `close().await` | 等待已提交心跳，停止后续调度，注销跟踪的订阅，再等待本地任务 |
 | `TcpConsumer` | 按需 `unsubscribe_all().await`，再 `shutdown()` / `join().await` | unsubscribe 是会话级操作 |
 | `TcpProducer` | `shutdown().await`，再 `join().await` | 没有消费订阅；join 仍用于观察终止的连接/推送 handler 错误 |
+
+gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
+同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
+心跳或重订阅遇到拒绝或无效响应时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
+只想注销某些 webhook 主题时，可继续调用 `unsubscribe(items, url).await` 并提供原始投递模式。
 
 Java HTTP `close()` 只关闭本地资源和调度器，不自动注销订阅，也不等待已提交心跳。
 Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败的注销仍被跟踪，可再次 `close()` 重试。
 各主题与 URL 的心跳、退订及重试都使用接受订阅的 Runtime 端点。若通过代理连接，应配置会话保持。
 每个注册对象使用独立消费组。用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 首次批量注册所有主题。
 同一节点上重复注册可能使整组停止接收，部分退订可能导致整组被删除。
-Rust 对相同订阅直接返回成功。修改已注册主题的投递模式、无空闲端点时追加主题，以及部分退订同节点的批量订阅，
+Rust 对已确认的相同订阅直接返回成功。修改已注册主题的投递模式、无空闲端点时追加主题，以及部分退订同节点的批量订阅，
 会在本地返回 `Error::Unsupported`。请用 `close()` 整体注销。
 若只想停止本地 HTTP 任务，使用 `shutdown()` 后 `join()`；关闭开始后或 shutdown 后不能再修改订阅，
-会返回 `Error::ChannelClosed`，重启须创建新角色。网络超时仍可能使远端是否已接受操作不确定。
+会返回 `Error::ChannelClosed`，重启须创建新角色。HTTP 客户端遇到 3xx 会返回 `Error::Http`，请直接配置最终地址。
+注册或退订的结果不确定时，SDK 会保留节点和主题、暂停该批次的心跳并阻止重复注册。
+请用 `close()` 尝试清理。退订成功后，之前延迟的注册请求仍有可能到达。
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
 可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
 gRPC 流会等待已开始的 handler，回复入队受请求超时限制。TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK。
 上述写操作失败时应检查 `join()`。TCP producer 的显式 shutdown 会取消进行中的推送 handler。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
+
+TCP 发布、广播和请求编码后的帧若超过 4 MiB，Rust 会在入队前返回 `Error::InvalidArgument`。
+其他请求和连接继续工作。收到服务端重定向时，`join()` 以 `Error::Tcp` 报告目标地址，应用自行决定是否连接。
 
 Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`、`InvalidMessage`、`Timeout`、
 `Server { code, message }`、`ChannelClosed` 和传输错误。发布成功返回 `PublishReceipt`，不表示消费者业务已完成。

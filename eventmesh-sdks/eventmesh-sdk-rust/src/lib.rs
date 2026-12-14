@@ -45,9 +45,9 @@
 //! delivery, `Ok(Some(reply))` to reply to a synchronous delivery, or `Err(_)`
 //! to report application failure. Long-lived consumers use a two-step
 //! lifecycle: `shutdown` only signals cancellation, while `join` waits for
-//! background work and reports failures. Managed HTTP consumers and webhook
-//! registrations additionally expose `close` to drain in-flight heartbeats,
-//! stop further scheduling, unregister remotely, and join local work.
+//! background work and reports failures. Managed HTTP consumers and both HTTP
+//! and gRPC webhook registrations additionally expose `close` to drain in-flight
+//! heartbeats, stop further scheduling, unregister remotely, and join local work.
 
 #![deny(missing_docs, unsafe_code)]
 

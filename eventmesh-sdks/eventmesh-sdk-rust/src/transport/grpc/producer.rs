@@ -25,7 +25,6 @@ use crate::config::{GrpcConfig, ProducerOptions};
 use crate::error::{Error, Result};
 use crate::grpc::GrpcChannel;
 use crate::message::{Message, PublishReceipt};
-use crate::model::PublishResponse;
 use crate::proto_gen::{PbCloudEvent, PbCloudEventBatch};
 use crate::transport::grpc::client::ChannelClient;
 use crate::transport::grpc::codec;
@@ -57,7 +56,8 @@ impl GrpcProducer {
             .client
             .publish(event, self.config.request_timeout())
             .await?;
-        let receipt = publish_receipt(&response, "publish failed")?;
+        let receipt =
+            PublishReceipt::from_response(codec::to_response(&response), "publish failed")?;
         debug!(kind = ?message.kind(), "published event");
         Ok(receipt)
     }
@@ -86,7 +86,7 @@ impl GrpcProducer {
             .client
             .batch_publish(PbCloudEventBatch { events }, self.config.request_timeout())
             .await?;
-        publish_receipt(&response, "batch publish failed")
+        PublishReceipt::from_response(codec::to_response(&response), "batch publish failed")
     }
 
     /// Send an event and await its reply using the configured request timeout.
@@ -114,7 +114,14 @@ impl GrpcProducer {
         }
         let event = self.encode_publish(&message)?;
         let response = self.client.request_reply(event, timeout).await?;
-        ensure_request_reply_success(codec::to_response(&response), "request/reply failed")?;
+        // Successful business replies may omit statuscode. A present but
+        // malformed status must never be interpreted as a successful reply.
+        if response
+            .attributes
+            .contains_key(crate::common::ProtocolKey::GRPC_RESPONSE_CODE)
+        {
+            codec::to_response(&response).ensure_success("request/reply failed")?;
+        }
         codec::decode_message(&response)
     }
 
@@ -129,30 +136,6 @@ impl GrpcProducer {
                 codec::from_cloudevent(event, &self.config, self.options.group())
             }
         }
-    }
-}
-
-fn publish_receipt(event: &PbCloudEvent, fallback: &str) -> Result<PublishReceipt> {
-    let response = codec::to_response(event);
-    if response.is_success() {
-        Ok(PublishReceipt::from_response(response))
-    } else {
-        Err(Error::Server {
-            code: response.code.unwrap_or(-1) as i32,
-            message: response.message.unwrap_or_else(|| fallback.into()),
-        })
-    }
-}
-
-/// Successful request/reply RPCs return the business CloudEvent directly and
-/// do not attach a `statuscode`. Error replies carry a non-zero status.
-fn ensure_request_reply_success(response: PublishResponse, fallback: &str) -> Result<()> {
-    match response.code {
-        None | Some(0) => Ok(()),
-        Some(code) => Err(Error::Server {
-            code: code as i32,
-            message: response.message.unwrap_or_else(|| fallback.into()),
-        }),
     }
 }
 
@@ -219,22 +202,5 @@ mod tests {
                 .is_err(),
             "invalid operations must not initiate an RPC"
         );
-    }
-
-    #[test]
-    fn request_reply_accepts_statusless_business_reply() {
-        assert!(
-            ensure_request_reply_success(PublishResponse::new(None, None, None), "failed").is_ok()
-        );
-    }
-
-    #[test]
-    fn request_reply_rejects_explicit_error_status() {
-        let error = ensure_request_reply_success(
-            PublishResponse::new(Some(17), Some("broker rejected".into()), None),
-            "failed",
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::Server { code: 17, .. }));
     }
 }

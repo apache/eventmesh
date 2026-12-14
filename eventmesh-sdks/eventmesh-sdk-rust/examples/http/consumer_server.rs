@@ -17,20 +17,10 @@
 
 use eventmesh::{
     config::{ConsumerOptions, Credentials, Endpoint, EndpointSet, HttpConfig},
-    message::Message,
     subscription::Subscription,
-    webhook::WebhookOptions,
-    HttpClient, MessageHandler,
+    webhook::{notification_handler, WebhookOptions},
+    HttpClient,
 };
-
-struct PrintHandler;
-
-impl MessageHandler for PrintHandler {
-    async fn handle(&self, message: Message) -> eventmesh::Result<Option<Message>> {
-        println!("received: {message:?}");
-        Ok(None)
-    }
-}
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
@@ -48,14 +38,16 @@ async fn main() -> eventmesh::Result<()> {
             WebhookOptions::new("0.0.0.0:8080".parse().unwrap())
                 .with_advertise_url("http://host.docker.internal:8080/eventmesh/callback"),
             [Subscription::new("test-topic-rust-sdk")],
-            PrintHandler,
+            notification_handler(|message| async move {
+                println!("received {message:?}");
+                Ok(())
+            }),
         )
         .await?;
-    tokio::select! {
+    let result = tokio::select! {
         result = consumer.join() => result,
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
-            consumer.close().await
-        }
-    }
+        signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
+    };
+    // Unregister even if the callback server stopped before Ctrl-C.
+    result.and(consumer.close().await)
 }

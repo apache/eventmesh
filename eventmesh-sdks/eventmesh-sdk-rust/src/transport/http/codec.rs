@@ -110,7 +110,7 @@ pub struct EventMeshRetObj {
 
 impl From<EventMeshRetObj> for PublishResponse {
     fn from(obj: EventMeshRetObj) -> Self {
-        PublishResponse::new(Some(obj.ret_code), obj.ret_msg, obj.res_time)
+        PublishResponse::new("http", Some(obj.ret_code), obj.ret_msg, obj.res_time)
     }
 }
 

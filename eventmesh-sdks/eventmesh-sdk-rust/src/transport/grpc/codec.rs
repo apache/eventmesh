@@ -242,28 +242,11 @@ pub(super) fn decode_stream_frame(event: &PbCloudEvent) -> Result<Option<Message
     if has_id && !reply_response {
         return decode_message(event).map(Some);
     }
-    if has_status {
-        let response = to_response(event);
-        let code = response
-            .code
-            .and_then(|value| i32::try_from(value).ok())
-            .ok_or_else(|| Error::Protocol {
-                transport: "grpc",
-                message: "invalid stream response statuscode".into(),
-            })?;
-        if code != 0 {
-            return Err(Error::Server {
-                code,
-                message: response.message.unwrap_or_else(|| {
-                    if reply_response {
-                        "stream reply rejected".into()
-                    } else {
-                        "stream subscription rejected".into()
-                    }
-                }),
-            });
-        }
-    }
+    to_response(event).ensure_success(if reply_response {
+        "stream reply rejected"
+    } else {
+        "stream subscription rejected"
+    })?;
     Ok(None)
 }
 
@@ -298,7 +281,7 @@ pub(crate) fn to_response(cloud_event: &PbCloudEvent) -> PublishResponse {
         .attributes
         .get(ProtocolKey::GRPC_RESPONSE_TIME)
         .and_then(|v| attr_as_str(v).parse::<i64>().ok());
-    PublishResponse::new(code, message, time)
+    PublishResponse::new("grpc", code, message, time)
 }
 
 pub(crate) fn get_seq_num(cloud_event: &PbCloudEvent) -> String {
@@ -450,11 +433,9 @@ pub(crate) fn from_cloudevent(
     }
     // Preserve typed extension values (Boolean / Integer) instead of
     // stringifying everything.
+    use crate::common::metadata::{classify, WireAttribute};
     for (k, v) in event.iter_extensions() {
-        if attrs.contains_key(k)
-            || crate::common::metadata::is_transport_property(k)
-            || crate::common::metadata::is_delivery_property(k)
-        {
+        if attrs.contains_key(k) || classify(k) != WireAttribute::Other {
             continue;
         }
         let attr = match v {
@@ -691,6 +672,25 @@ mod tests {
     fn cfg() -> GrpcConfig {
         GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
             .with_identity(Identity::default().with_env("env").with_idc("idc"))
+    }
+
+    #[test]
+    fn stream_control_frames_require_an_explicit_status() {
+        let subscription = build_subscription_event(
+            &cfg(),
+            CONSUMER_GROUP,
+            EventMeshProtocolType::EventMeshMessage,
+            None,
+            &[Subscription::new("orders")],
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_stream_frame(&subscription),
+            Err(Error::Protocol {
+                transport: "grpc",
+                ..
+            })
+        ));
     }
 
     #[test]

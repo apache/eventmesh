@@ -17,6 +17,7 @@
 
 //! Transport configuration types.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -130,7 +131,7 @@ impl Endpoint {
 
 /// A non-empty collection of HTTP endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EndpointSet(Vec<Endpoint>);
+pub struct EndpointSet(Arc<[Endpoint]>);
 
 impl EndpointSet {
     /// Construct a non-empty endpoint set.
@@ -151,7 +152,7 @@ impl EndpointSet {
                 i32::MAX
             )));
         }
-        Ok(Self(endpoints))
+        Ok(Self(endpoints.into()))
     }
 
     /// Borrow the endpoints in this set.
@@ -447,18 +448,6 @@ pub enum LoadBalance {
     WeightedRandom,
     /// Smooth weighted round-robin selection.
     WeightedRoundRobin,
-}
-
-#[cfg(feature = "http-client")]
-impl LoadBalance {
-    /// Map this policy onto the shared load-balancer strategy.
-    pub(crate) const fn to_wire(self) -> crate::common::loadbalance::LoadBalance {
-        match self {
-            Self::Random => crate::common::loadbalance::LoadBalance::Random,
-            Self::WeightedRandom => crate::common::loadbalance::LoadBalance::WeightRandom,
-            Self::WeightedRoundRobin => crate::common::loadbalance::LoadBalance::WeightRoundRobin,
-        }
-    }
 }
 
 /// gRPC client configuration.

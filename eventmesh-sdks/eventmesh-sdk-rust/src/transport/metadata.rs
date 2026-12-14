@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crate::common::metadata::is_reserved_property;
 #[cfg(any(feature = "http-client", feature = "tcp"))]
-use crate::common::metadata::{is_delivery_property, is_transport_property};
+use crate::common::metadata::{classify, WireAttribute};
 use crate::DeliveryContext;
 
 impl DeliveryContext {
@@ -56,7 +56,7 @@ impl DeliveryContext {
             "protocoldesc" => {
                 self.protocol_description.get_or_insert(value);
             }
-            _ if is_transport_property(key) || is_delivery_property(key) => {
+            _ if classify(key) != WireAttribute::Other => {
                 self.attributes.entry(key.to_string()).or_insert(value);
             }
             _ => {}
@@ -67,7 +67,7 @@ impl DeliveryContext {
     pub(crate) fn reply_attributes(&self) -> impl Iterator<Item = (&String, &String)> {
         self.attributes
             .iter()
-            .filter(|(key, _)| is_delivery_property(key))
+            .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
     }
 }
 
@@ -130,8 +130,10 @@ pub(crate) fn outbound_cloud_event(
     let removed: Vec<_> = event
         .iter_extensions()
         .map(|(key, _)| key)
-        .filter(|key| {
-            is_transport_property(key) || (!keep_reply_route && is_delivery_property(key))
+        .filter(|key| match classify(key) {
+            WireAttribute::Transport | WireAttribute::Storage => true,
+            WireAttribute::ReplyRoute => !keep_reply_route,
+            WireAttribute::Other => false,
         })
         .collect();
     for key in removed {

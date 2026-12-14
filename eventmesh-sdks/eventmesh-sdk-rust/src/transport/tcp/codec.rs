@@ -51,14 +51,6 @@ const PREFIX_LEN: usize = MAGIC_FLAG.len() + VERSION.len();
 /// Maximum frame size: 4 MiB.
 const FRAME_MAX_LENGTH: usize = 1024 * 1024 * 4;
 
-/// Header property key for the protocol type (same as
-/// `ProtocolKey::PROTOCOL_TYPE` but duplicated here so the tcp module is
-/// self-contained).
-const PROTOCOL_TYPE_KEY: &str = "protocoltype";
-
-/// CloudEvents protocol name.
-const CLOUD_EVENTS_PROTOCOL: &str = "cloudevents";
-
 /// Tokio codec for encoding/decoding EventMesh TCP frames.
 #[derive(Debug, Default)]
 pub struct TcpCodec;
@@ -66,6 +58,29 @@ pub struct TcpCodec;
 impl TcpCodec {
     pub fn new() -> Self {
         Self
+    }
+}
+
+/// Only fully encoded frames may enter the socket queue for a caller's
+/// request or write. A local encoding failure never invalidates a session.
+pub(super) struct EncodedFrame(BytesMut);
+
+impl EncodedFrame {
+    pub(super) fn new(package: Package) -> Result<Self> {
+        let mut bytes = BytesMut::new();
+        TcpCodec.encode(package, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Encoder<EncodedFrame> for TcpCodec {
+    type Error = Error;
+
+    fn encode(&mut self, frame: EncodedFrame, buf: &mut BytesMut) -> Result<()> {
+        // Framed::send flushes each write, so the empty buffer can take
+        // ownership of the encoded bytes without copying them again.
+        buf.unsplit(frame.0);
+        Ok(())
     }
 }
 
@@ -77,13 +92,9 @@ impl Encoder<Package> for TcpCodec {
         let header_bytes = serde_json::to_vec(&pkg.header)?;
 
         // --- Serialize body ---
-        let is_cloudevents = pkg
-            .header
-            .get_string_property(PROTOCOL_TYPE_KEY)
-            .map(|v| v == CLOUD_EVENTS_PROTOCOL)
-            .unwrap_or(false);
+        let is_cloudevents = super::message::is_cloudevents(&pkg);
 
-        let body_bytes = serialize_body(&pkg.body, is_cloudevents)?;
+        let body_bytes = serialize_body(pkg.body, is_cloudevents)?;
 
         let header_len = header_bytes.len();
         let body_len = body_bytes.len();
@@ -212,20 +223,20 @@ impl Decoder for TcpCodec {
 /// CloudEvents bodies (`Bytes` variant when `is_cloudevents` is true) are
 /// written as-is; everything else is JSON-serialized (or in the case of
 /// `Text`, returned as UTF-8).
-fn serialize_body(body: &PackageBody, is_cloudevents: bool) -> Result<Vec<u8>> {
+fn serialize_body(body: PackageBody, is_cloudevents: bool) -> Result<Vec<u8>> {
     Ok(match body {
         PackageBody::Empty => Vec::new(),
         PackageBody::Bytes(b) => {
             if is_cloudevents {
-                b.clone()
+                b
             } else {
-                serde_json::to_vec(b)?
+                serde_json::to_vec(&b)?
             }
         }
-        PackageBody::Text(s) => s.as_bytes().to_vec(),
+        PackageBody::Text(s) => s.into_bytes(),
         PackageBody::UserAgent(ua) => serde_json::to_vec(ua.as_ref())?,
-        PackageBody::Subscription(sub) => serde_json::to_vec(sub)?,
-        PackageBody::RedirectInfo(ri) => serde_json::to_vec(ri)?,
+        PackageBody::Subscription(sub) => serde_json::to_vec(&sub)?,
+        PackageBody::RedirectInfo(ri) => serde_json::to_vec(&ri)?,
     })
 }
 

@@ -201,10 +201,13 @@ topic 不能为空白，builder 必须提供 content，但构造阶段允许空�
 | `get_prop("datacontenttype")` | `data_content_type()` / builder `data_content_type(...)` |
 | `get_prop("protocoldesc")` | `delivery_context().and_then(|c| c.protocol_description())` |
 | 收到的 `cluster`、`req0*` / `rsp0*` 等已知路由字段 | `delivery_context().and_then(|c| c.attribute("cluster"))` 等只读访问 |
+| `get_prop("queueoffset")` 等存储属性 | `delivery_context().and_then(|c| c.attribute("queueoffset"))` |
 | 每条消息设置 `sys`、`username`、`passwd`、`token` | 在目标客户端的 `Identity` / `Credentials` 中配置 |
 
 保留字段名称不能作为原生业务属性注入：builder 的 `prop` / `props` 在 `build()` 时报错，
 `set_prop` / `with_property` 立即返回 `Error::InvalidArgument`，调用处需要处理 `Result`。
+`queueid`、`queueoffset`、`messageid`、`destination` 以及已知存储时间和位置字段只描述本次投递。
+转发和回复都会移除这类字段。需要持久保留的业务标识请使用独立业务键。
 完整保留名称分类见 [common/metadata.rs](src/common/metadata.rs)。
 
 本地构造的消息没有 `DeliveryContext`。重新发布收到的原生消息时，SDK 忽略该上下文，
@@ -401,13 +404,15 @@ TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevent
 | 角色 | 关闭方式 | 迁移注意事项 |
 | --- | --- | --- |
 | `GrpcStreamConsumer` | `shutdown()`，然后 `join().await` | shutdown 只发停止信号；join 等待包括已开始 handler 在内的任务并报告失败 |
-| `GrpcWebhookConsumer` | 先 `unsubscribe(subscriptions, url).await`，再 shutdown/join | 不会自动取消远端 webhook 注册；保存订阅列表与 URL |
+| `GrpcWebhookConsumer` | `close().await` | 按 URL 注销已确认订阅并等待心跳任务结束。可再次 close 重试失败项 |
 | `HttpConsumer` / `WebhookRegistration` | 需要远端清理时 `close().await` | 等待已提交心跳，停止调度，取消已跟踪注册，再等待本地任务；失败的取消可再次 close 重试 |
 | `TcpConsumer` | `shutdown()`，然后 `join().await` | 需要先取消全部订阅时调用 `unsubscribe_all().await` |
 | `TcpProducer` | `shutdown().await`，然后 `join().await` | shutdown 本身是异步方法，join 仍用于观察终止失败 |
 
 旧 `subscribe_webhook(items, url)` 迁移到 `GrpcWebhookConsumer::new(channel, ConsumerOptions::new(group)).await?`
-再调用 `subscribe(items, url).await?`。该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
+再调用 `subscribe(items, url).await?`。同一批次的主题必须唯一。活动主题不能直接变更模式或投递类型。
+gRPC 心跳或重新注册收到明确拒绝或无效业务码时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
+该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
 HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `DeliveryType::Sync`，整批都会在本地返回 `Error::Unsupported`。
 gRPC 发布的 CloudEvent 不支持通过 webhook 还原。Runtime 回调仅携带业务数据，缺失事件标识、来源等必填属性。
@@ -417,7 +422,7 @@ HTTP 发布的 CloudEvent 无法直接投递到 gRPC 流，即使发布成功也
 参见 [完整 gRPC webhook 注册及清理示例](examples/grpc/webhook_consumer.rs)。
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
-HTTP 的 `shutdown()` / `join()` 仅停止本地工作，与执行远端清理的 `close()` 不同；
+对于 HTTP 和 gRPC webhook，`shutdown()` 只停止本地任务，`join()` 等待任务结束，`close()` 还会清理远端注册。
 HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
 HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但不会撤销 Runtime 已接受的订阅。
 
@@ -441,12 +446,22 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
 用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 一次注册一个回调的所有主题。
 同一节点上分次注册可能使已有消费者停止收消息，部分退订可能删除整个组。
-完全相同的订阅在本地直接成功。已有主题变更投递模式、没有空闲端点时新增订阅，以及对同节点批次部分退订，
+已确认的相同订阅在本地直接成功。已有主题变更投递模式、没有空闲端点时新增订阅，以及对同节点批次部分退订，
 都会返回 `Error::Unsupported`。使用独立消费组管理需要分别增删的主题。
-心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持。
+心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
+注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
+同一句柄再次注册受影响主题会返回 `Error::Unsupported`。请调用 `close().await` 尝试清理，避免重复注册。
+HTTP 托管回调可使用 `webhook::notification_handler` 包装返回 `Result<()>` 的异步闭包。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
+
+TCP 发布、广播和请求若编码后超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
+若服务器发送重定向，`join()` 会通过 `Error::Tcp` 报告目标地址，应用决定如何建立新连接。
+TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知时返回 `Error::Protocol`，
+未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
+JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
+推送解码失败时不调用 handler，也不发送 ACK。若未启用重连或重连次数耗尽，`join()` 返回原始解码错误。
 
 TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避从 1 秒到最多 30 秒；
 通过 `TcpConfig::with_reconnect(ReconnectPolicy::...)` 调整。handler 返回错误或发生可展开 panic 时，

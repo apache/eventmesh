@@ -21,6 +21,7 @@
 /// publish / subscribe / unsubscribe / heartbeat operations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishResponse {
+    transport: &'static str,
     /// Numeric response code (`status_code` attribute). `0` means success.
     pub code: Option<i64>,
     /// Human-readable response message.
@@ -30,8 +31,14 @@ pub struct PublishResponse {
 }
 
 impl PublishResponse {
-    pub fn new(code: Option<i64>, message: Option<String>, time: Option<i64>) -> Self {
+    pub fn new(
+        transport: &'static str,
+        code: Option<i64>,
+        message: Option<String>,
+        time: Option<i64>,
+    ) -> Self {
         Self {
+            transport,
             code,
             message,
             time,
@@ -44,6 +51,25 @@ impl PublishResponse {
     /// so that garbled / incomplete responses can never masquerade as `Ok`.
     pub fn is_success(&self) -> bool {
         self.code == Some(0)
+    }
+
+    /// Control operations and publish receipts require an explicit status.
+    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+    pub(crate) fn ensure_success(&self, fallback: &str) -> crate::Result<()> {
+        if self.is_success() {
+            return Ok(());
+        }
+        let code = self
+            .code
+            .and_then(|code| i32::try_from(code).ok())
+            .ok_or_else(|| crate::Error::Protocol {
+                transport: self.transport,
+                message: format!("{fallback}: missing or invalid response code"),
+            })?;
+        Err(crate::Error::Server {
+            code,
+            message: self.message.clone().unwrap_or_else(|| fallback.to_owned()),
+        })
     }
 }
 
@@ -63,13 +89,13 @@ mod tests {
 
     #[test]
     fn success_only_when_explicit_zero() {
-        assert!(PublishResponse::new(Some(0), None, None).is_success());
-        assert!(!PublishResponse::new(Some(1), None, None).is_success());
+        assert!(PublishResponse::new("grpc", Some(0), None, None).is_success());
+        assert!(!PublishResponse::new("grpc", Some(1), None, None).is_success());
     }
 
     #[test]
     fn missing_code_is_not_success() {
-        assert!(!PublishResponse::new(None, None, None).is_success());
+        assert!(!PublishResponse::new("grpc", None, None, None).is_success());
         assert!(!PublishResponse::default().is_success());
     }
 }

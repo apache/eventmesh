@@ -124,6 +124,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     let mut current = text_event("request");
     current.set_extension("correlation99id", "current-request");
     current.set_extension("reply99to99client", "current-client");
+    current.set_extension("queueoffset", "42");
     current.set_extension("tenant", "request-tenant");
     let reply = EventBuilderV10::new()
         .id("reply")
@@ -136,6 +137,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         )
         .extension("correlation99id", "foreign-request")
         .extension("reply99to99client", "foreign-client")
+        .extension("queueid", "old")
         .extension("username", "foreign-user")
         .extension("tenant", "reply-tenant")
         .build()
@@ -161,6 +163,8 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         "current-client"
     );
     assert!(decoded.extension("username").is_none());
+    assert!(decoded.extension("queueid").is_none());
+    assert!(decoded.extension("queueoffset").is_none());
 }
 
 #[test]
@@ -180,6 +184,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("username", "old-user")
         .extension("sys", "old-client")
         .extension("correlation99id", "old-route")
+        .extension("queueoffset", "42")
+        .extension("messageid", "broker-id")
         .extension("tenant", "store-a")
         .extension("requestid", "business-request")
         .build()
@@ -203,6 +209,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         );
         assert!(outbound.extension("token").is_none());
         assert!(outbound.extension("correlation99id").is_none());
+        assert!(outbound.extension("queueoffset").is_none());
+        assert!(outbound.extension("messageid").is_none());
         assert_ne!(
             outbound
                 .extension("username")
@@ -219,6 +227,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         );
     }
     assert_eq!(event.extension("token").unwrap().to_string(), "old-secret");
+    assert_eq!(event.extension("queueoffset").unwrap().to_string(), "42");
     assert_eq!(
         event.extension("correlation99id").unwrap().to_string(),
         "old-route"
@@ -245,8 +254,14 @@ fn cloud_event_reply_uses_current_request_routing() {
         crate::proto_gen::attr_str("current-request"),
     );
     let mut reply = text_event("foreign-reply");
+    request
+        .attributes
+        .insert("queueid".into(), crate::proto_gen::attr_str("3"));
+    reply.set_extension("queueoffset", "old");
     reply.set_extension("correlation99id", "foreign-request");
     let result = build_reply(&Message::CloudEvent(reply), &request, &config()).unwrap();
+    assert!(!result.attributes.contains_key("queueid"));
+    assert!(!result.attributes.contains_key("queueoffset"));
     assert_eq!(
         crate::proto_gen::attr_as_str(&result.attributes["correlation99id"]),
         "current-request"

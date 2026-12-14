@@ -17,6 +17,33 @@
 
 //! Semantic HTTP webhook acknowledgement helpers.
 
+/// Adapt an asynchronous notification callback for a managed webhook.
+///
+/// Requires `http-server`. Pass the result to [`crate::HttpClient::consumer`] or
+/// [`WebhookServer::bind`]. A successful callback acknowledges the message.
+/// Returning an error requests redelivery from the Runtime. Webhooks have no
+/// reply channel, so the callback returns [`crate::Result<()>`].
+///
+/// ```
+/// use eventmesh::webhook::notification_handler;
+///
+/// let handler = notification_handler(|message| async move {
+///     println!("received {:?}", message.kind());
+///     Ok(())
+/// });
+/// ```
+#[cfg(feature = "http-server")]
+pub fn notification_handler<F, Fut>(callback: F) -> impl crate::MessageHandler
+where
+    F: Fn(crate::Message) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = crate::Result<()>> + Send + 'static,
+{
+    move |message| {
+        let result = callback(message);
+        async move { result.await.map(|()| None) }
+    }
+}
+
 /// Network settings for an SDK-managed HTTP webhook consumer.
 #[cfg(feature = "http-server")]
 #[derive(Debug, Clone)]

@@ -17,46 +17,58 @@
 
 //! Connection establishment, HELLO handshake, and reconnect supervision.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::SinkExt;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{watch, Mutex};
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::config::ReconnectPolicy;
+use crate::config::TcpConfig;
 use crate::error::{Error, Result};
 
 use super::super::codec::TcpCodec;
 use super::super::frame::{Command, UserAgent};
 use super::super::message;
-use super::dispatcher::{OutboundCommand, PendingKey, RpcDispatcher};
-use super::driver::{IoExitReason, SocketDriver};
-use super::InboundPackage;
+use super::dispatcher::RpcDispatcher;
+use super::driver::{DriverChannels, IoExitReason, SocketDriver};
+use super::{deadline_after, DeliveryFailure};
 
 #[derive(Debug)]
 pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) active: bool,
     pub(super) socket_cancel: CancellationToken,
+    /// Belongs to this generation only. A recovered delivery failure must
+    /// never replace the reason a later session terminates.
+    pub(super) delivery_failure: Option<DeliveryFailure>,
 }
 
-pub(super) struct ConnectionSupervisor;
+/// Owns the connection's configuration, channels and shared lifecycle state
+/// across all socket generations.
+pub(super) struct ConnectionSupervisor {
+    pub(super) config: TcpConfig,
+    pub(super) user_agent: UserAgent,
+    pub(super) channels: DriverChannels,
+    pub(super) reconnect_tx: watch::Sender<u64>,
+    pub(super) state: Arc<Mutex<ConnectionState>>,
+    pub(super) deliver_orphan_responses: Arc<AtomicBool>,
+    pub(super) cancel: CancellationToken,
+    #[cfg(test)]
+    pub(super) alive: Arc<AtomicBool>,
+}
 
 impl ConnectionSupervisor {
-    pub(super) async fn establish(
-        addr: &str,
-        port: u16,
-        user_agent: &UserAgent,
-        connect_timeout: Duration,
-        control_timeout: Duration,
-    ) -> Result<Framed<TcpStream, TcpCodec>> {
-        let peer = format!("{addr}:{port}");
+    pub(super) async fn establish(&self) -> Result<Framed<TcpStream, TcpCodec>> {
+        let peer = self.config.endpoint().authority();
+        let connect_timeout = self.config.connect_timeout();
+        let control_timeout = self.config.control_timeout();
         debug!(%peer, "connecting TCP");
         let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&peer))
             .await
@@ -65,8 +77,8 @@ impl ConnectionSupervisor {
 
         let mut framed = Framed::new(stream, TcpCodec::new());
         debug!("sending HELLO");
-        let deadline = Self::deadline_after(control_timeout)?;
-        tokio::time::timeout_at(deadline, framed.send(message::hello(user_agent)))
+        let deadline = deadline_after(control_timeout)?;
+        tokio::time::timeout_at(deadline, framed.send(message::hello(&self.user_agent)))
             .await
             .map_err(|_| Error::Timeout(control_timeout))??;
 
@@ -94,59 +106,47 @@ impl ConnectionSupervisor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run(
-        addr: String,
-        port: u16,
-        user_agent: UserAgent,
-        heartbeat_interval: Duration,
-        connect_timeout: Duration,
-        control_timeout: Duration,
-        reconnect: ReconnectPolicy,
-        mut framed: Framed<TcpStream, TcpCodec>,
-        mut outbound_rx: mpsc::Receiver<OutboundCommand>,
-        inbound_tx: mpsc::Sender<InboundPackage>,
-        reconnect_tx: watch::Sender<u64>,
-        mut pending_cancel_rx: mpsc::UnboundedReceiver<PendingKey>,
-        state: Arc<Mutex<ConnectionState>>,
-        deliver_orphan_responses: Arc<AtomicBool>,
-        cancel: CancellationToken,
-        alive: Arc<AtomicBool>,
-    ) -> Result<()> {
+    pub(super) async fn run(mut self, mut framed: Framed<TcpStream, TcpCodec>) -> Result<()> {
         let mut dispatcher = RpcDispatcher::new();
+        let reconnect = self.config.reconnect();
         loop {
             let (generation, socket_cancel) = {
-                let state = state.lock().await;
+                let state = self.state.lock().await;
                 (state.generation, state.socket_cancel.clone())
             };
-            let reason = SocketDriver::run(
-                &mut framed,
-                &mut outbound_rx,
-                &mut pending_cancel_rx,
-                &inbound_tx,
-                &mut dispatcher,
-                &deliver_orphan_responses,
+            // Consuming the driver releases the old socket before backoff
+            // or another HELLO, allowing unacknowledged deliveries to recover.
+            let reason = SocketDriver {
+                framed,
                 generation,
-                heartbeat_interval,
-                control_timeout,
-                &socket_cancel,
-            )
+                cancel: socket_cancel,
+                config: &self.config,
+                channels: &mut self.channels,
+                dispatcher: &mut dispatcher,
+                deliver_orphan_responses: &self.deliver_orphan_responses,
+            }
+            .run()
             .await;
 
-            // Release the old session before backoff or another HELLO. Keeping
-            // its socket alive would strand unacknowledged deliveries there.
-            drop(framed);
-            {
-                let mut state = state.lock().await;
+            let delivery_failure = {
+                let mut state = self.state.lock().await;
                 state.active = false;
                 state.generation = state.generation.wrapping_add(1);
-                alive.store(false, Ordering::Release);
+                #[cfg(test)]
+                self.alive.store(false, Ordering::Release);
                 dispatcher.connection_lost();
-                while outbound_rx.try_recv().is_ok() {}
-            }
+                while self.channels.outbound_rx.try_recv().is_ok() {}
+                state.delivery_failure.take()
+            };
 
             match reason {
-                IoExitReason::Cancelled if !cancel.is_cancelled() => {
+                IoExitReason::Redirect(info) => {
+                    return Err(Error::Tcp(format!(
+                        "server redirected TCP session to {}:{}",
+                        info.ip, info.port
+                    )));
+                }
+                IoExitReason::Cancelled if !self.cancel.is_cancelled() => {
                     debug!("socket closed for consumer recovery");
                 }
                 IoExitReason::Cancelled | IoExitReason::AllSendersDropped => {
@@ -157,13 +157,18 @@ impl ConnectionSupervisor {
                 }
             }
 
-            if cancel.is_cancelled() {
+            if self.cancel.is_cancelled() {
                 return Ok(());
             }
             if !reconnect.enabled() {
-                return Err(Error::ChannelClosed(
-                    "TCP session ended with reconnect disabled".into(),
-                ));
+                let reason = match delivery_failure {
+                    Some(DeliveryFailure::Decode(error)) => return Err(error),
+                    Some(DeliveryFailure::Processing(error)) => {
+                        format!("TCP session ended with reconnect disabled: {error}")
+                    }
+                    None => "TCP session ended with reconnect disabled".into(),
+                };
+                return Err(Error::ChannelClosed(reason));
             }
 
             let mut backoff = reconnect.initial_backoff();
@@ -176,13 +181,16 @@ impl ConnectionSupervisor {
                         "max reconnect attempts ({}) exceeded, giving up",
                         reconnect.max_retries()
                     );
-                    return Err(Error::Tcp("TCP reconnect attempts exhausted".into()));
+                    return Err(match delivery_failure {
+                        Some(DeliveryFailure::Decode(error)) => error,
+                        _ => Error::Tcp("TCP reconnect attempts exhausted".into()),
+                    });
                 }
 
                 debug!(attempt, ?backoff, "reconnect backoff");
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {
+                    _ = self.cancel.cancelled() => {
                         debug!("cancelled during reconnect backoff");
                         return Ok(());
                     }
@@ -192,32 +200,27 @@ impl ConnectionSupervisor {
 
                 let result = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {
+                    _ = self.cancel.cancelled() => {
                         debug!("cancelled during reconnect attempt");
                         return Ok(());
                     }
-                    result = Self::establish(
-                        &addr,
-                        port,
-                        &user_agent,
-                        connect_timeout,
-                        control_timeout,
-                    ) => result,
+                    result = self.establish() => result,
                 };
 
                 match result {
                     Ok(new_framed) => {
-                        info!(attempt, peer = %format!("{addr}:{port}"), "TCP reconnected");
+                        info!(attempt, peer = %self.config.endpoint().authority(), "TCP reconnected");
                         let generation = {
-                            let mut state = state.lock().await;
-                            state.socket_cancel = cancel.child_token();
+                            let mut state = self.state.lock().await;
+                            state.socket_cancel = self.cancel.child_token();
                             state.active = true;
                             state.generation
                         };
-                        alive.store(true, Ordering::Release);
+                        #[cfg(test)]
+                        self.alive.store(true, Ordering::Release);
                         // Retain the newest generation even if the consumer
                         // is still handling a delivery from an older socket.
-                        reconnect_tx.send_replace(generation);
+                        self.reconnect_tx.send_replace(generation);
                         framed = new_framed;
                         break;
                     }
@@ -225,11 +228,5 @@ impl ConnectionSupervisor {
                 }
             }
         }
-    }
-
-    fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
-        tokio::time::Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::InvalidArgument("TCP timeout is too large".into()))
     }
 }

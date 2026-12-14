@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::message::{Message, PublishReceipt};
 use crate::transport::task::BackgroundTask;
 use crate::transport::tcp::connection::TcpConnection;
-use crate::transport::tcp::delivery::{decode_message, dispatch};
+use crate::transport::tcp::delivery::dispatch;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
 use crate::transport::validation::validate_tcp_publish;
@@ -39,6 +39,10 @@ use crate::MessageHandler;
 ///
 /// Created via [`crate::tcp::TcpClient::producer`], which opens a TCP connection, performs
 /// the HELLO handshake (role = pub), and starts the background heartbeat.
+///
+/// Publishing, broadcasting, and sending a request validate the encoded frame
+/// before queueing. Exceeding the 4 MiB limit returns [`Error::InvalidArgument`]
+/// without interrupting other requests or closing the socket.
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,
     request_timeout: std::time::Duration,
@@ -59,19 +63,8 @@ impl TcpProducer {
             config.endpoint().port(),
             "pub",
         );
-        let conn = Arc::new(
-            TcpConnection::connect(
-                &config.endpoint().authority_host(),
-                config.endpoint().port(),
-                &user_agent,
-                config.heartbeat_interval(),
-                config.connect_timeout(),
-                config.control_timeout(),
-                config.reconnect().clone(),
-            )
-            .await?,
-        );
         let request_timeout = config.request_timeout();
+        let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
 
         Ok(Self {
             conn,
@@ -88,10 +81,10 @@ impl TcpProducer {
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
         let package = encode_outbound(&message, Command::AsyncMessageToServer)?;
         let response = self.conn.io(package, self.request_timeout).await?;
-        check_response(&response)?;
-        Ok(PublishReceipt::from_response(message::response_from_pkg(
-            &response,
-        )))
+        PublishReceipt::from_response(
+            message::response_from_pkg(&response),
+            "TCP operation failed",
+        )
     }
 
     /// Broadcast a message, waiting for its local socket write without a server ACK.
@@ -112,6 +105,11 @@ impl TcpProducer {
     /// are encoded as decimal strings for the Java Runtime's request path.
     /// A boolean or a string that cannot be parsed as an `i64` millisecond
     /// count returns [`Error::InvalidMessage`] before sending the request.
+    ///
+    /// A reply with an absent or unknown `protocoltype` returns [`Error::Protocol`].
+    /// Receiving a CloudEvent without `cloud_events` returns [`Error::Unsupported`].
+    /// [`Error::Codec`] retains the original JSON error. An unexpected body or
+    /// invalid native field returns [`Error::InvalidMessage`].
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
         self.request_reply_with_timeout(message, self.request_timeout)
             .await
@@ -134,9 +132,8 @@ impl TcpProducer {
         }
         let package = encode_outbound(&message, Command::RequestToServer)?;
         let response = self.conn.io(package, timeout).await?;
-        check_response(&response)?;
-        decode_message(&response)
-            .ok_or_else(|| Error::InvalidMessage("failed to decode TCP reply".into()))
+        message::response_from_pkg(&response).ensure_success("TCP operation failed")?;
+        message::decode_message(&response)
     }
 
     /// Register the publisher push handler inside the transport lifecycle.
@@ -156,16 +153,13 @@ impl TcpProducer {
         let connection = self.conn.clone();
         let shutdown = self.response_shutdown.clone();
         *task = Some(BackgroundTask::new(tokio::spawn(async move {
-            let mut last_failure = None;
-            let result = loop {
+            loop {
                 let delivery = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => break Ok(()),
+                    _ = shutdown.cancelled() => break,
                     delivery = inbound.recv() => match delivery {
                         Some(delivery) => delivery,
-                        None => break Err(last_failure.unwrap_or_else(|| {
-                            Error::ChannelClosed("TCP publisher connection closed".into())
-                        })),
+                        None => break,
                     },
                 };
                 if delivery.package.header.cmd != Command::ResponseToClient {
@@ -173,17 +167,18 @@ impl TcpProducer {
                 }
                 let handled = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => break Ok(()),
+                    _ = shutdown.cancelled() => break,
                     result = dispatch(&delivery, &connection, &handler, Command::ResponseToClientAck) => result,
                 };
                 if let Err(error) = handled {
-                    warn!(%error, "publisher handler failed; recovering without ACK");
-                    last_failure = Some(error);
-                    connection.request_reconnect(delivery.generation).await;
+                    warn!(%error, "publisher push delivery failed, recovering without ACK");
+                    connection
+                        .request_reconnect(delivery.generation, error)
+                        .await;
                 }
-            };
+            }
             connection.shutdown().await;
-            result
+            Ok(())
         })));
         Ok(())
     }
@@ -199,19 +194,15 @@ impl TcpProducer {
     }
 
     /// Await terminal transport/handler errors without losing them on cancellation.
+    /// A server redirect ends the session and reports the target in [`Error::Tcp`].
+    /// If a pushed response cannot be decoded and reconnect is disabled or
+    /// exhausted, this returns the original decoding error.
     pub async fn join(&self) -> Result<()> {
         let mut task = self.response_driver.lock().await;
-        if let Some(task) = task.as_mut() {
-            task.wait().await;
+        match task.as_mut() {
+            Some(driver) => self.conn.join_driver(driver).await,
+            None => self.conn.wait_for_shutdown().await,
         }
-        let connection_result = self.conn.wait_for_shutdown().await;
-        let handler_result = match task.as_mut().and_then(BackgroundTask::take_result) {
-            Some(result) => result.map_err(|error| {
-                Error::Tcp(format!("TCP publisher response task failed: {error}"))
-            })?,
-            None => Ok(()),
-        };
-        handler_result.and(connection_result)
     }
 }
 
@@ -224,20 +215,6 @@ fn encode_outbound(message: &Message, command: Command) -> Result<super::frame::
         #[cfg(feature = "cloud_events")]
         Message::CloudEvent(event) => message::build_cloud_event_package(event, command),
     }
-}
-
-fn check_response(package: &super::frame::Package) -> Result<()> {
-    if package.header.code != 0 {
-        return Err(Error::Server {
-            code: package.header.code,
-            message: package
-                .header
-                .desc
-                .clone()
-                .unwrap_or_else(|| "TCP operation failed".into()),
-        });
-    }
-    Ok(())
 }
 
 impl Drop for TcpProducer {

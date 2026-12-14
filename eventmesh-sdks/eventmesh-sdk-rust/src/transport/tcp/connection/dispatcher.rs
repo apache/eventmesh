@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Result;
 
+use super::super::codec::EncodedFrame;
 use super::super::frame::{Command, Package};
 
 /// Socket generation, expected response command, and request sequence.
@@ -31,11 +32,11 @@ pub(super) type PendingKey = (u64, Command, String);
 pub(super) enum OutboundCommand {
     Send(Package),
     SendAndFlush {
-        package: Package,
+        frame: EncodedFrame,
         completion_tx: oneshot::Sender<Result<()>>,
     },
     Request {
-        package: Package,
+        frame: EncodedFrame,
         key: PendingKey,
         response_tx: oneshot::Sender<Package>,
     },

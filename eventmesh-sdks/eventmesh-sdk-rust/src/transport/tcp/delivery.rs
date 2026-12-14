@@ -15,45 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Dialect decoding and session-bound handler execution shared by TCP roles.
+//! Session-bound handler execution and replies shared by TCP roles.
 
 use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt;
 
-use super::connection::{InboundPackage, TcpConnection};
+use super::connection::{DeliveryFailure, InboundPackage, TcpConnection};
 use super::frame::{Command, Package};
 use super::message;
 use crate::error::{Error, Result};
 use crate::message::Message;
 use crate::MessageHandler;
-
-pub(crate) fn decode_message(pkg: &Package) -> Option<Message> {
-    if message::is_cloudevents(pkg) {
-        #[cfg(feature = "cloud_events")]
-        return message::parse_cloud_event(&pkg.body).map(Message::CloudEvent);
-        #[cfg(not(feature = "cloud_events"))]
-        return None;
-    }
-
-    if !message::is_event_mesh_message(pkg) {
-        return None;
-    }
-
-    let mut message = message::parse_message(&pkg.body)?;
-    if let Some(context) = message.delivery_context.as_mut() {
-        for (key, value) in &pkg.header.properties {
-            context.insert_missing(
-                key,
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| value.to_string()),
-            );
-        }
-    }
-    Some(Message::EventMesh(message))
-}
 
 pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
     match message {
@@ -68,9 +41,9 @@ pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
 }
 
 pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -> Result<()> {
-    #[cfg(feature = "cloud_events")]
-    use crate::common::metadata::is_delivery_property;
     use crate::common::metadata::is_reserved_property;
+    #[cfg(feature = "cloud_events")]
+    use crate::common::metadata::{classify, WireAttribute};
 
     match reply {
         Message::EventMesh(reply) => {
@@ -110,7 +83,7 @@ pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -
             // foreign delivery routing, including keys absent on this request.
             let stale: Vec<_> = reply
                 .iter_extensions()
-                .filter(|(key, _)| is_delivery_property(key))
+                .filter(|(key, _)| classify(key) != WireAttribute::Other)
                 .map(|(key, _)| key.to_owned())
                 .collect();
             for key in stale {
@@ -119,15 +92,19 @@ pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -
             match request {
                 Message::EventMesh(request) => {
                     for (key, value) in native_reply_attributes(request) {
-                        if is_delivery_property(&key) || reply.extension(&key).is_none() {
+                        if classify(&key) == WireAttribute::ReplyRoute
+                            || reply.extension(&key).is_none()
+                        {
                             reply.set_extension(&key, value);
                         }
                     }
                 }
                 Message::CloudEvent(request) => {
                     for (key, value) in request.iter_extensions() {
-                        if is_delivery_property(key) || reply.extension(key).is_none() {
-                            reply.set_extension(key, value.clone());
+                        match classify(key) {
+                            WireAttribute::Transport | WireAttribute::Storage => continue,
+                            WireAttribute::Other if reply.extension(key).is_some() => continue,
+                            _ => reply.set_extension(key, value.clone()),
                         }
                     }
                 }
@@ -167,12 +144,11 @@ pub(super) async fn dispatch<H: MessageHandler>(
     connection: &TcpConnection,
     handler: &H,
     ack: Command,
-) -> Result<()> {
+) -> std::result::Result<(), DeliveryFailure> {
     if !connection.is_generation_active(delivery.generation).await {
         return Ok(());
     }
-    let message = decode_message(&delivery.package)
-        .ok_or_else(|| Error::InvalidMessage("failed to decode TCP delivery".into()))?;
+    let message = message::decode_message(&delivery.package).map_err(DeliveryFailure::Decode)?;
     let request =
         (delivery.package.header.cmd == Command::RequestToClient).then(|| message.clone());
     let handled = AssertUnwindSafe(async { handler.handle(message).await })
@@ -186,7 +162,7 @@ pub(super) async fn dispatch<H: MessageHandler>(
                 .copied()
                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("non-string panic payload");
-            return Err(Error::Tcp(format!("TCP handler panicked: {reason}")));
+            return Err(Error::Tcp(format!("TCP handler panicked: {reason}")).into());
         }
     };
     // A handler may outlive its socket. Report the failed write even during
@@ -194,7 +170,8 @@ pub(super) async fn dispatch<H: MessageHandler>(
     if !connection.is_generation_active(delivery.generation).await {
         return Err(Error::ChannelClosed(
             "TCP delivery socket closed while handling message".into(),
-        ));
+        )
+        .into());
     }
     let reply = if let Some(mut reply) = reply {
         if let Some(request) = request.as_ref() {
@@ -211,6 +188,7 @@ pub(super) async fn dispatch<H: MessageHandler>(
             message::ack(ack, &delivery.package),
         )
         .await
+        .map_err(DeliveryFailure::Processing)
 }
 
 #[cfg(all(test, feature = "cloud_events"))]
@@ -291,17 +269,5 @@ mod tests {
             reply.delivery_context().unwrap().attribute("cluster"),
             Some("current")
         );
-    }
-
-    #[test]
-    fn business_deliveries_require_an_explicit_supported_dialect() {
-        let native = crate::EventMeshMessage::new("orders", "payload").unwrap();
-        let mut package =
-            message::build_message_package(&native, Command::AsyncMessageToClient).unwrap();
-        assert!(decode_message(&package).is_some());
-        package.header.properties.remove("protocoltype");
-        assert!(decode_message(&package).is_none());
-        package.header.set_property("protocoltype", "unknown");
-        assert!(decode_message(&package).is_none());
     }
 }

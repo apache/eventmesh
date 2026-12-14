@@ -36,12 +36,10 @@ use crate::error::Result;
 #[cfg(feature = "http-server")]
 use crate::subscription::Subscription;
 #[cfg(feature = "http-server")]
-use crate::transport::http::consumer::combine_cleanup_results;
-#[cfg(feature = "http-server")]
 use crate::transport::http::WebhookServer;
 pub use crate::transport::http::{HttpClient, HttpProducer, WebhookRegistration};
 #[cfg(feature = "http-server")]
-use crate::transport::task::BackgroundTask;
+use crate::transport::task::{combine_cleanup_results, BackgroundTask};
 #[cfg(feature = "http-server")]
 use crate::webhook::WebhookOptions;
 #[cfg(feature = "http-server")]
@@ -66,12 +64,16 @@ impl HttpClient {
     /// returned consumer owns the axum server, runtime registrations, and
     /// heartbeat task as one lifecycle.
     /// Requires the `http-server` feature (also included by `http`).
+    /// Use [`crate::webhook::notification_handler`] for a callback returning
+    /// `Result<()>`. Webhooks cannot deliver a business reply.
     ///
     /// Register all topics for this group together. Runtime can stop delivering
     /// to the group if it receives a second registration on the same node.
     /// Use a dedicated consumer group per handle.
     ///
-    /// Cancelling startup stops the local callback server and heartbeat task.
+    /// If registration fails after a possible remote change, startup attempts
+    /// to unregister before returning. A second failure is reported through
+    /// [`Error::Cleanup`]. Cancelling startup stops local tasks only.
     /// A registration already accepted by the runtime is not rolled back by
     /// cancellation.
     #[cfg(feature = "http-server")]
@@ -117,21 +119,21 @@ impl HttpClient {
             .subscribe_all(subscriptions, consumer.webhook_url.clone())
             .await
         {
-            consumer.shutdown();
-            let _ = consumer.join().await;
-            return Err(error);
+            return Err(match consumer.close().await {
+                Ok(()) => error,
+                Err(cleanup) => Error::Cleanup {
+                    operation: Box::new(error),
+                    shutdown: Box::new(cleanup),
+                },
+            });
         }
 
         let server_finished = consumer.server_handle.lock().await.is_finished();
         if server_finished {
-            consumer.shutdown();
-            let _ = consumer.registration.unsubscribe_all().await;
-            return match consumer.join().await {
-                Err(error) => Err(error),
-                Ok(()) => Err(Error::ChannelClosed(
-                    "HTTP webhook server stopped during consumer startup".into(),
-                )),
-            };
+            consumer.close().await?;
+            return Err(Error::ChannelClosed(
+                "HTTP webhook server stopped during consumer startup".into(),
+            ));
         }
 
         Ok(consumer)
@@ -239,13 +241,13 @@ fn server_join_error(error: tokio::task::JoinError) -> Error {
 mod tests {
     use super::*;
     use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     #[derive(Clone)]
     struct RuntimeState {
         codes: Arc<Mutex<Vec<i32>>>,
-        reject_subscribe: Arc<AtomicBool>,
+        subscribe_code: i32,
         rejected_unsubscribes_remaining: Arc<AtomicUsize>,
     }
 
@@ -259,8 +261,6 @@ mod tests {
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
         state.codes.lock().await.push(code);
-        let reject_subscribe = code == crate::common::status_code::RequestCode::SUBSCRIBE
-            && state.reject_subscribe.load(Ordering::Relaxed);
         let reject_unsubscribe = if code == crate::common::status_code::RequestCode::UNSUBSCRIBE {
             let counter = &state.rejected_unsubscribes_remaining;
             let mut remaining = counter.load(Ordering::Relaxed);
@@ -281,7 +281,9 @@ mod tests {
         } else {
             false
         };
-        let ret_code = if reject_subscribe || reject_unsubscribe {
+        let ret_code = if code == crate::common::status_code::RequestCode::SUBSCRIBE {
+            state.subscribe_code
+        } else if reject_unsubscribe {
             17
         } else {
             0
@@ -290,7 +292,7 @@ mod tests {
     }
 
     async fn mock_runtime(
-        reject_subscribe: bool,
+        subscribe_code: i32,
         rejected_unsubscribes: usize,
     ) -> (HttpClient, Arc<Mutex<Vec<i32>>>, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -298,7 +300,7 @@ mod tests {
         let codes = Arc::new(Mutex::new(Vec::new()));
         let state = RuntimeState {
             codes: Arc::clone(&codes),
-            reject_subscribe: Arc::new(AtomicBool::new(reject_subscribe)),
+            subscribe_code,
             rejected_unsubscribes_remaining: Arc::new(AtomicUsize::new(rejected_unsubscribes)),
         };
         let task = tokio::spawn(async move {
@@ -380,7 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_consumer_binds_before_registering() {
-        let (client, codes, runtime) = mock_runtime(false, 0).await;
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = occupied.local_addr().unwrap();
 
@@ -403,32 +405,42 @@ mod tests {
 
     #[tokio::test]
     async fn managed_consumer_serves_and_unregisters_on_close() {
-        let (client, codes, runtime) = mock_runtime(false, 0).await;
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let consumer = client
             .consumer(
                 ConsumerOptions::new("group"),
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders")],
-                move |message| {
+                crate::webhook::notification_handler(move |message| {
                     let tx = tx.clone();
                     async move {
+                        if message.as_event_mesh().unwrap().content() == "retry" {
+                            return Err(Error::InvalidMessage("retry later".into()));
+                        }
                         tx.send(message).unwrap();
-                        Ok(None)
+                        Ok(())
                     }
-                },
+                }),
             )
             .await
             .unwrap();
 
-        reqwest::Client::new()
-            .post(consumer.webhook_url())
-            .form(&[("content", "created"), ("topic", "orders")])
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (content, ack) in [("retry", 2), ("created", 1)] {
+            let receipt: serde_json::Value = http
+                .post(consumer.webhook_url())
+                .form(&[("content", content), ("topic", "orders")])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(receipt["retCode"], ack);
+        }
         let received = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .unwrap()
@@ -509,7 +521,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_join_still_waits_for_inflight_http_handler() {
-        let (client, _, runtime) = mock_runtime(false, 0).await;
+        let (client, _, runtime) = mock_runtime(0, 0).await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let handler_entered = entered.clone();
@@ -565,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_join_then_drop_aborts_http_server_task() {
-        let (client, _, runtime) = mock_runtime(false, 0).await;
+        let (client, _, runtime) = mock_runtime(0, 0).await;
         let consumer = client
             .consumer(
                 ConsumerOptions::new("group"),
@@ -597,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_consumer_shutdown_only_signals_local_tasks() {
-        let (client, codes, runtime) = mock_runtime(false, 0).await;
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
         let consumer = client
             .consumer(
                 ConsumerOptions::new("group"),
@@ -621,8 +633,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_startup_cleans_up_possible_registration_and_preserves_failures() {
+        for failed_cleanup in [false, true] {
+            // Runtime may register the client before reporting subscribe error 19.
+            let (client, codes, runtime) = mock_runtime(19, usize::from(failed_cleanup)).await;
+            let error = client
+                .consumer(
+                    ConsumerOptions::new("group"),
+                    WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+                    [Subscription::new("orders")],
+                    |_| async { Ok(None) },
+                )
+                .await
+                .err()
+                .expect("subscribe failed");
+            assert_eq!(&*codes.lock().await, &[206, 207]);
+            match error {
+                Error::Cleanup {
+                    operation,
+                    shutdown,
+                } if failed_cleanup => {
+                    assert!(matches!(*operation, Error::Server { code: 19, .. }));
+                    assert!(matches!(*shutdown, Error::Server { code: 17, .. }));
+                }
+                Error::Server { code: 19, .. } if !failed_cleanup => {}
+                other => panic!("unexpected startup error {other:?}"),
+            }
+            runtime.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn registration_failure_stops_managed_server() {
-        let (client, _codes, runtime) = mock_runtime(true, 0).await;
+        let (client, codes, runtime) = mock_runtime(7, 0).await;
         let address = available_address();
         let result = client
             .consumer(
@@ -632,6 +675,11 @@ mod tests {
                 |_message| async { Ok(None) },
             )
             .await;
+        assert_eq!(
+            &*codes.lock().await,
+            &[206],
+            "validation rejected before registration"
+        );
         assert!(matches!(result, Err(Error::Server { .. })));
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
         runtime.abort();
@@ -695,7 +743,7 @@ mod tests {
         use crate::common::status_code::RequestCode;
         use crate::subscription::DeliveryMode;
 
-        let (client, codes, runtime) = mock_runtime(false, 0).await;
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
         let registration = client
             .webhook_registration(ConsumerOptions::new("consumer-group"))
             .unwrap();

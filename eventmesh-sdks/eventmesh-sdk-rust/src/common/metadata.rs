@@ -17,74 +17,73 @@
 
 //! Classification of reserved EventMesh wire attributes.
 
-pub(crate) fn is_transport_property(key: &str) -> bool {
-    matches!(
-        key,
-        "protocoltype"
-            | "protocolversion"
-            | "protocoldesc"
-            | "code"
-            | "version"
-            | "env"
-            | "idc"
-            | "ip"
-            | "pid"
-            | "sys"
-            | "username"
-            | "passwd"
-            | "token"
-            | "language"
-            | "producergroup"
-    )
+/// Classification of wire attributes outside the native message fields.
+/// Only the current request can supply the reply route. Storage locations
+/// describe the original delivery and must never be copied to a new frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WireAttribute {
+    Transport,
+    Storage,
+    ReplyRoute,
+    Other,
 }
 
-// Exact runtime/storage keys, not a prefix rule: a business property named
-// `requestid`, for example, must not be mistaken for a routing attribute.
-pub(crate) fn is_delivery_property(key: &str) -> bool {
-    matches!(
-        key,
+// Match exact names so business keys such as "requestid" remain available.
+pub(crate) fn classify(key: &str) -> WireAttribute {
+    match key {
+        "protocoltype" | "protocolversion" | "protocoldesc" | "code" | "version" | "env"
+        | "idc" | "ip" | "pid" | "sys" | "username" | "passwd" | "token" | "language"
+        | "producergroup" => WireAttribute::Transport,
+        "queueid"
+        | "queueoffset"
+        | "destination"
+        | "messageid"
+        | "bornhost"
+        | "borntimestamp"
+        | "storehost"
+        | "storetimestamp"
+        | "storetime"
+        | "min99offset"
+        | "max99offset"
+        | "consume99start99time" => WireAttribute::Storage,
         "cluster"
-            | "consumergroup"
-            | "url"
-            | "clienttype"
-            | "submessagetype"
-            | "msgtype"
-            | "req0sys"
-            | "req0ip"
-            | "req0idc"
-            | "req0group"
-            | "rsp0sys"
-            | "rsp0ip"
-            | "rsp0idc"
-            | "rsp0group"
-            | "rsp0url"
-            | "reqc2eventmeshtimestamp"
-            | "reqeventmesh2mqtimestamp"
-            | "reqmq2eventmeshtimestamp"
-            | "reqeventmesh2ctimestamp"
-            | "rspc2eventmeshtimestamp"
-            | "rspeventmesh2mqtimestamp"
-            | "rspmq2eventmeshtimestamp"
-            | "rspeventmesh2ctimestamp"
-            | "reqsendeventmeship"
-            | "reqreceiveeventmeship"
-            | "rspsendeventmeship"
-            | "rspreceiveeventmeship"
-            | "correlation99id"
-            | "reply99to99client"
-            | "arrive99time"
-            | "push99reply99time"
-            | "msg99type"
-            | "bornhost"
-            | "borntimestamp"
-            | "storehost"
-            | "storetimestamp"
-    )
+        | "consumergroup"
+        | "url"
+        | "clienttype"
+        | "submessagetype"
+        | "msgtype"
+        | "req0sys"
+        | "req0ip"
+        | "req0idc"
+        | "req0group"
+        | "rsp0sys"
+        | "rsp0ip"
+        | "rsp0idc"
+        | "rsp0group"
+        | "rsp0url"
+        | "reqc2eventmeshtimestamp"
+        | "reqeventmesh2mqtimestamp"
+        | "reqmq2eventmeshtimestamp"
+        | "reqeventmesh2ctimestamp"
+        | "rspc2eventmeshtimestamp"
+        | "rspeventmesh2mqtimestamp"
+        | "rspmq2eventmeshtimestamp"
+        | "rspeventmesh2ctimestamp"
+        | "reqsendeventmeship"
+        | "reqreceiveeventmeship"
+        | "rspsendeventmeship"
+        | "rspreceiveeventmeship"
+        | "correlation99id"
+        | "reply99to99client"
+        | "arrive99time"
+        | "push99reply99time"
+        | "msg99type" => WireAttribute::ReplyRoute,
+        _ => WireAttribute::Other,
+    }
 }
 
 pub(crate) fn is_reserved_property(key: &str) -> bool {
-    is_transport_property(key)
-        || is_delivery_property(key)
+    classify(key) != WireAttribute::Other
         || matches!(
             key,
             "ttl"

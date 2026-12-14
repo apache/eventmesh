@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::message::Message;
 use crate::model::{EventMeshMessage, PublishResponse};
 use crate::subscription::Subscription as TopicSubscription;
 
@@ -247,43 +248,67 @@ pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Pac
 /// (the server never populates it) and would mask every server-side failure as
 /// a success.
 pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
-    PublishResponse::new(Some(pkg.header.code as i64), pkg.header.desc.clone(), None)
+    PublishResponse::new(
+        "tcp",
+        Some(i64::from(pkg.header.code)),
+        pkg.header.desc.clone(),
+        None,
+    )
 }
 
-/// Parse an inbound message body ([`PackageBody::Text`]) back into an
-/// [`EventMeshMessage`]. Returns `None` on failure.
-///
-/// Deserializes the TCP wire format (`body`/`properties` fields) and maps them
-/// back to the SDK's `content`/`props` fields.
-pub fn parse_message(body: &PackageBody) -> Option<EventMeshMessage> {
-    match body {
-        PackageBody::Text(s) => {
-            let wire: TcpWireMessage = serde_json::from_str(s).ok()?;
-            EventMeshMessage::try_from(wire).ok()
+/// Decode a business frame using the dialect advertised by the sender.
+/// Control frames do not require a protocol type and bypass this decoder.
+pub(crate) fn decode_message(pkg: &Package) -> Result<Message> {
+    match pkg.header.get_string_property(PROTOCOL_TYPE_KEY) {
+        Some(EM_MESSAGE_PROTOCOL) => {
+            let mut message = parse_message(&pkg.body)?;
+            if let Some(context) = message.delivery_context.as_mut() {
+                for (key, value) in &pkg.header.properties {
+                    context.insert_missing(
+                        key,
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string()),
+                    );
+                }
+            }
+            Ok(Message::EventMesh(message))
         }
-        _ => None,
+        #[cfg(feature = "cloud_events")]
+        Some(CLOUD_EVENTS_PROTOCOL) => parse_cloud_event(&pkg.body).map(Message::CloudEvent),
+        #[cfg(not(feature = "cloud_events"))]
+        Some(CLOUD_EVENTS_PROTOCOL) => Err(Error::Unsupported(
+            "received a CloudEvent without the 'cloud_events' feature enabled".into(),
+        )),
+        Some(protocol) => Err(Error::Protocol {
+            transport: "tcp",
+            message: format!("unsupported protocoltype {protocol:?}"),
+        }),
+        None => Err(Error::Protocol {
+            transport: "tcp",
+            message: "missing or non-string protocoltype on TCP business frame".into(),
+        }),
     }
+}
+
+/// Keep JSON failures distinct from validation of the decoded native fields.
+pub fn parse_message(body: &PackageBody) -> Result<EventMeshMessage> {
+    let PackageBody::Text(text) = body else {
+        return Err(Error::InvalidMessage(
+            "expected a UTF-8 JSON body for a TCP EventMesh message".into(),
+        ));
+    };
+    EventMeshMessage::try_from(serde_json::from_str::<TcpWireMessage>(text)?)
 }
 
 // ---------------------------------------------------------------------------
 // CloudEvents wire support
 // ---------------------------------------------------------------------------
 
-/// Whether the given header properties declare a CloudEvents body
-/// (`protocoltype == "cloudevents"`). Used by the consumer to decide whether
-/// to parse the body as a CloudEvent JSON or a TCP-wire `EventMeshMessage`.
+/// The frame encoder writes CloudEvent JSON bytes verbatim.
 pub fn is_cloudevents(pkg: &Package) -> bool {
     pkg.header.get_string_property(PROTOCOL_TYPE_KEY) == Some(CLOUD_EVENTS_PROTOCOL)
-}
-
-/// Whether a business package declares the native EventMesh dialect.
-/// Java SessionPusher and SessionSender both tag successful business frames;
-/// control frames are handled separately and do not require this property.
-pub(crate) fn is_event_mesh_message(pkg: &Package) -> bool {
-    matches!(
-        pkg.header.get_string_property(PROTOCOL_TYPE_KEY),
-        Some(EM_MESSAGE_PROTOCOL)
-    )
 }
 
 /// Wrap a native [`cloudevents::Event`] into a [`Package`] with the given
@@ -378,18 +403,23 @@ fn validate_cloud_event(event: &cloudevents::Event) -> Result<()> {
 }
 
 /// Parse a CloudEvents body ([`PackageBody::Text`] or [`PackageBody::Bytes`])
-/// back into a native [`cloudevents::Event`]. Returns `None` on failure.
+/// back into a native [`cloudevents::Event`].
 ///
 /// On the wire, CloudEvents bodies arrive as a JSON string in `Text` (the
 /// codec decodes valid UTF-8 bodies as strings). This function reverses the
 /// serialization done by [`build_cloud_event_package`].
 #[cfg(feature = "cloud_events")]
-pub fn parse_cloud_event(body: &PackageBody) -> Option<cloudevents::Event> {
-    match body {
-        PackageBody::Text(s) => serde_json::from_str(s).ok(),
-        PackageBody::Bytes(b) => serde_json::from_slice(b).ok(),
-        _ => None,
-    }
+pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
+    let bytes = match body {
+        PackageBody::Text(s) => s.as_bytes(),
+        PackageBody::Bytes(b) => b.as_slice(),
+        _ => {
+            return Err(Error::InvalidMessage(
+                "expected a TCP CloudEvent JSON body".into(),
+            ))
+        }
+    };
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 #[cfg(test)]

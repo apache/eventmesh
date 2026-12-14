@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 
-use crate::common::loadbalance::{LoadBalanceSelector, ServerNode};
+use crate::common::loadbalance::LoadBalanceSelector;
 use crate::config::HttpConfig;
 use crate::error::{Error, Result};
 
@@ -35,6 +35,21 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 10;
 /// The selected Runtime base URL, distinct from an application's webhook URL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RuntimeEndpoint(Arc<str>);
+
+/// Whether a failed control operation can have changed Runtime state.
+/// Keep this distinction private, preserving the original public error.
+pub(super) enum RequestFailure {
+    Unchanged(Error),
+    Unconfirmed(Error),
+}
+
+impl RequestFailure {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::Unchanged(error) | Self::Unconfirmed(error) => error,
+        }
+    }
+}
 
 /// A pooled, load-balanced HTTP client connected to one or more EventMesh
 /// runtime nodes.
@@ -50,22 +65,14 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// Build one pooled client and selector shared by all roles.
+    ///
+    /// Configure the final Runtime endpoints. HTTP redirects return
+    /// [`Error::Http`] so that a POST cannot be replayed at a different node.
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
-        let selector = LoadBalanceSelector::new(
-            config
-                .endpoints()
-                .endpoints()
-                .iter()
-                .map(|endpoint| ServerNode {
-                    host: endpoint.authority_host(),
-                    port: endpoint.port(),
-                    weight: endpoint.weight() as i32,
-                })
-                .collect(),
-            config.load_balance().to_wire(),
-        )?;
+        let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
         let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(DEFAULT_POOL_SIZE)
             .pool_idle_timeout(Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)))
             .tcp_nodelay(true);
@@ -102,7 +109,7 @@ impl HttpClient {
     }
 
     fn select_endpoint(&self) -> RuntimeEndpoint {
-        self.runtime_endpoint(self.selector.select().addr())
+        self.runtime_endpoint(self.selector.select().authority())
     }
 
     /// Prefer the shared selector's choice. If this consumer already uses that
@@ -128,6 +135,7 @@ impl HttpClient {
     ) -> Result<String> {
         self.post_form_to(&self.select_endpoint(), path, body, headers, timeout)
             .await
+            .map_err(RequestFailure::into_error)
     }
 
     pub(super) async fn post_form_to(
@@ -137,7 +145,7 @@ impl HttpClient {
         body: &[(String, String)],
         headers: &[(&str, String)],
         timeout: Duration,
-    ) -> Result<String> {
+    ) -> std::result::Result<String, RequestFailure> {
         let url = format!("{}{path}", endpoint.0);
         tracing::debug!("HTTP POST {} (timeout={:?})", url, timeout);
 
@@ -147,33 +155,38 @@ impl HttpClient {
         }
 
         let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
+            let error = if e.is_timeout() {
                 Error::Timeout(timeout)
             } else {
                 Error::Http {
                     status: 0,
                     message: format!("request failed: {e}"),
                 }
+            };
+            if e.is_builder() || e.is_connect() {
+                RequestFailure::Unchanged(error)
+            } else {
+                RequestFailure::Unconfirmed(error)
             }
         })?;
 
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| {
-            if e.is_timeout() {
+            RequestFailure::Unconfirmed(if e.is_timeout() {
                 Error::Timeout(timeout)
             } else {
                 Error::Http {
                     status,
                     message: format!("failed to read response body: {e}"),
                 }
-            }
+            })
         })?;
 
         if !(200..300).contains(&status) {
-            return Err(Error::Http {
+            return Err(RequestFailure::Unconfirmed(Error::Http {
                 status,
                 message: text,
-            });
+            }));
         }
 
         Ok(text)

@@ -46,6 +46,61 @@ mod forwarding_tests {
     use std::collections::HashMap;
 
     #[test]
+    fn native_storage_attributes_belong_only_to_the_received_delivery() {
+        let storage = [
+            ("queueid", "3"),
+            ("queueoffset", "42"),
+            ("destination", "old"),
+            ("messageid", "broker-id"),
+            ("storehost", "broker"),
+            ("storetime", "100"),
+            ("min99offset", "0"),
+            ("max99offset", "99"),
+            ("consume99start99time", "123"),
+        ];
+        let mut attributes = HashMap::from(storage);
+        attributes.insert("tenant", "sales");
+        attributes.insert("correlation99id", "route");
+        let form = serde_urlencoded::to_string([
+            ("topic", "orders"),
+            ("content", "payload"),
+            ("extFields", &serde_json::to_string(&attributes).unwrap()),
+        ])
+        .unwrap();
+        let message = crate::http::codec::parse_push_body(&form)
+            .unwrap()
+            .to_message(&::http::HeaderMap::new())
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
+        let forwarded = grpc::codec::from_event_mesh_message(&message, &config, "group").unwrap();
+        let tcp =
+            tcp::message::build_message_package(&message, tcp::frame::Command::ResponseToServer)
+                .unwrap();
+        let tcp::frame::PackageBody::Text(body) = tcp.body else {
+            panic!("TCP text body")
+        };
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["properties"]["correlation99id"], "route");
+        assert_eq!(attr_as_str(&forwarded.attributes["tenant"]), "sales");
+        for (key, value) in storage {
+            assert_eq!(
+                message.delivery_context().unwrap().attribute(key),
+                Some(value),
+                "{key}"
+            );
+            assert_eq!(message.get_prop(key), None);
+            assert!(!forwarded.attributes.contains_key(key));
+            assert!(response["properties"].get(key).is_none());
+            assert!(EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_property(key, value)
+                .is_err());
+        }
+    }
+
+    #[test]
     fn forwarding_rebuilds_transport_metadata_without_changing_the_received_message() {
         let source_config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap())
             .with_identity(Identity::default().with_system("source-system"))
@@ -274,7 +329,6 @@ mod ttl_tests {
                     "topic": "orders", "body": "payload", "properties": properties
                 });
                 tcp::message::parse_message(&tcp::frame::PackageBody::Text(json.to_string()))
-                    .ok_or_else(|| crate::Error::InvalidMessage("invalid TCP message".into()))
             }
             _ => unreachable!(),
         }

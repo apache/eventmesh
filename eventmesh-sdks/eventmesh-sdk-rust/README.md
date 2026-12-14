@@ -81,19 +81,26 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 
 ### HTTP callbacks and registration
 
-`HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registration and owns the server, heartbeat and registration lifecycle. Cancelling startup stops local work. A subscription already accepted by the Runtime is not rolled back by cancellation.
+`HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registration and owns the server, heartbeat and registration lifecycle. For notification-only callbacks, pass `webhook::notification_handler(|message| async move { /* process message */ Ok(()) })`. An error requests redelivery. A startup error triggers a cleanup attempt if registration might have taken effect. Cancelling the startup future stops local work only.
 
 For an application-owned endpoint, use `HttpClient::webhook_registration` with `eventmesh::http::codec::{parse_push_body, WebhookReply}`. The `http-client` feature suffices without axum. Decode deliveries with `parse_push_body(body)?.to_message(&headers)?`, passing the request's `http::HeaderMap`. The built-in server uses the same decoder.
 
 Register all topics for a callback together with `HttpClient::consumer` or `WebhookRegistration::subscribe_all`. Use a dedicated consumer group per registration handle. With RocketMQ, a second registration on the same Runtime can stop delivery even after a successful response. Removing one topic can remove the entire group.
 
-- An identical subscription succeeds locally. A new batch requires an unused Runtime endpoint. Changing an active mode, extending a batch on the same endpoint or removing one of its topics returns `Error::Unsupported`.
+- An identical confirmed subscription succeeds locally. A new batch requires an unused Runtime endpoint. Changing an active mode, extending a batch on the same endpoint or removing one of its topics returns `Error::Unsupported`.
 - Use `close().await` for the whole registration. For independently managed topics, use separate groups. Another handle or process cannot see this handle's registrations.
-- HTTP publishes still use the shared load balancer. Heartbeats, unregisters and cleanup retries go back to the accepting endpoint. Use a distinct address for each node or configure session affinity at the proxy.
+- HTTP publishes still use the shared load balancer. Heartbeats, unregisters and cleanup retries go back to the accepting endpoint. Use a distinct address for each node or configure session affinity at the proxy. Configure the final Runtime URL. The HTTP client reports redirects as `Error::Http` to avoid resending a POST to another endpoint.
+- If a registration or removal times out, is cancelled in flight, or receives an ambiguous response, the handle keeps the batch and suspends its heartbeats. Re-registering an affected topic returns `Error::Unsupported`. Use `close().await` to attempt cleanup. The Runtime may still process a delayed registration after acknowledging the removal.
 
 ### TCP delivery
 
 TCP unsubscribe is session-wide, so its API is `unsubscribe_all()`. TCP `broadcast().await` waits for the local socket write. A subsequent `shutdown().await` will not discard a completed broadcast from the SDK queue. Queueing and writing share the TCP control timeout. The SDK consumes Runtime broadcast ACKs without waiting for them.
+
+A publish, broadcast or request that exceeds the TCP frame limit (4 MiB including protocol overhead) returns `Error::InvalidArgument` locally. The connection and other pending calls remain usable. A server redirect ends the session. Check `join()` for an `Error::Tcp` containing the destination. The SDK does not follow redirects automatically.
+
+TCP `request_reply()` reports decoding errors directly. `Error::Protocol` indicates a missing or unsupported `protocoltype`. A CloudEvent received without the `cloud_events` feature yields `Error::Unsupported`. `Error::Codec` retains the JSON deserializer error. An unexpected body or an invalid native field such as `ttl` yields `Error::InvalidMessage`.
+
+A matched reply is acknowledged before body decoding. For consumer and publisher pushes, a decoding failure skips both the handler and the ACK and triggers session recovery. If reconnect is disabled or attempts run out, `join()` returns the original decoding error. Successful recovery clears it. A corrupt frame header remains a connection failure.
 
 A TCP consumer finishing an in-flight handler during shutdown waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt.
 
@@ -103,7 +110,7 @@ TCP consumers and publisher push handlers treat unwinding handler panics and ret
 
 ### Consumer lifecycle
 
-All consumers use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. HTTP consumers and webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, unregisters tracked remote subscriptions, and joins local work. Failed unregisters can be retried with another `close()`; subscription changes after shutdown/closing return `Error::ChannelClosed`.
+All consumers use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. Managed HTTP consumers and both HTTP and gRPC webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, unregisters tracked remote subscriptions, and joins local work. Failed unregisters can be retried with another `close()`; subscription changes after shutdown/closing return `Error::ChannelClosed`.
 
 ### gRPC streams and webhooks
 
@@ -121,7 +128,9 @@ does not limit the lifetime of an established stream.
 
 See [gRPC stream behavior](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the corresponding Runtime and Java SDK paths.
 
-`GrpcWebhookConsumer` does not automatically unregister remote webhook subscriptions when `shutdown()` or `join()` is called. Retain the subscriptions and webhook URL, call `unsubscribe(...).await` explicitly, and only then call `shutdown()` and `join().await`. See the `grpc_webhook_consumer` example.
+Use `GrpcWebhookConsumer::close().await` to unregister confirmed subscriptions by callback URL and stop the heartbeat. You can retry failed removals with `close()`. Use `unsubscribe(items, url)` to remove selected webhook subscriptions while keeping the handle active. Keep the original mode. Neither `shutdown()` nor dropping the handle unregisters remote subscriptions.
+
+Use distinct topics within a gRPC batch. An active topic cannot change mode or delivery type. Use a separate consumer group for each independent callback on the same topic. The Runtime can refresh only the first matching registration for one client identity. A Runtime rejection or invalid status during heartbeat or replay ends the consumer and reaches `join()`. Transport failures and timeouts allow another heartbeat at the next tick.
 
 Both HTTP and gRPC webhook registration reject `DeliveryType::Sync` with `Error::Unsupported` before registering any topic. Use a gRPC stream or TCP for request/reply. A gRPC reply can have a different message type from the request. Match on the returned `Message` and enable `cloud_events` to receive CloudEvent replies.
 
@@ -136,6 +145,8 @@ Both HTTP and gRPC webhook registration reject `DeliveryType::Sync` with `Error:
 `EventMeshMessage` is a business model rather than a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Set TTL with `EventMeshMessageBuilder::ttl_millis` and content type with `data_content_type`; read them through the matching message accessors. Native decoders preserve numeric TTL and reject malformed or out-of-i64-range TTL. New native publishes, broadcasts, and outgoing requests apply producer content/TTL checks; handler reply encoding does not reapply them. CloudEvents retain their standard attributes and extensions on receive. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
 
 `properties()` and `get_prop()` expose only business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer reply paths automatically restore the original request's routing; ACKs continue to use the received transport frame.
+
+Read broker attributes such as `queueid`, `queueoffset`, `messageid` and `destination` with `message.delivery_context().and_then(|ctx| ctx.attribute("queueoffset"))` on a native message. The SDK keeps these out of business properties. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its extensions.
 
 Reserved names cannot be injected through business properties. `builder.prop(...)` and `builder.props(...)` report `Error::InvalidArgument` at `build()` for reserved keys; `set_prop` and `with_property` now return `Result` and reject them immediately. For example:
 

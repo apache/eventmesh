@@ -19,7 +19,7 @@
 
 use crate::common::status_code::RequestCode;
 use crate::config::ProducerOptions;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::message::{Message, PublishReceipt};
 use crate::model::EventMeshProtocolType;
 use crate::transport::http::client::HttpClient;
@@ -73,12 +73,6 @@ impl HttpProducer {
             .post_form(uri::ROOT, &body, &headers, config.request_timeout())
             .await?;
         let response = codec::parse_response(&text)?;
-        if !response.is_success() {
-            return Err(Error::Server {
-                code: response.code.unwrap_or(-1) as i32,
-                message: response.message.unwrap_or_else(|| "publish failed".into()),
-            });
-        }
-        Ok(PublishReceipt::from_response(response))
+        PublishReceipt::from_response(response, "publish failed")
     }
 }

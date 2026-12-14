@@ -77,12 +77,16 @@ pub struct PublishReceipt {
 
 impl PublishReceipt {
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn from_response(response: crate::model::PublishResponse) -> Self {
-        Self {
-            code: response.code.unwrap_or(0),
+    pub(crate) fn from_response(
+        response: crate::model::PublishResponse,
+        fallback: &str,
+    ) -> Result<Self> {
+        response.ensure_success(fallback)?;
+        Ok(Self {
+            code: 0,
             message: response.message,
             server_time_millis: response.time,
-        }
+        })
     }
 }
 

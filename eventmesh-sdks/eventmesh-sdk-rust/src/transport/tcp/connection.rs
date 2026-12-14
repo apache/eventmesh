@@ -38,11 +38,12 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::config::ReconnectPolicy;
+use crate::config::TcpConfig;
 use crate::error::{Error, Result};
 use crate::transport::task::BackgroundTask;
 
-use super::frame::{Command, Package};
+use super::codec::EncodedFrame;
+use super::frame::{Command, Package, UserAgent};
 use super::message;
 
 mod dispatcher;
@@ -50,15 +51,40 @@ mod driver;
 mod supervisor;
 
 use dispatcher::{OutboundCommand, PendingCancellation, PendingKey};
+use driver::DriverChannels;
 use supervisor::{ConnectionState, ConnectionSupervisor};
 
 /// Default channel capacity for outbound and inbound message queues.
 const CHANNEL_CAPACITY: usize = 256;
 
+fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::InvalidArgument("TCP timeout is too large".into()))
+}
+
 /// A server push with the identity of the socket that received it.
 pub(crate) struct InboundPackage {
     pub(crate) generation: u64,
     pub(crate) package: Package,
+}
+
+/// A handler may itself return a codec error. Only failures decoding the
+/// inbound frame should surface as such if session recovery cannot complete.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DeliveryFailure {
+    #[error(transparent)]
+    Decode(Error),
+    #[error(transparent)]
+    Processing(#[from] Error),
+}
+
+impl DeliveryFailure {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::Decode(error) | Self::Processing(error) => error,
+        }
+    }
 }
 
 /// A connected TCP transport.
@@ -89,9 +115,9 @@ pub struct TcpConnection {
     deliver_orphan_responses: Arc<AtomicBool>,
     /// Shutdown signal shared with the background task.
     cancel: CancellationToken,
-    /// Maximum time fire-and-forget sends may wait for outbound queue
-    /// capacity. Request-response operations use their own per-call deadline.
-    outbound_timeout: Duration,
+    /// Shared budget for control RPCs and socket writes. Business requests
+    /// use their own per-call deadline.
+    control_timeout: Duration,
     /// Set to `false` by the background task when it exits for any reason
     /// (cancellation, I/O error, server close, all-senders-dropped). Mirrors
     /// Java's `channel.isActive()` more faithfully than the cancellation token
@@ -113,26 +139,8 @@ impl TcpConnection {
     /// The `reconnect` config controls automatic reconnection after I/O errors.
     /// When enabled, the background task re-establishes the connection with
     /// exponential backoff after failures.
-    pub async fn connect(
-        addr: &str,
-        port: u16,
-        user_agent: &super::frame::UserAgent,
-        heartbeat_interval: Duration,
-        connect_timeout: Duration,
-        control_timeout: Duration,
-        reconnect: ReconnectPolicy,
-    ) -> Result<Self> {
-        // Initial connect is inline so the caller gets immediate feedback.
-        // Subsequent reconnects happen in the background task.
-        let framed = ConnectionSupervisor::establish(
-            addr,
-            port,
-            user_agent,
-            connect_timeout,
-            control_timeout,
-        )
-        .await?;
-
+    pub async fn connect(config: TcpConfig, user_agent: UserAgent) -> Result<Self> {
+        let control_timeout = config.control_timeout();
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -142,30 +150,33 @@ impl TcpConnection {
             generation: 0,
             active: true,
             socket_cancel: cancel.child_token(),
+            delivery_failure: None,
         }));
         let deliver_orphan_responses = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
         let alive = Arc::new(AtomicBool::new(true));
 
-        let join = tokio::spawn(ConnectionSupervisor::run(
-            addr.to_string(),
-            port,
-            user_agent.clone(),
-            heartbeat_interval,
-            connect_timeout,
-            control_timeout,
-            reconnect,
-            framed,
-            outbound_rx,
-            inbound_tx,
+        let supervisor = ConnectionSupervisor {
+            config,
+            user_agent,
+            channels: DriverChannels {
+                outbound_rx,
+                pending_cancel_rx,
+                inbound_tx,
+            },
             reconnect_tx,
-            pending_cancel_rx,
-            Arc::clone(&state),
-            Arc::clone(&deliver_orphan_responses),
-            cancel.clone(),
-            Arc::clone(&alive),
-        ));
+            state: Arc::clone(&state),
+            deliver_orphan_responses: Arc::clone(&deliver_orphan_responses),
+            cancel: cancel.clone(),
+            #[cfg(test)]
+            alive: Arc::clone(&alive),
+        };
 
-        info!(peer = %format!("{addr}:{port}"), "TCP connected");
+        // Return initial connection and HELLO failures to the caller. The
+        // supervisor owns all later attempts once the first socket is ready.
+        let framed = supervisor.establish().await?;
+        info!(peer = %supervisor.config.endpoint().authority(), "TCP connected");
+        let join = tokio::spawn(supervisor.run(framed));
 
         Ok(Self {
             outbound_tx,
@@ -175,17 +186,11 @@ impl TcpConnection {
             state,
             deliver_orphan_responses,
             cancel,
-            outbound_timeout: control_timeout,
+            control_timeout,
             #[cfg(test)]
             alive,
             join: Mutex::new(Some(BackgroundTask::new(join))),
         })
-    }
-
-    fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
-        tokio::time::Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::InvalidArgument("TCP timeout is too large".into()))
     }
 
     /// Send a request and await a matching response command and sequence on
@@ -196,13 +201,14 @@ impl TcpConnection {
         self.io_at_generation(pkg, timeout, None).await
     }
 
-    pub(super) async fn io_in_generation(
-        &self,
-        pkg: Package,
-        timeout: Duration,
-        generation: u64,
-    ) -> Result<Package> {
-        self.io_at_generation(pkg, timeout, Some(generation)).await
+    pub(super) async fn control(&self, pkg: Package) -> Result<Package> {
+        self.io_at_generation(pkg, self.control_timeout, None).await
+    }
+
+    /// Subscription replay is valid only on the socket that requested it.
+    pub(super) async fn replay_control(&self, pkg: Package, generation: u64) -> Result<Package> {
+        self.io_at_generation(pkg, self.control_timeout, Some(generation))
+            .await
     }
 
     async fn io_at_generation(
@@ -211,7 +217,7 @@ impl TcpConnection {
         timeout: Duration,
         expected: Option<u64>,
     ) -> Result<Package> {
-        let deadline = Self::deadline_after(timeout)?;
+        let deadline = deadline_after(timeout)?;
         let response_cmd = match pkg.header.cmd {
             Command::AsyncMessageToServer => Command::AsyncMessageToServerAck,
             Command::RequestToServer => Command::ResponseToClient,
@@ -228,6 +234,7 @@ impl TcpConnection {
             pkg.header.seq.clone().ok_or_else(|| {
                 Error::InvalidArgument("TCP RPC requires a request sequence".into())
             })?;
+        let frame = EncodedFrame::new(pkg)?;
         let (tx, rx) = oneshot::channel();
 
         // Reserve capacity first, then commit the pending registration and
@@ -250,7 +257,7 @@ impl TcpConnection {
                 return Err(Error::Timeout(timeout));
             }
             permit.send(OutboundCommand::Request {
-                package: pkg,
+                frame,
                 key: pending_key.clone(),
                 response_tx: tx,
             });
@@ -300,8 +307,8 @@ impl TcpConnection {
     /// Corresponds to Java `TcpClient.send()`.
     #[cfg(test)]
     pub async fn send(&self, pkg: Package) -> Result<()> {
-        let timeout = self.outbound_timeout;
-        let deadline = Self::deadline_after(timeout)?;
+        let timeout = self.control_timeout;
+        let deadline = deadline_after(timeout)?;
         self.enqueue_send(OutboundCommand::Send(pkg), deadline, timeout, None)
             .await
     }
@@ -314,7 +321,7 @@ impl TcpConnection {
         reply: Option<Package>,
         ack: Package,
     ) -> Result<()> {
-        let deadline = Self::deadline_after(self.outbound_timeout)?;
+        let deadline = deadline_after(self.control_timeout)?;
         if let Some(reply) = reply {
             self.send_and_flush_until(reply, Some(generation), deadline)
                 .await?;
@@ -332,7 +339,7 @@ impl TcpConnection {
     /// waiting for a server ACK. Queueing and write completion share one
     /// timeout budget. A timeout during a write leaves delivery uncertain.
     pub async fn send_and_flush(&self, pkg: Package) -> Result<()> {
-        let deadline = Self::deadline_after(self.outbound_timeout)?;
+        let deadline = deadline_after(self.control_timeout)?;
         self.send_and_flush_until(pkg, None, deadline).await
     }
 
@@ -342,11 +349,11 @@ impl TcpConnection {
         generation: Option<u64>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        let timeout = self.outbound_timeout;
+        let timeout = self.control_timeout;
         let (completion_tx, completion_rx) = oneshot::channel();
         self.enqueue_send(
             OutboundCommand::SendAndFlush {
-                package: pkg,
+                frame: EncodedFrame::new(pkg)?,
                 completion_tx,
             },
             deadline,
@@ -425,12 +432,17 @@ impl TcpConnection {
 
     /// Close the current socket without stopping the reconnect supervisor.
     /// Returns the earliest generation that can complete this recovery.
-    pub(super) async fn request_reconnect(&self, expected_generation: u64) -> u64 {
+    pub(super) async fn request_reconnect(
+        &self,
+        expected_generation: u64,
+        error: DeliveryFailure,
+    ) -> u64 {
         let mut state = self.state.lock().await;
         if state.generation != expected_generation {
             return state.generation;
         }
         let next_generation = if state.active {
+            state.delivery_failure = Some(error);
             state.generation.wrapping_add(1)
         } else {
             state.generation
@@ -466,6 +478,20 @@ impl TcpConnection {
         if let Some(task) = task.as_mut() {
             task.wait().await;
         }
+    }
+
+    /// Wait for a role's receive loop, including a possible in-flight reply.
+    /// Even a panicked loop must release the socket. Preserve both task
+    /// results until the final await so cancellation cannot lose a failure.
+    pub(super) async fn join_driver(&self, driver: &mut BackgroundTask<Result<()>>) -> Result<()> {
+        driver.wait().await;
+        self.shutdown().await;
+        let connection_result = self.wait_for_shutdown().await;
+        let driver_result = driver
+            .take_result()
+            .unwrap_or(Ok(Ok(())))
+            .map_err(|error| Error::Tcp(format!("TCP receive task failed: {error}")))?;
+        connection_result.and(driver_result)
     }
 
     /// Wait for connection completion and retain errors across cancelled waits.
@@ -504,7 +530,7 @@ mod tests {
     use tokio_util::codec::Framed;
 
     fn blocked_test_connection_with_timeout(
-        outbound_timeout: Duration,
+        control_timeout: Duration,
     ) -> (Arc<TcpConnection>, mpsc::Receiver<OutboundCommand>) {
         let (outbound_tx, outbound_rx) = mpsc::channel(1);
         outbound_tx
@@ -527,10 +553,11 @@ mod tests {
                 generation: 0,
                 active: true,
                 socket_cancel: cancel.child_token(),
+                delivery_failure: None,
             })),
             deliver_orphan_responses: Arc::new(AtomicBool::new(false)),
             cancel,
-            outbound_timeout,
+            control_timeout,
             alive: Arc::new(AtomicBool::new(true)),
             join: Mutex::new(None),
         };
@@ -834,16 +861,7 @@ mod tests {
             "pub",
         );
 
-        let result = TcpConnection::connect(
-            &config.endpoint().authority_host(),
-            config.endpoint().port(),
-            &user_agent,
-            config.heartbeat_interval(),
-            config.connect_timeout(),
-            config.control_timeout(),
-            config.reconnect().clone(),
-        )
-        .await;
+        let result = TcpConnection::connect(config, user_agent).await;
         assert!(matches!(
             result,
             Err(Error::Timeout(timeout)) if timeout == Duration::from_millis(20)
@@ -906,17 +924,9 @@ mod tests {
             "pub",
         );
         let conn = Arc::new(
-            TcpConnection::connect(
-                &config.endpoint().authority_host(),
-                config.endpoint().port(),
-                &user_agent,
-                config.heartbeat_interval(),
-                config.connect_timeout(),
-                config.control_timeout(),
-                config.reconnect().clone(),
-            )
-            .await
-            .expect("connect"),
+            TcpConnection::connect(config, user_agent)
+                .await
+                .expect("connect"),
         );
 
         let request = {
@@ -1013,7 +1023,7 @@ mod tests {
             let _ = ack_tx.send(got_ack);
 
             // Keep the connection open until the client drops it.
-            let _ = framed.close().await;
+            let _ = SinkExt::<Package>::close(&mut framed).await;
         });
 
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -1108,17 +1118,9 @@ mod tests {
             config.endpoint().port(),
             "pub",
         );
-        let conn = TcpConnection::connect(
-            &config.endpoint().authority_host(),
-            config.endpoint().port(),
-            &user_agent,
-            config.heartbeat_interval(),
-            config.connect_timeout(),
-            config.control_timeout(),
-            config.reconnect().clone(),
-        )
-        .await
-        .expect("initial connect");
+        let conn = TcpConnection::connect(config, user_agent)
+            .await
+            .expect("initial connect");
 
         // Wait for the server to close the first connection and the client to
         // reconnect. The reconnect event channel fires after the new HELLO.

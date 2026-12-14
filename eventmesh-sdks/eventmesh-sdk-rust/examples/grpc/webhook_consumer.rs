@@ -30,19 +30,15 @@ async fn main() -> eventmesh::Result<()> {
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let consumer =
         GrpcWebhookConsumer::new(channel, ConsumerOptions::new("test-consumerGroup")).await?;
-    let subscription = Subscription::new(TOPIC);
 
     consumer
-        .subscribe([subscription.clone()], WEBHOOK_URL)
+        .subscribe([Subscription::new(TOPIC)], WEBHOOK_URL)
         .await?;
     println!("registered {TOPIC}; press Ctrl-C to unregister and exit");
-    tokio::signal::ctrl_c().await?;
-
-    // shutdown() only stops local heartbeat work. Explicitly remove the
-    // remote registration first so it does not linger until server expiry.
-    let unsubscribe_result = consumer.unsubscribe([subscription], WEBHOOK_URL).await;
-    consumer.shutdown();
-    let join_result = consumer.join().await;
-    unsubscribe_result?;
-    join_result
+    let result = tokio::select! {
+        result = consumer.join() => result,
+        signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
+    };
+    // Unregister even if the heartbeat stopped before Ctrl-C.
+    result.and(consumer.close().await)
 }

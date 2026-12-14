@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-/// Protocol and routing metadata associated with a received native message.
+/// Protocol, routing and storage metadata for a received native message.
 ///
 /// Created only by SDK decoders and available through
 /// [`crate::EventMeshMessage::delivery_context`]. Producers never publish this
@@ -53,7 +53,9 @@ impl DeliveryContext {
     /// Inspect a received identity, routing, or other known protocol attribute.
     ///
     /// Values are an inbound snapshot, not configuration for a future publish.
-    /// Message IDs, TTL, and content type have dedicated message accessors.
+    /// Broker attributes such as `queueid`, `queueoffset`, `messageid` and
+    /// `destination` are available here when supplied by the Runtime. Business
+    /// IDs, TTL and content type have dedicated message accessors.
     pub fn attribute(&self, key: &str) -> Option<&str> {
         match key {
             "protocoltype" => self.protocol_type(),

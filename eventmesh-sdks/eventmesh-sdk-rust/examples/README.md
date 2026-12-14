@@ -12,7 +12,7 @@ Each example is a small executable with one responsibility. They use the default
 | gRPC | `grpc_request_reply` | Run a synchronous subscriber and complete request/reply | `cargo run --example grpc_request_reply --features grpc` |
 | HTTP | `http_producer` | Publish over HTTP | `cargo run --example http_producer --features http-client` |
 | HTTP | `http_producer_cloud_events` | Publish a CloudEvent over HTTP | `cargo run --example http_producer_cloud_events --features http-client,cloud_events` |
-| HTTP | `http_consumer_server` | SDK-managed axum callback server | `cargo run --example http_consumer_server --features http-server` |
+| HTTP | `http_consumer_server` | SDK-managed axum callback with a `Result<()>` notification handler | `cargo run --example http_consumer_server --features http-server` |
 | HTTP | `http_consumer_custom` | Application-owned axum webhook endpoint | `cargo run --example http_consumer_custom --features http-server` |
 | TCP | `tcp_producer` | Connected TCP publish | `cargo run --example tcp_producer --features tcp` |
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |
@@ -28,7 +28,7 @@ The two HTTP consumer examples handle Ctrl-C and call `close().await`, which dra
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 
-Use a gRPC stream for CloudEvents. The gRPC webhook example receives native messages because Runtime omits the CloudEvent attributes in that callback. The gRPC webhook consumer has no automatic remote cleanup. Its example retains the subscription and URL, calls `unsubscribe().await` after Ctrl-C, and then stops and joins the local heartbeat task.
+Use a gRPC stream for CloudEvents. The gRPC webhook example receives native messages because Runtime omits the CloudEvent attributes in that callback. The gRPC webhook example calls `close().await` to unregister the confirmed topics by URL and join the heartbeat task. You can retry failed removals with another `close()`. Dropping the handle stops local work only.
 
 Native handlers can inspect source protocol/routing information through `message.as_event_mesh().and_then(|message| message.delivery_context())`. Business extensions remain in `properties()`. Return a newly built message for request/reply; the SDK supplies the original request context automatically. Configure TTL/content type with dedicated builder methods, and handle the `Result` from `set_prop`/`with_property` when changing business properties.
 

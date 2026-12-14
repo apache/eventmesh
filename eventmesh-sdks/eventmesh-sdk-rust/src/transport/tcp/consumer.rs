@@ -45,43 +45,10 @@ use crate::transport::task::BackgroundTask;
 use crate::transport::tcp::connection::{InboundPackage, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
 #[cfg(test)]
-use crate::transport::tcp::delivery::{decode_message, encode_reply, inherit_request_metadata};
-use crate::transport::tcp::frame::{Command, PackageBody, RedirectInfo, UserAgent};
+use crate::transport::tcp::delivery::{encode_reply, inherit_request_metadata};
+use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
 use crate::MessageHandler;
-
-/// Why the TCP consumer's receive loop stopped.
-///
-/// Returned by [`TcpConsumer::wait_for_shutdown`] so the caller can react to
-/// server-driven events like redirect.
-#[derive(Debug)]
-enum ShutdownReason {
-    /// The shutdown token was cancelled by `shutdown()` or the driver itself
-    /// after a clean exit.
-    Cancelled,
-    /// The server sent `REDIRECT_TO_CLIENT` with a target address. The caller
-    /// should connect to the advertised EventMesh node.
-    ///
-    /// (The Java SDK ignores this frame entirely — it falls into the `default`
-    /// branch of the handler switch and is logged as a warning. The Rust SDK
-    /// surfaces it so the caller can act on it.)
-    Redirect(RedirectInfo),
-    /// The inbound channel closed (the connection was lost and not
-    /// re-established, or the consumer was dropped).
-    ChannelClosed,
-    /// The receive-loop driver task exited abnormally (panic or error).
-    Error(Error),
-}
-
-/// Result of dispatching a single inbound package.
-enum InboundResult {
-    /// Keep the receive loop running.
-    Continue,
-    /// Stop the loop and report a redirect target to the caller.
-    Redirect(RedirectInfo),
-    /// Close the current session and recover according to the reconnect policy.
-    Reconnect(Error),
-}
 
 /// A long-lived TCP consumer whose background task owns its message handler.
 ///
@@ -98,13 +65,9 @@ enum InboundResult {
 /// that fails after this point cannot rely on redelivery after reconnect.
 pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
-    config: TcpConfig,
     shutdown: CancellationToken,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
-    /// Filled by the driver before it exits, so `wait_for_shutdown` can
-    /// return a structured [`ShutdownReason`].
-    shutdown_reason: Arc<Mutex<Option<ShutdownReason>>>,
 }
 
 impl TcpConsumer {
@@ -127,35 +90,14 @@ impl TcpConsumer {
             config.endpoint().port(),
             "sub",
         );
-        let conn = TcpConnection::connect(
-            &config.endpoint().authority_host(),
-            config.endpoint().port(),
-            &user_agent,
-            config.heartbeat_interval(),
-            config.connect_timeout(),
-            config.control_timeout(),
-            config.reconnect().clone(),
-        )
-        .await?;
-        let conn = Arc::new(conn);
+        let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
 
         let shutdown = CancellationToken::new();
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
-        let shutdown_reason = Arc::new(Mutex::new(None));
-        let listener = Arc::new(listener);
 
         // Send LISTEN_REQUEST and verify it succeeds.
-        let listen_pkg = message::listen();
-        let listen_resp = conn.io(listen_pkg, config.control_timeout()).await?;
-        let listen_status = message::response_from_pkg(&listen_resp);
-        if !listen_status.is_success() {
-            return Err(Error::Server {
-                code: listen_status.code.unwrap_or(-1) as i32,
-                message: listen_status
-                    .message
-                    .unwrap_or_else(|| "listen failed".into()),
-            });
-        }
+        let listen_resp = conn.control(message::listen()).await?;
+        message::response_from_pkg(&listen_resp).ensure_success("listen failed")?;
         debug!("LISTEN ok, entering receive loop");
 
         // Take the inbound receiver (only available once).
@@ -165,27 +107,26 @@ impl TcpConsumer {
             .ok_or_else(|| Error::Tcp("inbound receiver already taken".into()))?;
 
         // Take the reconnect-event receiver.
-        let reconnect_rx = conn.take_reconnect_rx().await;
+        let reconnect_rx = conn
+            .take_reconnect_rx()
+            .await
+            .ok_or_else(|| Error::Tcp("reconnect receiver already taken".into()))?;
 
         // Spawn the receive-loop driver.
         let driver_handle = spawn_driver(
             Arc::clone(&conn),
             inbound_rx,
             reconnect_rx,
-            Arc::clone(&listener),
-            config.clone(),
+            listener,
             Arc::clone(&subscriptions),
             shutdown.clone(),
-            Arc::clone(&shutdown_reason),
         );
 
         Ok(Self {
             conn,
-            config,
             shutdown,
             subscriptions,
             driver_handle: Mutex::new(BackgroundTask::new(driver_handle)),
-            shutdown_reason,
         })
     }
 
@@ -195,8 +136,8 @@ impl TcpConsumer {
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
         let package = message::subscribe(std::slice::from_ref(&subscription));
-        let response = self.conn.io(package, self.config.control_timeout()).await?;
-        check_control_response(&response, "subscribe failed")?;
+        let response = self.conn.control(package).await?;
+        message::response_from_pkg(&response).ensure_success("subscribe failed")?;
         subscriptions.retain(|existing| existing.topic != subscription.topic);
         subscriptions.push(subscription);
         Ok(())
@@ -214,11 +155,8 @@ impl TcpConsumer {
                 "TCP consumer has no active subscriptions".into(),
             ));
         }
-        let response = self
-            .conn
-            .io(message::unsubscribe(), self.config.control_timeout())
-            .await?;
-        check_control_response(&response, "unsubscribe failed")?;
+        let response = self.conn.control(message::unsubscribe()).await?;
+        message::response_from_pkg(&response).ensure_success("unsubscribe failed")?;
         subscriptions.clear();
         Ok(())
     }
@@ -239,53 +177,19 @@ impl TcpConsumer {
         self.shutdown.cancel();
     }
 
-    async fn wait_for_driver(&self) {
-        let mut driver = self.driver_handle.lock().await;
-        driver.wait().await;
-        self.shutdown.cancel();
-        // Acquire the state lock before consuming the task result, so a
-        // cancelled wait cannot lose an error while acquiring this lock.
-        let mut reason = self.shutdown_reason.lock().await;
-        match driver.take_result() {
-            Some(Ok(Err(error))) => {
-                *reason = Some(ShutdownReason::Error(error));
-            }
-            Some(Err(error)) => {
-                *reason = Some(ShutdownReason::Error(Error::Tcp(format!(
-                    "receive-loop driver task panicked: {error}"
-                ))));
-            }
-            _ => {}
-        }
-    }
-
     /// Wait for shutdown and report terminal task or transport failures.
     ///
+    /// A server redirect ends the session and reports the target in [`Error::Tcp`].
+    /// If delivery decoding fails and reconnect is disabled or exhausted,
+    /// this returns the original decoding error. A successful reconnect
+    /// clears the failed socket's error.
     /// Cancelling this wait preserves task ownership and pending failures.
     /// Call `join()` again to finish waiting, or drop the consumer to abort.
     pub async fn join(&self) -> Result<()> {
-        match self.wait_for_shutdown().await {
-            ShutdownReason::Cancelled => Ok(()),
-            ShutdownReason::Redirect(info) => Err(Error::Tcp(format!(
-                "server redirected consumer to {}:{}",
-                info.ip, info.port
-            ))),
-            ShutdownReason::ChannelClosed => Err(Error::ChannelClosed(
-                "TCP consumer connection closed".into(),
-            )),
-            ShutdownReason::Error(error) => Err(error),
-        }
-    }
-
-    async fn wait_for_shutdown(&self) -> ShutdownReason {
-        self.wait_for_driver().await;
-        self.conn.shutdown().await;
-
-        self.shutdown_reason
-            .lock()
-            .await
-            .take()
-            .unwrap_or(ShutdownReason::Cancelled)
+        let mut driver = self.driver_handle.lock().await;
+        let result = self.conn.join_driver(&mut driver).await;
+        self.shutdown.cancel();
+        result
     }
 }
 
@@ -293,20 +197,6 @@ impl Drop for TcpConsumer {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
-}
-
-fn check_control_response(package: &super::frame::Package, fallback: &str) -> Result<()> {
-    if package.header.code != 0 {
-        return Err(Error::Server {
-            code: package.header.code,
-            message: package
-                .header
-                .desc
-                .clone()
-                .unwrap_or_else(|| fallback.into()),
-        });
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -317,50 +207,36 @@ fn check_control_response(package: &super::frame::Package, fallback: &str) -> Re
 ///
 /// Dispatches delivered messages to the listener and sends ACKs / replies.
 /// On reconnect, replays all subscriptions and re-issues `LISTEN_REQUEST`.
-/// Exits when the shutdown token fires, the inbound channel closes, or a
-/// `REDIRECT_TO_CLIENT` frame is received.  On exit, cancels the shutdown
-/// token so `wait_for_shutdown` unblocks.
-#[allow(clippy::too_many_arguments)]
+/// Channel closure signals that the connection task has ended. Its result
+/// carries the reason, including redirects and exhausted reconnects.
 fn spawn_driver<L>(
     conn: Arc<TcpConnection>,
     mut inbound_rx: tokio::sync::mpsc::Receiver<InboundPackage>,
-    mut reconnect_rx: Option<tokio::sync::watch::Receiver<u64>>,
-    listener: Arc<L>,
-    config: TcpConfig,
+    mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
+    listener: L,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
     shutdown: CancellationToken,
-    shutdown_reason: Arc<Mutex<Option<ShutdownReason>>>,
 ) -> JoinHandle<Result<()>>
 where
     L: MessageHandler,
 {
     tokio::spawn(async move {
         let mut recovering_generation = None;
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
                     debug!("receive loop shutting down");
-                    *shutdown_reason.lock().await = Some(ShutdownReason::Cancelled);
-                    break;
+                    break Ok(());
                 }
 
                 // Reconnect event: the connection task has re-established
                 // the TCP session. Replay all subscriptions + LISTEN.
-                event = async {
-                    match reconnect_rx.as_mut() {
-                        Some(rx) => match rx.changed().await {
-                            Ok(()) => Some(*rx.borrow_and_update()),
-                            Err(_) => None,
-                        },
-                        None => std::future::pending().await,
+                event = reconnect_rx.changed() => {
+                    if event.is_err() {
+                        break Ok(());
                     }
-                } => {
-                    let Some(generation) = event else {
-                        info!("reconnect channel closed, exiting receive loop");
-                        *shutdown_reason.lock().await = Some(ShutdownReason::ChannelClosed);
-                        break;
-                    };
+                    let generation = *reconnect_rx.borrow_and_update();
                     if recovering_generation.is_some_and(|minimum| generation < minimum) {
                         continue;
                     }
@@ -372,66 +248,47 @@ where
                     // Shutdown must interrupt both lock acquisition and I/O.
                     let replay = tokio::select! {
                         biased;
-                        _ = shutdown.cancelled() => {
-                            *shutdown_reason.lock().await = Some(ShutdownReason::Cancelled);
-                            break;
-                        }
-                        result = replay_subscriptions(&conn, &config, &subscriptions, generation) => result,
+                        _ = shutdown.cancelled() => break Ok(()),
+                        result = replay_subscriptions(&conn, &subscriptions, generation) => result,
                     };
                     if let Err(error) = replay {
-                        *shutdown_reason.lock().await = Some(ShutdownReason::Error(error));
-                        break;
+                        break Err(error);
                     }
                     recovering_generation = None;
                 }
 
                 // Inbound message from the server.
                 pkg = inbound_rx.recv(), if recovering_generation.is_none() => {
-                    match pkg {
-                        Some(pkg) => {
-                            match handle_inbound(&pkg, &conn, &*listener).await {
-                                InboundResult::Continue => {}
-                                InboundResult::Redirect(ri) => {
-                                    info!(
-                                        ip = %ri.ip,
-                                        port = ri.port,
-                                        "receive loop stopping after REDIRECT_TO_CLIENT"
-                                    );
-                                    *shutdown_reason.lock().await =
-                                        Some(ShutdownReason::Redirect(ri));
-                                    break;
-                                }
-                                InboundResult::Reconnect(error) => {
-                                    if shutdown.is_cancelled() {
-                                        *shutdown_reason.lock().await = Some(ShutdownReason::Error(error));
-                                        break;
-                                    }
-                                    info!("closing failed delivery's session without ACK");
-                                    recovering_generation = Some(conn.request_reconnect(pkg.generation).await);
-                                }
-                            }
+                    let Some(delivery) = pkg else { break Ok(()) };
+                    let ack = match delivery.package.header.cmd {
+                        Command::RequestToClient => Command::RequestToClientAck,
+                        Command::AsyncMessageToClient => Command::AsyncMessageToClientAck,
+                        Command::BroadcastMessageToClient => Command::BroadcastMessageToClientAck,
+                        cmd => {
+                            warn!(?cmd, "unexpected inbound command, ignoring");
+                            continue;
                         }
-                        None => {
-                            info!("inbound channel closed, exiting receive loop");
-                            *shutdown_reason.lock().await = Some(ShutdownReason::ChannelClosed);
-                            break;
+                    };
+                    if let Err(error) = dispatch(&delivery, &conn, &listener, ack).await {
+                        if shutdown.is_cancelled() {
+                            break Err(error.into_error());
                         }
+                        warn!(%error, "failed TCP delivery, closing its session without ACK");
+                        recovering_generation = Some(conn.request_reconnect(delivery.generation, error).await);
                     }
                 }
             }
-        }
+        };
 
         conn.shutdown().await;
-        // Signal wait_for_shutdown that we've exited.
         shutdown.cancel();
-        Ok(())
+        result
     })
 }
 
 /// Replay a single generation under the same control lock as subscription RPCs.
 async fn replay_subscriptions(
     conn: &TcpConnection,
-    config: &TcpConfig,
     subscriptions: &Mutex<Vec<Subscription>>,
     generation: u64,
 ) -> Result<()> {
@@ -439,7 +296,7 @@ async fn replay_subscriptions(
     for item in subscriptions.iter() {
         let package = message::subscribe(std::slice::from_ref(item));
         let response = conn
-            .io_in_generation(package, config.control_timeout(), generation)
+            .replay_control(package, generation)
             .await
             .map_err(|error| {
                 Error::Tcp(format!(
@@ -447,103 +304,22 @@ async fn replay_subscriptions(
                     item.topic
                 ))
             })?;
-        let status = message::response_from_pkg(&response);
-        if !status.is_success() {
-            return Err(Error::Tcp(format!(
-                "re-subscribe after reconnect rejected for topic {:?}: server code {:?}",
-                item.topic, status.code
-            )));
-        }
+        message::response_from_pkg(&response)
+            .ensure_success("subscribe failed")
+            .map_err(|error| {
+                Error::Tcp(format!(
+                    "re-subscribe after reconnect rejected for topic {:?}: {error}",
+                    item.topic
+                ))
+            })?;
     }
     let response = conn
-        .io_in_generation(message::listen(), config.control_timeout(), generation)
+        .replay_control(message::listen(), generation)
         .await
         .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect failed: {error}")))?;
-    let status = message::response_from_pkg(&response);
-    if !status.is_success() {
-        return Err(Error::Tcp(format!(
-            "re-LISTEN after reconnect rejected: server code {:?}",
-            status.code
-        )));
-    }
-    Ok(())
-}
-
-/// Dispatch an inbound package: parse the message, invoke the listener, send
-/// any reply, then send the matching ACK.
-///
-/// Returns [`InboundResult::Continue`] to keep the receive loop running,
-/// [`InboundResult::Redirect`] to stop and report a redirect target, or
-/// [`InboundResult::Reconnect`] to close the session without ACK and recover
-/// according to the configured reconnect policy. Redelivery is Runtime-dependent.
-///
-/// If the message cannot be parsed, **no ACK is sent** and the function
-/// returns [`InboundResult::Reconnect`] so the connection is torn down — mirroring
-/// the Java SDK, where a parse exception propagates to `exceptionCaught` and
-/// closes the channel. A listener failure or a reply encoding / enqueue
-/// failure follows the same no-ACK path so the server can redeliver the
-/// request. An unwinding listener panic follows the same path as a listener
-/// error: no reply or ACK, then session teardown, reconnect, and subscription replay.
-async fn handle_inbound<L>(
-    delivery: &InboundPackage,
-    conn: &TcpConnection,
-    listener: &L,
-) -> InboundResult
-where
-    L: MessageHandler,
-{
-    // Terminal control frames still matter after the sender closes its socket.
-    // Business deliveries are checked against their generation by dispatch().
-    let pkg = &delivery.package;
-    let ack_cmd = match pkg.header.cmd {
-        Command::RequestToClient => Some(Command::RequestToClientAck),
-        Command::AsyncMessageToClient => Some(Command::AsyncMessageToClientAck),
-        Command::BroadcastMessageToClient => Some(Command::BroadcastMessageToClientAck),
-        Command::ServerGoodbyeRequest => {
-            info!("server goodbye received, sending SERVER_GOODBYE_RESPONSE");
-            let resp = message::ack(Command::ServerGoodbyeResponse, pkg);
-            if let Err(e) = conn.finish_delivery(delivery.generation, None, resp).await {
-                warn!(error = %e, "failed to send SERVER_GOODBYE_RESPONSE");
-            }
-            return InboundResult::Continue;
-        }
-        Command::RedirectToClient => {
-            match pkg.body {
-                PackageBody::RedirectInfo(ref ri) => {
-                    info!(
-                        ip = %ri.ip,
-                        port = ri.port,
-                        "received REDIRECT_TO_CLIENT; stopping receive loop so the \
-                         caller can reconnect to the advertised EventMesh node"
-                    );
-                    return InboundResult::Redirect(ri.clone());
-                }
-                PackageBody::Text(ref s) => warn!(
-                    body = %s,
-                    "REDIRECT_TO_CLIENT body did not deserialize into RedirectInfo; \
-                     stopping receive loop"
-                ),
-                ref other => warn!(
-                    body = ?other,
-                    "unexpected body shape for REDIRECT_TO_CLIENT; stopping receive loop"
-                ),
-            }
-            return InboundResult::Reconnect(Error::InvalidMessage("invalid TCP redirect".into()));
-        }
-        cmd => {
-            warn!(?cmd, "unexpected inbound command, ignoring");
-            return InboundResult::Continue;
-        }
-    };
-
-    if let Some(ack_cmd) = ack_cmd {
-        if let Err(error) = dispatch(delivery, conn, listener, ack_cmd).await {
-            warn!(%error, "failed TCP delivery; closing its session without ACK");
-            return InboundResult::Reconnect(error);
-        }
-    }
-
-    InboundResult::Continue
+    message::response_from_pkg(&response)
+        .ensure_success("listen failed")
+        .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect rejected: {error}")))
 }
 
 #[cfg(test)]
@@ -771,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_reports_in_flight_reply_write_failure() {
-        // An oversized frame fails in the socket codec, after enqueueing.
+        // An oversized reply fails encoding before either frame enters the queue.
         let (result, commands) = shutdown_during_request("x".repeat(4 * 1024 * 1024)).await;
         assert!(matches!(result, Err(Error::InvalidArgument(_))));
         assert!(commands.is_empty(), "failed reply must not be ACKed");
@@ -820,7 +596,7 @@ mod tests {
             stale.header.seq = Some("stale".into());
             first.feed(delivery.clone()).await.unwrap();
             first.feed(stale).await.unwrap();
-            first.flush().await.unwrap();
+            SinkExt::<Package>::flush(&mut first).await.unwrap();
             match first.next().await {
                 None | Some(Err(_)) => {}
                 Some(Ok(package)) => panic!(
@@ -1053,18 +829,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_message_rejects_unknown_protocol() {
-        let mut package = message::build_message_package(
-            &EventMeshMessage::new("orders", "created").unwrap(),
-            Command::AsyncMessageToClient,
-        )
-        .unwrap();
-        package.header.set_property("protocoltype", "openmessage");
-
-        assert!(decode_message(&package).is_none());
-    }
-
     #[cfg(feature = "cloud_events")]
     #[test]
     fn public_message_preserves_cloud_event_protocol() {
@@ -1080,7 +844,7 @@ mod tests {
             .expect("build event");
         let package =
             message::build_cloud_event_package(&event, Command::AsyncMessageToClient).unwrap();
-        let decoded = decode_message(&package).expect("decode message");
+        let decoded = message::decode_message(&package).expect("decode message");
         match decoded {
             Message::CloudEvent(decoded) => {
                 use cloudevents::AttributesReader;
@@ -1092,7 +856,19 @@ mod tests {
         }
     }
 
-    async fn failed_delivery_consumer(reconnect: ReconnectPolicy) -> (TcpConsumer, TcpListener) {
+    async fn failing_handler_consumer(reconnect: ReconnectPolicy) -> (TcpConsumer, TcpListener) {
+        let delivery = message::build_message_package(
+            &EventMeshMessage::new("topic", "payload").unwrap(),
+            Command::AsyncMessageToClient,
+        )
+        .unwrap();
+        consume_failed_delivery(reconnect, delivery).await
+    }
+
+    async fn consume_failed_delivery(
+        reconnect: ReconnectPolicy,
+        delivery: Package,
+    ) -> (TcpConsumer, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -1120,15 +896,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            let delivery = message::build_message_package(
-                &EventMeshMessage::builder()
-                    .topic("topic")
-                    .content("payload")
-                    .build()
-                    .unwrap(),
-                Command::AsyncMessageToClient,
-            )
-            .unwrap();
             framed.send(delivery).await.unwrap();
 
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1137,7 +904,7 @@ mod tests {
                         Some(Ok(pkg)) if pkg.header.cmd == Command::ClientGoodbyeRequest => {}
                         Some(Ok(pkg)) => {
                             panic!(
-                                "listener failure must not ACK delivery; got {:?}",
+                                "failed delivery must not be acknowledged, got {:?}",
                                 pkg.header.cmd
                             )
                         }
@@ -1146,7 +913,7 @@ mod tests {
                 }
             })
             .await
-            .expect("listener failure should close the TCP connection promptly");
+            .expect("failed delivery should close the TCP connection promptly");
             listener
         });
 
@@ -1166,38 +933,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_delivery_preserves_the_decode_error_without_ack() {
+        let mut header = Header::new(Command::AsyncMessageToClient, "broken");
+        header.set_property("protocoltype", "eventmeshmessage");
+        let delivery = Package::new(header).with_body(PackageBody::Text("{".into()));
+        let (consumer, _listener) =
+            consume_failed_delivery(ReconnectPolicy::default().with_enabled(false), delivery).await;
+        let error = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Codec(source) if source.is_eof()),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn listener_error_stops_without_ack_when_reconnect_disabled() {
         let (consumer, _listener) =
-            failed_delivery_consumer(ReconnectPolicy::default().with_enabled(false)).await;
+            failing_handler_consumer(ReconnectPolicy::default().with_enabled(false)).await;
         let reason = tokio::time::timeout(Duration::from_secs(3), consumer.join())
             .await
             .expect("disabled reconnect must stop the consumer");
-        assert!(matches!(reason, Err(Error::ChannelClosed(_))));
+        assert!(
+            matches!(reason, Err(Error::ChannelClosed(message)) if message.contains("listener failure"))
+        );
         assert!(
             !consumer.conn.is_active(),
             "listener failure must stop the connection I/O task without requiring join"
         );
     }
 
+    fn short_reconnect_policy() -> ReconnectPolicy {
+        ReconnectPolicy::default()
+            .with_max_retries(2)
+            .with_initial_backoff(Duration::from_millis(20))
+            .with_max_backoff(Duration::from_millis(20))
+    }
+
+    #[tokio::test]
+    async fn missing_protocol_survives_reconnect_exhaustion_without_ack() {
+        let delivery = Package::new(Header::new(Command::AsyncMessageToClient, "untagged"))
+            .with_body(PackageBody::Text(
+                r#"{"topic":"orders","body":"payload"}"#.into(),
+            ));
+        let (consumer, listener) =
+            consume_failed_delivery(short_reconnect_policy(), delivery).await;
+        drop(listener);
+        let error = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Protocol { transport: "tcp", message } if message.contains("protocoltype")),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn listener_error_stops_when_reconnect_attempts_are_exhausted() {
-        let (consumer, listener) = failed_delivery_consumer(
-            ReconnectPolicy::default()
-                .with_max_retries(2)
-                .with_initial_backoff(Duration::from_millis(20))
-                .with_max_backoff(Duration::from_millis(20)),
-        )
-        .await;
+        let (consumer, listener) = failing_handler_consumer(short_reconnect_policy()).await;
         drop(listener);
         let reason = tokio::time::timeout(Duration::from_secs(3), consumer.join())
             .await
             .expect("exhausted reconnect must stop the consumer");
-        assert!(matches!(reason, Err(Error::ChannelClosed(_))));
+        assert!(
+            matches!(reason, Err(Error::Tcp(message)) if message.contains("reconnect attempts exhausted"))
+        );
     }
 
     #[tokio::test]
     async fn shutdown_cancels_handler_failure_reconnect_backoff() {
-        let (consumer, _listener) = failed_delivery_consumer(
+        let (consumer, _listener) = failing_handler_consumer(
             ReconnectPolicy::default()
                 .with_initial_backoff(Duration::from_secs(60))
                 .with_max_backoff(Duration::from_secs(60)),
@@ -1498,7 +1306,7 @@ mod tests {
             framed.send(resp).await.unwrap();
 
             // Keep the connection alive until the client drops it.
-            let _ = framed.close().await;
+            let _ = SinkExt::<Package>::close(&mut framed).await;
         });
 
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -1591,7 +1399,7 @@ mod tests {
             resp.desc = Some("group not found".into());
             framed.send(Package::new(resp)).await.unwrap();
 
-            let _ = framed.close().await;
+            let _ = SinkExt::<Package>::close(&mut framed).await;
         });
 
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -1713,11 +1521,98 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn session_control_bypasses_a_busy_consumer_and_survives_cancelled_join() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler = {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |_: Message| {
+                started.notify_one();
+                let release = Arc::clone(&release);
+                async move {
+                    release.notified().await;
+                    Ok(None)
+                }
+            }
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = Framed::new(stream, TcpCodec::new());
+            confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse).await;
+            socket
+                .send(
+                    message::build_message_package(
+                        &EventMeshMessage::new("orders", "in flight").unwrap(),
+                        Command::AsyncMessageToClient,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            started.notified().await;
+            let mut goodbye = message::package(Command::ServerGoodbyeRequest);
+            goodbye.header.seq = None;
+            socket.send(goodbye).await.unwrap();
+            let response = socket.next().await.unwrap().unwrap();
+            assert_eq!(response.header.cmd, Command::ServerGoodbyeResponse);
+            assert_eq!(response.header.seq, None);
+
+            socket
+                .send(message::package(Command::RedirectToClient).with_body(
+                    PackageBody::RedirectInfo(RedirectInfo {
+                        ip: "10.0.0.11".into(),
+                        port: 10000,
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                socket.next().await.is_none(),
+                "the redirect must close this session without a business ACK"
+            );
+        });
+        let consumer = TcpConsumer::connect(
+            TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()),
+            &ConsumerOptions::new("g"),
+            handler,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("control frames must not wait for the handler")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), consumer.join())
+                .await
+                .is_err()
+        );
+        release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(2), consumer.join())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::Tcp(message)) if message.contains("10.0.0.11:10000")));
+    }
+
     /// The server sends `REDIRECT_TO_CLIENT` with an `ip`/`port` body.
     /// The receive loop must stop promptly and `join` must report the
     /// advertised redirect address.
     #[tokio::test]
     async fn redirect_to_client_returns_redirect_reason() {
+        assert_redirect(ReconnectPolicy::default()).await;
+    }
+
+    #[tokio::test]
+    async fn redirect_survives_immediate_eof_without_reconnect() {
+        assert_redirect(ReconnectPolicy::default().with_enabled(false)).await;
+    }
+
+    async fn assert_redirect(reconnect: ReconnectPolicy) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -1725,29 +1620,8 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut framed = Framed::new(stream, TcpCodec::new());
 
-            // 1. HELLO handshake.
-            let hello = framed.next().await.unwrap().unwrap();
-            assert_eq!(hello.header.cmd, Command::HelloRequest);
-            framed
-                .send(Package::new(Header::new(
-                    Command::HelloResponse,
-                    "hello-seq",
-                )))
-                .await
-                .unwrap();
-
-            // 2. Reply to LISTEN_REQUEST.
-            let req = framed.next().await.unwrap().unwrap();
-            assert_eq!(req.header.cmd, Command::ListenRequest);
-            framed
-                .send(Package::new(Header::new(
-                    Command::ListenResponse,
-                    req.header.seq.clone().unwrap_or_default(),
-                )))
-                .await
-                .unwrap();
-
-            // 3. Send REDIRECT_TO_CLIENT.
+            confirm_request(&mut framed, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut framed, Command::ListenRequest, Command::ListenResponse).await;
             let redirect = Package::new(Header::new(Command::RedirectToClient, "redirect-seq"))
                 .with_body(PackageBody::RedirectInfo(RedirectInfo {
                     ip: "10.0.0.9".into(),
@@ -1755,10 +1629,11 @@ mod tests {
                 }));
             framed.send(redirect).await.unwrap();
 
-            let _ = framed.close().await;
+            let _ = SinkExt::<Package>::close(&mut framed).await;
         });
 
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
+            .with_reconnect(reconnect)
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60));
 
@@ -1784,6 +1659,6 @@ mod tests {
             other => panic!("expected TCP redirect error, got {other:?}"),
         }
 
-        let _ = server.await;
+        server.await.unwrap();
     }
 }

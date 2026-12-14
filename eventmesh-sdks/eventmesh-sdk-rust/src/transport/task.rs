@@ -19,6 +19,9 @@
 
 use tokio::task::{JoinError, JoinHandle};
 
+#[cfg(any(feature = "grpc", feature = "http-client"))]
+use crate::{Error, Result};
+
 pub(crate) struct BackgroundTask<T> {
     handle: Option<JoinHandle<T>>,
     result: Option<std::result::Result<T, JoinError>>,
@@ -58,5 +61,18 @@ impl<T> Drop for BackgroundTask<T> {
         if let Some(handle) = &self.handle {
             handle.abort();
         }
+    }
+}
+
+/// Keep the remote error if joining succeeds, and retain both failures otherwise.
+#[cfg(any(feature = "grpc", feature = "http-client"))]
+pub(crate) fn combine_cleanup_results(operation: Result<()>, shutdown: Result<()>) -> Result<()> {
+    match (operation, shutdown) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(operation), Err(shutdown)) => Err(Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
     }
 }

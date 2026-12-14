@@ -87,7 +87,7 @@ async fn grpc_webhook_consumer_receives_delivery() {
         .await
         .expect("timed out waiting for gRPC webhook callback")
         .expect("webhook handler channel closed");
-    unregister_webhook(webhook, &topic, webhook_server.webhook_url()).await;
+    webhook.close().await.expect("close gRPC webhook consumer");
     assert_eq!(delivered.content(), "delivered-via-grpc-webhook");
 }
 
