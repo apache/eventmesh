@@ -107,7 +107,10 @@ public class EnhancedA2AProtocolAdaptor implements ProtocolAdaptor<ProtocolTrans
                     node = objectMapper.readTree(content);
                 }
             } catch (Exception ignored) {
-                // ignore
+                // Deliberately silent: this is a content probe, not an operation. An
+                // unparseable payload simply means "not an A2A message", and the null node
+                // below routes it to the non-A2A path. Logging here would warn on every
+                // message this adaptor is asked about but does not own.
             }
 
             if (node != null && node.has("jsonrpc") && "2.0".equals(node.get("jsonrpc").asText())) {
@@ -142,7 +145,7 @@ public class EnhancedA2AProtocolAdaptor implements ProtocolAdaptor<ProtocolTrans
                     node = objectMapper.readTree(content);
                 }
             } catch (Exception ignored) {
-                // ignore
+                // Deliberately silent — same probe semantics as toCloudEvent().
             }
 
             if (node != null && node.isArray()) {
@@ -256,7 +259,9 @@ public class EnhancedA2AProtocolAdaptor implements ProtocolAdaptor<ProtocolTrans
                 return true;
             }
         } catch (Exception e) {
-            // ignore
+            // Deliberately silent: ProtocolRouter calls isValid() on every message for every
+            // registered adaptor, so a parse failure here is the normal "not mine" answer and
+            // the delegation below decides. A log line would fire for every non-A2A message.
         }
 
         if (cloudEventsAdaptor != null && cloudEventsAdaptor.isValid(protocol)) {
