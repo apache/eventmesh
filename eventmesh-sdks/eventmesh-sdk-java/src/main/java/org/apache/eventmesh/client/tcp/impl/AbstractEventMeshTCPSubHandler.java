@@ -60,7 +60,11 @@ public abstract class AbstractEventMeshTCPSubHandler<ProtocolMessage> extends Si
                 response(MessageUtils.broadcastMessageAck(msg));
                 break;
             case SERVER_GOODBYE_REQUEST:
-                // TODO
+                // See AbstractEventMeshTCPPubHandler: no runtime path sends this command yet,
+                // so the branch is unreachable today. A server-initiated disconnect should
+                // tear the subscription down and surface it to the caller rather than be
+                // dropped silently.
+                log.warn("received unhandled SERVER_GOODBYE_REQUEST from {}: {}", ctx.channel().remoteAddress(), msg);
                 break;
             default:
                 log.warn("msg ignored|{}|{}", cmd, msg);
