@@ -55,7 +55,15 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class SessionRouter {
 
-    private static final int PUBLISH_ATTEMPTS = 6;
+    /** STREAM_REQ publish attempts before giving up. Override via {@code -Deventmesh.session.publish.attempts}. */
+    private static final int PUBLISH_ATTEMPTS =
+        Integer.getInteger("eventmesh.session.publish.attempts", 6);
+    /** Backoff between STREAM_REQ publish attempts. Override via {@code -Deventmesh.session.publish.backoffMs}. */
+    private static final long PUBLISH_BACKOFF_MS =
+        Long.getLong("eventmesh.session.publish.backoffMs", 1500L);
+    /** Backoff after a transient reply/subscribe poll error. Override via {@code -Deventmesh.session.poll.backoffMs}. */
+    private static final long POLL_BACKOFF_MS =
+        Long.getLong("eventmesh.session.poll.backoffMs", 500L);
     /** Default idle TTL before the reaper expires a session (5 min). Override via the 6-arg ctor. */
     private static final long DEFAULT_SESSION_TTL_MS = 300_000L;
     /** Max chunks buffered per stream before dropping (bounds memory if an SSE client stalls). */
@@ -203,7 +211,7 @@ public class SessionRouter {
                 last = e;
                 log.warn("session req publish attempt {} failed ({}): {}", attempt + 1, req.encoded(), e.toString());
                 try {
-                    Thread.sleep(1500L);
+                    Thread.sleep(PUBLISH_BACKOFF_MS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return ie;
@@ -258,7 +266,7 @@ public class SessionRouter {
                 } catch (Exception ex) {
                     log.warn("session reply poll transient error ({}): {}", clientKey, ex.toString());
                     try {
-                        Thread.sleep(500L);
+                        Thread.sleep(POLL_BACKOFF_MS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return;
@@ -396,7 +404,7 @@ public class SessionRouter {
                 } catch (Exception ex) {
                     log.warn("subscribe poll error (sessionId={}): {}", sessionId, ex.toString());
                     try {
-                        Thread.sleep(500L);
+                        Thread.sleep(POLL_BACKOFF_MS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return;

@@ -40,6 +40,10 @@ import lombok.extern.slf4j.Slf4j;
 public class AgentControlClient {
 
     private final String runtimeUrl;
+    /** markReady retry attempts while the runtime's config store catches up. */
+    private static final int READY_ATTEMPTS = Integer.getInteger("agent.ready.attempts", 5);
+    /** Backoff between markReady retries. */
+    private static final long READY_BACKOFF_MS = Long.getLong("agent.ready.backoffMs", 500L);
     /** #5480: control-plane bearer token supplier; null = unauthenticated (open dev runtime). */
     private final java.util.function.Supplier<String> tokenSupplier;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
@@ -78,15 +82,15 @@ public class AgentControlClient {
         // Retry: Nacos config propagation may lag the register's put by a few hundred ms — the
         // immediate get in markReady can return null until it catches up.
         RuntimeException last = null;
-        for (int attempt = 0; attempt < 5; attempt++) {
+        for (int attempt = 0; attempt < READY_ATTEMPTS; attempt++) {
             try {
                 post("/agent/ready", json.createObjectNode().put("agentId", agentId));
                 return;
             } catch (RuntimeException e) {
                 last = e;
-                if (e.getMessage() != null && e.getMessage().contains("404") && attempt < 4) {
+                if (e.getMessage() != null && e.getMessage().contains("404") && attempt < READY_ATTEMPTS - 1) {
                     try {
-                        Thread.sleep(500L);
+                        Thread.sleep(READY_BACKOFF_MS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         throw e;
