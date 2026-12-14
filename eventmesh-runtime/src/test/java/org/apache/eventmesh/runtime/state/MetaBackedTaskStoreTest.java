@@ -28,6 +28,7 @@ import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 
@@ -109,26 +110,46 @@ class MetaBackedTaskStoreTest {
     }
 
     @Test
-    void expireStaleRemovesOldRecords() throws Exception {
-        TaskStore store = new MetaBackedTaskStore(new InMemoryMetaStore());
+    void expireStaleRemovesOldRecords() {
+        // Injected clock: no wall-clock sleep, so this cannot race a slow runner. The old
+        // version slept 30ms and then expired everything older than 1ms — under load the
+        // updateStatus below could land more than 1ms before expireStale, which removed
+        // "new" too and failed on macOS.
+        AtomicLong now = new AtomicLong(1_000_000L);
+        TaskStore store = new MetaBackedTaskStore(new InMemoryMetaStore(), now::get);
+
         store.createTask("old", "a", "c", "{}");
         store.createTask("new", "a", "c", "{}");
-        // Force the "old" record to be updated 10s ago by reaching into the wire and rewriting
-        // its updatedAtMs to 0; then expireStale with a small window must remove only it.
-        // Deterministic: bump "new" with updateStatus so its updatedAtMs > "old" by tens of ms,
-        // then expireStale(1L) removes the older "old" record only.
-        // expireStale(1L) removes records older than 1ms. We need:
-        //  - "old" to be older than 1ms at the expireStale call  -> sleep 30ms
-        //  - "new" to be fresher than 1ms                       -> update AFTER the sleep
-        // The previous (broken) order did updateStatus before the sleep, so by the
-        // time expireStale ran both records were >1ms old and both got removed.
-        Thread.sleep(30L);
+
+        // "old" stays at t0; "new" is refreshed well after the expiry window opens.
+        now.addAndGet(30_000L);
         store.updateStatus("new", store.getTask("new").taskEpoch, Status.RUNNING, null);
-        List<String> expired = store.expireStale(1L);
+
+        // Window 10s: "old" is 30s old, "new" is 0s old.
+        List<String> expired = store.expireStale(10_000L);
         assertEquals(1, expired.size());
         assertEquals("old", expired.get(0));
         assertNull(store.getTask("old"));
         assertNotNull(store.getTask("new"));
+    }
+
+    @Test
+    void expireStaleKeepsRecordsUpdatedInsideTheWindow() {
+        // The boundary the sleep-based version could not test reliably: a record refreshed
+        // inside the window survives even when its creation is far older.
+        AtomicLong now = new AtomicLong(1_000_000L);
+        TaskStore store = new MetaBackedTaskStore(new InMemoryMetaStore(), now::get);
+        store.createTask("t", "a", "c", "{}");
+
+        now.addAndGet(60_000L);
+        store.updateStatus("t", store.getTask("t").taskEpoch, Status.RUNNING, null);
+
+        assertEquals(0, store.expireStale(10_000L).size(), "refreshed inside the window must survive");
+        assertNotNull(store.getTask("t"));
+
+        now.addAndGet(60_000L);
+        assertEquals(1, store.expireStale(10_000L).size(), "stale after the window passes");
+        assertNull(store.getTask("t"));
     }
 
     @Test

@@ -25,6 +25,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -63,9 +64,20 @@ public class MetaBackedTaskStore implements TaskStore {
     /** Monotonic per-process epoch source — combined with the existing boot epoch of the JVM
      *  to make per-task epochs unique across restarts and instances. */
     private final AtomicLong localEpoch = new AtomicLong();
+    /** Time source for createdAtMs/updatedAtMs and the expiry cutoff. Injectable so expiry
+     *  tests can advance time deterministically instead of sleeping against the wall clock. */
+    private final LongSupplier clock;
 
     public MetaBackedTaskStore(MetaStore meta) {
+        this(meta, System::currentTimeMillis);
+    }
+
+    /**
+     * @param clock time source; tests inject a controllable one to avoid real sleeps
+     */
+    public MetaBackedTaskStore(MetaStore meta, LongSupplier clock) {
         this.meta = meta;
+        this.clock = clock;
     }
 
     private static String key(String taskId) {
@@ -166,10 +178,10 @@ public class MetaBackedTaskStore implements TaskStore {
         if (taskId == null) {
             return null;
         }
-        long now = System.currentTimeMillis();
+        long now = clock.getAsLong();
         // Combine JVM boot epoch (per-process, never decreases) with a local counter so the
         // resulting taskEpoch is unique across restarts of the same JVM and across instances.
-        long epoch = (System.currentTimeMillis() << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
+        long epoch = (now << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
         TaskRecord rec = new TaskRecord(taskId, agentId, clientId, Status.PENDING,
             now, now, input, null, epoch, contextId);
         if (!meta.putIfAbsent(key(taskId), encode(rec))) {
@@ -197,7 +209,7 @@ public class MetaBackedTaskStore implements TaskStore {
         }
         // Build the candidate new value with bumped updatedAtMs
         TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
-            cur.createdAtMs, System.currentTimeMillis(), cur.input, output, cur.taskEpoch, cur.contextId);
+            cur.createdAtMs, clock.getAsLong(), cur.input, output, cur.taskEpoch, cur.contextId);
         // CAS the encoded value. expectedOldValue must match the current Meta value verbatim,
         // so re-read just before the CAS to minimise the lost-update window.
         String currentEncoded = meta.get(key(taskId));
@@ -245,7 +257,7 @@ public class MetaBackedTaskStore implements TaskStore {
 
     @Override
     public List<String> expireStale(long olderThanMs) {
-        long deadline = System.currentTimeMillis() - olderThanMs;
+        long deadline = clock.getAsLong() - olderThanMs;
         List<String> expired = new ArrayList<>();
         Map<String, String> all = meta.getWithPrefix(PREFIX);
         for (Map.Entry<String, String> e : all.entrySet()) {
