@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::config::{ConsumerOptions, GrpcConfig, GrpcConsumerOptions};
@@ -156,9 +155,8 @@ impl GrpcStreamConsumer {
             stream,
             reply_tx,
             Arc::new(handler),
-            subscriptions.config.clone(),
+            Arc::clone(&subscriptions),
             options,
-            subscriptions.shutdown.clone(),
         );
 
         Ok(Self {
@@ -184,6 +182,8 @@ impl GrpcStreamConsumer {
     /// other topics remain, this returns [`Error::Unsupported`] without
     /// issuing the RPC. Use [`unsubscribe_all`](Self::unsubscribe_all) and
     /// open a new stream for the remaining topics, or use separate consumers.
+    /// On Runtime 1.12, this can also close other streams with the same
+    /// consumer group, topic and delivery mode.
     pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         self.subscriptions.end_stream(Some(subscription)).await
@@ -193,6 +193,8 @@ impl GrpcStreamConsumer {
     ///
     /// Call [`join`](Self::join) to wait for the driver and heartbeat to finish.
     /// Opening a replacement stream can interrupt delivery.
+    /// Runtime 1.12 can close other streams in this group that share a topic
+    /// and delivery mode, even when their client identities differ.
     pub async fn unsubscribe_all(&self) -> Result<()> {
         self.subscriptions.end_stream(None).await
     }
@@ -206,6 +208,10 @@ impl GrpcStreamConsumer {
     ///
     /// Terminal heartbeat errors, including a Runtime rejection or an invalid
     /// control response, also stop the driver and surface through this wait.
+    /// A clean remote end of stream without local shutdown or a successful
+    /// unsubscribe returns [`Error::ChannelClosed`]. Open a new stream to resume.
+    /// If the heartbeat and driver both fail, [`Error::Cleanup`] retains the
+    /// heartbeat error in `operation` and the driver error in `shutdown`.
     /// The driver stops dispatching when it observes a handler error or a
     /// Runtime rejection of a subscription or reply. It waits for handlers
     /// already running. Each reply has up to the configured request timeout
@@ -222,19 +228,10 @@ impl GrpcStreamConsumer {
         heartbeat.wait().await;
         // No awaits after consuming either result: cancellation while waiting
         // for heartbeat cleanup must not discard a driver failure.
-        let driver_result = driver
-            .take_result()
-            .unwrap_or(Ok(Ok(())))
-            .map_err(|error| {
-                Error::ChannelClosed(format!("gRPC consumer driver task panicked: {error}"))
-            })?;
-        let heartbeat_result = heartbeat
-            .take_result()
-            .unwrap_or(Ok(Ok(())))
-            .map_err(|error| {
-                Error::ChannelClosed(format!("gRPC consumer heartbeat task panicked: {error}"))
-            })?;
-        driver_result.and(heartbeat_result)
+        combine_cleanup_results(
+            task_result(&mut heartbeat, "consumer heartbeat"),
+            task_result(&mut driver, "consumer driver"),
+        )
     }
 }
 
@@ -311,11 +308,16 @@ impl GrpcWebhookConsumer {
     /// Topics must be distinct within a batch. Changing an active topic's
     /// mode, delivery type or URL is unsupported. Use a separate consumer
     /// group for each independent webhook on the same topic.
+    /// Use an absolute HTTP(S) URL with a reachable host and, if specified,
+    /// a port in `1..=65535`. Invalid URLs fail before registration.
     /// The Runtime cannot deliver webhook replies. Any synchronous subscription
     /// rejects the whole registration with [`Error::Unsupported`](crate::Error::Unsupported).
     /// After a timeout, cancellation or uncertain failure, new topics remain
-    /// reserved without heartbeats. Retry with the same parameters, or use
-    /// [`unsubscribe`](Self::unsubscribe) if the group is safe to clean up.
+    /// reserved without heartbeats. You may retry with the same parameters
+    /// unless Runtime returned status 17. That status can follow a failed
+    /// broker restart. Check group ownership, [`unsubscribe`](Self::unsubscribe)
+    /// the unconfirmed topics with their original parameters, then register
+    /// again after the removal succeeds.
     /// A delayed registration may still take effect after a removal.
     ///
     /// The gRPC webhook sends only the data of a CloudEvent. To receive the
@@ -381,9 +383,7 @@ impl GrpcWebhookConsumer {
         let mut task = self.heartbeat_handle.lock().await;
         task.wait().await;
         self.subscriptions.shutdown.cancel();
-        task.take_result().unwrap_or(Ok(Ok(()))).map_err(|error| {
-            Error::ChannelClosed(format!("gRPC webhook heartbeat task panicked: {error}"))
-        })?
+        task_result(&mut task, "webhook heartbeat")
     }
 }
 
@@ -391,6 +391,12 @@ impl Drop for GrpcWebhookConsumer {
     fn drop(&mut self) {
         self.subscriptions.shutdown.cancel();
     }
+}
+
+fn task_result(task: &mut BackgroundTask<Result<()>>, name: &str) -> Result<()> {
+    task.take_result()
+        .unwrap_or(Ok(Ok(())))
+        .map_err(|error| Error::ChannelClosed(format!("gRPC {name} task panicked: {error}")))?
 }
 
 // ---------------------------------------------------------------------------
@@ -404,14 +410,15 @@ fn spawn_stream_driver<L: MessageHandler>(
     mut stream: tonic::Streaming<PbCloudEvent>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
     listener: Arc<L>,
-    config: GrpcConfig,
+    subscriptions: Arc<Subscriptions>,
     options: GrpcConsumerOptions,
-    shutdown: CancellationToken,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let config = Arc::new(config);
+        let shutdown = &subscriptions.shutdown;
+        let config = Arc::new(subscriptions.config.clone());
         let options = Arc::new(options);
         let mut handlers = JoinSet::new();
+        let mut remote_eof = false;
         let mut result = loop {
             tokio::select! {
                 biased;
@@ -424,7 +431,10 @@ fn spawn_stream_driver<L: MessageHandler>(
                 frame = stream.message(), if handlers.len() < options.max_concurrent_handlers() => {
                     let event = match frame {
                         Ok(Some(event)) => event,
-                        Ok(None) => break Ok(()),
+                        Ok(None) => {
+                            remote_eof = !shutdown.is_cancelled();
+                            break Ok(());
+                        }
                         Err(status) => break Err(Error::from(status)),
                     };
                     match codec::decode_stream_frame(&event, options.json_text_fallback()) {
@@ -450,6 +460,10 @@ fn spawn_stream_driver<L: MessageHandler>(
         shutdown.cancel();
         while let Some(completed) = handlers.join_next().await {
             result = result.and(handler_result(completed));
+        }
+        // Preserve a specific handler failure over a generic disconnect.
+        if remote_eof && result.is_ok() {
+            return subscriptions.check_stream_eof().await;
         }
         result
     })
@@ -507,9 +521,11 @@ pub(crate) fn build_reply(
                 event.attributes.insert(key.clone(), value.clone());
             }
             WireAttribute::Other => {
-                // Status extensions, event time and schema belong to one
-                // particular message. Keep only the responder's own values.
+                // The reply encoder already supplied its own seqnum. Copying
+                // an HTTP alias from the request can give the reply two IDs.
+                // Status, event time and schema also belong to one message.
                 if key == request_schema
+                    || crate::transport::metadata::SEQNUM_FIRST.contains(&key.as_str())
                     || matches!(
                         key.as_str(),
                         ProtocolKey::GRPC_RESPONSE_CODE
@@ -634,6 +650,43 @@ mod tests {
     }
 
     #[test]
+    fn native_reply_sequence_belongs_to_the_reply_even_with_an_http_request_alias() {
+        let mut request = codec::from_event_mesh_message(
+            &EventMeshMessage::new("orders", "request").unwrap(),
+            &config(),
+            "producer",
+        )
+        .unwrap();
+        request
+            .attributes
+            .insert("bizseqno".into(), crate::proto_gen::attr_str("old"));
+        let reply = EventMeshMessage::builder()
+            .topic("orders")
+            .content("answer")
+            .biz_seq_no("reply")
+            .unique_id("unique-reply")
+            .build()
+            .unwrap();
+        let mut wire = build_reply(&reply.into(), &request, &config(), "responder").unwrap();
+        assert!(!wire.attributes.contains_key("bizseqno"));
+        // Older or foreign responders may still echo the request alias.
+        wire.attributes
+            .insert("bizseqno".into(), crate::proto_gen::attr_str("old"));
+        for (seq, expected) in [("reply", "reply"), (" ", "old")] {
+            wire.attributes
+                .insert("seqnum".into(), crate::proto_gen::attr_str(seq));
+            let decoded = codec::decode_request_reply(&wire)
+                .unwrap()
+                .into_event_mesh()
+                .unwrap();
+            assert_eq!(decoded.biz_seq_no(), Some(expected));
+            assert_eq!(decoded.unique_id(), Some("unique-reply"));
+            assert_eq!(decoded.get_prop("seqnum"), None);
+            assert_eq!(decoded.get_prop("bizseqno"), None);
+        }
+    }
+
+    #[test]
     fn native_reply_restores_routing_without_inheriting_sender_credentials() {
         let mut request = codec::from_event_mesh_message(
             &EventMeshMessage::new("orders", "request").unwrap(),
@@ -714,6 +767,25 @@ mod tests {
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat)),
             driver_handle: Mutex::new(BackgroundTask::new(driver)),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_join_preserves_terminal_heartbeat_and_handler_failures() {
+        let consumer = consumer_with_tasks(
+            tokio::spawn(async { Err(Error::Timeout(Duration::from_secs(1))) }),
+            tokio::spawn(async {
+                Err(Error::Server {
+                    code: 20,
+                    message: "rejected".into(),
+                })
+            }),
+        );
+        assert!(matches!(
+            consumer.join().await,
+            Err(Error::Cleanup { operation, shutdown })
+                if matches!(*operation, Error::Server { code: 20, .. })
+                && matches!(*shutdown, Error::Timeout(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

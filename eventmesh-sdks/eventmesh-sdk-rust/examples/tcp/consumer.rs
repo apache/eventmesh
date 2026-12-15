@@ -26,7 +26,7 @@ struct PrintHandler;
 
 impl MessageHandler for PrintHandler {
     async fn handle(&self, message: Message) -> eventmesh::Result<Option<Message>> {
-        println!("received: {message:?}");
+        println!("received {:?}", message.kind());
         Ok(None)
     }
 }

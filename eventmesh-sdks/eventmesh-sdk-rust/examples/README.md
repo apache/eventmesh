@@ -1,9 +1,10 @@
 # Rust SDK examples
 
-Each example is a small executable with one responsibility. They use the default EventMesh ports and the topic `test-topic-rust-sdk`; start a compatible runtime before running them.
+Each example is a small executable with one responsibility. The network examples use the default EventMesh ports and the topic `test-topic-rust-sdk`; start a compatible runtime before running them.
 
 | Transport | Example | What it demonstrates | Command |
 | --- | --- | --- | --- |
+| Local | `migrate_v1` | Convert persisted 1.9 messages and quarantine invalid records without a Runtime | `cargo run --example migrate_v1` |
 | gRPC | `grpc_producer` | Publish a native EventMesh message | `cargo run --example grpc_producer --features grpc` |
 | gRPC | `grpc_consumer` | Stream consumption with `MessageHandler` | `cargo run --example grpc_consumer --features grpc` |
 | gRPC | `grpc_webhook_consumer` | Register an application-owned webhook and explicitly unregister it on exit | `cargo run --example grpc_webhook_consumer --features grpc` |
@@ -19,6 +20,12 @@ Each example is a small executable with one responsibility. They use the default
 | TCP | `tcp_producer_cloud_events` | Publish a CloudEvent over TCP | `cargo run --example tcp_producer_cloud_events --features tcp,cloud_events` |
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
 | TCP | `tcp_request_reply` | Run a synchronous subscriber and complete request/reply | `cargo run --example tcp_request_reply --features tcp` |
+
+For a CloudEvent producer, start a matching consumer with CloudEvent decoding enabled.
+
+- gRPC uses `cargo run --example grpc_consumer --features grpc,cloud_events`.
+- TCP uses `cargo run --example tcp_consumer --features tcp,cloud_events`.
+- Managed HTTP uses `cargo run --example http_consumer_server --features http-server,cloud_events`.
 
 Run a consumer first, then run its corresponding producer. The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint); they advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime.
 

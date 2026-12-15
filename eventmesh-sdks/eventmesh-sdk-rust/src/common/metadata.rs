@@ -17,6 +17,10 @@
 
 //! Classification of reserved EventMesh wire attributes.
 
+/// Runtime supplies this field on HTTP deliveries. Java TCP producers also
+/// set it explicitly on new messages, independently of the reply route.
+pub(crate) const MSG_TYPE: &str = "msgtype";
+
 /// Classification of wire attributes outside the native message fields.
 /// Only the current request can supply the reply route. Storage locations
 /// describe the original delivery and must never be copied to a new frame.
@@ -47,6 +51,8 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "storehost"
         | "storetimestamp"
         | "storetime"
+        | "store99time"
+        | "leave99time"
         | "min99offset"
         | "max99offset"
         | "consume99start99time"
@@ -64,7 +70,7 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "url"
         | "clienttype"
         | "submessagetype"
-        | "msgtype"
+        | MSG_TYPE
         | "req0sys"
         | "req0ip"
         | "req0idc"

@@ -19,8 +19,10 @@
 
 use std::time::Duration;
 
-use cloudevents::{event::ExtensionValue, AttributesReader, Event, EventBuilder, EventBuilderV10};
-use eventmesh::{message::Message, DeliveryType, MessageHandler, Result, Subscription};
+use cloudevents::{
+    event::ExtensionValue, AttributesReader, Data, Event, EventBuilder, EventBuilderV10,
+};
+use eventmesh::{message::Message, DeliveryType, Error, MessageHandler, Result, Subscription};
 use tokio::sync::mpsc;
 
 use crate::harness::{
@@ -65,12 +67,25 @@ async fn tcp_publish_cloud_event() {
         .source("https://eventmesh.apache.org/rust-sdk")
         .ty("com.example.someevent")
         .subject(&topic)
+        .extension("msgtype", "persistent")
         .data(
             "application/cloudevents+json",
             r#"{"msg":"hello from rust tcp cloudevents e2e"}"#,
         )
         .build()
         .expect("valid CloudEvent");
+    // Reject data that can receive a publish ACK but fail during Java
+    // downlink conversion. A valid publish must still use this connection.
+    let mut binary = event.clone();
+    binary.set_data_unchecked(Data::Binary(vec![0, 255]));
+    let mut wide = event.clone();
+    wide.set_extension("businessid", 4_294_967_297_i64);
+    for invalid in [binary, wide] {
+        assert!(matches!(
+            producer.publish(invalid.into()).await,
+            Err(Error::InvalidMessage(_))
+        ));
+    }
     let receipt = producer
         .publish(Message::from(event))
         .await
@@ -82,9 +97,16 @@ async fn tcp_publish_cloud_event() {
         .expect("timed out waiting for CloudEvent delivery")
         .expect("handler channel closed");
     assert_eq!(received.subject(), Some(topic.as_str()));
-    assert!(serde_json::to_string(&received)
-        .expect("serialize received CloudEvent")
-        .contains("hello from rust tcp cloudevents e2e"));
+    assert_eq!(
+        received.extension("msgtype").unwrap().to_string(),
+        "persistent"
+    );
+    assert_eq!(
+        received.data(),
+        Some(&Data::Json(
+            serde_json::json!({"msg":"hello from rust tcp cloudevents e2e"})
+        ))
+    );
 
     producer.shutdown().await;
     consumer.shutdown();
@@ -107,6 +129,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
                         .id(event.id())
                         .source("urn:tcp:reply")
                         .ty("order.accepted")
+                        .extension("bizseqno", "reply-seq")
                         .data(
                             "application/cloudevents+json",
                             serde_json::json!({"ok":true}),
@@ -142,6 +165,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
                 serde_json::json!({"order": 1}),
             )
             .extension("ttl", ttl)
+            .extension("seqnum", "request-seq")
             .build()
             .expect("valid CloudEvent");
         let reply = producer
@@ -154,6 +178,16 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
         assert_eq!(reply.id(), id);
         if id == "fresh-reply" {
             assert_eq!(reply.ty(), "order.accepted");
+            assert_eq!(
+                reply.extension("bizseqno").unwrap().to_string(),
+                "reply-seq"
+            );
+            assert!(reply.extension("seqnum").is_none());
+        } else {
+            assert_eq!(
+                reply.extension("seqnum").unwrap().to_string(),
+                "request-seq"
+            );
         }
     }
 

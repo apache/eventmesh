@@ -23,7 +23,8 @@
 //! `HttpClient` (`http-client` or `http`), or `TcpClient` (`tcp`). A gRPC channel is
 //! connected inside its owning Tokio runtime and passed explicitly to gRPC
 //! producer and consumer roles. Producers accept [`Message`], while consumers
-//! deliver it to [`MessageHandler`]. Use [`config`] for endpoints, identity,
+//! deliver it to [`MessageHandler`] on streams and TCP or
+//! `webhook::NotificationHandler` on managed webhooks. Use [`config`] for endpoints, identity,
 //! credentials, timeouts, HTTP TLS, and reconnect settings; use
 //! [`Subscription`] to declare what a consumer receives.
 //!
@@ -43,7 +44,9 @@
 //!
 //! A [`MessageHandler`] returns `Ok(None)` after processing a notification,
 //! `Ok(Some(reply))` to reply to a synchronous delivery, or `Err(_)`
-//! to report application failure. Long-lived consumers use a two-step
+//! to report application failure. Managed HTTP webhooks accept callbacks
+//! returning `Result<()>` because they have no business reply channel.
+//! Long-lived consumers use a two-step
 //! lifecycle: `shutdown` only signals cancellation, while `join` waits for
 //! background work and reports failures. Managed HTTP consumers and both HTTP
 //! and gRPC webhook registrations additionally expose `close` to drain in-flight

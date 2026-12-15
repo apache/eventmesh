@@ -27,8 +27,9 @@
 //! task automatically re-establishes the TCP connection + HELLO handshake after
 //! an I/O error or server-side close. An optional reconnect-event channel
 //! ([`TcpConnection::take_reconnect_rx`]) lets consumers replay their
-//! subscriptions after a successful reconnect. This mirrors the Java SDK's
-//! heartbeat-driven reconnect but with exponential backoff.
+//! subscriptions after HELLO. A successful HELLO resets the producer's
+//! retry budget and backoff. Consumers require a confirmed LISTEN after
+//! replay before their budget and backoff reset.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -95,8 +96,8 @@ impl DeliveryFailure {
 /// connection after failures.
 ///
 /// Call [`TcpConnection::io`] for request-response (blocks until the matching
-/// reply arrives, keyed by the header `seq`), or [`TcpConnection::send`] for
-/// fire-and-forget writes.
+/// reply arrives, keyed by the header `seq`), or [`TcpConnection::send_and_flush`]
+/// for writes without a server acknowledgement.
 pub struct TcpConnection {
     /// Outbound: write packages into the background task's send loop.
     outbound_tx: mpsc::Sender<OutboundCommand>,
@@ -110,6 +111,8 @@ pub struct TcpConnection {
     pending_cancel_tx: mpsc::UnboundedSender<PendingKey>,
     /// Serializes enqueue commitment with connection teardown.
     state: Arc<Mutex<ConnectionState>>,
+    /// Optional per-producer lock held until the publish response arrives.
+    publish_lock: Option<Mutex<()>>,
     /// Whether unmatched `RESPONSE_TO_CLIENT` frames should be made available
     /// to a publisher-side business handler.
     deliver_orphan_responses: Arc<AtomicBool>,
@@ -141,6 +144,7 @@ impl TcpConnection {
     /// exponential backoff after failures.
     pub async fn connect(config: TcpConfig, user_agent: UserAgent) -> Result<Self> {
         let control_timeout = config.control_timeout();
+        let publish_lock = config.serialized_publish().then(|| Mutex::new(()));
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -184,6 +188,7 @@ impl TcpConnection {
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             pending_cancel_tx,
             state,
+            publish_lock,
             deliver_orphan_responses,
             cancel,
             control_timeout,
@@ -259,6 +264,17 @@ impl TcpConnection {
         if expected.is_some_and(|expected| expected != generation) {
             return Err(Self::inactive_error());
         }
+        // Pin the generation before waiting. A queued publish must never
+        // silently move to a replacement socket after a disconnect.
+        let _publish_guard = match (&self.publish_lock, response_cmd) {
+            (Some(lock), Command::AsyncMessageToServerAck) => Some(tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(Self::inactive_error()),
+                _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout(timeout)),
+                guard = lock.lock() => guard,
+            }),
+            _ => None,
+        };
         let permit = self.reserve_outbound(deadline, timeout).await?;
         let pending_key = Arc::new((generation, response_cmd, seq));
         let uncertain_subscription = {
@@ -307,12 +323,6 @@ impl TcpConnection {
             _ => return Ok(response),
         };
         message::response_from_pkg(&response).ensure_success(failure)?;
-        if response_cmd == Command::ListenResponse {
-            let mut state = self.state.lock().await;
-            if state.generation == generation && state.is_active() {
-                state.phase = SocketPhase::Listening;
-            }
-        }
         if let Some(guard) = uncertain_subscription {
             guard.disarm();
         }
@@ -332,17 +342,6 @@ impl TcpConnection {
                 Error::ChannelClosed("connection send loop exited".into())
             }),
         }
-    }
-
-    /// Enqueue a package without waiting for its socket write or a reply.
-    ///
-    /// Corresponds to Java `TcpClient.send()`.
-    #[cfg(test)]
-    pub async fn send(&self, pkg: Package) -> Result<()> {
-        let timeout = self.control_timeout;
-        let deadline = deadline_after(timeout)?;
-        self.enqueue_send(OutboundCommand::Send(pkg), deadline, timeout, None)
-            .await
     }
 
     /// Flush the optional reply before its ACK on the original socket. Both
@@ -481,18 +480,14 @@ impl TcpConnection {
         error: DeliveryFailure,
     ) -> u64 {
         let mut state = self.state.lock().await;
-        if state.generation != expected_generation {
+        if state.generation != expected_generation || state.phase == SocketPhase::Disconnected {
             return state.generation;
         }
-        let next_generation = if state.phase != SocketPhase::Disconnected {
-            state.delivery_failure = Some(error);
-            state.generation.wrapping_add(1)
-        } else {
-            state.generation
-        };
-        state.phase = SocketPhase::Disconnected;
+        // Cancellation invalidates the socket immediately. Leave its last
+        // confirmed phase for the supervisor to account for retry attempts.
+        state.delivery_failure = Some(error);
         state.socket_cancel.cancel();
-        next_generation
+        state.generation.wrapping_add(1)
     }
 
     /// Whether the background task is still alive.
@@ -508,14 +503,9 @@ impl TcpConnection {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// Graceful shutdown: send CLIENT_GOODBYE, cancel the task, and join.
+    /// Cancel queued work immediately. The driver can flush a best-effort
+    /// CLIENT_GOODBYE directly on an idle socket before exiting.
     pub async fn shutdown(&self) {
-        // Best-effort goodbye. Never wait for outbound capacity here: a full
-        // queue is precisely when cancellation is needed to unblock callers
-        // and an in-progress socket write.
-        let _ = self
-            .outbound_tx
-            .try_send(OutboundCommand::Send(message::goodbye()));
         self.cancel.cancel();
         let mut task = self.join.lock().await;
         if let Some(task) = task.as_mut() {
@@ -572,16 +562,23 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_util::codec::Framed;
 
+    fn queued_broadcast() -> (OutboundCommand, oneshot::Receiver<Result<()>>) {
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let frame = EncodedFrame::new(message::package(Command::BroadcastMessageToServer)).unwrap();
+        (
+            OutboundCommand::SendAndFlush {
+                frame,
+                completion_tx,
+            },
+            completion_rx,
+        )
+    }
+
     fn blocked_test_connection_with_timeout(
         control_timeout: Duration,
     ) -> (Arc<TcpConnection>, mpsc::Receiver<OutboundCommand>) {
         let (outbound_tx, outbound_rx) = mpsc::channel(1);
-        outbound_tx
-            .try_send(OutboundCommand::Send(Package::new(Header::new(
-                Command::AsyncMessageToServer,
-                "occupied",
-            ))))
-            .unwrap();
+        outbound_tx.try_send(queued_broadcast().0).unwrap();
         let (_inbound_tx, inbound_rx) = mpsc::channel(1);
         let (_reconnect_tx, reconnect_rx) = watch::channel(0);
         let (pending_cancel_tx, _pending_cancel_rx) = mpsc::unbounded_channel();
@@ -592,6 +589,7 @@ mod tests {
             inbound_rx: Mutex::new(Some(inbound_rx)),
             reconnect_rx: Mutex::new(Some(reconnect_rx)),
             pending_cancel_tx,
+            publish_lock: None,
             state: Arc::new(Mutex::new(ConnectionState {
                 generation: 0,
                 phase: SocketPhase::Connected,
@@ -678,11 +676,8 @@ mod tests {
         let sender = {
             let conn = Arc::clone(&conn);
             tokio::spawn(async move {
-                conn.send(Package::new(Header::new(
-                    Command::AsyncMessageToServer,
-                    "stale",
-                )))
-                .await
+                conn.send_and_flush(message::package(Command::BroadcastMessageToServer))
+                    .await
             })
         };
         tokio::task::yield_now().await;
@@ -763,11 +758,7 @@ mod tests {
         };
 
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let occupied = outbound_rx.recv().await.expect("occupied queue entry");
-        assert!(matches!(
-            occupied,
-            OutboundCommand::Send(pkg) if pkg.header.seq.as_deref() == Some("occupied")
-        ));
+        let _occupied = outbound_rx.recv().await.expect("occupied queue entry");
 
         let result = tokio::time::timeout(Duration::from_millis(150), request)
             .await
@@ -780,16 +771,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocked_fire_and_forget_send_uses_the_outbound_timeout() {
+    async fn blocked_broadcast_uses_the_outbound_timeout() {
         let timeout = Duration::from_millis(20);
         let (conn, _outbound_rx) = blocked_test_connection_with_timeout(timeout);
 
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            conn.send(Package::new(Header::new(
-                Command::AsyncMessageToServer,
-                "blocked",
-            ))),
+            conn.send_and_flush(message::package(Command::BroadcastMessageToServer)),
         )
         .await
         .expect("queue wait must respect the outbound timeout");
@@ -882,11 +870,8 @@ mod tests {
         let sender = {
             let conn = Arc::clone(&conn);
             tokio::spawn(async move {
-                conn.send(Package::new(Header::new(
-                    Command::AsyncMessageToServer,
-                    "blocked",
-                )))
-                .await
+                conn.send_and_flush(message::package(Command::BroadcastMessageToServer))
+                    .await
             })
         };
         tokio::task::yield_now().await;
@@ -1034,10 +1019,13 @@ mod tests {
         let cmd = Command::AsyncMessageToServerAck;
         assert!(dispatcher.register(Arc::new((0, cmd, "publish".into())), response_tx));
         let orphan_responses = AtomicBool::new(false);
+        let (connection, _) = blocked_test_connection();
         let driver = SocketDriver {
             framed: Framed::new(socket, TcpCodec::new()),
             generation: 0,
             cancel: CancellationToken::new(),
+            shutdown: &connection.cancel,
+            state: &connection.state,
             config: &config,
             channels: &mut channels,
             dispatcher: &mut dispatcher,
@@ -1058,12 +1046,11 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut writes = Vec::new();
         for _ in 0..CHANNEL_CAPACITY {
-            outbound
-                .try_send(OutboundCommand::Send(message::package(
-                    Command::BroadcastMessageToServer,
-                )))
-                .unwrap();
+            let (command, completion) = queued_broadcast();
+            outbound.try_send(command).unwrap();
+            writes.push(completion);
         }
         drop(outbound);
         assert!(matches!(run.await, IoExitReason::AllSendersDropped));
@@ -1254,73 +1241,152 @@ mod tests {
         let _ = server.await;
     }
 
-    /// After a server-side close, the connection must automatically reconnect
-    /// (when enabled) and the consumer must receive a reconnect event so it
-    /// can replay subscriptions.
+    async fn accept_hello(listener: &TcpListener) -> Framed<tokio::net::TcpStream, TcpCodec> {
+        let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+        let hello = socket.next().await.unwrap().unwrap();
+        assert_eq!(hello.header.cmd, Command::HelloRequest);
+        socket
+            .send(Package::new(Header::new(
+                Command::HelloResponse,
+                hello.header.seq.unwrap(),
+            )))
+            .await
+            .unwrap();
+        socket
+    }
+
     #[tokio::test]
-    async fn reconnect_after_server_close() {
+    async fn producer_hello_restores_the_retry_budget_after_each_close() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        // Server: accept two connections on the same listener. Close the first
-        // one to force a reconnect, then HELLO the second.
-        let server = tokio::spawn(async move {
-            // --- First connection ---
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut framed = Framed::new(stream, TcpCodec::new());
-            let hello = framed.next().await.unwrap().unwrap();
-            assert_eq!(hello.header.cmd, Command::HelloRequest);
-            framed
-                .send(Package::new(Header::new(Command::HelloResponse, "hello-1")))
-                .await
-                .unwrap();
-            // Drop to force a reconnect.
-            drop(framed);
-
-            // --- Second connection (the auto-reconnect) ---
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut framed = Framed::new(stream, TcpCodec::new());
-            let hello = framed.next().await.unwrap().unwrap();
-            assert_eq!(hello.header.cmd, Command::HelloRequest);
-            framed
-                .send(Package::new(Header::new(Command::HelloResponse, "hello-2")))
-                .await
-                .unwrap();
-
-            // Keep alive briefly so the reconnect stabilizes.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        });
-
-        let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-            .with_control_timeout(Duration::from_secs(3))
-            .with_heartbeat_interval(Duration::from_secs(60))
-            .with_reconnect(
-                ReconnectPolicy::default()
-                    .with_enabled(true)
-                    .with_initial_backoff(Duration::from_millis(100))
-                    .with_max_backoff(Duration::from_millis(500)),
-            );
-
-        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
-        let conn = TcpConnection::connect(config, user_agent)
-            .await
-            .expect("initial connect");
-
-        // Wait for the server to close the first connection and the client to
-        // reconnect. The reconnect event channel fires after the new HELLO.
-        let mut reconnect_rx = conn.take_reconnect_rx().await.expect("reconnect receiver");
-
-        tokio::time::timeout(Duration::from_secs(5), reconnect_rx.changed())
-            .await
-            .expect("should receive a reconnect event within 5 s")
-            .expect("reconnect supervisor must remain alive");
-        assert_eq!(*reconnect_rx.borrow_and_update(), 1);
-        assert!(
-            conn.is_active(),
-            "connection should be alive after reconnect"
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config = TcpConfig::new(endpoint).with_reconnect(
+            ReconnectPolicy::default()
+                .with_max_retries(1)
+                .with_initial_backoff(Duration::from_millis(20)),
         );
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (conn, mut socket) = tokio::join!(
+                TcpConnection::connect(config, user_agent),
+                accept_hello(&listener)
+            );
+            let conn = conn.unwrap();
+            let mut reconnect_rx = conn.take_reconnect_rx().await.unwrap();
+            for generation in 1..=2 {
+                drop(socket);
+                socket = accept_hello(&listener).await;
+                reconnect_rx.changed().await.unwrap();
+                assert_eq!(*reconnect_rx.borrow_and_update(), generation);
+                assert!(conn.is_active());
+            }
+            conn.shutdown().await;
+        })
+        .await
+        .expect("each successful HELLO must allow a fresh producer recovery");
+    }
 
-        conn.shutdown().await;
-        let _ = server.await;
+    #[tokio::test]
+    async fn serialized_publish_only_delays_other_publishes_on_the_same_producer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let default = TcpConfig::new(endpoint);
+        let publish = Command::AsyncMessageToServer;
+        let broadcast = Command::BroadcastMessageToServer;
+        for (config, expected) in [
+            (default.clone(), [publish, publish, broadcast]),
+            (
+                default.with_serialized_publish(true),
+                [publish, broadcast, publish],
+            ),
+        ] {
+            let client = crate::tcp::TcpClient::new(config).unwrap();
+            let (producer, mut socket) = tokio::join!(
+                client.producer(ProducerOptions::new("g")),
+                accept_hello(&listener)
+            );
+            let producer = producer.unwrap();
+            let message = || EventMeshMessage::new("orders", "created").unwrap().into();
+            let server = async {
+                let first = socket.next().await.unwrap().unwrap();
+                let next = socket.next().await.unwrap().unwrap();
+                let ack = |pkg| message::ack(Command::AsyncMessageToServerAck, pkg);
+                socket.send(ack(&first)).await.unwrap();
+                let last = socket.next().await.unwrap().unwrap();
+                assert_eq!(
+                    [first.header.cmd, next.header.cmd, last.header.cmd],
+                    expected
+                );
+                let second = if next.header.cmd == publish {
+                    &next
+                } else {
+                    &last
+                };
+                socket.send(ack(second)).await.unwrap();
+            };
+            // Poll in a fixed order. Only the serialized producer should
+            // let the broadcast pass the second publish before the first ACK.
+            let (first, second, sent, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(biased;
+                    producer.publish(message()),
+                    producer.publish(message()),
+                    producer.broadcast(message()),
+                    server,
+                )
+            })
+            .await
+            .unwrap();
+            first.unwrap();
+            second.unwrap();
+            sent.unwrap();
+            producer.shutdown().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serialized_publish_uses_one_deadline_for_lock_and_ack() {
+        let (mut conn, mut outbound) = blocked_test_connection();
+        Arc::get_mut(&mut conn).unwrap().publish_lock = Some(Mutex::new(()));
+        let _occupied = outbound.recv().await.unwrap();
+        let lock = conn.publish_lock.as_ref().unwrap().lock().await;
+        let timeout = Duration::from_millis(100);
+        let expired = conn
+            .io(message::package(Command::AsyncMessageToServer), timeout)
+            .await;
+        assert!(matches!(expired, Err(Error::Timeout(value)) if value == timeout));
+        assert!(outbound.is_empty());
+
+        let publish = conn.io(message::package(Command::AsyncMessageToServer), timeout);
+        tokio::pin!(publish);
+        assert!(futures::poll!(&mut publish).is_pending());
+        assert!(outbound.is_empty());
+        tokio::time::advance(Duration::from_millis(60)).await;
+        drop(lock);
+        assert!(futures::poll!(&mut publish).is_pending());
+        let _waiting_for_ack = outbound.try_recv().unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(45), publish)
+            .await
+            .expect("waiting for the publish lock must consume the request timeout");
+        assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_one_goodbye_without_waiting_for_a_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config = TcpConfig::new(endpoint);
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (conn, mut socket) = tokio::join!(
+                TcpConnection::connect(config, user_agent),
+                accept_hello(&listener)
+            );
+            let conn = conn.unwrap();
+            tokio::join!(conn.shutdown(), conn.shutdown());
+            let goodbye = socket.next().await.unwrap().unwrap();
+            assert_eq!(goodbye.header.cmd, Command::ClientGoodbyeRequest);
+            assert!(socket.next().await.is_none());
+        })
+        .await
+        .expect("shutdown must not wait for a GOODBYE response");
     }
 }

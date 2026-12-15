@@ -31,7 +31,7 @@ use eventmesh::{
     message::{EventMeshMessage, Message},
     subscription::Subscription,
     tcp::{TcpClient, TcpConsumer, TcpProducer},
-    webhook::{WebhookOptions, WebhookServer},
+    webhook::{NotificationHandler, WebhookOptions, WebhookServer},
     MessageHandler, Result,
 };
 use tokio::net::TcpStream;
@@ -481,10 +481,17 @@ impl CollectingListener {
     }
 }
 
-impl MessageHandler for CollectingListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl NotificationHandler for CollectingListener {
+    async fn notify(&self, message: Message) -> Result<()> {
         let message = message.into_event_mesh()?;
         let _ = self.tx.send(message);
+        Ok(())
+    }
+}
+
+impl MessageHandler for CollectingListener {
+    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+        self.notify(message).await?;
         Ok(None)
     }
 }

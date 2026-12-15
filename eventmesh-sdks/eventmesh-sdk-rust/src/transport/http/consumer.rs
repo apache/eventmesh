@@ -154,6 +154,10 @@ impl WebhookRegistration {
 
     /// Register all topics for one callback in a single HTTP request.
     ///
+    /// Use an absolute HTTP(S) URL with a host reachable by Runtime. An
+    /// explicit port must be in `1..=65535`. Invalid URLs return
+    /// [`Error::InvalidArgument`] before registration.
+    ///
     /// Supply distinct asynchronous topics. Each Runtime endpoint can accept
     /// one active batch per handle. A second registration on the same node can
     /// stop delivery for the entire group. Use a dedicated consumer group per

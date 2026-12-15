@@ -47,6 +47,33 @@ mod forwarding_tests {
     use std::collections::HashMap;
 
     #[test]
+    fn http_and_grpc_generate_missing_native_ids_and_omit_tcp_msgtype() {
+        let message = EventMeshMessage::builder()
+            .topic("orders")
+            .content("payload")
+            .biz_seq_no(" ")
+            .unique_id("\t")
+            .prop("msgtype", "persistent")
+            .build()
+            .unwrap();
+        let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
+        let grpc = grpc::codec::from_event_mesh_message(&message, &config, "group").unwrap();
+        let http: HashMap<_, _> = http::codec::encode_publish(&message, "group")
+            .into_iter()
+            .collect();
+        for id in [
+            &grpc::codec::get_seq_num(&grpc),
+            &grpc::codec::get_unique_id(&grpc),
+            &http["bizseqno"],
+            &http["uniqueid"],
+        ] {
+            assert!(!id.trim().is_empty());
+        }
+        assert!(!grpc.attributes.contains_key("msgtype"));
+        assert!(!http.contains_key("extFields"));
+    }
+
+    #[test]
     fn native_storage_attributes_belong_only_to_the_received_delivery() {
         let storage = [
             ("queueid", "3"),
@@ -56,6 +83,8 @@ mod forwarding_tests {
             ("uniq99key", "rocketmq-client-id"),
             ("storehost", "broker"),
             ("storetime", "100"),
+            ("store99time", "100"),
+            ("leave99time", "200"),
             ("min99offset", "0"),
             ("max99offset", "99"),
             ("consume99start99time", "123"),

@@ -41,7 +41,7 @@ async fn main() -> eventmesh::Result<()> {
                 .with_advertise_url("http://host.docker.internal:8080/eventmesh/callback"),
             [Subscription::new("test-topic-rust-sdk")],
             notification_handler(|message| async move {
-                println!("received {message:?}");
+                println!("received {:?}", message.kind());
                 Ok(())
             }),
         )

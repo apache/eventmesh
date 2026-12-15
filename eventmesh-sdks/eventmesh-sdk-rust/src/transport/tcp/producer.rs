@@ -70,9 +70,21 @@ impl TcpProducer {
 
     /// Publish one message and wait for the server acknowledgement.
     ///
-    /// CloudEvents require a nonblank subject, data and
-    /// `datacontenttype = application/cloudevents+json`. The Java TCP codec
-    /// uses the content type to select its event serializer.
+    /// [`TcpConfig::with_serialized_publish`] can limit this producer to one
+    /// outstanding publish. Waiting for a turn counts against the request
+    /// timeout. A timeout after sending leaves the outcome uncertain. The SDK
+    /// never retries a publish automatically.
+    ///
+    /// To match the Java TCP examples, set `msgtype` to `persistent` as a
+    /// native property or CloudEvent extension. A forwarded CloudEvent keeps
+    /// this extension. A forwarded native message requires an explicit value.
+    ///
+    /// CloudEvents require a nonblank subject, JSON data and
+    /// `datacontenttype = application/cloudevents+json`. Text and byte
+    /// payloads must contain a complete JSON document. Use
+    /// `serde_json::json!("created")` for a JSON string value. Integer
+    /// extensions must fit in `i32`. Use decimal strings for wider values.
+    /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
         let package = encode_outbound(&message, Command::AsyncMessageToServer)?;
         let response = self.conn.io(package, self.request_timeout).await?;
@@ -86,7 +98,7 @@ impl TcpProducer {
     ///
     /// Queueing and writing share the TCP control timeout. A write failure or
     /// timeout does not establish whether the server received the message.
-    /// CloudEvents have the same content-type constraint as [`Self::publish`].
+    /// CloudEvents have the same requirements as [`Self::publish`].
     pub async fn broadcast(&self, message: Message) -> Result<()> {
         let package = encode_outbound(&message, Command::BroadcastMessageToServer)?;
         self.conn.send_and_flush(package).await
@@ -95,11 +107,11 @@ impl TcpProducer {
     /// Send a message and await its reply using the configured request timeout.
     ///
     /// The returned variant follows the reply's wire protocol, independently
-    /// of the request variant. CloudEvents have the same content-type
-    /// constraint as [`Self::publish`]. Integer CloudEvent `ttl` extensions
-    /// are encoded as decimal strings for the Java Runtime's request path.
-    /// A boolean or a string that cannot be parsed as an `i64` millisecond
-    /// count returns [`Error::InvalidMessage`] before sending the request.
+    /// of the request variant. CloudEvents have the same requirements as
+    /// [`Self::publish`] with one exception. An integer `ttl` can use the
+    /// full `i64` range because the SDK encodes it as a decimal string for
+    /// Java Runtime requests. A boolean or a string that cannot be parsed
+    /// as an `i64` millisecond count returns [`Error::InvalidMessage`].
     ///
     /// A reply with an absent or unknown `protocoltype` returns [`Error::Protocol`].
     /// Receiving a CloudEvent without `cloud_events` returns [`Error::Unsupported`].
@@ -178,6 +190,8 @@ impl TcpProducer {
     }
 
     /// Stop local response handling and await the socket and handler tasks.
+    /// An idle socket gets up to 100 ms or the control timeout, whichever
+    /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
     pub async fn shutdown(&self) {
         self.response_shutdown.cancel();
         self.conn.shutdown().await;
@@ -190,7 +204,8 @@ impl TcpProducer {
     /// Await terminal transport/handler errors without losing them on cancellation.
     /// A server redirect ends the session and reports the target in [`Error::Tcp`].
     /// If a pushed response cannot be decoded and reconnect is disabled or
-    /// exhausted, this returns the original decoding error.
+    /// exhausted, this returns the original decoding error. Application
+    /// failures wrapped with [`Error::handler`] also retain their source.
     /// A rejected heartbeat or two consecutive missing heartbeat responses
     /// trigger recovery. If recovery is disabled or exhausted, this returns
     /// [`Error::Server`] or [`Error::Timeout`] respectively.

@@ -34,7 +34,10 @@ use crate::transport::validation::validate_grpc_publish;
 ///
 /// Enable `cloud_events` to publish CloudEvents 0.3 and 1.0. The gRPC
 /// representation preserves each event's declared version and schema.
-/// Publishing, batch publishing and requests reject invalid JSON text with
+/// A missing or blank `seqnum` falls back to the HTTP `bizseqno`. Binary data
+/// without a declared media type stays untyped. Use decimal strings for
+/// extension integers outside the signed 32-bit range.
+/// Publishing, batch publishing and requests reject invalid JSON data with
 /// [`Error::InvalidMessage`] before making an RPC. When forwarding a Java
 /// reply with mislabeled text, set its content type to `text/plain` first.
 pub struct GrpcProducer {

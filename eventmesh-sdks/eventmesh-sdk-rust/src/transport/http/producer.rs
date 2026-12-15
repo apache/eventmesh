@@ -44,6 +44,10 @@ impl HttpProducer {
     ///
     /// CloudEvents use the event's own `specversion` as the `protocolversion`
     /// header. The EventMesh HTTP command `version` stays at 1.0.
+    /// A missing or blank `bizseqno` falls back to the gRPC `seqnum`.
+    /// Encode extension integers outside the signed 32-bit range as decimal
+    /// strings. Text and bytes labeled as JSON must be complete documents.
+    /// Use `serde_json::json!("hello")` for a literal JSON string.
     ///
     /// Runtime maps business properties to CloudEvents extensions. Names must
     /// contain only lowercase ASCII letters and digits. Invalid names return

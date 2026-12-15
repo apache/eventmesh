@@ -67,8 +67,8 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
                         release.notified().await;
                         return match failure {
                             HandlerFailure::Panic => panic!("intentional TCP E2E handler panic"),
-                            HandlerFailure::Error => Err(eventmesh::Error::Tcp(
-                                "intentional TCP E2E handler error".into(),
+                            HandlerFailure::Error => Err(eventmesh::Error::handler(
+                                "intentional TCP E2E handler error",
                             )),
                         };
                     }

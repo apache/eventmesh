@@ -24,6 +24,23 @@ use crate::common::metadata::is_reserved_property;
 use crate::common::metadata::{classify, WireAttribute};
 use crate::DeliveryContext;
 
+// The codec selects the order. Both spellings denote one business sequence,
+// independent of the TCP frame sequence and the deduplication ID.
+#[cfg(any(feature = "grpc", feature = "tcp"))]
+pub(super) const SEQNUM_FIRST: [&str; 2] = ["seqnum", "bizseqno"];
+#[cfg(feature = "http-client")]
+pub(super) const BIZSEQNO_FIRST: [&str; 2] = ["bizseqno", "seqnum"];
+
+/// HTTP and gRPC need a nonblank value for each business ID. TCP leaves
+/// absent IDs unset and correlates requests with a separate frame sequence.
+#[cfg(any(feature = "grpc", feature = "http-client"))]
+pub(super) fn id_or_generate(value: Option<impl ToString>) -> String {
+    value
+        .map(|id| id.to_string())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| crate::common::util::RandomStringUtils::generate_num(30))
+}
+
 impl DeliveryContext {
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
     pub(crate) fn take_from(attributes: &mut HashMap<String, String>) -> Self {
@@ -76,8 +93,9 @@ impl DeliveryContext {
 pub(crate) fn decode_native_message(
     mut message: crate::EventMeshMessage,
     mut attributes: HashMap<String, String>,
+    sequence_keys: [&str; 2],
 ) -> crate::Result<crate::EventMeshMessage> {
-    apply_native_fields(&mut message, &mut attributes)?;
+    apply_native_fields(&mut message, &mut attributes, sequence_keys)?;
     message.data_content_type = attributes.remove("datacontenttype");
     // Topic and content already came from each protocol's authoritative fields.
     for key in ["topic", "subject", "content"] {
@@ -93,6 +111,7 @@ pub(crate) fn decode_native_message(
 pub(super) fn apply_native_fields(
     message: &mut crate::EventMeshMessage,
     attributes: &mut HashMap<String, String>,
+    [preferred, alias]: [&str; 2],
 ) -> crate::Result<()> {
     let ttl = attributes
         .remove(crate::common::ProtocolKey::TTL)
@@ -104,18 +123,35 @@ pub(super) fn apply_native_fields(
             })
         })
         .transpose()?;
-    let sequence = attributes
-        .remove("bizseqno")
-        .or(attributes.remove("seqnum"));
+    message.biz_seq_no = [
+        message.biz_seq_no.take(),
+        attributes.remove(preferred),
+        attributes.remove(alias),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| !value.trim().is_empty());
     let unique_id = attributes.remove("uniqueid");
     message.ttl = message.ttl.or(ttl);
-    if message.biz_seq_no.is_none() {
-        message.biz_seq_no = sequence;
-    }
     if message.unique_id.is_none() {
         message.unique_id = unique_id;
     }
     Ok(())
+}
+
+/// Use the destination's spelling first. A forwarded event can have only the
+/// other transport's spelling, and a blank value is not a business ID.
+#[cfg(feature = "cloud_events")]
+pub(super) fn cloud_event_sequence<'a>(
+    event: &'a cloudevents::Event,
+    sequence_keys: [&str; 2],
+) -> Option<&'a cloudevents::event::ExtensionValue> {
+    use cloudevents::event::ExtensionValue;
+
+    sequence_keys
+        .into_iter()
+        .filter_map(|key| event.extension(key))
+        .find(|id| !matches!(id, ExtensionValue::String(s) if s.trim().is_empty()))
 }
 
 /// Copy a CloudEvent for a new operation without carrying an earlier client's
@@ -126,13 +162,13 @@ pub(super) fn apply_native_fields(
 ))]
 pub(crate) fn outbound_cloud_event(
     event: &cloudevents::Event,
-    keep_reply_route: bool,
+    keep_route: impl Fn(&str) -> bool,
 ) -> crate::Result<cloudevents::Event> {
     let mut outbound = event.clone();
     for (key, _) in event.iter_extensions() {
         let remove = match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => true,
-            WireAttribute::ReplyRoute => !keep_reply_route,
+            WireAttribute::ReplyRoute => !keep_route(key),
             WireAttribute::Other => false,
         };
         if remove {

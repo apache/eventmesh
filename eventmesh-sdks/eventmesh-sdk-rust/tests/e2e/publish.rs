@@ -42,16 +42,24 @@ async fn publish_single() {
     let receipt = grpc_producer()
         .await
         .publish(Message::from(
-            EventMeshMessage::new(&topic, "hello from rust e2e").unwrap(),
+            EventMeshMessage::builder()
+                .topic(&topic)
+                .content("hello from rust e2e")
+                .biz_seq_no(" ")
+                .unique_id(" ")
+                .build()
+                .unwrap(),
         ))
         .await
         .expect("publish");
     assert_eq!(receipt.code, 0, "publish should succeed: {receipt:?}");
     assert!(receipt.server_time_millis.is_some_and(|time| time > 0));
-    assert_eq!(
-        receive(&mut receiver).await.content(),
-        "hello from rust e2e"
-    );
+    let delivery = receive(&mut receiver).await;
+    assert_eq!(delivery.content(), "hello from rust e2e");
+    assert!(delivery
+        .biz_seq_no()
+        .is_some_and(|id| !id.trim().is_empty()));
+    assert!(delivery.unique_id().is_some_and(|id| !id.trim().is_empty()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -21,7 +21,10 @@ use std::{net::SocketAddr, time::Duration};
 
 use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV03, EventBuilderV10};
 use eventmesh::{
-    message::Message, subscription::Subscription, webhook::WebhookOptions, MessageHandler, Result,
+    message::Message,
+    subscription::Subscription,
+    webhook::{NotificationHandler, WebhookOptions},
+    Result,
 };
 use tokio::sync::mpsc;
 
@@ -34,8 +37,8 @@ use crate::runtime::webhook_host;
 
 struct CloudEventListener(mpsc::UnboundedSender<Event>);
 
-impl MessageHandler for CloudEventListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl NotificationHandler for CloudEventListener {
+    async fn notify(&self, message: Message) -> Result<()> {
         let event = match message {
             Message::CloudEvent(event) => event,
             Message::EventMesh(message) => {
@@ -44,7 +47,7 @@ impl MessageHandler for CloudEventListener {
             _ => panic!("expected HTTP CloudEvent"),
         };
         let _ = self.0.send(event);
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -102,9 +105,12 @@ async fn http_publish_cloud_event() {
             received.extension("protocolversion").unwrap().to_string(),
             version.as_str()
         );
-        assert!(serde_json::to_string(&received)
-            .expect("serialize received CloudEvent")
-            .contains("hello from HTTP CloudEvents"));
+        assert_eq!(
+            received.data(),
+            Some(&cloudevents::Data::Json(
+                serde_json::json!({"msg": "hello from HTTP CloudEvents"})
+            ))
+        );
     }
     consumer.close().await.expect("close HTTP consumer");
 }

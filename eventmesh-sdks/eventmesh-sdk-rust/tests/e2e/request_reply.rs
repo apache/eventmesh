@@ -118,6 +118,10 @@ async fn cloud_event_business_status_survives_request_reply() {
                 panic!("expected CloudEvent request")
             };
             assert_eq!(request.extension("statuscode").unwrap().to_string(), "202");
+            assert_eq!(
+                request.extension("bizseqno").unwrap().to_string(),
+                "request-seq"
+            );
             let reply = EventBuilderV10::new()
                 .id("accepted")
                 .source("urn:orders")
@@ -125,6 +129,7 @@ async fn cloud_event_business_status_survives_request_reply() {
                 .subject(request.subject().unwrap())
                 .data("text/plain", "pong")
                 .extension("statuscode", "201")
+                .extension("seqnum", "reply-seq")
                 .build()
                 .unwrap();
             Ok(Some(reply.into()))
@@ -140,6 +145,7 @@ async fn cloud_event_business_status_survives_request_reply() {
         .subject(&topic)
         .data("text/plain", "ping")
         .extension("statuscode", "202")
+        .extension("bizseqno", "request-seq")
         .extension("responsemessage", "processing")
         .build()
         .unwrap();
@@ -155,6 +161,8 @@ async fn cloud_event_business_status_survives_request_reply() {
     };
     assert_eq!(reply.data(), Some(&Data::String("pong".into())));
     assert_eq!(reply.extension("statuscode").unwrap().to_string(), "201");
+    assert_eq!(reply.extension("seqnum").unwrap().to_string(), "reply-seq");
+    assert!(reply.extension("bizseqno").is_none());
     assert!(reply.extension("responsemessage").is_none());
 }
 

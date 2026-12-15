@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use crate::common::status_code::RequestCode;
+#[cfg(feature = "cloud_events")]
 use crate::common::util::RandomStringUtils;
 #[cfg(any(test, feature = "cloud_events"))]
 use crate::common::ProtocolKey;
@@ -55,6 +56,7 @@ use crate::error::{Error, Result};
 use crate::message::Message;
 use crate::model::{EventMeshMessage, EventMeshProtocolType, PublishResponse};
 use crate::subscription::Subscription;
+use crate::transport::metadata::{id_or_generate, BIZSEQNO_FIRST};
 
 /// Runtime resolves the command version independently of the message protocol.
 const HTTP_COMMAND_VERSION: &str = "1.0";
@@ -147,7 +149,8 @@ impl WebhookReply {
 ///
 /// Mirrors `PushMessageRequestBody`. The form includes the payload in
 /// `content` and optional JSON-encoded metadata in `extFields`.
-#[derive(Debug, Clone, Deserialize)]
+/// Debug output omits both the raw event body and delivery metadata.
+#[derive(Clone, Deserialize)]
 pub struct PushMessageRequestBody {
     /// Business payload, or a structured CloudEvent for HTTP-origin pushes.
     pub content: String,
@@ -166,6 +169,15 @@ pub struct PushMessageRequestBody {
     /// JSON-encoded `Map<String,String>` of extension attributes.
     #[serde(default, rename = "extFields")]
     pub extfields: Option<String>,
+}
+
+impl std::fmt::Debug for PushMessageRequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushMessageRequestBody")
+            .field("topic", &self.topic)
+            .field("content_len", &self.content.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PushMessageRequestBody {
@@ -281,7 +293,9 @@ impl PushMessageRequestBody {
     /// The `content` field is **always** treated as the business payload —
     /// the Runtime puts the original user payload there, not a serialized
     /// `EventMeshMessage`.  Message metadata (`topic`, `bizseqno`,
-    /// `uniqueId`, `extFields`) is taken from the form-level fields. Wire TTL
+    /// `uniqueId`, `extFields`) is taken from the form-level fields. A missing
+    /// or blank `bizseqno` falls back to the first nonblank value from
+    /// `extFields.bizseqno` and `extFields.seqnum`. Wire TTL
     /// is extracted into the dedicated TTL field and excluded from properties;
     /// a present value that cannot be parsed as i64 is rejected.
     ///
@@ -316,7 +330,7 @@ impl PushMessageRequestBody {
         if let Some(value) = &self.unique_id {
             builder = builder.unique_id(value.clone());
         }
-        crate::transport::decode_native_message(builder.build()?, props)
+        crate::transport::decode_native_message(builder.build()?, props, BIZSEQNO_FIRST)
     }
 }
 
@@ -382,20 +396,8 @@ pub fn encode_publish(msg: &EventMeshMessage, producer_group: &str) -> Vec<(Stri
     // with EVENTMESH_PROTOCOL_BODY_ERR when either is missing. Mirror the gRPC
     // codec and the Java CloudEventProducer by auto-generating them when the
     // caller did not supply values.
-    let biz = msg
-        .biz_seq_no
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
-    let uid = msg
-        .unique_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
-    fields.push(("bizseqno".into(), biz));
-    fields.push(("uniqueid".into(), uid));
+    fields.push(("bizseqno".into(), id_or_generate(msg.biz_seq_no())));
+    fields.push(("uniqueid".into(), id_or_generate(msg.unique_id())));
     // Only business extensions and explicitly mapped payload metadata enter
     // extFields. Java merges this map after the current request's headers.
     let mut extensions: HashMap<&str, &str> = msg
@@ -433,14 +435,22 @@ pub(crate) fn encode_cloud_event(
             "CloudEvent subject (topic) must not be blank".into(),
         ));
     }
-    let mut event = crate::transport::metadata::outbound_cloud_event(event, false)?;
-    for key in ["bizseqno", "uniqueid"] {
-        if event
-            .extension(key)
-            .is_none_or(|value| value.to_string().trim().is_empty())
-        {
-            event.set_extension(key, RandomStringUtils::generate_num(30));
-        }
+    let mut event = crate::transport::metadata::outbound_cloud_event(event, |_| false)?;
+    if event
+        .extension("bizseqno")
+        .is_none_or(|value| value.to_string().trim().is_empty())
+    {
+        let sequence = id_or_generate(crate::transport::metadata::cloud_event_sequence(
+            &event,
+            BIZSEQNO_FIRST,
+        ));
+        event.set_extension("bizseqno", sequence);
+    }
+    if event
+        .extension("uniqueid")
+        .is_none_or(|value| value.to_string().trim().is_empty())
+    {
+        event.set_extension("uniqueid", RandomStringUtils::generate_num(30));
     }
     if event
         .extension("ttl")
@@ -448,6 +458,7 @@ pub(crate) fn encode_cloud_event(
     {
         event.set_extension("ttl", DEFAULT_MESSAGE_TTL.to_string());
     }
+    crate::transport::validation::prepare_structured_event(&mut event)?;
     Ok(vec![
         ("producergroup".into(), producer_group.to_string()),
         ("content".into(), serde_json::to_string(&event)?),
@@ -908,6 +919,31 @@ mod tests {
         let resp = parse_response(body).unwrap();
         assert!(resp.is_success());
         assert_eq!(resp.time, Some(42));
+    }
+
+    #[test]
+    fn native_webhook_sequence_prefers_form_then_http_extension_then_grpc_alias() {
+        for (form, biz, seq, expected) in [
+            ("form", "http", "grpc", Some("form")),
+            (" ", "http", "grpc", Some("http")),
+            ("", " ", "grpc", Some("grpc")),
+            ("", "", " ", None),
+        ] {
+            let ext = serde_json::json!({"bizseqno":biz, "seqnum":seq}).to_string();
+            let body = serde_urlencoded::to_string([
+                ("topic", "orders"),
+                ("content", "payload"),
+                ("bizseqno", form),
+                ("extFields", &ext),
+            ])
+            .unwrap();
+            let message = parse_push_body(&body)
+                .unwrap()
+                .to_event_mesh_message()
+                .unwrap();
+            assert_eq!(message.biz_seq_no(), expected);
+            assert!(message.properties().is_empty());
+        }
     }
 
     #[test]

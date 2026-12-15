@@ -21,10 +21,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::common::metadata::MSG_TYPE;
 use crate::error::{Error, Result};
 use crate::message::Message;
 use crate::model::{EventMeshMessage, PublishResponse};
 use crate::subscription::Subscription as TopicSubscription;
+use crate::transport::metadata::SEQNUM_FIRST;
 
 use super::frame::{Command, Header, Package, PackageBody, Subscription, UserAgent};
 
@@ -108,7 +110,7 @@ impl TryFrom<TcpWireMessage> for EventMeshMessage {
                 wire.body
                     .ok_or_else(|| Error::InvalidMessage("content is required".into()))?,
             );
-        crate::transport::decode_native_message(builder.build()?, props)
+        crate::transport::decode_native_message(builder.build()?, props, SEQNUM_FIRST)
     }
 }
 
@@ -212,6 +214,10 @@ pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Pac
                 wire.properties.insert(key.clone(), value.clone());
             }
         }
+    } else if let Some(value) = msg.get_prop(MSG_TYPE) {
+        // A received msgtype lives in the context. Only an explicit native
+        // property should cross into a new TCP operation.
+        wire.properties.insert(MSG_TYPE.into(), value.to_owned());
     }
     for key in wire.properties.keys() {
         crate::transport::validate_extension_name(key)?;
@@ -358,8 +364,11 @@ pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Re
     // produces the canonical CloudEvents JSON format, matching what the Java
     // runtime's `EventFormatProvider.resolveFormat(JsonFormat.CONTENT_TYPE)`
     // expects on decode.
-    let mut outbound =
-        crate::transport::metadata::outbound_cloud_event(event, cmd == Command::ResponseToServer)?;
+    // Java TCP callers set msgtype (e.g. "persistent") on the event itself.
+    // Reply metadata has already been restored from the current request.
+    let mut outbound = crate::transport::metadata::outbound_cloud_event(event, |key| {
+        cmd == Command::ResponseToServer || key == MSG_TYPE
+    })?;
     // Java SessionSender uses Long.parseLong((String) ttl) only for requests.
     if cmd == Command::RequestToServer {
         use cloudevents::event::ExtensionValue;
@@ -377,6 +386,7 @@ pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Re
             }
         }
     }
+    crate::transport::validation::prepare_structured_event(&mut outbound)?;
     let json = serde_json::to_vec(&outbound)?;
     pkg.body = PackageBody::Bytes(json);
 
@@ -443,6 +453,58 @@ pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_tcp_sequence_prefers_seqnum_without_changing_the_frame_sequence() {
+        for (seq, expected) in [("tcp", "tcp"), (" ", "http")] {
+            let body = PackageBody::Text(serde_json::json!({
+                "topic":"orders", "body":"payload", "properties":{"seqnum":seq,"bizseqno":"http"}
+            }).to_string());
+            let message = parse_message(&body).unwrap();
+            assert_eq!(message.biz_seq_no(), Some(expected));
+            assert!(message.properties().is_empty());
+            let frame = build_message_package(&message, Command::AsyncMessageToServer).unwrap();
+            assert_eq!(frame.header.get_string_property("seqnum"), Some(expected));
+            assert_ne!(frame.header.seq.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn native_tcp_msgtype_must_be_explicit_on_a_new_send() {
+        let original = EventMeshMessage::builder()
+            .topic("orders")
+            .content("payload")
+            .prop("msgtype", "persistent")
+            .build()
+            .unwrap();
+        let sent = build_message_package(&original, Command::RequestToServer).unwrap();
+        let mut received = parse_message(&sent.body).unwrap();
+        assert_eq!(
+            received.delivery_context().unwrap().attribute("msgtype"),
+            Some("persistent")
+        );
+        assert_eq!(received.get_prop("msgtype"), None);
+        let sent_type = |message: &EventMeshMessage, command| {
+            let package = build_message_package(message, command).unwrap();
+            parse_message(&package.body)
+                .unwrap()
+                .delivery_context()
+                .unwrap()
+                .attribute(MSG_TYPE)
+                .map(str::to_owned)
+        };
+        assert_eq!(sent_type(&received, Command::AsyncMessageToServer), None);
+        received.set_prop("msgtype", "other").unwrap();
+        assert_eq!(
+            sent_type(&received, Command::BroadcastMessageToServer).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            sent_type(&received, Command::ResponseToServer).as_deref(),
+            Some("persistent")
+        );
+        assert!(received.set_prop("msg99type", "blocked").is_err());
+    }
 
     #[test]
     fn new_sequences_are_unique_cloud_event_ids() {
@@ -655,7 +717,7 @@ mod tests {
             .id("reply")
             .source("urn:reply")
             .ty("reply")
-            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "reply")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, serde_json::json!("reply"))
             .build()
             .unwrap();
         let check = |event: &cloudevents::Event, field: &str| {
@@ -688,7 +750,7 @@ mod tests {
             .source("urn:test")
             .ty("order")
             .subject("orders")
-            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "payload")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, serde_json::json!("payload"))
             .extension("ttl", 4000_i64)
             .extension("attempt", 2_i64)
             .build()
@@ -724,7 +786,7 @@ mod tests {
             .source("urn:test")
             .ty("order")
             .subject("orders")
-            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "payload")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, serde_json::json!("payload"))
             .build()
             .unwrap();
 
@@ -751,7 +813,10 @@ mod tests {
             .source("https://example.com")
             .ty("com.example.test")
             .subject("ce-round-trip")
-            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "hello cloudevents")
+            .data(
+                REQUIRED_CE_DATA_CONTENT_TYPE,
+                serde_json::json!("hello cloudevents"),
+            )
             .build()
             .expect("valid event");
 

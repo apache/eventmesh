@@ -64,8 +64,10 @@ use crate::MessageHandler;
 /// that fails after this point cannot rely on redelivery after reconnect.
 ///
 /// A CloudEvent reply with no subject inherits the current request's topic.
-/// Replies require data and a nonblank subject. Invalid replies fail the
-/// delivery before an ACK is written.
+/// Replies require a nonblank subject, JSON data, and
+/// `datacontenttype = application/cloudevents+json`. Integer extensions,
+/// including those inherited from a request, must fit in `i32`. Use decimal
+/// strings for wider values. Invalid replies fail delivery before the ACK.
 pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
     shutdown: CancellationToken,
@@ -198,6 +200,8 @@ impl TcpConsumer {
     /// An active handler can finish. The driver waits up to one control
     /// timeout for its reply and ACK to flush locally on the original socket.
     /// [`Self::join`] reports a failure to finish that delivery.
+    /// An idle socket gets up to 100 ms or the control timeout, whichever
+    /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
     }
@@ -207,7 +211,9 @@ impl TcpConsumer {
     /// A server redirect ends the session and reports the target in [`Error::Tcp`].
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
-    /// malformed push. A successful reconnect clears the failed socket's error.
+    /// malformed push. Application errors wrapped with [`Error::handler`]
+    /// retain their source. Only a successful LISTEN after subscription replay
+    /// clears the failed socket's error and resets the retry budget.
     /// A rejected or timed-out subscription or LISTEN replay returns
     /// [`Error::TcpReplay`] with the [`TcpReplayOperation`] and underlying error.
     /// Concurrent driver and connection failures are both available in
@@ -448,7 +454,7 @@ mod tests {
     struct FailingListener;
     impl MessageHandler for FailingListener {
         async fn handle(&self, _: Message) -> Result<Option<Message>> {
-            Err(Error::Tcp("listener failure".into()))
+            Err(Error::handler(std::io::Error::other("listener failure")))
         }
     }
 
@@ -897,7 +903,7 @@ mod tests {
             .source("urn:test")
             .ty("orders.created")
             .subject("orders")
-            .data("application/cloudevents+json", "created")
+            .data("application/cloudevents+json", serde_json::json!("created"))
             .build()
             .expect("build event");
         let package =
@@ -1034,9 +1040,7 @@ mod tests {
         let reason = tokio::time::timeout(Duration::from_secs(3), consumer.join())
             .await
             .expect("disabled reconnect must stop the consumer");
-        assert!(
-            matches!(reason, Err(Error::ChannelClosed(message)) if message.contains("listener failure"))
-        );
+        assert!(matches!(reason, Err(Error::Handler(source)) if source.is::<std::io::Error>()));
         assert!(
             !consumer.conn.is_active(),
             "listener failure must stop the connection I/O task without requiring join"
@@ -1119,6 +1123,49 @@ mod tests {
         })
         .await
         .expect("heartbeat rejection should retire the socket and trigger replay");
+    }
+
+    #[tokio::test]
+    async fn hello_without_listen_does_not_restore_the_retry_budget() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener, mut first) =
+                heartbeat_session(short_reconnect_policy().with_max_retries(1)).await;
+            let seq = next_heartbeat(&mut first).await;
+            reject_heartbeat(&mut first, seq).await;
+
+            let mut second = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+            let replay = second.next().await.unwrap().unwrap();
+            assert_eq!(replay.header.cmd, Command::ListenRequest);
+            drop(second);
+
+            tokio::select! {
+                result = consumer.join() => assert!(matches!(result,
+                    Err(Error::Server { code: 1, message }) if message == "heartbeat rejected"
+                )),
+                _ = listener.accept() => panic!("unexpected second retry before LISTEN succeeded"),
+            }
+        })
+        .await
+        .expect("a failed replay must consume the last attempt");
+    }
+
+    #[tokio::test]
+    async fn successful_listen_restores_the_retry_budget() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener, mut socket) =
+                heartbeat_session(short_reconnect_policy().with_max_retries(1)).await;
+            for _ in 0..2 {
+                drop(socket);
+                socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+                confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse).await;
+                confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse).await;
+            }
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        })
+        .await
+        .expect("each successful LISTEN must allow a fresh recovery");
     }
 
     #[tokio::test]
@@ -1280,9 +1327,7 @@ mod tests {
         let reason = tokio::time::timeout(Duration::from_secs(3), consumer.join())
             .await
             .expect("exhausted reconnect must stop the consumer");
-        assert!(
-            matches!(reason, Err(Error::Tcp(message)) if message.contains("reconnect attempts exhausted"))
-        );
+        assert!(matches!(reason, Err(Error::Handler(source)) if source.is::<std::io::Error>()));
     }
 
     #[tokio::test]
@@ -1337,7 +1382,7 @@ mod tests {
                 .source("urn:test")
                 .ty("request")
                 .subject("topic")
-                .data("application/cloudevents+json", "payload")
+                .data("application/cloudevents+json", serde_json::json!("payload"))
                 .build()
                 .unwrap();
             let delivery =
@@ -1493,6 +1538,7 @@ mod tests {
                 ("correlationid".into(), "request-id".into()),
                 ("ttl".into(), "4000".into()),
             ]),
+            crate::transport::metadata::SEQNUM_FIRST,
         )
         .unwrap();
         let mut reply = Message::from(reply);

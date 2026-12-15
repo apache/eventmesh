@@ -126,6 +126,9 @@ impl ConnectionSupervisor {
     pub(super) async fn run(mut self, mut framed: Framed<TcpStream, TcpCodec>) -> Result<()> {
         let mut dispatcher = RpcDispatcher::new();
         let reconnect = self.config.reconnect();
+        let mut attempt = 0;
+        let mut backoff = reconnect.initial_backoff();
+        let mut failure = None;
         loop {
             let (generation, socket_cancel) = {
                 let state = self.state.lock().await;
@@ -137,6 +140,8 @@ impl ConnectionSupervisor {
                 framed,
                 generation,
                 cancel: socket_cancel,
+                shutdown: &self.cancel,
+                state: &self.state,
                 config: &self.config,
                 channels: &mut self.channels,
                 dispatcher: &mut dispatcher,
@@ -147,6 +152,14 @@ impl ConnectionSupervisor {
 
             let delivery_failure = {
                 let mut state = self.state.lock().await;
+                // HELLO restores a producer immediately. A consumer can lose
+                // any number of sockets between HELLO and the replayed LISTEN.
+                // All of them belong to the same recovery until LISTEN succeeds.
+                if self.user_agent.purpose == "pub" || state.phase == SocketPhase::Listening {
+                    attempt = 0;
+                    backoff = reconnect.initial_backoff();
+                    failure = None;
+                }
                 state.phase = SocketPhase::Disconnected;
                 state.generation = state.generation.wrapping_add(1);
                 #[cfg(test)]
@@ -180,28 +193,26 @@ impl ConnectionSupervisor {
             if self.cancel.is_cancelled() {
                 return Ok(());
             }
-            let failure = match delivery_failure {
-                Some(DeliveryFailure::Decode(error)) => Some(error),
+            failure = failure.or(match delivery_failure {
+                Some(DeliveryFailure::Decode(error))
+                | Some(DeliveryFailure::Processing(error @ Error::Handler(_))) => Some(error),
                 Some(DeliveryFailure::Processing(error)) if !reconnect.enabled() => {
                     Some(Error::ChannelClosed(format!(
                         "TCP session ended with reconnect disabled: {error}"
                     )))
                 }
                 _ => heartbeat_failure,
-            };
+            });
             if !reconnect.enabled() {
                 return Err(failure.unwrap_or_else(|| {
                     Error::ChannelClosed("TCP session ended with reconnect disabled".into())
                 }));
             }
 
-            let mut backoff = reconnect.initial_backoff();
-            let mut attempt = 0usize;
             loop {
-                attempt += 1;
-                if attempt > reconnect.max_retries() {
+                if attempt >= reconnect.max_retries() {
                     warn!(
-                        attempts = attempt - 1,
+                        attempts = attempt,
                         "max reconnect attempts ({}) exceeded, giving up",
                         reconnect.max_retries()
                     );
@@ -209,6 +220,7 @@ impl ConnectionSupervisor {
                         .unwrap_or_else(|| Error::Tcp("TCP reconnect attempts exhausted".into())));
                 }
 
+                attempt += 1;
                 debug!(attempt, ?backoff, "reconnect backoff");
                 tokio::select! {
                     biased;

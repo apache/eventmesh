@@ -720,6 +720,11 @@ impl ReconnectPolicy {
     }
 
     /// Limit reconnect attempts (`usize::MAX` means indefinitely).
+    ///
+    /// A successful HELLO resets the count and backoff for a producer.
+    /// A consumer resets them only after replaying its subscriptions and
+    /// receiving a successful LISTEN response. A socket lost during replay
+    /// still counts as an attempt.
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
         self
@@ -778,6 +783,7 @@ pub struct TcpConfig {
     identity: Identity,
     credentials: Credentials,
     reconnect: ReconnectPolicy,
+    serialized_publish: bool,
     heartbeat_interval: Duration,
     connect_timeout: Duration,
     control_timeout: Duration,
@@ -792,6 +798,7 @@ impl TcpConfig {
             identity: Identity::default(),
             credentials: Credentials::default(),
             reconnect: ReconnectPolicy::default(),
+            serialized_publish: false,
             heartbeat_interval: Duration::from_secs(30),
             connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
             control_timeout: DEFAULT_TCP_CONTROL_TIMEOUT,
@@ -819,6 +826,18 @@ impl TcpConfig {
     /// Configure reconnection.
     pub fn with_reconnect(mut self, reconnect: ReconnectPolicy) -> Self {
         self.reconnect = reconnect;
+        self
+    }
+
+    /// Allow only one `publish` call per producer to wait for an ACK at a time.
+    /// Disabled by default. Waiting for a turn uses the same request timeout
+    /// as queueing and waiting for the ACK. Publishes are never retried automatically.
+    ///
+    /// This can reduce miscorrelated ACKs on affected Java Runtime versions.
+    /// Other producers, broadcasts, requests and calls still being processed
+    /// after cancellation or timeout can overlap on the server.
+    pub fn with_serialized_publish(mut self, enabled: bool) -> Self {
+        self.serialized_publish = enabled;
         self
     }
 
@@ -866,6 +885,11 @@ impl TcpConfig {
     /// Return the reconnect policy.
     pub const fn reconnect(&self) -> &ReconnectPolicy {
         &self.reconnect
+    }
+
+    /// Whether each producer serializes its publish calls.
+    pub const fn serialized_publish(&self) -> bool {
+        self.serialized_publish
     }
 
     /// Return the heartbeat interval.

@@ -528,7 +528,9 @@ mod tests {
                 .build()
                 .unwrap();
             let request = if cloud_request {
-                Message::CloudEvent(event.clone())
+                let mut request = event.clone();
+                request.set_data_unchecked(serde_json::json!({"request": true}));
+                Message::CloudEvent(request)
             } else {
                 native.clone().into()
             };
@@ -540,7 +542,12 @@ mod tests {
             let response = if cloud_request {
                 message::build_message_package(&native, Command::ResponseToClient).unwrap()
             } else {
-                message::build_cloud_event_package(&event, Command::ResponseToClient).unwrap()
+                // A peer can still supply a valid data_base64 frame. Do not
+                // use the outbound Java compatibility validator for the peer.
+                let mut header = Header::new(Command::ResponseToClient, "reply");
+                header.set_property("protocoltype", "cloudevents");
+                Package::new(header)
+                    .with_body(PackageBody::Bytes(serde_json::to_vec(&event).unwrap()))
             };
             let reply = request_with_reply(request, response).await.unwrap();
             match (reply, expected_reply) {

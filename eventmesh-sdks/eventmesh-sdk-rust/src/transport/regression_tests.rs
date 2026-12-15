@@ -58,6 +58,207 @@ fn text_event(id: &str) -> cloudevents::Event {
         .unwrap()
 }
 
+fn structured_event(data: impl Into<cloudevents::Data>) -> cloudevents::Event {
+    EventBuilderV10::new()
+        .id("order")
+        .source("urn:test")
+        .ty("order.created")
+        .subject("orders")
+        .data("application/cloudevents+json", data)
+        .build()
+        .unwrap()
+}
+
+fn http_event(event: &cloudevents::Event) -> Result<cloudevents::Event> {
+    let fields = super::http::codec::encode_cloud_event(event, "group")?;
+    let (_, body) = fields.iter().find(|(key, _)| key == "content").unwrap();
+    Ok(serde_json::from_str(body)?)
+}
+
+#[test]
+fn cloud_event_sequence_uses_destination_then_alias_without_regenerating_ids() {
+    for (seq, biz, grpc_expected, http_expected) in [
+        ("order-1", " ", "order-1", "order-1"),
+        ("", "order-2", "order-2", "order-2"),
+        ("order-3", "order-4", "order-3", "order-4"),
+    ] {
+        let mut event = text_event("event");
+        event.set_extension("seqnum", seq);
+        event.set_extension("bizseqno", biz);
+        event.set_extension("uniqueid", "stable");
+        let grpc = codec::from_cloudevent(&event, &config(), "group").unwrap();
+        let http = http_event(&event).unwrap();
+        assert_eq!(codec::get_seq_num(&grpc), grpc_expected);
+        assert_eq!(codec::get_unique_id(&grpc), "stable");
+        assert_eq!(
+            http.extension("bizseqno").unwrap().to_string(),
+            http_expected
+        );
+        assert_eq!(http.extension("uniqueid").unwrap().to_string(), "stable");
+    }
+}
+
+#[test]
+fn tcp_msgtype_survives_new_sends_only_on_tcp() {
+    use super::tcp::message::{build_cloud_event_package, parse_cloud_event};
+    let mut event = structured_event(serde_json::json!({"id": 42}));
+    event.set_extension("msgtype", "persistent");
+    event.set_extension("msg99type", "old-route");
+    event.set_extension("cluster", "old-cluster");
+    for command in [
+        Command::AsyncMessageToServer,
+        Command::BroadcastMessageToServer,
+        Command::RequestToServer,
+    ] {
+        let package = build_cloud_event_package(&event, command).unwrap();
+        let sent = parse_cloud_event(&package.body).unwrap();
+        assert_eq!(sent.extension("msgtype").unwrap().to_string(), "persistent");
+        assert!(sent.extension("msg99type").is_none());
+        assert!(sent.extension("cluster").is_none());
+    }
+    assert!(http_event(&event).unwrap().extension("msgtype").is_none());
+    let grpc = codec::from_cloudevent(&event, &config(), "group").unwrap();
+    assert!(!grpc.attributes.contains_key("msgtype"));
+    assert_eq!(
+        event.extension("cluster").unwrap().to_string(),
+        "old-cluster"
+    );
+}
+
+#[test]
+fn structured_encoders_validate_integer_extensions_after_ttl_conversion() {
+    use super::tcp::message::build_cloud_event_package;
+    let mut event = structured_event(serde_json::json!({"id": 42}));
+    for value in [i64::from(i32::MIN), i64::from(i32::MAX)] {
+        event.set_extension("businessid", value);
+        assert_eq!(
+            http_event(&event).unwrap().extension("businessid"),
+            event.extension("businessid")
+        );
+        build_cloud_event_package(&event, Command::ResponseToServer).unwrap();
+    }
+    for value in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1] {
+        event.set_extension("businessid", value);
+        assert!(
+            matches!(http_event(&event), Err(crate::Error::InvalidMessage(e)) if e.contains("businessid"))
+        );
+        for cmd in [
+            Command::RequestToServer,
+            Command::AsyncMessageToServer,
+            Command::BroadcastMessageToServer,
+            Command::ResponseToServer,
+        ] {
+            assert!(
+                matches!(build_cloud_event_package(&event, cmd), Err(crate::Error::InvalidMessage(e)) if e.contains("businessid"))
+            );
+        }
+    }
+    event.remove_extension("businessid");
+    event.set_extension("bizseqno", i64::MAX);
+    assert!(matches!(
+        http_event(&event),
+        Err(crate::Error::InvalidMessage(_))
+    ));
+    event.remove_extension("bizseqno");
+    event.set_extension("ttl", i64::MAX);
+    build_cloud_event_package(&event, Command::RequestToServer).unwrap();
+    assert!(build_cloud_event_package(&event, Command::ResponseToServer).is_err());
+}
+
+#[test]
+fn json_documents_keep_their_shape_across_all_transports() {
+    use super::tcp::message::{build_cloud_event_package, parse_cloud_event};
+    use cloudevents::Data;
+    for input in [
+        Data::String(r#"{"id":42}"#.into()),
+        Data::Binary(br#"{"id":42}"#.to_vec()),
+        Data::Json(serde_json::json!("literal")),
+    ] {
+        let event = structured_event(input);
+        let grpc = codec::to_cloudevent(
+            codec::from_cloudevent(&event, &config(), "group").unwrap(),
+            false,
+        )
+        .unwrap();
+        let tcp = build_cloud_event_package(&event, Command::RequestToServer).unwrap();
+        assert_eq!(parse_cloud_event(&tcp.body).unwrap().data(), grpc.data());
+        assert_eq!(http_event(&event).unwrap().data(), grpc.data());
+    }
+}
+
+#[test]
+fn json_numbers_survive_forwarding_beyond_u64() {
+    use super::tcp::message::{build_cloud_event_package, parse_cloud_event};
+    let document = r#"{"id":18446744073709551617}"#;
+    let event = structured_event(document);
+    let grpc = codec::to_cloudevent(
+        codec::from_cloudevent(&event, &config(), "group").unwrap(),
+        false,
+    )
+    .unwrap();
+    let tcp = build_cloud_event_package(&event, Command::RequestToServer).unwrap();
+    for decoded in [
+        grpc,
+        parse_cloud_event(&tcp.body).unwrap(),
+        http_event(&event).unwrap(),
+    ] {
+        let Some(cloudevents::Data::Json(value)) = decoded.data() else {
+            panic!("expected a JSON object")
+        };
+        assert_eq!(value.to_string(), document);
+    }
+}
+
+#[test]
+fn tcp_rejects_non_json_binary_before_publish_or_reply() {
+    let event = structured_event(b"hello".to_vec());
+    for cmd in [
+        Command::RequestToServer,
+        Command::AsyncMessageToServer,
+        Command::BroadcastMessageToServer,
+        Command::ResponseToServer,
+    ] {
+        assert!(matches!(
+            super::tcp::message::build_cloud_event_package(&event, cmd),
+            Err(crate::Error::InvalidMessage(_))
+        ));
+    }
+}
+
+#[test]
+fn grpc_untyped_binary_roundtrips_including_as_a_reply() {
+    use cloudevents::{AttributesReader, AttributesWriter};
+    let mut event = structured_event(vec![255, 0]);
+    event.set_datacontenttype(None::<String>);
+    let wire = codec::from_cloudevent(&event, &config(), "group").unwrap();
+    assert!(!wire.attributes.contains_key("datacontenttype"));
+    let request = codec::from_cloudevent(&text_event("request"), &config(), "group").unwrap();
+    let reply = build_reply(
+        &Message::CloudEvent(event.clone()),
+        &request,
+        &config(),
+        "group",
+    )
+    .unwrap();
+    for wire in [wire, reply] {
+        let decoded = codec::to_cloudevent(wire, false).unwrap();
+        assert_eq!(decoded.datacontenttype(), None);
+        assert_eq!(decoded.data(), event.data());
+    }
+}
+
+#[test]
+fn debug_omits_delivery_secrets_and_payloads() {
+    let mut event = text_event("example");
+    event.set_extension("passwd", "old-secret");
+    let push =
+        super::http::codec::parse_push_body("topic=orders&content=old-secret&extFields=old-secret")
+            .unwrap();
+    for formatted in [format!("{push:?}"), format!("{:?}", Message::from(event))] {
+        assert!(!formatted.contains("old-secret"));
+    }
+}
+
 #[test]
 fn text_cloud_event_reply_preserves_decodable_content_type() {
     let event = text_event("reply");
@@ -239,7 +440,7 @@ fn cloud_event_extensions_cannot_shadow_envelope_fields() {
 
 #[test]
 fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() {
-    use crate::transport::{metadata::outbound_cloud_event, tcp::message};
+    use crate::transport::tcp::message;
     use cloudevents::AttributesReader;
     let event = EventBuilderV10::new()
         .id("original")
@@ -260,6 +461,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("uniq99key", "rocketmq-client-id")
         .extension("retry99topic", "old-topic")
         .extension("reconsume99time", "3")
+        .extension("store99time", "100")
+        .extension("leave99time", "400")
         .extension("origin99message99id", "old-message")
         .extension("eventmeshsendbacktimes", "2")
         .extension("keys", "business-keys")
@@ -280,7 +483,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
             .body,
     )
     .unwrap();
-    let http = outbound_cloud_event(&event, false).unwrap();
+    let http = http_event(&event).unwrap();
     for outbound in [grpc, tcp, http] {
         assert_eq!(outbound.id(), event.id());
         assert_eq!(outbound.data(), event.data());
@@ -298,6 +501,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         for key in [
             "retry99topic",
             "reconsume99time",
+            "store99time",
+            "leave99time",
             "origin99message99id",
             "eventmeshsendbacktimes",
         ] {

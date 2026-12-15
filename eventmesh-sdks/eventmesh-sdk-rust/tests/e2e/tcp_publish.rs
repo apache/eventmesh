@@ -30,7 +30,7 @@ use crate::harness::{
 };
 use crate::require_runtime;
 use crate::runtime::{host, TCP_PORT};
-use std::time::Duration;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 async fn receive(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<EventMeshMessage>,
@@ -52,16 +52,56 @@ async fn tcp_publish_single() {
     let producer = tcp_producer().await;
     let receipt = producer
         .publish(Message::from(
-            EventMeshMessage::new(&topic, "hello from rust TCP e2e").unwrap(),
+            EventMeshMessage::new(&topic, "hello from rust TCP e2e")
+                .unwrap()
+                .with_property("msgtype", "persistent")
+                .unwrap(),
         ))
         .await
         .expect("TCP publish");
     assert_eq!(receipt.code, 0, "TCP publish should succeed: {receipt:?}");
+    let received = receive(&mut receiver).await;
+    assert_eq!(received.content(), "hello from rust TCP e2e");
     assert_eq!(
-        receive(&mut receiver).await.content(),
-        "hello from rust TCP e2e"
+        received.delivery_context().unwrap().attribute("msgtype"),
+        Some("persistent")
     );
     producer.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-serial");
+    ensure_topic(&topic).await;
+    let (consumer, mut receiver) = tcp_warm_topic(&topic).await;
+    let client = TcpClient::new(
+        TcpConfig::new(Endpoint::new(host(), TCP_PORT).unwrap())
+            .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"))
+            .with_serialized_publish(true),
+    )
+    .unwrap();
+    let producer = Arc::new(client.producer(producer_options()).await.unwrap());
+    let mut pending = tokio::task::JoinSet::new();
+    let expected: BTreeSet<_> = (0..8).map(|i| format!("order-{i}")).collect();
+    for id in &expected {
+        let message = EventMeshMessage::new(&topic, id).unwrap();
+        let producer = producer.clone();
+        pending.spawn(async move { producer.publish(message.into()).await });
+    }
+    while let Some(result) = pending.join_next().await {
+        assert_eq!(result.unwrap().unwrap().code, 0);
+    }
+    let mut delivered = BTreeSet::new();
+    for _ in &expected {
+        delivered.insert(receive(&mut receiver).await.content().to_owned());
+    }
+    assert_eq!(delivered, expected);
+    producer.shutdown().await;
+    producer.join().await.unwrap();
+    consumer.shutdown();
+    consumer.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

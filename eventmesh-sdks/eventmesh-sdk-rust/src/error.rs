@@ -58,6 +58,11 @@ pub enum Error {
     #[error("config error: {0}")]
     Config(String),
 
+    /// Application processing failed. The underlying error is available via
+    /// [`std::error::Error::source`]. Use [`Self::handler`] with `map_err`.
+    #[error("message handler failed: {0}")]
+    Handler(#[source] BoxError),
+
     /// The caller supplied an invalid message or argument.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -177,6 +182,21 @@ pub enum Error {
 
 /// Convenience `Result` alias used throughout the SDK.
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Wrap a business failure without classifying it as a transport failure.
+    ///
+    /// ```
+    /// use eventmesh::Error;
+    /// use std::error::Error as _;
+    ///
+    /// let failure = "not an integer".parse::<u64>().map_err(Error::handler).unwrap_err();
+    /// assert!(failure.source().unwrap().is::<std::num::ParseIntError>());
+    /// ```
+    pub fn handler(source: impl Into<BoxError>) -> Self {
+        Self::Handler(source.into())
+    }
+}
 
 #[cfg(feature = "grpc")]
 impl From<tonic::Status> for Error {

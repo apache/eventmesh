@@ -32,8 +32,9 @@
 //! CloudEvents as `Message::CloudEvent` values.
 //!
 //! Set `datacontenttype` to `application/cloudevents+json`. This is the only
-//! serializer registered for TCP CloudEvents in the Java Runtime. The SDK
-//! rejects unsupported types before sending.
+//! serializer registered for TCP CloudEvents in the Java Runtime. Text
+//! and byte payloads must be valid JSON. Use `serde_json::json!` to pass
+//! structured data or a JSON string directly.
 //!
 //! ```
 //! # #[cfg(feature = "cloud_events")]

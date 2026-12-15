@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::delivery::DeliveryContext;
-use crate::common::metadata::is_reserved_property;
+use crate::common::metadata::{is_reserved_property, MSG_TYPE};
 use crate::common::util::now_millis;
 use crate::error::{Error, Result};
 
@@ -86,7 +86,9 @@ impl EventMeshMessage {
         &self.content
     }
 
-    /// Return the optional business sequence number.
+    /// Return the optional business sequence number. Native gRPC and TCP
+    /// prefer a nonblank `seqnum` over `bizseqno`. HTTP checks the form's
+    /// `bizseqno` first, then `extFields.bizseqno`, then `extFields.seqnum`.
     pub fn biz_seq_no(&self) -> Option<&str> {
         self.biz_seq_no.as_deref()
     }
@@ -110,7 +112,8 @@ impl EventMeshMessage {
         self.delivery_context.as_deref()
     }
 
-    /// Return business extension properties, excluding protocol metadata.
+    /// Return application-set properties and received business extensions.
+    /// Received protocol metadata stays in [`Self::delivery_context`].
     pub fn properties(&self) -> &HashMap<String, String> {
         &self.props
     }
@@ -133,6 +136,9 @@ impl EventMeshMessage {
     /// Reserved names such as `ttl`, `protocoldesc`, and `cluster` return
     /// [`crate::Error::InvalidArgument`]. Use dedicated builder fields for
     /// business metadata and client configuration for transport settings.
+    /// The Java TCP property `msgtype` may be set explicitly for a new TCP
+    /// send. A received value stays in the delivery context. HTTP and gRPC
+    /// omit this property on new sends.
     /// When encoding a CloudEvents extension for Java Runtime, the SDK requires
     /// a nonempty name made of lowercase ASCII letters and digits.
     pub fn set_prop(
@@ -166,7 +172,7 @@ impl EventMeshMessage {
 }
 
 fn validate_property_key(key: &str) -> Result<()> {
-    if is_reserved_property(key) {
+    if key != MSG_TYPE && is_reserved_property(key) {
         return Err(Error::InvalidArgument(format!(
             "{key:?} is reserved message/transport metadata, not a business property"
         )));

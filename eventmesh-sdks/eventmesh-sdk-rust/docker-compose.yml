@@ -35,6 +35,8 @@
 # protocol compatibility suite.
 #   - `docker compose up` (no profile) starts nothing on purpose, to avoid
 #     accidentally booting the wrong storage backend.
+#   - The Rust test harness uses a separate project and private configuration
+#     copies per run. Let Compose scope container names to the project.
 
 services:
 
@@ -43,7 +45,6 @@ services:
   # ====================================================================
   eventmesh-standalone:
     image: ${IMAGE:-apache/eventmesh:v1.12.0}
-    container_name: eventmesh-standalone
     profiles: ["standalone"]
     ports:
       - "10000:10000"
@@ -71,7 +72,6 @@ services:
   # ====================================================================
   namesrv:
     image: apache/rocketmq:4.9.4
-    container_name: rocketmq-namesrv
     profiles: ["rocketmq"]
     command: sh mqnamesrv
     ports:
@@ -85,7 +85,6 @@ services:
 
   broker:
     image: apache/rocketmq:4.9.4
-    container_name: rocketmq-broker
     profiles: ["rocketmq"]
     depends_on:
       - namesrv
@@ -94,7 +93,7 @@ services:
       - "10909:10909"
       - "10911:10911"
     volumes:
-      - ./docker/conf/broker.conf:/etc/rocketmq/broker.conf:ro,z
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/broker.conf:/etc/rocketmq/broker.conf:ro,z
       # NOTE: broker-logs/broker-store named volumes are intentionally NOT used
       # here. The rocketmq image doesn't ship /home/rocketmq/{logs,store}, so a
       # named volume would be created root-owned and the broker (uid 3000)
@@ -111,7 +110,6 @@ services:
 
   eventmesh-rocketmq:
     image: ${IMAGE:-apache/eventmesh:v1.12.0}
-    container_name: eventmesh-rocketmq
     profiles: ["rocketmq"]
     depends_on:
       - namesrv
@@ -142,8 +140,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./docker/conf/eventmesh-rocketmq.properties:/data/app/eventmesh/conf/eventmesh.properties:ro,z
-      - ./docker/conf/rocketmq-client.properties:/data/app/eventmesh/conf/rocketmq-client.properties:ro,z
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/eventmesh-rocketmq.properties:/data/app/eventmesh/conf/eventmesh.properties:ro,z
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/rocketmq-client.properties:/data/app/eventmesh/conf/rocketmq-client.properties:ro,z
       - eventmesh-rocketmq-logs:/data/app/eventmesh/logs
     restart: unless-stopped
     healthcheck:

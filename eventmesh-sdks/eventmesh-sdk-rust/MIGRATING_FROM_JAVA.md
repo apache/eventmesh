@@ -238,7 +238,7 @@ Java 可以把任意字符串放进 `prop`，Runtime 转换为 CloudEvents 扩�
 Rust 在出站编码时对非法名称返回 `Error::InvalidMessage`，包含原始键名。请显式映射 `order_id`、`orderId` 等名称，
 避免把不同属性归并到同一个键。原始消息不因编码失败被改写。
 
-## 5. 将回调迁移为 `MessageHandler`
+## 5. 迁移流式处理和通知回调
 
 Java gRPC `ReceiveMsgHook<T>` 的 `Optional<T> handle(T)` 与 TCP `ReceiveMsgHook` 统一对应：
 
@@ -250,8 +250,10 @@ Java gRPC `ReceiveMsgHook<T>` 的 `Optional<T> handle(T)` 与 TCP `ReceiveMsgHoo
 
 Java gRPC 的 `getProtocolType()` 不再有对应方法，由收到的 `Message` variant 表达消息类型。
 handler 必须满足 `Send + Sync + 'static`，也可以使用符合约束的异步闭包。
-SDK 托管的 HTTP webhook 可使用 [`webhook::notification_handler`](examples/http/consumer_server.rs)
-包装返回 `Result<()>` 的异步闭包。成功时确认收到消息，失败时请求 Runtime 重投。
+业务失败可用 `.map_err(eventmesh::Error::handler)?` 包装为 `Error::Handler`，原始错误可以从 `source()` 读取。
+日志建议只记录 `message.kind()`、业务 ID 和处理结果，避免直接打印完整的 CloudEvent。
+SDK 托管的 HTTP webhook 实现 `webhook::NotificationHandler`，可使用 [`webhook::notification_handler`](examples/http/consumer_server.rs)
+包装返回 `Result<()>` 的异步闭包。成功时确认收到消息，失败时请求 Runtime 重投。需要返回业务消息时使用 gRPC 流或 TCP。
 
 异步原生消息消费者可以写成下面的完整程序。它同时等待消费任务结束与 Ctrl-C，避免后台已经失败却仍只等退出信号：
 
@@ -349,7 +351,7 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
 - 新建托管回调：使用 `HttpClient::consumer(options, webhook, subscriptions, handler).await`，启用 `http-server`。
   SDK 先绑定回调 socket，再注册订阅，并持有 server、心跳和订阅生命周期。
 
-外部回调注册的完整客户端程序如下；运行前，应用须已提供对应回调 URL：
+外部回调注册前，应用须已提供 Runtime 可达的 HTTP(S) URL。HTTP 和 gRPC 均会检查主机和显式端口（1–65535）。监听通配地址时，请单独配置对外 URL。
 
 ```rust,ignore
 use eventmesh::{
@@ -408,12 +410,16 @@ Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的�
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
 迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。ACK 保留收到的序号。
 
+Runtime 1.12.0 上，Java 和 Rust 同一生产者的并发 TCP 发布都可能已投递却等待 ACK 超时。
+`TcpConfig::with_serialized_publish(true)` 可把一个 Rust producer 的 `publish` 串行化，默认关闭。
+排队和等待 ACK 共用请求超时。其他连接和迟到的请求仍可能影响服务端。超时后请先按业务 ID 查证结果。
+
 Rust 默认启用断线重连，重试次数不设上限，指数退避从 1 秒增长到最多 30 秒。
 TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 `Error::Protocol`，
 缺少 CloudEvents 功能会返回 `Error::Unsupported`。JSON 解码错误由 `Error::Codec` 保留，
 原生字段校验失败返回 `Error::InvalidMessage`。请求回复直接返回这些错误。
 推送解码失败时不调用 handler，也不发送 ACK。重连禁用或次数耗尽时，`join()` 返回原始解码错误。
-消费者重连后重放已确认订阅并再次 LISTEN，成功后才恢复投递。期间如果连接断开，仍按重连策略恢复。
+消费者重连后重放已确认订阅并再次 LISTEN，成功后才恢复投递。生产者在 HELLO 成功后重置重试次数，消费者在 LISTEN 成功后重置。反复在重放期间断线会耗尽有限的重试次数。
 Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心跳拒绝，或连续两次等待响应超过控制超时，也会按重连策略恢复。
 重放订阅或 LISTEN 遭拒或超时会终止消费者。`join()` 返回的 `Error::TcpReplay` 保留原始错误，操作为 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen`。
 
@@ -473,14 +479,30 @@ SDK 对出站 gRPC CloudEvent 的 JSON 文本进行校验，非法内容返回 `
 RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
 gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
 
+Java CloudEvent builder 把 `Long` 扩展编码成十进制字符串。Rust 在出站转换后检查整数扩展是否在 i32 范围内。
+较大的业务 ID 请显式传字符串。gRPC 发送时优先用 `seqnum`，HTTP 优先用 `bizseqno`，缺失或空白时回退到另一个字段。
+Java 1.12 HTTP 生产者会重新生成 `bizseqno` 和 `uniqueid`。若依赖跨语言去重，先在消费端核实实际收到的键。
+
+Rust 原生消息通过 `biz_seq_no()` 读取业务流水号。gRPC 和 TCP 优先选用非空白的 `seqnum`，再看 `bizseqno`。
+HTTP 回调依次查找表单 `bizseqno`、`extFields.bizseqno` 和 `extFields.seqnum`。TCP 帧头的 `seq` 单独用于请求关联。
+gRPC 和 TCP 回复已有流水号时，不再从请求补入另一种拼写。
+
+Java TCP 示例中的 `msgtype=persistent` 可用 Rust 原生 builder 的 `.prop("msgtype", "persistent")`
+或 CloudEvent 的 `.extension("msgtype", "persistent")` 表达。收到的原生值保留在 `DeliveryContext`，重新发送时需显式设置。
+转发 CloudEvent 到 TCP 时会保留此扩展，可用 `event.remove_extension("msgtype")` 移除。
+HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字段本身不保证消息持久化。
+
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
 RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
 Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/plain` 不能替代此值。
-这项 TCP 限制不因 gRPC 支持文本/二进制回复而消失。
+请用 `serde_json::json!({"id": 42})` 表达 JSON 对象，`serde_json::json!("hello")` 表达字符串值。
+标为 JSON 的文本或字节必须是完整 JSON 文档，非法数据会在本地返回 `Error::InvalidMessage`。
+任意字节可由应用约定 Base64 字段，或通过 gRPC CloudEvent 发送。gRPC 二进制数据未声明媒体类型时，Rust 和 Java 都保留缺省状态。
 TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求主题，空白 subject 会被拒绝。
-回复编码失败时不会向 Runtime 发送成功 ACK。
+回复编码失败时不会向 Runtime 发送成功 ACK。回复写入成功只代表本地写出，Runtime 未提供业务回复的处理确认。
+空闲连接关闭时 Rust 最多用 100 毫秒或更短的控制超时写入 GOODBYE，Java 客户端还会等待响应。
 
 ## 8. 显式关闭资源并观察失败
 
@@ -496,7 +518,9 @@ gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
 心跳或重订阅遇到拒绝或无效响应时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
 调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
-gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前可以用原参数重试。
+gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。
+若返回状态 17，Runtime 可能已登记但未完成 broker 消费者重启。对未确认主题，Rust 要求先核实消费组归属，
+用原参数显式退订并等待成功，再重新注册。Java 也受这一 Runtime 行为影响，请用真实投递验证恢复。
 在途退订的结果不确定时，只能继续清理，无法直接重订。`close()` 会重试已确认注册的退订，清理成功后通过
 `Error::UnconfirmedSubscriptions` 报告其余主题。对这些未确认主题，关闭后仍可按原参数显式退订。
 Runtime 1.12 的退订可能移除同组同主题同模式其他地址的心跳记录。先确认消费组归属，并考虑迟到的注册仍可能生效。
@@ -540,9 +564,11 @@ Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响�
 
 - **gRPC 流订阅成功返回不证明已接受。** `open()` 只建立流，`subscribe()` 只排队请求。
   Rust 接收循环会把收到的订阅或回复拒绝通过 `join()` 报告为 `Error::Server`。Java 流消费者不会向调用方传播这些状态。
+- **同组退订可能结束其他流。** Runtime 1.12.0 会影响同组、同主题、同模式的其他实例。Java 1.12 的完成回调只写日志，Rust 的 `join()` 对意外 EOF 返回 `Error::ChannelClosed`。请显式重建流并重新订阅。
 - **gRPC 流不支持部分退订。** Java Runtime 会在退订任一主题时结束共享流。
   Rust 对多主题流的 `unsubscribe` 返回 `Error::Unsupported`，原订阅继续投递。
   需要独立控制时分开建流，或调用 `unsubscribe_all().await?` 和 `join().await?` 后再建立新流。
+- **切换协议前先验证积压消息。** HTTP 消息可能无法直接转成 gRPC 流事件，原生 HTTP 消息也可能无法直接转成 TCP 帧。可以先在应用中消费并按新协议重新发布。
 - **TCP 不支持用长 TTL 保证慢处理失败后重投。** Runtime 下行清理器读取大写 `TTL` 而非消息中的 `ttl`，
   可能在默认 3 秒期限后确认仍在处理的消息。需要可靠恢复时请另行持久化处理进度。
 - **恢复连接不等于保证重投或恰好处理一次。** TCP 未 ACK 的消息是否重投取决于 Runtime、存储、

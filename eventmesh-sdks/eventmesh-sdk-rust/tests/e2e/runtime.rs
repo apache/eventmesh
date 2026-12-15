@@ -26,9 +26,10 @@
 //! binary exits. Set `EVENTMESH_E2E_EXTERNAL=1` to skip Docker entirely and use
 //! a server you started yourself.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -48,16 +49,11 @@ pub(crate) fn host() -> &'static str {
     HOST.get_or_init(|| std::env::var("EVENTMESH_E2E_HOST").unwrap_or_else(|_| "127.0.0.1".into()))
 }
 
-/// Set to true iff the harness itself launched `docker compose`, so the dtor
-/// only tears down what it started.
-static TEARDOWN_NEEDED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+enum Mode {
     /// The caller explicitly selected an existing server.
     External,
     /// We launched `docker compose` and must stop it on exit.
-    Started,
+    Started(Project),
     /// No Docker and no server — tests fail unless skipping was explicitly allowed.
     Unavailable,
 }
@@ -69,38 +65,94 @@ static MODE: OnceLock<Mode> = OnceLock::new();
 /// e2e suite fully self-contained.
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
-fn compose_file() -> PathBuf {
-    PathBuf::from(MANIFEST_DIR).join("docker-compose.yml")
+fn config_source() -> PathBuf {
+    Path::new(MANIFEST_DIR).join("docker/conf")
 }
 
-/// Best-effort make the bind-mounted `docker/conf/` dir traversable and its
-/// files world-readable.
-///
-/// The compose file bind-mounts `./docker/conf/*` into containers that run as
-/// a different uid than the host user (e.g. the rocketmq image runs as uid
-/// 3000). On hosts where the repo lives behind a restrictive ACL
-/// (`other::---`), those containers can't read their own config and the broker
-/// crashes on boot with `FileNotFoundException: ... (Permission denied)`. We
-/// open the perms once, up front, so the e2e suite is self-contained.
-///
-/// No-op where the perms are already open; failures (e.g. read-only fs) are
-/// ignored — the real failure will surface as an unreadable-config crash from
-/// `docker compose up` below.
-fn ensure_conf_readable() {
-    let dir = PathBuf::from(MANIFEST_DIR).join("docker").join("conf");
-    // Directory must be traversable (o+x) for the container to resolve files
-    // inside it; files must be readable (o+r).
-    let _ = Command::new("chmod")
-        .args(["o+rx", dir.to_str().unwrap_or(".")])
-        .status();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let _ = Command::new("chmod")
-                .args(["o+r", path.to_str().unwrap_or(".")])
-                .status();
+struct Project {
+    name: String,
+    dir: PathBuf,
+}
+
+impl Project {
+    fn prepare(source: &Path) -> io::Result<Self> {
+        let name = format!("eventmesh-e2e-{}", uuid::Uuid::new_v4().simple());
+        let dir = std::env::temp_dir().join(&name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let project = Self { name, dir };
+        if let Err(error) = project.copy_configs(source) {
+            let _ = fs::remove_dir_all(&project.dir);
+            return Err(error);
+        }
+        Ok(project)
+    }
+
+    fn copy_configs(&self, source: &Path) -> io::Result<()> {
+        // Docker bind-mounts individual files. The broker (uid 3000) needs
+        // read access inside its container, while the host directory stays private.
+        for file in [
+            "broker.conf",
+            "eventmesh-rocketmq.properties",
+            "rocketmq-client.properties",
+        ] {
+            let dest = self.dir.join(file);
+            fs::write(&dest, fs::read(source.join(file))?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dest, fs::Permissions::from_mode(0o644))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compose(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("docker");
+        command
+            .current_dir(MANIFEST_DIR)
+            .env("EVENTMESH_E2E_CONF_DIR", &self.dir)
+            .args([
+                "compose",
+                "-f",
+                "docker-compose.yml",
+                "--project-name",
+                &self.name,
+            ])
+            .args(["--profile", "rocketmq"])
+            .args(args);
+        command
+    }
+
+    fn start(self, mut run: impl FnMut(Command) -> bool, ready: impl FnOnce() -> bool) -> Mode {
+        if run(self.compose(&["up", "-d", "--wait"])) && ready() {
+            return Mode::Started(self);
+        }
+        // Even a failed up can leave a running broker, network and volumes.
+        self.stop(run);
+        Mode::Unavailable
+    }
+
+    fn stop(&self, run: impl FnOnce(Command) -> bool) {
+        run(self.compose(&["down", "--volumes"]));
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn run_compose(mut command: Command) -> bool {
+    let result = command.status();
+    match result {
+        Ok(status) if status.success() => return true,
+        Ok(status) => {
+            let _ = writeln!(io::stderr(), "[e2e] {command:?} exited with {status}");
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "[e2e] {command:?} failed: {error}");
         }
     }
+    false
 }
 
 /// Ensure an EventMesh runtime is reachable. Returns `false` (and emits an
@@ -111,9 +163,8 @@ fn ensure_conf_readable() {
 /// at most once per process; parallel test threads block on the `OnceLock`
 /// until it resolves.
 pub(crate) fn ensure_runtime() -> bool {
-    let &mode = MODE.get_or_init(initialize);
-    match mode {
-        Mode::External | Mode::Started => true,
+    match MODE.get_or_init(initialize) {
+        Mode::External | Mode::Started(_) => true,
         Mode::Unavailable => {
             // Already warned during init; let the caller enforce strict/skip policy.
             false
@@ -157,7 +208,7 @@ pub(crate) fn webhook_host() -> String {
         // to the container's loopback and silently time out the webhook tests.
         // For a genuinely non-containerized local runtime, set
         // EVENTMESH_E2E_WEBHOOK_HOST=127.0.0.1.
-        Some(&Mode::Started | &Mode::External) => "host.docker.internal".to_string(),
+        Some(Mode::Started(_) | Mode::External) => "host.docker.internal".to_string(),
         _ => "127.0.0.1".to_string(),
     }
 }
@@ -196,79 +247,33 @@ fn initialize() -> Mode {
         return Mode::Unavailable;
     }
 
-    let compose = compose_file();
-    let project_dir = PathBuf::from(MANIFEST_DIR);
-
-    // The compose file bind-mounts ./docker/conf/* into containers that run
-    // as a different uid (rocketmq runs as uid 3000). On hosts where the
-    // conf dir/files inherit a restrictive ACL (`other::---`), those
-    // containers can't even read their own config and the broker crashes on
-    // boot. Make the conf dir traversable and its files world-readable before
-    // bringing the stack up so the suite is self-contained regardless of the
-    // host's umask/ACL. Best-effort: a no-op where the perms are already open.
-    ensure_conf_readable();
-
-    info!(?compose, "starting EventMesh via docker compose (rocketmq)");
-    let up = Command::new("docker")
-        .args([
-            "compose",
-            "-f",
-            compose.to_str().expect("utf-8 compose path"),
-            "--project-directory",
-            project_dir.to_str().expect("utf-8 project dir"),
-            "--profile",
-            "rocketmq",
-            "up",
-            "-d",
-            "--wait",
-        ])
-        // Run from the crate dir so the relative bind-mounts in the compose file
-        // (./docker/conf/...) resolve against this crate, not the repo root.
-        .current_dir(&project_dir)
-        .status();
-    match up {
-        Ok(s) if s.success() => {
-            TEARDOWN_NEEDED.store(true, Ordering::SeqCst);
-            // `--wait` returns once the healthcheck is RUNNING; give the gRPC
-            // listener a final moment to settle.
-            if !wait_for_admin(Duration::from_secs(30)) {
-                eprintln!("[e2e] Compose Runtime unavailable at {host}:{ADMIN_PORT}");
-                return Mode::Unavailable;
-            }
+    let project = match Project::prepare(&config_source()) {
+        Ok(project) => project,
+        Err(error) => {
+            eprintln!("[e2e] failed to prepare private Compose configuration: {error}");
+            return Mode::Unavailable;
+        }
+    };
+    info!(project = %project.name, "starting EventMesh via docker compose (rocketmq)");
+    project.start(run_compose, || {
+        if wait_for_admin(Duration::from_secs(30)) {
             info!(host, "Compose Runtime is up");
-            Mode::Started
+            true
+        } else {
+            eprintln!("[e2e] Compose Runtime unavailable at {host}:{ADMIN_PORT}");
+            false
         }
-        Ok(s) => {
-            eprintln!("[e2e] `docker compose up` exited with {s}; runtime unavailable");
-            Mode::Unavailable
-        }
-        Err(e) => {
-            eprintln!("[e2e] failed to invoke `docker compose`: {e}; runtime unavailable");
-            Mode::Unavailable
-        }
-    }
+    })
 }
 
-/// Best-effort teardown of the stack we started. Runs exactly once, at process
-/// exit (including panic unwind under the default test profile).
+/// Successful projects live in the process-wide OnceLock until this hook runs.
 // SAFETY: only the test binary owns this hook. At process exit avoid logging,
 // Tokio, and any dependency on test thread-local state or other destructors.
 #[dtor::dtor(unsafe)]
 fn teardown() {
-    if !TEARDOWN_NEEDED.load(Ordering::SeqCst) {
-        return;
+    if let Some(Mode::Started(project)) = MODE.get() {
+        project.stop(run_compose);
     }
-    let _ = Command::new("docker")
-        .args([
-            "compose",
-            "-f",
-            "docker-compose.yml",
-            "--profile",
-            "rocketmq",
-            "down",
-        ])
-        .current_dir(MANIFEST_DIR)
-        .status();
 }
 
 fn docker_available() -> bool {
@@ -309,4 +314,76 @@ fn probe_admin(per_attempt: Duration) -> bool {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         !remaining.is_zero() && TcpStream::connect_timeout(&address, remaining).is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn container_permissions_apply_to_private_copies_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Use a second temporary directory as the checkout fixture.
+        let source = Project::prepare(&config_source()).unwrap();
+        let original = source.dir.join("broker.conf");
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o600)).unwrap();
+        let project = Project::prepare(&source.dir).unwrap();
+        let copied = project.dir.join("broker.conf");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&project.dir), 0o700);
+        assert_eq!(mode(&copied), 0o644);
+        assert_eq!(mode(&original), 0o600);
+        assert_eq!(fs::read(&original).unwrap(), fs::read(&copied).unwrap());
+        assert_ne!(project.name, source.name);
+
+        let dir = project.dir.clone();
+        let mode = project.start(|_| true, || true);
+        let Mode::Started(project) = mode else {
+            panic!("expected a running test project");
+        };
+        assert!(copied.exists());
+        project.stop(|_| true);
+        assert!(!dir.exists());
+        assert!(original.exists());
+        source.stop(|_| true);
+    }
+
+    #[test]
+    fn failed_start_and_failed_readiness_clean_up_only_their_own_project() {
+        for up_succeeds in [false, true] {
+            let project = Project::prepare(&config_source()).unwrap();
+            let dir = project.dir.clone();
+            let name = project.name.clone();
+            let mut calls = Vec::new();
+            let mode = project.start(
+                |command| {
+                    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                    assert!(args
+                        .windows(2)
+                        .any(|pair| pair == ["--project-name", &name]));
+                    assert!(command.get_envs().any(|(key, value)| {
+                        key == "EVENTMESH_E2E_CONF_DIR" && value == Some(dir.as_os_str())
+                    }));
+                    assert!(dir.join("broker.conf").is_file());
+                    if args.ends_with(&["up", "-d", "--wait"]) {
+                        calls.push("up");
+                        up_succeeds
+                    } else {
+                        assert!(args.ends_with(&["down", "--volumes"]));
+                        calls.push("down");
+                        false // Even a failed down must not leak the temporary files.
+                    }
+                },
+                || {
+                    assert!(up_succeeds);
+                    false
+                },
+            );
+            assert!(matches!(mode, Mode::Unavailable));
+            assert_eq!(calls, ["up", "down"]);
+            assert!(!dir.exists());
+        }
+    }
 }

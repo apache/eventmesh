@@ -39,6 +39,9 @@ use crate::proto_gen::{
     attr_as_str, attr_int, attr_str, PbAttr, PbCloudEvent, PbCloudEventAttributeValue, PbData,
 };
 use crate::subscription::Subscription;
+use crate::transport::metadata::{id_or_generate, SEQNUM_FIRST};
+#[cfg(feature = "cloud_events")]
+use crate::transport::validation::{integer_extension, is_json_content_type, json_document};
 
 /// The CloudEvent `type` for EventMesh-internal events.
 const CLOUD_EVENT_TYPE: &str = "org.apache.eventmesh";
@@ -138,16 +141,8 @@ pub(crate) fn from_event_mesh_message(
         .ttl
         .map(|t| t.to_string())
         .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
-    let seq_num = message
-        .biz_seq_no
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
-    let unique_id = message
-        .unique_id
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
+    let seq_num = id_or_generate(message.biz_seq_no());
+    let unique_id = id_or_generate(message.unique_id());
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
     attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(&seq_num));
@@ -281,7 +276,11 @@ pub(crate) fn to_event_mesh_message(cloud_event: &PbCloudEvent) -> Result<EventM
     }
     let topic = get_subject(cloud_event);
     let content = get_text_data(cloud_event);
-    crate::transport::decode_native_message(EventMeshMessage::new(topic, content)?, props)
+    crate::transport::decode_native_message(
+        EventMeshMessage::new(topic, content)?,
+        props,
+        SEQNUM_FIRST,
+    )
 }
 
 /// Extract the broker [`PublishResponse`] (status_code / message / time).
@@ -416,19 +415,14 @@ pub(crate) fn from_cloudevent(
         .extension(ProtocolKey::TTL)
         .map(|v| v.to_string())
         .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
-    let seq_num = event
-        .extension(ProtocolKey::SEQ_NUM)
-        .map(|v| v.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
+    let seq_num = id_or_generate(crate::transport::metadata::cloud_event_sequence(
+        event,
+        SEQNUM_FIRST,
+    ));
     // UNIQUE_ID: preserve an existing extension, otherwise generate one.
     // Do NOT clobber it with the CE id — the CE id travels in the top-level
     // `id` field (see below) and cross-language consumers dedup on that.
-    let unique_id = event
-        .extension(ProtocolKey::UNIQUE_ID)
-        .map(|v| v.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| RandomStringUtils::generate_num(30));
+    let unique_id = id_or_generate(event.extension(ProtocolKey::UNIQUE_ID));
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
     attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(&seq_num));
@@ -441,13 +435,14 @@ pub(crate) fn from_cloudevent(
     if let Some(subject) = event.subject() {
         attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(subject));
     }
-    if let Some(dct) = event.datacontenttype() {
+    // Java ProtoSupport selects binary_data when no media type is declared.
+    let content_type = event.datacontenttype().or_else(|| match event.data() {
+        Some(cloudevents::Data::Binary(_)) => None,
+        Some(cloudevents::Data::Json(_)) => Some(DataContentType::JSON),
+        _ => Some(DataContentType::TEXT_PLAIN),
+    });
+    if let Some(dct) = content_type {
         attrs.insert(ProtocolKey::DATA_CONTENT_TYPE.into(), attr_str(dct));
-    } else {
-        attrs.insert(
-            ProtocolKey::DATA_CONTENT_TYPE.into(),
-            attr_str(DataContentType::TEXT_PLAIN),
-        );
     }
     // Preserve standard CE attributes the previous code dropped.
     if let Some(t) = event.time() {
@@ -482,17 +477,9 @@ pub(crate) fn from_cloudevent(
             cloudevents::event::ExtensionValue::Boolean(b) => PbCloudEventAttributeValue {
                 attr: Some(PbAttr::CeBoolean(*b)),
             },
-            cloudevents::event::ExtensionValue::Integer(i) => {
-                let value = i32::try_from(*i).map_err(|_| {
-                    Error::InvalidMessage(format!(
-                        "CloudEvent integer extension {k:?} value {i} is outside protobuf \
-                         int32 range"
-                    ))
-                })?;
-                PbCloudEventAttributeValue {
-                    attr: Some(PbAttr::CeInteger(value)),
-                }
-            }
+            cloudevents::event::ExtensionValue::Integer(i) => PbCloudEventAttributeValue {
+                attr: Some(PbAttr::CeInteger(integer_extension(k, *i)?)),
+            },
         };
         attrs.insert(k.to_string(), attr);
     }
@@ -501,10 +488,9 @@ pub(crate) fn from_cloudevent(
     // declared content type, independently of the Rust CloudEvents data enum.
     // In particular, UTF-8 bytes may contain text/JSON, and application/protobuf
     // carries a complete serialized Any rather than its value bytes alone.
-    let content_type = attr_as_str(&attrs[ProtocolKey::DATA_CONTENT_TYPE]);
     let data = event
         .data()
-        .map(|data| encode_cloud_event_data(data, &content_type))
+        .map(|data| encode_cloud_event_data(data, content_type.unwrap_or_default()))
         .transpose()?;
 
     Ok(PbCloudEvent {
@@ -524,21 +510,18 @@ fn encode_cloud_event_data(data: &cloudevents::Data, content_type: &str) -> Resu
         cloudevents::Data::Binary(bytes) => bytes.clone(),
         cloudevents::Data::Json(value) => serde_json::to_vec(value)?,
     };
+    // Java routes parameterized JSON through binary_data. Validate the
+    // declared document independently of its protobuf field and any inbound
+    // fallback for mislabeled Java replies.
+    if !matches!(data, cloudevents::Data::Json(_)) && is_json_content_type(content_type) {
+        json_document(&bytes, content_type)?;
+    }
     if is_text_content(content_type) {
         let text = String::from_utf8(bytes).map_err(|_| {
             Error::InvalidMessage(format!(
                 "CloudEvent data for {content_type:?} must contain valid UTF-8"
             ))
         })?;
-        // Forwarding drops the Java reply marker. The next consumer will
-        // parse JSON text strictly, even when this client accepts legacy input.
-        if !matches!(data, cloudevents::Data::Json(_)) && is_json_content_type(content_type) {
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
-                Error::InvalidMessage(format!(
-                    "CloudEvent data for {content_type:?} must be valid JSON ({error}). Use text/plain for plain text"
-                ))
-            })?;
-        }
         Ok(PbData::TextData(text))
     } else if is_proto_content(content_type) {
         PbAny::decode(bytes.as_slice())
@@ -597,7 +580,9 @@ pub(crate) fn to_cloudevent(
     let allow_reply_text = content_type.as_deref() == Some(DataContentType::JSON)
         && is_subscription_reply(&cloud_event)
         && has_delivery_id(&cloud_event);
-    let content_type = content_type.unwrap_or_else(|| DataContentType::JSON.to_string());
+    let untyped_binary =
+        content_type.is_none() && matches!(cloud_event.data, Some(PbData::BinaryData(_)));
+    let content_type = content_type.as_deref().unwrap_or(DataContentType::JSON);
 
     let schema = schema_key(version.as_str());
     let dataschema = cloud_event
@@ -612,7 +597,7 @@ pub(crate) fn to_cloudevent(
     // `google.protobuf.Any` (including `type_url`), rather than lossy-decoding
     // only its value bytes as UTF-8.
     let data = match cloud_event.data {
-        Some(PbData::TextData(text)) if is_json_content_type(&content_type) => {
+        Some(PbData::TextData(text)) if is_json_content_type(content_type) => {
             Some(match serde_json::from_str(&text) {
                 Ok(json) => Data::Json(json),
                 Err(_) if allow_reply_text || json_text_fallback => Data::String(text),
@@ -626,8 +611,8 @@ pub(crate) fn to_cloudevent(
     };
     if let Some(data) = data {
         builder = match &dataschema {
-            Some(ds) => builder.data_with_schema(content_type.as_str(), ds.as_str(), data),
-            None => builder.data(content_type.as_str(), data),
+            Some(ds) => builder.data_with_schema(content_type, ds.as_str(), data),
+            None => builder.data(content_type, data),
         };
     }
 
@@ -682,7 +667,7 @@ pub(crate) fn to_cloudevent(
     }
     // Both versions share the builder fields. The SDK remaps dataschema
     // to schemaurl when moving an event into a 0.3 builder.
-    builder
+    let mut event = builder
         .build()
         .and_then(|event| match version {
             SpecVersion::V03 => EventBuilderV03::from(event).build(),
@@ -691,18 +676,13 @@ pub(crate) fn to_cloudevent(
         .map_err(|e| Error::Protocol {
             transport: "grpc",
             message: format!("cloudevents build error: {e}"),
-        })
-}
-
-#[cfg(feature = "cloud_events")]
-fn is_json_content_type(content_type: &str) -> bool {
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .trim()
-        .to_ascii_lowercase();
-    media_type == "application/json" || media_type == "text/json" || media_type.ends_with("+json")
+        })?;
+    if untyped_binary {
+        use cloudevents::AttributesWriter;
+        // The public data builder requires a type even for an opaque payload.
+        event.set_datacontenttype(None::<String>);
+    }
+    Ok(event)
 }
 
 /// Build a heartbeat CloudEvent.
@@ -749,6 +729,52 @@ mod tests {
     fn cfg() -> GrpcConfig {
         GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
             .with_identity(Identity::default().with_env("env").with_idc("idc"))
+    }
+
+    #[test]
+    fn native_text_preserves_the_rust_1_9_grpc_wire_contract() {
+        // Rust 1.9.0 at da665d1d3 used string attributes for both IDs, TTL
+        // and subject. Its consumer required both IDs before dispatch.
+        let fields = [
+            ("protocoltype", "eventmeshmessage"),
+            ("protocoldesc", "grpc-cloud-event"),
+            ("subject", "orders"),
+            ("seqnum", "order-42"),
+            ("uniqueid", "dedup-42"),
+            ("ttl", "7000"),
+            ("datacontenttype", "text/plain"),
+            ("region", "east"),
+        ];
+        let legacy = PbCloudEvent {
+            id: "envelope-42".into(),
+            source: "/".into(),
+            spec_version: "1.0".into(),
+            r#type: "org.apache.eventmesh".into(),
+            attributes: fields
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), attr_str(v)))
+                .collect(),
+            data: Some(PbData::TextData("订单 42".into())),
+        };
+        let message = decode_stream_frame(&legacy, false)
+            .unwrap()
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        assert_eq!(message.topic(), "orders");
+        assert_eq!(message.content(), "订单 42");
+        assert_eq!(message.biz_seq_no(), Some("order-42"));
+        assert_eq!(message.unique_id(), Some("dedup-42"));
+        assert_eq!(message.ttl_millis(), Some(7000));
+        assert_eq!(message.get_prop("region"), Some("east"));
+        let wire = from_event_mesh_message(&message, &cfg(), PRODUCER_GROUP).unwrap();
+        for (key, value) in fields {
+            assert_eq!(
+                wire.attributes[key].attr,
+                Some(PbAttr::CeString(value.into()))
+            );
+        }
+        assert_eq!(wire.data, legacy.data);
     }
 
     #[test]
@@ -1310,6 +1336,7 @@ mod tests {
 
         for (content_type, expected_error) in [
             ("text/plain", "UTF-8"),
+            ("application/json; charset=utf-8", "valid JSON"),
             (DataContentType::PROTOBUF, "google.protobuf.Any"),
         ] {
             let event = EventBuilderV10::new()

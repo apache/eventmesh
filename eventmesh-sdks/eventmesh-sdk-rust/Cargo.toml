@@ -86,7 +86,8 @@ tcp = [
     "dep:bytes",
 ]
 # Message models.
-cloud_events = ["dep:cloudevents", "dep:chrono"]
+# JSON documents forwarded via Data::Json can contain integers wider than u64.
+cloud_events = ["dep:cloudevents", "dep:chrono", "serde_json/arbitrary_precision"]
 # Convenience aggregate.
 full = ["grpc", "http", "tcp", "cloud_events"]
 # End-to-end tests (tests/e2e/*). Gated off by default so plain `cargo test`

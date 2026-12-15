@@ -18,10 +18,11 @@
 //! Read, write, heartbeat, and push routing for one connected socket.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use futures::SinkExt;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio_stream::StreamExt;
 use tokio_util::codec::{Encoder, Framed};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +35,7 @@ use super::super::codec::TcpCodec;
 use super::super::frame::{Command, Package, PackageBody, RedirectInfo};
 use super::super::message;
 use super::dispatcher::{OutboundCommand, PendingKey, RpcDispatcher};
+use super::supervisor::{ConnectionState, SocketPhase};
 use super::InboundPackage;
 
 #[derive(Debug)]
@@ -60,6 +62,8 @@ pub(super) struct SocketDriver<'a> {
     pub(super) framed: Framed<TcpStream, TcpCodec>,
     pub(super) generation: u64,
     pub(super) cancel: CancellationToken,
+    pub(super) shutdown: &'a CancellationToken,
+    pub(super) state: &'a Mutex<ConnectionState>,
     pub(super) config: &'a TcpConfig,
     pub(super) channels: &'a mut DriverChannels,
     pub(super) dispatcher: &'a mut RpcDispatcher,
@@ -95,11 +99,6 @@ impl SocketDriver<'_> {
 
                 command = self.channels.outbound_rx.recv() => {
                     match command {
-                        Some(OutboundCommand::Send(package)) => {
-                            if let Err((reason, _)) = self.write_frame(package).await {
-                                return reason;
-                            }
-                        }
                         Some(OutboundCommand::SendAndFlush { frame, completion_tx }) => {
                             // Skip queued writes cancelled before reaching the socket.
                             if completion_tx.is_closed() {
@@ -187,6 +186,13 @@ impl SocketDriver<'_> {
                 }
             }
         }
+        // Only send GOODBYE for a whole-connection shutdown on an idle socket.
+        // An interrupted write returns early so a partially written business
+        // frame can never be flushed as a side effect of sending GOODBYE.
+        if self.shutdown.is_cancelled() {
+            let budget = timeout.min(Duration::from_millis(100));
+            let _ = tokio::time::timeout(budget, self.framed.send(message::goodbye())).await;
+        }
         debug!("socket driver cancelled");
         IoExitReason::Cancelled
     }
@@ -222,6 +228,11 @@ impl SocketDriver<'_> {
             self.dispatcher
                 .take_response(self.generation, package.header.cmd, seq)
         {
+            if package.header.cmd == Command::ListenResponse && package.header.code == 0 {
+                // Record readiness before the next read can observe EOF,
+                // even if the replay task has yet to poll its response.
+                self.state.lock().await.phase = SocketPhase::Listening;
+            }
             if package.header.cmd == Command::ResponseToClient {
                 let ack = message::response_to_client_ack(&package);
                 if let Err((reason, _)) = self.write_frame(ack).await {

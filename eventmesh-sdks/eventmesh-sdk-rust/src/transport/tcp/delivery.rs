@@ -26,6 +26,7 @@ use super::frame::{Command, Package};
 use super::message;
 use crate::error::{Error, Result};
 use crate::message::Message;
+use crate::transport::metadata::SEQNUM_FIRST;
 use crate::MessageHandler;
 
 pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
@@ -97,7 +98,7 @@ pub(crate) fn inherit_request_metadata(
                     .map(|(key, value)| (key, value.to_string()))
                     .collect(),
             };
-            crate::transport::metadata::apply_native_fields(reply, &mut attributes)?;
+            crate::transport::metadata::apply_native_fields(reply, &mut attributes, SEQNUM_FIRST)?;
             reply.delivery_context =
                 Some(Box::new(crate::DeliveryContext::take_from(&mut attributes)));
             for (key, value) in attributes {
@@ -130,12 +131,21 @@ pub(crate) fn inherit_request_metadata(
             for key in stale {
                 reply.remove_extension(&key);
             }
+            // A reply sequence owns both spellings, even when the request
+            // uses the other one. TCP does not generate a business sequence.
+            let has_sequence =
+                crate::transport::metadata::cloud_event_sequence(reply, SEQNUM_FIRST).is_some();
             let mut inherit = |key: String, value: cloudevents::event::ExtensionValue| {
                 if is_cloud_event_field(reply, &key) {
                     return;
                 }
                 match classify(&key) {
                     WireAttribute::Transport | WireAttribute::Storage => {}
+                    WireAttribute::Other if SEQNUM_FIRST.contains(&key.as_str()) => {
+                        if !has_sequence {
+                            reply.set_extension(&key, value);
+                        }
+                    }
                     WireAttribute::Other if reply.extension(&key).is_some() => {}
                     _ => reply.set_extension(&key, value),
                 }
@@ -245,6 +255,7 @@ mod tests {
             .id("reply")
             .source("urn:test")
             .ty("response")
+            .extension("msgtype", "foreign")
             .data(
                 "application/cloudevents+json",
                 serde_json::json!({"result": "ok"}),
@@ -269,6 +280,7 @@ mod tests {
             let decoded = message::parse_cloud_event(&wire.body).unwrap();
             assert_eq!(decoded.subject(), Some("orders"));
             assert_eq!(decoded.data(), event.data());
+            assert!(decoded.extension("msgtype").is_none());
         }
     }
 
@@ -278,6 +290,7 @@ mod tests {
             serde_json::json!({
                 "topic": "requests", "body": "request",
                 "properties": {"ttl": "5000", "cluster": "current", "custom": "request",
+                    "seqnum": "request-seq", "msgtype": "persistent",
                     "data": "original request property", "data_base64": "conflict"}
             })
             .to_string(),
@@ -290,6 +303,8 @@ mod tests {
             .subject("replies")
             .data("application/cloudevents+json", vec![0, 255, 128])
             .extension("cluster", "foreign")
+            .extension("msgtype", "foreign")
+            .extension("bizseqno", "reply-seq")
             .extension("req0group", "foreign-only")
             .extension("custom", "reply")
             .build()
@@ -308,6 +323,15 @@ mod tests {
         assert_eq!(reply.source(), event.source());
         assert_eq!(reply.datacontenttype(), event.datacontenttype());
         assert_eq!(reply.extension("cluster").unwrap().to_string(), "current");
+        assert_eq!(
+            reply.extension("msgtype").unwrap().to_string(),
+            "persistent"
+        );
+        assert_eq!(
+            reply.extension("bizseqno").unwrap().to_string(),
+            "reply-seq"
+        );
+        assert!(reply.extension("seqnum").is_none());
         assert!(reply.extension("req0group").is_none());
         assert_eq!(reply.extension("custom").unwrap().to_string(), "reply");
         assert_eq!(reply.extension("ttl").unwrap().to_string(), "5000");
@@ -323,6 +347,8 @@ mod tests {
             .extension("cluster", "current")
             .extension("ttl", 5000)
             .extension("seqnum", "sequence")
+            .extension("bizseqno", "conflicting-alias")
+            .extension("msgtype", "persistent")
             .extension("custom", "request")
             .build()
             .unwrap();
@@ -331,11 +357,18 @@ mod tests {
             .content("reply payload")
             .data_content_type("text/plain")
             .prop("custom", "reply")
+            .prop("msgtype", "foreign")
             .build()
             .unwrap();
         let mut reply = Message::EventMesh(native);
 
         inherit_request_metadata(&mut reply, (&Message::CloudEvent(request)).into()).unwrap();
+        let wire = encode_reply(&reply).unwrap();
+        let decoded = message::parse_message(&wire.body).unwrap();
+        assert_eq!(
+            decoded.delivery_context().unwrap().attribute("msgtype"),
+            Some("persistent")
+        );
         let Message::EventMesh(reply) = reply else {
             panic!("reply dialect changed")
         };

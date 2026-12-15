@@ -1,0 +1,161 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Read JSON persisted with eventmesh 1.9.0. Run with `cargo run --example migrate_v1`.
+//! The application owns the storage schema and decides which properties to republish.
+
+use std::collections::HashMap;
+use std::error::Error;
+
+use eventmesh::EventMeshMessage;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredV1 {
+    biz_seq_no: Option<String>,
+    unique_id: Option<String>,
+    topic: Option<String>,
+    content: Option<String>,
+    prop: HashMap<String, String>,
+    create_time: u64,
+}
+
+struct Migrated {
+    message: EventMeshMessage,
+    // The 2.x builder sets a fresh creation time. Keep the original for auditing.
+    original_create_time_ms: u64,
+    delivery_metadata: HashMap<String, String>,
+}
+
+// The 1.9 gRPC decoder also copied attributes into prop. Never guess which
+// value to use if a stored field and its wire representation disagree.
+fn merge(
+    mut field: Option<String>,
+    prop: &mut HashMap<String, String>,
+    aliases: &[&str],
+) -> Result<Option<String>, Box<dyn Error>> {
+    for &key in aliases {
+        if let Some(value) = prop.remove(key) {
+            if field.as_ref().is_some_and(|current| current != &value) {
+                return Err(format!("conflicting value for prop.{key}").into());
+            }
+            field = Some(value);
+        }
+    }
+    Ok(field)
+}
+
+fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
+    let StoredV1 {
+        biz_seq_no,
+        unique_id,
+        topic,
+        content,
+        mut prop,
+        create_time,
+    } = serde_json::from_str(json)?;
+    let topic = merge(topic, &mut prop, &["subject", "topic"])?.ok_or("missing topic")?;
+    let mut builder = EventMeshMessage::builder()
+        .topic(topic)
+        .content(content.ok_or("missing content")?);
+    if let Some(seq) = merge(biz_seq_no, &mut prop, &["seqnum", "bizseqno"])? {
+        builder = builder.biz_seq_no(seq);
+    }
+    if let Some(id) = merge(unique_id, &mut prop, &["uniqueid"])? {
+        builder = builder.unique_id(id);
+    }
+    if let Some(ttl) = prop.remove("ttl") {
+        let millis = ttl.parse::<i32>()?;
+        if millis <= 0 {
+            return Err("publish TTL must be positive".into());
+        }
+        builder = builder.ttl_millis(i64::from(millis));
+    }
+    if let Some(media_type) = prop.remove("datacontenttype") {
+        builder = builder.data_content_type(media_type);
+    }
+
+    // Adapt this mapping to your schema. Quarantine unknown names until
+    // their owner confirms how to handle them, including ambiguous "timeout".
+    let mut message = builder.build()?;
+    let mut delivery_metadata = HashMap::new();
+    for (key, value) in prop {
+        let target = match key.as_str() {
+            "order_id" | "orderid" => "orderid",
+            "region" => "region",
+            "cluster" | "protocoldesc" | "queueoffset" => {
+                delivery_metadata.insert(key, value);
+                continue;
+            }
+            _ => return Err(format!("unmapped property {key:?}").into()),
+        };
+        if message.get_prop(target).is_some() {
+            return Err(format!("multiple properties map to {target}").into());
+        }
+        message.set_prop(target, value)?;
+    }
+    Ok(Migrated {
+        message,
+        original_create_time_ms: create_time,
+        delivery_metadata,
+    })
+}
+
+fn main() {
+    let records = [
+        r#"{
+          "bizSeqNo":"s1", "uniqueId":null, "topic":"orders", "content":"created",
+          "prop":{"seqnum":"s1", "uniqueid":"u1", "ttl":"4000", "datacontenttype":"text/plain",
+                  "order_id":"42", "region":"east", "queueoffset":"8"},
+          "createTime":1700000000123
+        }"#,
+        r#"{"topic":"orders","content":null,"prop":{},"createTime":2}"#,
+        r#"{"topic":" ","content":"x","prop":{},"createTime":7}"#,
+        r#"{"topic":"orders","content":"x","prop":{"ttl":"0"},"createTime":3}"#,
+        r#"{"topic":"orders","content":"x","prop":{"timeout":"5"},"createTime":4}"#,
+        r#"{"topic":"orders","content":"x","uniqueId":"a","prop":{"uniqueid":"b"},"createTime":5}"#,
+        r#"{"topic":"orders","content":"x","prop":{"order_id":"1","orderid":"2"},"createTime":6}"#,
+    ];
+    let mut migrated = Vec::new();
+    let mut quarantine = Vec::new();
+    for record in records {
+        match migrate(record) {
+            Ok(row) => migrated.push(row),
+            // Keep the source and reason together for review. Avoid logging payloads.
+            Err(reason) => quarantine.push((record, reason)),
+        }
+    }
+    println!(
+        "{} migrated, {} quarantined",
+        migrated.len(),
+        quarantine.len()
+    );
+    assert_eq!(quarantine.len(), 6);
+    let row = &migrated[0];
+    assert_eq!(row.original_create_time_ms, 1_700_000_000_123);
+    assert_eq!(row.delivery_metadata["queueoffset"], "8");
+    assert_eq!(row.message.topic(), "orders");
+    assert_eq!(row.message.content(), "created");
+    assert_eq!(row.message.biz_seq_no(), Some("s1"));
+    assert_eq!(row.message.unique_id(), Some("u1"));
+    assert_eq!(row.message.ttl_millis(), Some(4000));
+    assert_eq!(row.message.data_content_type(), Some("text/plain"));
+    assert_eq!(row.message.get_prop("orderid"), Some("42"));
+    assert_eq!(row.message.get_prop("region"), Some("east"));
+    assert_eq!(row.message.properties().len(), 2);
+}

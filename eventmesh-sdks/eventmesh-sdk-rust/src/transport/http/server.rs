@@ -17,7 +17,7 @@
 
 //! Built-in webhook server (axum).
 //!
-//! Receives EventMesh pushes and dispatches them to [`MessageHandler`]. The
+//! Receives EventMesh pushes and dispatches them to [`NotificationHandler`]. The
 //! public [`crate::http::HttpClient::consumer`] API manages this server with
 //! its subscriptions, or applications can bind [`crate::webhook::WebhookServer`]
 //! separately. See `examples/http/consumer_server.rs` for the managed lifecycle.
@@ -33,7 +33,7 @@ use tracing::info;
 
 use crate::error::{Error, Result};
 use crate::transport::http::webhook::{WebhookHandler, WebhookState};
-use crate::MessageHandler;
+use crate::webhook::NotificationHandler;
 
 /// Default path the webhook server listens on.
 pub const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
@@ -60,9 +60,22 @@ pub struct WebhookServer {
 impl WebhookServer {
     /// Bind `addr` before returning, so callers can safely register the webhook
     /// URL without a connection-refused window.
+    ///
+    /// Webhooks only acknowledge deliveries. A handler returning a business
+    /// reply cannot be bound to a webhook server.
+    ///
+    /// ```compile_fail
+    /// use eventmesh::{webhook::WebhookServer, Message};
+    ///
+    /// # async fn bind(addr: std::net::SocketAddr) {
+    /// let _ = WebhookServer::bind(addr, |message: Message| async move {
+    ///     Ok(Some(message))
+    /// }).await;
+    /// # }
+    /// ```
     pub async fn bind<H>(addr: SocketAddr, handler: H) -> Result<Self>
     where
-        H: MessageHandler,
+        H: NotificationHandler,
     {
         Self::bind_with_abort(addr, handler, CancellationToken::new()).await
     }
@@ -73,7 +86,7 @@ impl WebhookServer {
         abort_handlers: CancellationToken,
     ) -> Result<Self>
     where
-        H: MessageHandler,
+        H: NotificationHandler,
     {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;

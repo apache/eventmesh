@@ -19,7 +19,7 @@
 //!
 //! This module is **not** part of the public API. It wires the push-body codec
 //! ([`crate::transport::http::codec::parse_push_body`]) together with a
-//! [`MessageHandler`] into an axum handler consumed exclusively by
+//! [`NotificationHandler`] into an axum handler consumed exclusively by
 //! [`WebhookServer`](crate::transport::http::server::WebhookServer).
 //!
 //! Users who want to host their own HTTP endpoint (with axum, actix, plain
@@ -38,15 +38,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::transport::http::codec::{parse_push_body, WebhookReply};
-use crate::MessageHandler;
+use crate::webhook::NotificationHandler;
 
 /// Shared state for the webhook handler, holding the message listener.
-pub(crate) struct WebhookState<L: MessageHandler> {
+pub(crate) struct WebhookState<L: NotificationHandler> {
     listener: L,
     abort_handlers: CancellationToken,
 }
 
-impl<L: MessageHandler> WebhookState<L> {
+impl<L: NotificationHandler> WebhookState<L> {
     /// Create state wrapping the given listener.
     pub(crate) fn new(listener: L, abort_handlers: CancellationToken) -> Self {
         Self {
@@ -67,7 +67,7 @@ impl WebhookHandler {
     /// The actual handler function. Extracts the body bytes, parses the
     /// form-urlencoded push body, dispatches to the listener, and returns the
     /// JSON acknowledgment `{"retCode": <int>}`.
-    pub(crate) async fn handle<L: MessageHandler>(
+    pub(crate) async fn handle<L: NotificationHandler>(
         State(state): State<Arc<WebhookState<L>>>,
         headers: HeaderMap,
         body: Bytes,
@@ -105,26 +105,10 @@ impl WebhookHandler {
             }
             // Defer construction too, as a handler can do work before
             // returning its future.
-            result = async { state.listener.handle(msg).await } => result,
+            result = async { state.listener.notify(msg).await } => result,
         };
         match result {
-            Ok(Some(reply)) => {
-                // The listener produced a reply, but the HTTP webhook transport
-                // cannot deliver it: the runtime's protocol adaptor does not
-                // support REPLY_MESSAGE (code 301) on the CloudEvents path, so
-                // there is no wire path to route the reply back to the original
-                // requester. SYNC subscriptions are rejected at subscribe time;
-                // this warning is a defensive backstop for messages pushed from
-                // a non-Rust consumer or a legacy subscription.
-                warn!(
-                    "listener produced a reply (type={}) but the HTTP webhook \
-                     transport cannot deliver replies; use the gRPC transport for \
-                     request/reply",
-                    std::any::type_name_of_val(&reply)
-                );
-                Json(WebhookReply::ok()).into_response()
-            }
-            Ok(None) => Json(WebhookReply::ok()).into_response(),
+            Ok(()) => Json(WebhookReply::ok()).into_response(),
             Err(error) => {
                 warn!(%error, "webhook handler failed; requesting redelivery");
                 Json(WebhookReply::retry("handler failed")).into_response()

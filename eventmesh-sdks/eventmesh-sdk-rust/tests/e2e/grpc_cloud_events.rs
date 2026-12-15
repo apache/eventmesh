@@ -25,7 +25,7 @@ use eventmesh::{
     grpc::GrpcStreamConsumer,
     message::Message,
     subscription::Subscription,
-    webhook::WebhookOptions,
+    webhook::{NotificationHandler, WebhookOptions},
     DeliveryType, GrpcChannel, GrpcProducer, MessageHandler, Result,
 };
 use tokio::sync::mpsc;
@@ -39,11 +39,18 @@ use crate::runtime::webhook_host;
 
 struct CloudEventListener(mpsc::UnboundedSender<Event>);
 
-impl MessageHandler for CloudEventListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl NotificationHandler for CloudEventListener {
+    async fn notify(&self, message: Message) -> Result<()> {
         if let Message::CloudEvent(event) = message {
             let _ = self.0.send(event);
         }
+        Ok(())
+    }
+}
+
+impl MessageHandler for CloudEventListener {
+    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+        self.notify(message).await?;
         Ok(None)
     }
 }
@@ -87,9 +94,32 @@ async fn grpc_publish_cloud_event() {
         .expect("timed out waiting for gRPC CloudEvent delivery")
         .expect("CloudEvent handler channel closed");
     assert_eq!(received.subject(), Some(topic.as_str()));
-    assert!(serde_json::to_string(&received)
-        .expect("serialize received CloudEvent")
-        .contains("hello from gRPC CloudEvents"));
+    assert_eq!(
+        received.data(),
+        Some(&Data::Json(
+            serde_json::json!({"msg":"hello from gRPC CloudEvents"})
+        ))
+    );
+    let mut binary = EventBuilderV10::new()
+        .id("untyped-binary")
+        .source("urn:rust:binary")
+        .ty("test.binary")
+        .subject(&topic)
+        .data("application/octet-stream", vec![255, 0])
+        .build()
+        .unwrap();
+    binary.set_datacontenttype(None::<String>);
+    grpc_producer()
+        .await
+        .publish(binary.clone().into())
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
+        .await
+        .expect("untyped binary delivery timed out")
+        .unwrap();
+    assert_eq!(received.data(), binary.data());
+    assert_eq!(received.datacontenttype(), None);
     consumer.shutdown();
     consumer.join().await.expect("join gRPC consumer");
 }
@@ -223,6 +253,9 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
         .source("urn:rust:grpc-forward")
         .ty("test.forward")
         .subject(&source_topic)
+        .extension("seqnum", "order-42")
+        .extension("uniqueid", "stable-42")
+        .extension("ttl", "30000")
         .data("application/json", serde_json::json!({"forwarded": true}))
         .build()
         .unwrap();
@@ -258,6 +291,18 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
         .expect("close HTTP forwarding destination consumer");
     assert_eq!(forwarded.id(), "after-forwarding");
     assert_eq!(forwarded.subject(), Some(destination_topic.as_str()));
+    assert_eq!(
+        forwarded.data(),
+        Some(&Data::Json(serde_json::json!({"forwarded":true})))
+    );
+    for (key, value) in [
+        ("seqnum", "order-42"),
+        ("bizseqno", "order-42"),
+        ("uniqueid", "stable-42"),
+        ("ttl", "30000"),
+    ] {
+        assert_eq!(forwarded.extension(key).unwrap().to_string(), value);
+    }
 }
 
 struct CloudEventReply {

@@ -23,7 +23,7 @@ use eventmesh::{
     config::GrpcConsumerOptions,
     message::{EventMeshMessage, Message},
     subscription::Subscription,
-    Error, GrpcStreamConsumer,
+    DeliveryMode, Error, GrpcStreamConsumer,
 };
 
 use crate::harness::{
@@ -39,6 +39,13 @@ async fn receive(
         .await
         .expect("timed out waiting for delivery")
         .expect("handler channel closed")
+}
+
+async fn expect_clean_shutdown(consumer: &GrpcStreamConsumer) {
+    tokio::time::timeout(Duration::from_secs(10), consumer.join())
+        .await
+        .expect("stream did not stop")
+        .expect("local unsubscribe ends cleanly");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -106,6 +113,7 @@ async fn unsubscribe_stops_delivery() {
         .unsubscribe(Subscription::new(&topic))
         .await
         .expect("unsubscribe");
+    expect_clean_shutdown(&consumer).await;
     wait_for_client_group("grpc", &consumer_group, false).await;
 
     producer
@@ -121,6 +129,56 @@ async fn unsubscribe_stops_delivery() {
         ),
         "delivery leaked after unsubscribe"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
+    require_runtime!();
+    let topic = unique_topic("grpc-peer");
+    let group = unique_topic("grpc-peer-group");
+    ensure_topic(&topic).await;
+    let open = || async {
+        // Each harness channel advertises a distinct IP to Runtime.
+        let (listener, rx) = CollectingListener::new();
+        let consumer = GrpcStreamConsumer::open(
+            grpc_channel().await,
+            GrpcConsumerOptions::new(&group),
+            [Subscription::new(&topic).with_delivery_mode(DeliveryMode::Broadcast)],
+            listener,
+        )
+        .await
+        .unwrap();
+        (consumer, rx)
+    };
+    let (first, mut first_rx) = open().await;
+    let (peer, mut peer_rx) = open().await;
+    let_stream_settle().await;
+    let producer = grpc_producer().await;
+    producer
+        .publish(EventMeshMessage::new(&topic, "before").unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut first_rx).await.content(), "before");
+    assert_eq!(receive(&mut peer_rx).await.content(), "before");
+    first.unsubscribe_all().await.unwrap();
+    expect_clean_shutdown(&first).await;
+
+    match tokio::time::timeout(Duration::from_secs(3), peer.join()).await {
+        // Runtime 1.12 completes all matching emitters in the group.
+        Ok(Err(Error::ChannelClosed(_))) => {}
+        Ok(other) => panic!("unexpected peer termination: {other:?}"),
+        // Newer Runtimes match the unsubscribing IP and PID.
+        Err(_) => {
+            producer
+                .publish(EventMeshMessage::new(&topic, "after").unwrap().into())
+                .await
+                .unwrap();
+            assert_eq!(receive(&mut peer_rx).await.content(), "after");
+            peer.unsubscribe_all().await.unwrap();
+            expect_clean_shutdown(&peer).await;
+        }
+    }
+    wait_for_client_group("grpc", &group, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -169,10 +227,7 @@ async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
     wait_for_client_group("grpc", &group, true).await;
     consumer.unsubscribe_all().await.unwrap();
     wait_for_client_group("grpc", &group, false).await;
-    tokio::time::timeout(Duration::from_secs(10), consumer.join())
-        .await
-        .expect("stream did not stop")
-        .unwrap();
+    expect_clean_shutdown(&consumer).await;
     assert!(matches!(
         consumer.subscribe(Subscription::new(&first)).await,
         Err(Error::ChannelClosed(_))

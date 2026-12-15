@@ -45,6 +45,7 @@ async fn http_publish_single() {
                 .topic(&topic)
                 .content("hello from rust http e2e")
                 .data_content_type("text/plain")
+                .biz_seq_no(" ")
                 .unique_id("business-id")
                 .prop("tenant", "sales")
                 .build()
@@ -55,6 +56,9 @@ async fn http_publish_single() {
     assert_eq!(receipt.code, 0, "HTTP publish should succeed: {receipt:?}");
     let delivery = receive(&mut receiver).await;
     assert_eq!(delivery.content(), "hello from rust http e2e");
+    assert!(delivery
+        .biz_seq_no()
+        .is_some_and(|id| !id.trim().is_empty()));
     assert_eq!(delivery.unique_id(), Some("business-id"));
     assert_eq!(delivery.get_prop("tenant"), Some("sales"));
     assert_eq!(delivery.get_prop("uniq99key"), None);

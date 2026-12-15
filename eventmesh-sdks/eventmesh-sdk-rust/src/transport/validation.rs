@@ -22,6 +22,67 @@
 
 use crate::{Error, EventMeshMessage, Result};
 
+/// Java's structured CloudEvents reader and the protobuf binding both require
+/// signed 32-bit integer extensions. Never truncate or change a business ID.
+#[cfg(feature = "cloud_events")]
+pub(super) fn integer_extension(key: &str, value: i64) -> Result<i32> {
+    i32::try_from(value).map_err(|_| {
+        Error::InvalidMessage(format!(
+            "CloudEvent integer extension {key:?} value {value} is outside the int32 range. Use a decimal string for wider values"
+        ))
+    })
+}
+
+#[cfg(feature = "cloud_events")]
+pub(super) fn is_json_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json" || media_type == "text/json" || media_type.ends_with("+json")
+}
+
+#[cfg(feature = "cloud_events")]
+pub(super) fn json_document(bytes: &[u8], content_type: &str) -> Result<serde_json::Value> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        Error::InvalidMessage(format!(
+            "CloudEvent data for {content_type:?} must be valid JSON ({error}). Use Data::Json for a JSON string value"
+        ))
+    })
+}
+
+/// Run after protocol-specific conversions such as TCP request TTL. Structured
+/// CloudEvents encode Data::String as a JSON string and Data::Binary as Base64.
+/// Java instead treats the decoded bytes of a JSON payload as a JSON document.
+#[cfg(all(
+    feature = "cloud_events",
+    any(feature = "http-client", feature = "tcp")
+))]
+pub(super) fn prepare_structured_event(event: &mut cloudevents::Event) -> Result<()> {
+    use cloudevents::{event::ExtensionValue, AttributesReader, Data};
+
+    for (key, value) in event.iter_extensions() {
+        if let ExtensionValue::Integer(value) = value {
+            integer_extension(key, *value)?;
+        }
+    }
+    if let Some(content_type) = event
+        .datacontenttype()
+        .filter(|ty| is_json_content_type(ty))
+    {
+        let bytes = match event.data() {
+            Some(Data::String(text)) => text.as_bytes(),
+            Some(Data::Binary(bytes)) => bytes.as_slice(),
+            Some(Data::Json(_)) | None => return Ok(()),
+        };
+        let json = json_document(bytes, content_type)?;
+        event.set_data_unchecked(Data::Json(json));
+    }
+    Ok(())
+}
+
 /// The CloudEvents builder accepts extensions even when they would create
 /// duplicate JSON keys or shadow a protobuf attribute.
 #[cfg(feature = "cloud_events")]

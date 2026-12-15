@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Shared handler contract used directly by every transport.
+//! Request and notification handlers for gRPC streams and TCP connections.
 
 use std::future::Future;
 
@@ -25,8 +25,9 @@ use crate::message::Message;
 /// Handles a delivered EventMesh message.
 ///
 /// Return `Ok(None)` after processing a notification or `Ok(Some(reply))`
-/// to answer a synchronous request. TCP sends an ACK after success and HTTP
-/// returns a webhook result. A gRPC stream sends no separate ACK and a handler
+/// to answer a synchronous request. Use [`crate::Error::handler`] for application
+/// errors. HTTP webhooks use `webhook::NotificationHandler` instead.
+/// TCP sends an ACK after success. A gRPC stream sends no separate ACK and a handler
 /// error ends the stream. A failed handler does not guarantee redelivery.
 ///
 /// Native messages expose received metadata through

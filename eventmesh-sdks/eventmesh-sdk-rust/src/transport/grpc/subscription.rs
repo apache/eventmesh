@@ -55,6 +55,9 @@ enum State {
     // The first webhook registration may have reached Runtime. Only an
     // explicit operation on this exact subscription can resolve it.
     Unconfirmed,
+    // Runtime may have recorded the topic before a failed broker restart.
+    // Retrying the same registration can succeed without restarting it.
+    NeedsUnsubscribe,
     // A late removal could undo a new registration. Block all registration
     // attempts and remember whether close may retry cleanup automatically.
     Removing { confirmed: bool },
@@ -255,9 +258,9 @@ impl Subscriptions {
                         item.topic
                     )));
                 }
-                if matches!(old.state, State::Removing { .. }) {
+                if matches!(old.state, State::NeedsUnsubscribe | State::Removing { .. }) {
                     return Err(Error::Unsupported(format!(
-                        "retry unsubscribe before registering gRPC topic {:?} again",
+                        "unsubscribe gRPC topic {:?} with its original parameters before registering it again",
                         item.topic
                     )));
                 }
@@ -279,24 +282,37 @@ impl Subscriptions {
         let batch = &mut batches[index];
         let added = batch.reserve_new(&items);
         if let Err(error) = self.submit(&batch.target, &items).await {
-            // SubscribeProcessor rejects malformed headers, bodies and ACLs
-            // before changing the registry. Even status 17 can follow a
-            // successful registration if restarting the broker consumer fails.
-            if matches!(
-                error,
+            match error {
                 Error::Server {
-                    code: StatusCode::PROTOCOL_HEADER_ERR
+                    code: StatusCode::SUBSCRIBE_ERR,
+                    ..
+                } => {
+                    // Include retries of previously uncertain topics. A
+                    // confirmed sibling keeps its heartbeat and cleanup policy.
+                    for item in items {
+                        if let Some(registration) = batch.topics.get_mut(&item.topic) {
+                            if registration.state == State::Unconfirmed {
+                                registration.state = State::NeedsUnsubscribe;
+                            }
+                        }
+                    }
+                }
+                // These rejections precede any change to the registry.
+                Error::Server {
+                    code:
+                        StatusCode::PROTOCOL_HEADER_ERR
                         | StatusCode::PROTOCOL_BODY_ERR
                         | StatusCode::ACL_ERR,
                     ..
+                } => {
+                    for topic in added {
+                        batch.topics.remove(topic);
+                    }
+                    if batch.topics.is_empty() {
+                        batches.swap_remove(index);
+                    }
                 }
-            ) {
-                for topic in added {
-                    batch.topics.remove(topic);
-                }
-                if batch.topics.is_empty() {
-                    batches.swap_remove(index);
-                }
+                _ => {}
             }
             return Err(error);
         }
@@ -332,6 +348,21 @@ impl Subscriptions {
         batches.clear();
         self.shutdown.cancel();
         Ok(())
+    }
+
+    // Runtime can finish the stream before acknowledging the unary unsubscribe.
+    // After the driver stops new operations, only a successful end_stream can
+    // empty the batch. Bound this wait even if the caller stops polling the RPC.
+    pub(super) async fn check_stream_eof(&self) -> Result<()> {
+        if tokio::time::timeout(self.config.request_timeout(), self.batches.lock())
+            .await
+            .is_ok_and(|batches| batches.is_empty())
+        {
+            return Ok(());
+        }
+        Err(Error::ChannelClosed(
+            "Runtime ended the gRPC subscription stream unexpectedly".into(),
+        ))
     }
 
     pub(super) async fn unsubscribe_webhook(

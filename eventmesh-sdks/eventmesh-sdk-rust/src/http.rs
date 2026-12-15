@@ -41,9 +41,7 @@ pub use crate::transport::http::{HttpClient, HttpProducer, WebhookRegistration};
 #[cfg(feature = "http-server")]
 use crate::transport::task::{combine_cleanup_results, BackgroundTask};
 #[cfg(feature = "http-server")]
-use crate::webhook::WebhookOptions;
-#[cfg(feature = "http-server")]
-use crate::MessageHandler;
+use crate::webhook::{NotificationHandler, WebhookOptions};
 #[cfg(all(test, feature = "http-server"))]
 use std::sync::Arc;
 #[cfg(feature = "http-server")]
@@ -64,8 +62,10 @@ impl HttpClient {
     /// returned consumer owns the axum server, runtime registrations, and
     /// heartbeat task as one lifecycle.
     /// Requires the `http-server` feature (also included by `http`).
-    /// Use [`crate::webhook::notification_handler`] for a callback returning
-    /// `Result<()>`. Webhooks cannot deliver a business reply.
+    /// Pass a [`NotificationHandler`] or an async callback returning `Result<()>`.
+    /// [`crate::webhook::notification_handler`] helps infer the callback's
+    /// argument type. An error requests redelivery. Webhooks cannot deliver a
+    /// business reply.
     ///
     /// Register all topics for this group together. Runtime can stop delivering
     /// to the group if it receives a second registration on the same node.
@@ -85,7 +85,7 @@ impl HttpClient {
         handler: H,
     ) -> Result<HttpConsumer>
     where
-        H: MessageHandler,
+        H: NotificationHandler,
     {
         webhook.validate()?;
         let subscriptions: Vec<_> = subscriptions.into_iter().collect();
@@ -493,7 +493,7 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let post = |url: &str| http.post(url).body(form.clone()).send();
 
-        let server = WebhookServer::bind(address, |_| async { Ok(None) })
+        let server = WebhookServer::bind(address, |_| async { Ok(()) })
             .await
             .unwrap();
         let url = server.url();
@@ -544,7 +544,7 @@ mod tests {
                 ConsumerOptions::new("group"),
                 WebhookOptions::new(address),
                 [Subscription::new("orders")],
-                |_message| async { Ok(None) },
+                |_message| async { Ok(()) },
             )
             .await;
 
@@ -566,7 +566,7 @@ mod tests {
                 ConsumerOptions::new("group"),
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders"), Subscription::new("payments")],
-                |_message| async { Ok(None) },
+                |_message| async { Ok(()) },
             )
             .await
             .unwrap();
@@ -705,7 +705,7 @@ mod tests {
                     ConsumerOptions::new("group"),
                     WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                     [Subscription::new("orders")],
-                    |_| async { Ok(None) },
+                    |_| async { Ok(()) },
                 )
                 .await
                 .unwrap(),
@@ -754,7 +754,7 @@ mod tests {
                     async move {
                         entered.notify_one();
                         release.notified().await;
-                        Ok(None)
+                        Ok(())
                     }
                 },
             )
@@ -862,7 +862,7 @@ mod tests {
                 ConsumerOptions::new("group"),
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders")],
-                |_message| async { Ok(None) },
+                |_message| async { Ok(()) },
             )
             .await
             .unwrap();
@@ -889,7 +889,7 @@ mod tests {
                     ConsumerOptions::new("group"),
                     WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                     [Subscription::new("orders")],
-                    |_| async { Ok(None) },
+                    |_| async { Ok(()) },
                 )
                 .await
                 .err()
@@ -919,7 +919,7 @@ mod tests {
                 ConsumerOptions::new("group"),
                 WebhookOptions::new(address),
                 [Subscription::new("orders")],
-                |_message| async { Ok(None) },
+                |_message| async { Ok(()) },
             )
             .await;
         assert_eq!(
@@ -960,7 +960,7 @@ mod tests {
                     [Subscription::new("orders")],
                     move |_message| {
                         let _ = &handler_tx;
-                        std::future::ready(Ok(None))
+                        std::future::ready(Ok(()))
                     },
                 )
                 .await

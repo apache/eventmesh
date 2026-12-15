@@ -51,7 +51,8 @@ pub enum MessageKind {
 /// would produce an SDK-specific tagged representation, which is not any of
 /// the EventMesh protocol wire formats.  The selected transport performs the
 /// corresponding protobuf, form, or TCP-frame encoding internally.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Debug output omits payloads and extensions, including delivery credentials.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Message {
     /// EventMesh's native envelope.
@@ -59,6 +60,26 @@ pub enum Message {
     /// A native CloudEvent.
     #[cfg(feature = "cloud_events")]
     CloudEvent(cloudevents::Event),
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EventMesh(message) => f
+                .debug_struct("EventMesh")
+                .field("topic", &message.topic())
+                .field("unique_id", &message.unique_id())
+                .finish_non_exhaustive(),
+            #[cfg(feature = "cloud_events")]
+            Self::CloudEvent(event) => {
+                use cloudevents::AttributesReader;
+                f.debug_struct("CloudEvent")
+                    .field("id", &event.id())
+                    .field("subject", &event.subject())
+                    .finish_non_exhaustive()
+            }
+        }
+    }
 }
 
 /// Confirmation returned by a successful EventMesh publish operation.

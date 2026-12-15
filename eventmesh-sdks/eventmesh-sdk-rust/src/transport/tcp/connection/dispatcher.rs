@@ -32,7 +32,6 @@ use super::super::frame::{Command, Package};
 pub(super) type PendingKey = Arc<(u64, Command, String)>;
 
 pub(super) enum OutboundCommand {
-    Send(Package),
     SendAndFlush {
         frame: EncodedFrame,
         completion_tx: oneshot::Sender<Result<()>>,
