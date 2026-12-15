@@ -31,23 +31,25 @@
 //! [`cloudevents::Event`] values through [`crate::Message`]. Consumers preserve inbound
 //! CloudEvents as `Message::CloudEvent` values.
 //!
-//! **Important:** the event's `datacontenttype` must be set to
-//! `application/cloudevents+json`. The Java runtime's downlink codec
-//! (`CloudEventsProtocolAdaptor.fromCloudEvent`) uses `datacontenttype` to
-//! look up the CloudEvents serializer; only `application/cloudevents+json`
-//! is registered. Any other value causes an NPE and the message is silently
-//! dropped before reaching consumers.
+//! Set `datacontenttype` to `application/cloudevents+json`. This is the only
+//! serializer registered for TCP CloudEvents in the Java Runtime. The SDK
+//! rejects unsupported types before sending.
 //!
-//! ```ignore
-//! use cloudevents::EventBuilderV10;
+//! ```
+//! # #[cfg(feature = "cloud_events")]
+//! # {
+//! use cloudevents::{EventBuilder, EventBuilderV10};
 //!
 //! let event = EventBuilderV10::new()
 //!     .id("1")
 //!     .source("https://example.com")
 //!     .ty("com.example.event")
-//!     .subject(topic)
+//!     .subject("orders")
 //!     .data("application/cloudevents+json", serde_json::json!({"msg": "hi"}))
 //!     .build()?;
+//! # let _: eventmesh::Message = event.into();
+//! # }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 pub mod codec;

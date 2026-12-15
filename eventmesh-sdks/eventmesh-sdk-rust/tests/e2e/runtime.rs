@@ -54,8 +54,7 @@ static TEARDOWN_NEEDED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// A server was already reachable (or `EVENTMESH_E2E_EXTERNAL` set); we did
-    /// not start anything.
+    /// The caller explicitly selected an existing server.
     External,
     /// We launched `docker compose` and must stop it on exit.
     Started,
@@ -165,26 +164,28 @@ pub(crate) fn webhook_host() -> String {
 
 fn initialize() -> Mode {
     let host = host();
-    // 1) Explicit "use my own server" override.
-    if std::env::var_os("EVENTMESH_E2E_EXTERNAL").is_some() {
-        if probe_admin(Duration::from_secs(10)) {
-            info!("EVENTMESH_E2E_EXTERNAL set and server is reachable");
+    // These tests create topics and disconnect test clients through the admin
+    // API. Never select an existing server merely because a port is open.
+    if std::env::var("EVENTMESH_E2E_EXTERNAL").as_deref() == Ok("1") {
+        if wait_for_admin(Duration::from_secs(10)) {
+            info!(host, "using explicitly selected external EventMesh Runtime");
             return Mode::External;
         }
-        warn!(
-            "EVENTMESH_E2E_EXTERNAL set but no server on {host}:{ADMIN_PORT}; \
-             marking unavailable"
+        eprintln!("[e2e] external Runtime unavailable at {host}:{ADMIN_PORT}");
+        return Mode::Unavailable;
+    }
+
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        eprintln!("[e2e] using EVENTMESH_E2E_HOST={host} requires EVENTMESH_E2E_EXTERNAL=1");
+        return Mode::Unavailable;
+    }
+    if probe_admin(Duration::from_secs(2)) {
+        eprintln!(
+            "[e2e] {host}:{ADMIN_PORT} is occupied. Set EVENTMESH_E2E_EXTERNAL=1 only to test that Runtime, or free the port."
         );
         return Mode::Unavailable;
     }
 
-    // 2) Server already up? Reuse it, start nothing.
-    if probe_admin(Duration::from_secs(2)) {
-        info!("found an already-running EventMesh; reusing it");
-        return Mode::External;
-    }
-
-    // 3) Try to launch via docker compose.
     if !docker_available() {
         eprintln!(
             "[e2e] unavailable: no EventMesh server on {host}:{ADMIN_PORT} and \
@@ -230,8 +231,11 @@ fn initialize() -> Mode {
             TEARDOWN_NEEDED.store(true, Ordering::SeqCst);
             // `--wait` returns once the healthcheck is RUNNING; give the gRPC
             // listener a final moment to settle.
-            wait_for_admin(Duration::from_secs(30));
-            info!("EventMesh runtime is up");
+            if !wait_for_admin(Duration::from_secs(30)) {
+                eprintln!("[e2e] Compose Runtime unavailable at {host}:{ADMIN_PORT}");
+                return Mode::Unavailable;
+            }
+            info!(host, "Compose Runtime is up");
             Mode::Started
         }
         Ok(s) => {

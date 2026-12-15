@@ -30,7 +30,7 @@ use crate::common::status_code::RequestCode;
 use crate::config::ConsumerOptions;
 use crate::error::{Error, Result};
 use crate::model::EventMeshProtocolType;
-use crate::subscription::{DeliveryMode, Subscription};
+use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
 use crate::transport::http::client::{HttpClient, RequestFailure, RuntimeEndpoint};
 use crate::transport::http::codec::{self, uri};
 use crate::transport::task::{combine_cleanup_results, BackgroundTask};
@@ -320,6 +320,9 @@ impl WebhookRegistration {
 
     /// Remove a registration using the same URL supplied to [`subscribe`](Self::subscribe).
     ///
+    /// The topic, delivery mode, delivery type and URL must match the original
+    /// registration. A mismatch returns [`Error::InvalidArgument`] locally.
+    ///
     /// If this handle tracks another registration on the same Runtime endpoint,
     /// returns [`Error::Unsupported`] without sending a request. Runtime can drop
     /// the entire group when the last callback for one topic is removed. Use
@@ -337,14 +340,13 @@ impl WebhookRegistration {
         crate::webhook::validate_webhook_url(&url)?;
         let mut registrations = self.registrations.lock().await;
         registrations.ensure_running(&self.shutdown)?;
-        let Some((endpoint, batch)) = registrations
-            .batches
-            .iter_mut()
-            .find(|(_, batch)| batch.url == url && batch.topics.contains_key(&subscription.topic))
-        else {
+        let Some((endpoint, batch)) = registrations.batches.iter_mut().find(|(_, batch)| {
+            batch.url == url
+                && subscription.delivery_type == DeliveryType::Async
+                && batch.topics.get(&subscription.topic) == Some(&subscription.delivery_mode)
+        }) else {
             return Err(Error::InvalidArgument(format!(
-                "topic {:?} is not subscribed to webhook URL {url:?}",
-                subscription.topic,
+                "{subscription} does not match the registration for webhook URL {url:?}"
             )));
         };
         if batch.topics.len() > 1 {
@@ -422,6 +424,7 @@ async fn control_request(
     let headers = codec::build_headers(
         code,
         EventMeshProtocolType::EventMeshMessage,
+        codec::NATIVE_PROTOCOL_VERSION,
         config.identity(),
         config.credentials(),
     );
@@ -507,7 +510,6 @@ fn spawn_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subscription::DeliveryType;
 
     #[cfg(feature = "http-server")]
     fn broadcast(topic: &str) -> Subscription {
@@ -825,10 +827,15 @@ mod tests {
             let node = Endpoint::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
             let handle = registration([node]);
             for _ in 0..2 {
-                assert!(matches!(
-                    handle.subscribe(Subscription::new("a"), URL).await,
-                    Err(Error::Http { status: 0, .. })
-                ));
+                let error = handle
+                    .subscribe(Subscription::new("a"), URL)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, Error::HttpTransport(_)));
+                let source = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                    .expect("keep the failed HTTP request");
+                assert!(source.is_connect());
             }
             handle.close().await.unwrap();
         }
@@ -866,6 +873,29 @@ mod tests {
                 assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
                 assert!(requests.try_recv().is_err());
             }
+        }
+
+        #[tokio::test]
+        async fn unsubscribe_requires_the_registered_mode_and_delivery_type() {
+            let (node, mut requests) = peer([]).await;
+            let handle = registration([node]);
+            handle.subscribe(broadcast("orders"), URL).await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+
+            for other in [
+                Subscription::new("orders"),
+                broadcast("orders").with_delivery_type(DeliveryType::Sync),
+            ] {
+                assert!(matches!(
+                    handle.unsubscribe(other, URL).await,
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+            assert!(requests.try_recv().is_err());
+            handle.unsubscribe(broadcast("orders"), URL).await.unwrap();
+            handle.close().await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+            assert!(requests.try_recv().is_err());
         }
 
         #[tokio::test]

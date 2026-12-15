@@ -83,9 +83,9 @@ Java 通常把身份、认证、组名放在一个配置对象中；Rust 将其�
 | HTTP `liteEventMeshAddr` 的分号分隔地址 | `EndpointSet::new([...])?`，传入 `HttpConfig::new` |
 | HTTP 地址中的权重、`loadBalanceType` | `Endpoint::with_weight(...)`、`HttpConfig::with_load_balance(...)` |
 | `env` / `idc` / `sys`；TCP `UserAgent.subsystem` | `Identity::default().with_env(...).with_idc(...).with_system(...)` |
-| HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)`。TCP 要求 PID 可解析为有符号 32 位整数，HTTP 和 gRPC 接受字符串 |
+| HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)`。TCP 要求 PID 可解析为有符号 32 位整数，HTTP 和 gRPC 要求非空 ASCII 数字串，保留前导零 |
 | `userName` / `password`；TCP `UserAgent.token` | `Credentials::new().with_basic(...).with_token(...)` |
-| `producerGroup` / TCP pub `UserAgent.group` | `ProducerOptions::new(group)` |
+| `producerGroup` / TCP pub `UserAgent.group` | 发布端使用 `ProducerOptions::new(group)`。gRPC 应答端使用 `GrpcConsumerOptions::with_reply_producer_group(group)`，默认 `DefaultProducerGroup` |
 | `consumerGroup` / TCP sub `UserAgent.group` | `ConsumerOptions::new(group)`；gRPC 流用 `GrpcConsumerOptions::new(group)` |
 | 请求超时毫秒数 | `ClientOptions::with_request_timeout(Duration)`，传入配置的 `with_options` |
 | Java TCP 的 `reconnect()` 调用 | `TcpConfig::with_reconnect(ReconnectPolicy)` 配置后续断线恢复 |
@@ -105,7 +105,7 @@ TCP 的完整 `UserAgent` 不作为公共配置暴露，不能逐项照搬其 `p
 | 语言标识 | `JAVA` | `RUST` |
 | gRPC 用户名 / 密码 | `username` / `passwd` | `GrpcConfig::new` 使用相同默认值 |
 | HTTP/TCP 认证 | HTTP 默认空；TCP 由 `UserAgent` 提供 | 默认空 |
-| 生产组 / 消费组 | gRPC/HTTP 默认 `DefaultProducerGroup` / `DefaultConsumerGroup` | 必须在对应角色 options 中提供 |
+| 生产组 / 消费组 | gRPC/HTTP 默认 `DefaultProducerGroup` / `DefaultConsumerGroup` | 发布和订阅各自在角色 options 中指定，gRPC 流的回复生产组可单独覆盖 |
 | HTTP 负载均衡 | 默认随机 | 默认 `LoadBalance::Random`；另有 `WeightedRandom`、`WeightedRoundRobin` |
 
 不要依赖默认身份保持不变，尤其是 gRPC 的 `sys123` 与 HTTP 的空身份字段。
@@ -362,14 +362,25 @@ async fn main() -> eventmesh::Result<()> {
     let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", 10_105)?])?;
     let client = HttpClient::new(HttpConfig::new(endpoints))?;
     let registration = client.webhook_registration(ConsumerOptions::new("orders-consumer"))?;
-    registration
-        .subscribe(
-            Subscription::new("orders.created"),
-            "http://127.0.0.1:8081/eventmesh/callback",
-        )
-        .await?;
-    tokio::signal::ctrl_c().await?;
-    registration.close().await
+    let result: eventmesh::Result<()> = async {
+        registration
+            .subscribe(
+                Subscription::new("orders.created"),
+                "http://127.0.0.1:8081/eventmesh/callback",
+            )
+            .await?;
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+    .await;
+    // 即使订阅响应丢失，Runtime 也可能已登记该回调。
+    match (result, registration.close().await) {
+        (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
+        (operation, shutdown) => operation.and(shutdown),
+    }
 }
 ```
 
@@ -402,12 +413,18 @@ TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 
 缺少 CloudEvents 功能会返回 `Error::Unsupported`。JSON 解码错误由 `Error::Codec` 保留，
 原生字段校验失败返回 `Error::InvalidMessage`。请求回复直接返回这些错误。
 推送解码失败时不调用 handler，也不发送 ACK。重连禁用或次数耗尽时，`join()` 返回原始解码错误。
-消费者重连后重放已确认订阅并再次 LISTEN，再恢复投递；重放或 LISTEN 失败会终止消费者。
-Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败只被吞掉，不能照搬其错误观察方式。
+消费者重连后重放已确认订阅并再次 LISTEN，成功后才恢复投递。期间如果连接断开，仍按重连策略恢复。
+Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心跳拒绝，或连续两次等待响应超过控制超时，也会按重连策略恢复。
+重放订阅或 LISTEN 遭拒或超时会终止消费者。`join()` 返回的 `Error::TcpReplay` 保留原始错误，操作为 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen`。
 
 `unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；无已跟踪订阅时返回 `Error::InvalidArgument`。
-重复完全相同的订阅在本地成功。相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
-更改订阅时先整体退订，再注册新集合。已入队的订阅或退订如果遭拒、超时或被取消，SDK 会关闭原会话，
+完全相同的订阅只有在当前连接完成 LISTEN 后才会在本地成功。重放开始前，请求可能返回 `Error::ChannelClosed`。
+相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
+同组修改模式或类型时，先协调旧实例全部退出该主题，再注册新集合。Runtime 会保留该组该主题的首个配置直到最后一个会话离开。
+旧 Java 客户端退订后可能在重连时重放旧订阅，应停止旧实例。使用新组并行升级时，先规划起始位点和重叠期间的去重。
+切换到同步投递后应验证请求方可收到业务回复。
+
+已入队的订阅或退订如果遭拒、超时或被取消，SDK 会关闭原会话，
 重连后仅重放已确认的订阅。已开始的业务操作仍可能产生副作用。
 如需保留部分 topic，应重新规划会话，而不是尝试向 TCP unsubscribe 传入子集。
 参考 [TCP consumer](examples/tcp/consumer.rs)、[生产者](examples/tcp/producer.rs) 与 [广播](examples/tcp/broadcast.rs)。
@@ -445,12 +462,19 @@ gRPC 支持 0.3 和 1.0。请求的 `ttl` 扩展只接受 `1..=i32::MAX` 毫秒�
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
 Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。有投递 ID 且带
 `submessagetype=subscription_reply` 的此类回复按 JSON 解析，失败时保留标签并将文本放入 `Data::String`。
-原始媒体类型无法恢复。普通 JSON 投递仍要求合法 JSON。
-在 gRPC 一元请求的这类业务回复中，`statuscode` 与 `responsemessage` 可作为业务扩展。
+原始媒体类型无法恢复。普通 JSON 文本默认严格解析。若旧客户端对普通 gRPC CloudEvent 也有同类误标，
+可以使用 `GrpcConsumerOptions::with_json_text_fallback(true)`。兼容模式下合法 JSON 仍为 `Data::Json`。
+回送或转发错标的纯文本前，引入 `cloudevents::AttributesWriter` 并调用 `event.set_datacontenttype(Some("text/plain"))`。
+SDK 对出站 gRPC CloudEvent 的 JSON 文本进行校验，非法内容返回 `Error::InvalidMessage`。
+
+在 gRPC 一元请求的带标记业务回复中，`statuscode` 与 `responsemessage` 可作为业务扩展。
 未标记的一元响应仍会检查服务端状态。订阅流中带标记和状态的帧表示 Runtime 对回复的处理结果。
 新回复不隐式继承请求的状态、时间或 schema，需要这些值时请显式设置。
 RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
 gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
+
+HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
+RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
 Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/plain` 不能替代此值。
@@ -471,8 +495,13 @@ TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求
 gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
 心跳或重订阅遇到拒绝或无效响应时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
-只想注销某些 webhook 主题时，可继续调用 `unsubscribe(items, url).await` 并提供原始投递模式。
+调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
+gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前可以用原参数重试。
+在途退订的结果不确定时，只能继续清理，无法直接重订。`close()` 会重试已确认注册的退订，清理成功后通过
+`Error::UnconfirmedSubscriptions` 报告其余主题。对这些未确认主题，关闭后仍可按原参数显式退订。
+Runtime 1.12 的退订可能移除同组同主题同模式其他地址的心跳记录。先确认消费组归属，并考虑迟到的注册仍可能生效。
 
+Java HTTP 退订使用主题和 URL。Rust 额外检查原订阅模式和投递类型，不匹配时返回 `Error::InvalidArgument`。
 Java HTTP `close()` 只关闭本地资源和调度器，不自动注销订阅，也不等待已提交心跳。
 Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败的注销仍被跟踪，可再次 `close()` 重试。
 各主题与 URL 的心跳、退订及重试都使用接受订阅的 Runtime 端点。若通过代理连接，应配置会话保持。
@@ -544,7 +573,8 @@ cargo test --features interop_e2e --test e2e interop
 双向用例覆盖 gRPC、HTTP、TCP 原生消息发布与消费。Java peer 默认使用 Maven 的
 `org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`。要验证当前 Java SDK 源码，
 按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests) 运行 Gradle 任务构建测试对端，并通过
-`EVENTMESH_E2E_JAVA_CLASSPATH` 指定它。使用 `EVENTMESH_E2E_EXTERNAL=1` 连接已启动的目标 Runtime。
+`EVENTMESH_E2E_JAVA_CLASSPATH` 指定它。如需复用已启动的专用测试 Runtime，须设置 `EVENTMESH_E2E_EXTERNAL=1`。
+默认模式下管理端口被占用会导致测试失败。测试会创建主题并断开测试客户端。
 
 以下入口可用于复核本文对照，链接均指向本仓库源码：
 

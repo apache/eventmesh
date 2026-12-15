@@ -49,7 +49,16 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "storetime"
         | "min99offset"
         | "max99offset"
-        | "consume99start99time" => WireAttribute::Storage,
+        | "consume99start99time"
+        // RocketMQ retry and delay-queue context belongs to the old delivery.
+        | "retry99topic"
+        | "origin99message99id"
+        | "reconsume99time"
+        | "max99reconsume99times"
+        | "real99topic"
+        | "real99qid"
+        | "eventmeshsendbacktimes"
+        | "eventmeshsendbackip" => WireAttribute::Storage,
         "cluster"
         | "consumergroup"
         | "url"

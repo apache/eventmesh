@@ -59,10 +59,19 @@ mod forwarding_tests {
             ("min99offset", "0"),
             ("max99offset", "99"),
             ("consume99start99time", "123"),
+            ("retry99topic", "original"),
+            ("origin99message99id", "old-id"),
+            ("reconsume99time", "2"),
+            ("max99reconsume99times", "16"),
+            ("real99topic", "broker-topic"),
+            ("real99qid", "2"),
+            ("eventmeshsendbacktimes", "3"),
+            ("eventmeshsendbackip", "10.0.0.2"),
         ];
         let mut attributes = HashMap::from(storage);
         attributes.insert("tenant", "sales");
         attributes.insert("keys", "business-keys");
+        attributes.insert("tags", "business-tags");
         attributes.insert("uniq99key2", "custom");
         attributes.insert("correlation99id", "route");
         let form = serde_urlencoded::to_string([
@@ -88,7 +97,7 @@ mod forwarding_tests {
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(response["properties"]["correlation99id"], "route");
         assert_eq!(attr_as_str(&forwarded.attributes["tenant"]), "sales");
-        for key in ["keys", "uniq99key2"] {
+        for key in ["keys", "tags", "uniq99key2"] {
             assert_eq!(message.get_prop(key), Some(attributes[key]));
             assert_eq!(attr_as_str(&forwarded.attributes[key]), attributes[key]);
             assert_eq!(response["properties"][key], attributes[key]);
@@ -148,6 +157,7 @@ mod forwarding_tests {
         let mut http_attributes: HashMap<String, String> = http::codec::build_headers(
             crate::common::status_code::RequestCode::MSG_SEND_ASYNC,
             EventMeshProtocolType::EventMeshMessage,
+            "1.0",
             &identity,
             &credentials,
         )

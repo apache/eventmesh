@@ -17,6 +17,9 @@
 
 //! HTTP producer.
 
+#[cfg(feature = "cloud_events")]
+use cloudevents::AttributesReader;
+
 use crate::common::status_code::RequestCode;
 use crate::config::ProducerOptions;
 use crate::error::Result;
@@ -39,12 +42,25 @@ impl HttpProducer {
 
     /// Publish one native EventMesh message or CloudEvent and await acceptance.
     ///
+    /// CloudEvents use the event's own `specversion` as the `protocolversion`
+    /// header. The EventMesh HTTP command `version` stays at 1.0.
+    ///
     /// Runtime maps business properties to CloudEvents extensions. Names must
     /// contain only lowercase ASCII letters and digits. Invalid names return
     /// [`crate::Error::InvalidMessage`] before contacting Runtime. HTTP preserves
     /// an empty native payload on the wire, but RocketMQ rejects empty bodies.
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
-        let (body, protocol_type) = match message {
+        let config = self.client.config();
+        let headers_for = |protocol_type, version: &str| {
+            codec::build_headers(
+                RequestCode::MSG_SEND_ASYNC,
+                protocol_type,
+                version,
+                config.identity(),
+                config.credentials(),
+            )
+        };
+        let (body, headers) = match message {
             Message::EventMesh(message) => {
                 crate::transport::validation::validate_native_publish(&message)?;
                 for key in message.properties().keys() {
@@ -52,30 +68,21 @@ impl HttpProducer {
                 }
                 (
                     codec::encode_publish(&message, self.options.group()),
-                    EventMeshProtocolType::EventMeshMessage,
+                    headers_for(
+                        EventMeshProtocolType::EventMeshMessage,
+                        codec::NATIVE_PROTOCOL_VERSION,
+                    ),
                 )
             }
             #[cfg(feature = "cloud_events")]
             Message::CloudEvent(event) => (
                 codec::encode_cloud_event(&event, self.options.group())?,
-                EventMeshProtocolType::CloudEvents,
+                headers_for(
+                    EventMeshProtocolType::CloudEvents,
+                    event.specversion().as_str(),
+                ),
             ),
         };
-        self.send(body, protocol_type).await
-    }
-
-    async fn send(
-        &self,
-        body: Vec<(String, String)>,
-        protocol_type: EventMeshProtocolType,
-    ) -> Result<PublishReceipt> {
-        let config = self.client.config();
-        let headers = codec::build_headers(
-            RequestCode::MSG_SEND_ASYNC,
-            protocol_type,
-            config.identity(),
-            config.credentials(),
-        );
         let text = self
             .client
             .post_form(uri::ROOT, &body, &headers, config.request_timeout())

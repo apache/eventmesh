@@ -56,13 +56,11 @@ use crate::message::Message;
 use crate::model::{EventMeshMessage, EventMeshProtocolType, PublishResponse};
 use crate::subscription::Subscription;
 
-/// Default protocol version string sent in the `version` and
-/// `protocolversion` headers.
-///
-/// Must be `"1.0"` (not `"V1.0"`): the runtime resolves it via
-/// `ProtocolVersion.get("1.0")` and compares `protocolversion` against
-/// CloudEvents `SpecVersion.V1` (`"1.0"`).
-const PROTOCOL_VERSION: &str = "1.0";
+/// Runtime resolves the command version independently of the message protocol.
+const HTTP_COMMAND_VERSION: &str = "1.0";
+
+/// Native EventMesh messages and webhook control requests use protocol 1.0.
+pub(super) const NATIVE_PROTOCOL_VERSION: &str = "1.0";
 
 /// Runtime endpoint paths (mirrors `RequestURI.java`).
 ///
@@ -335,6 +333,7 @@ impl PushMessageRequestBody {
 pub fn build_headers(
     code: i32,
     protocol_type: EventMeshProtocolType,
+    protocol_version: &str,
     identity: &Identity,
     credentials: &Credentials,
 ) -> Vec<(&'static str, String)> {
@@ -348,9 +347,9 @@ pub fn build_headers(
         ("username", credentials.username().to_string()),
         ("passwd", credentials.password().to_string()),
         ("language", identity.language().to_string()),
-        ("version", PROTOCOL_VERSION.to_string()),
+        ("version", HTTP_COMMAND_VERSION.to_string()),
         ("protocoltype", protocol_type.as_str().to_string()),
-        ("protocolversion", PROTOCOL_VERSION.to_string()),
+        ("protocolversion", protocol_version.to_string()),
         ("protocoldesc", "http".to_string()),
     ];
     if let Some(token) = credentials.token() {
@@ -875,6 +874,7 @@ mod tests {
         let headers = build_headers(
             RequestCode::MSG_SEND_ASYNC,
             EventMeshProtocolType::EventMeshMessage,
+            NATIVE_PROTOCOL_VERSION,
             &identity(),
             &Credentials::new().with_token("my-jwt"),
         );
@@ -895,6 +895,7 @@ mod tests {
         let headers = build_headers(
             RequestCode::MSG_SEND_ASYNC,
             EventMeshProtocolType::EventMeshMessage,
+            NATIVE_PROTOCOL_VERSION,
             &identity(),
             &credentials(),
         );

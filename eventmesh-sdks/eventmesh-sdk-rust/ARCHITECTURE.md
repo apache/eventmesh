@@ -22,6 +22,10 @@ flowchart TD
     Codec --> Common
 ```
 
+## Error boundaries
+
+`Error` exposes numeric gRPC and HTTP codes separately from EventMesh status codes. Transport adapters retain underlying errors behind `dyn std::error::Error + Send + Sync`. Applications can inspect the standard source chain without importing transport crates. A complete non-success HTTP response supplies its status and body. A body read failure retains the status and the read error. SDK timeouts remain `Error::Timeout(Duration)`. A gRPC unary CANCELLED status only denotes a local deadline when its source chain contains `tonic::TimeoutExpired`.
+
 ## Generated protobuf code
 
 `build.rs` uses `tonic-prost-build` to compile `proto/eventmesh-{service,cloudevents}.proto` into Cargo's `OUT_DIR`. It creates client stubs only and enables `--experimental_allow_proto3_optional`. The generated clients use `tonic-prost` for message encoding and decoding. The two `.proto` inputs and the hand-written `src/proto_gen.rs` wrapper are checked in. The generated Rust files remain in `OUT_DIR` and are loaded by `tonic::include_proto!`. Add convenience aliases to `proto_gen.rs` rather than editing build output.
@@ -68,11 +72,14 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
   builds one reqwest pool and stateful selector; its roles and clones share both.
   `http-client` enables no callback framework; `http-server` adds axum and managed
   server APIs. The existing `http` aggregate includes both.
+- HTTP and gRPC validate PID as a nonempty decimal string before connecting. TCP uses the signed 32-bit HELLO field.
 - `GrpcConfig` alone supplies Java-compatible `username` / `passwd` defaults.
   Generic credentials and other transport defaults remain empty.
 - `TcpConfig` keeps connect, protocol-control, business request, heartbeat,
-  and reconnect timeouts separate for Java compatibility. Heartbeats and
-  GOODBYE are fire-and-forget.
+  and reconnect timeouts separate for Java compatibility. GOODBYE is fire-and-forget.
+  One heartbeat per socket may be outstanding. Only the matching sequence can
+  reset the missed-probe count. A rejection or two consecutive control timeouts
+  trigger recovery. Closing the socket discards that probe's state.
 
 ## Response status
 
@@ -80,7 +87,7 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
 
 The gRPC batch RPC returns a single acceptance status. Runtime can report success before the broker callbacks complete. No individual send results are available to the SDK.
 
-gRPC uses the CloudEvent version for both the protobuf envelope and `protocolversion`. Schema keys are `schemaurl` for 0.3 and `dataschema` for 1.0. Only an outgoing request/reply validates a CloudEvent's explicit TTL against the Runtime's positive 32-bit millisecond range. Unary RPCs check the eight-digit gRPC timeout limit before calling tonic.
+HTTP and gRPC use the CloudEvent version for `protocolversion`. The HTTP command header `version` remains 1.0. gRPC also sets the protobuf envelope version. Schema keys are `schemaurl` for 0.3 and `dataschema` for 1.0. Only an outgoing request/reply validates a CloudEvent's explicit TTL against the Runtime's positive 32-bit millisecond range. Unary RPCs check the eight-digit gRPC timeout limit before calling tonic.
 
 ## Consumer lifecycle waits
 
@@ -88,8 +95,8 @@ Consumer lifecycle waits keep task ownership in `transport::task::BackgroundTask
 
 ## gRPC subscription control
 
-`grpc/subscription.rs` owns the control lock, confirmed webhook batches grouped by
-URL, and the topic list for an open stream. Each batch has a typed target.
+`grpc/subscription.rs` owns the control lock, webhook batches grouped by URL,
+and the topic list for an open stream. Each batch has a typed target.
 Only the wire codec introduces the stream URL placeholder. Runtime matches
 unregisters by mode as well as topic and client, so an active topic cannot
 silently change mode or delivery type. Runtime heartbeats only refresh the
@@ -105,12 +112,25 @@ A transport failure or timeout allows another tick. Enqueueing a stream request
 does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control
 lock before stopping heartbeats and unregistering by URL. Only successfully
 removed batches leave the retry set. Local shutdown alone sends no unregister.
-An initial webhook registration whose response was lost is outside the confirmed
-set. Applications can explicitly unsubscribe that topic and URL while the handle is active.
+Webhook state is tracked per topic so adding one topic cannot suspend an already
+confirmed sibling. Before awaiting an RPC, new registrations enter `Unconfirmed`.
+A success activates them. A pre-registration rejection (6, 7 or 20) releases
+only newly reserved items. Status 17 may follow a registry change and broker
+restart failure. A cancelled or ambiguous attempt keeps the reservation.
+Explicit removal enters `Removing` before I/O. It retains the prior confirmation
+status and blocks resubscription after an uncertain outcome. Only active topics
+participate in heartbeats and replay.
+
+`close` retries removal only for previously confirmed topics. Once these succeed it reports
+remaining unconfirmed topics through `Error::UnconfirmedSubscriptions`. These
+require explicit removal with their original parameters, even after shutdown.
+An active handle can retry an uncertain registration with its original parameters until removal begins. In Runtime
+1.12, deregistration can remove other clients' heartbeat records in the same
+group, topic and mode. A late subscribe can still arrive after its removal.
 
 ## gRPC stream subscription limitations
 
-On the unary request/reply RPC, the responder marks its reply with `submessagetype=subscription_reply`. A marked reply with delivery IDs may carry its own business status. Runtime errors may echo the entire unmarked request, including the IDs. A status on that response is still checked. On the subscription stream the same marker with a status signals a rejected reply. Fresh replies do not implicitly inherit status, event time or schema. The Java text fallback applies only to identified, marked `application/json` replies with invalid JSON in `text_data`.
+On the unary request/reply RPC, the responder marks its reply with `submessagetype=subscription_reply`. A marked reply with delivery IDs may carry its own business status. Runtime errors may echo the entire unmarked request, including the IDs. A status on that response is still checked. On the subscription stream the same marker with a status signals a rejected reply. Fresh replies do not implicitly inherit status, event time or schema. By default, the Java text fallback applies only to identified, marked `application/json` replies with invalid JSON in `text_data`. Streams can opt into `with_json_text_fallback(true)` for ordinary JSON text. Outgoing gRPC CloudEvents, including handler replies, validate JSON text during encoding. Forwarding removes the original reply marker. The responding stream supplies its own producer group.
 
 `codec::decode_message` selects the decoder from the received `protocoltype` for both stream deliveries and unary replies. The driver checks completed handler results before reading more frames. It counts unfinished and unreaped tasks against the concurrency limit so a serial failure cannot race the next dispatch. The per-request timeout bounds reply enqueue and the entire unary future. It does not apply to a subscription stream's lifetime or to user code.
 
@@ -129,7 +149,7 @@ The consumer owns the spawned server and heartbeat before awaiting registration,
 
 CloudEvent publishing serializes directly into a form with `producerGroup` and `content`, without constructing a native message or generating unused IDs. HTTP publish and subscription operations use code-header routing at `/`. The bodies are `application/x-www-form-urlencoded`, so sending them to a Runtime path-based handler can select an incompatible JSON model. Heartbeat retains `/eventmesh/heartbeat` and runs every 30 seconds in a background Tokio task tied to a `CancellationToken`.
 
-Each HTTP registration handle tracks one batch per Runtime endpoint. The batch retains its callback URL and topic modes. Repeated identical confirmed subscriptions are local no-ops. Runtime can return success while stopping delivery when a second SUBSCRIBE refreshes a RocketMQ consumer. It can also remove a whole group on a single-topic unsubscribe. A second node in the same group must subscribe to the same complete topic and mode set, including when the earlier registration is unconfirmed. Otherwise the broker can assign queues to a node that never registered the topic. Unregisters operate on whole batches. Heartbeats and close retries retain the accepting node. The SDK cannot detect other handles sharing a group or address aliases for a single node. HTTP redirects are returned to the caller because replaying a POST at a different address breaks that node association.
+Each HTTP registration handle tracks one batch per Runtime endpoint. Explicit unsubscribe checks the original URL, topic, mode and delivery type before building the Runtime's topic-only request. The batch retains its callback URL and topic modes. Repeated identical confirmed subscriptions are local no-ops. Runtime can return success while stopping delivery when a second SUBSCRIBE refreshes a RocketMQ consumer. It can also remove a whole group on a single-topic unsubscribe. A second node in the same group must subscribe to the same complete topic and mode set, including when the earlier registration is unconfirmed. Otherwise the broker can assign queues to a node that never registered the topic. Unregisters operate on whole batches. Heartbeats and close retries retain the accepting node. The SDK cannot detect other handles sharing a group or address aliases for a single node. HTTP redirects are returned to the caller because replaying a POST at a different address breaks that node association.
 
 Managed HTTP handlers also observe a separate cancellation token for owner drop. Axum may already have dispatched them on connection tasks. Graceful shutdown leaves these handlers running until they finish.
 
@@ -159,7 +179,7 @@ new subscription operations are rejected after shutdown or closing.
 
 ## TCP connection lifecycle
 
-Runtime retains the first subscription for a topic. The consumer handles exact repeats locally on an active socket and rejects changes until session-wide unsubscribe. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation and use the existing replay failure path.
+Runtime retains the first subscription for a topic. The first subscription also determines delivery for other sessions in the same group. Changing modes requires every session to leave the topic. The consumer handles exact repeats locally only in the listening phase of the current generation. A reconnect enters that phase after successful replay and LISTEN. User subscription mutations cannot run on a socket that has completed only HELLO. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation. `Error::TcpReplay` records `TcpReplayOperation::Subscribe { topic }` or `TcpReplayOperation::Listen` and a boxed SDK error. When both the driver and the connection fail, `Error::Cleanup` preserves both results.
 
 `tcp/message.rs` decodes business messages for request replies, consumer deliveries and producer pushes. It checks server status first because a rejected push can contain only a command, code and description. On success it checks the declared protocol before parsing the body. A missing or unknown protocol produces `Error::Protocol`. A CloudEvent received without the required feature produces `Error::Unsupported`. JSON errors retain their source in `Error::Codec`. Native field validation and unexpected body types produce `Error::InvalidMessage`.
 
@@ -171,7 +191,7 @@ The socket driver handles framing errors such as invalid magic bytes or a malfor
 
 `ConnectionSupervisor` owns the validated `TcpConfig`, HELLO identity, reconnect notifications and shared lifecycle state. `DriverChannels` keeps the outgoing queue, pending cancellation receiver and inbound sender across reconnects. Each `SocketDriver` owns one socket, its generation and its cancellation token. It borrows the channels, configuration and pending RPC dispatcher until that socket exits. The connection applies the configured control timeout to LISTEN and subscription operations, including replay on a specific generation.
 
-Each socket has a child cancellation token, so delivery recovery interrupts even a blocked write and drops the old socket before reconnect backoff. The configured reconnect policy applies to both I/O failures and failed deliveries. A watch channel retains the latest connected generation, allowing the consumer to ignore a stale reconnect notification while recovering. The consumer pauses delivery dispatch, replays confirmed subscriptions, and waits for a successful LISTEN before resuming. One subscription control lock covers replay/LISTEN and user subscription RPCs through their local commits. Shutdown interrupts replay, including lock acquisition. Disabled or exhausted reconnect closes the channels and ends the role. Replay rejection or failure ends the consumer with a shutdown error. Explicit shutdown and drop cancel the supervisor as well, including during backoff. Runtime/storage policy still determines whether an unacknowledged message is redelivered.
+Each socket has a child cancellation token, so delivery recovery interrupts even a blocked write and drops the old socket before reconnect backoff. The configured reconnect policy applies to both I/O failures and failed deliveries. A watch channel retains the latest connected generation, allowing the consumer to ignore a stale reconnect notification while recovering. The consumer pauses delivery dispatch, replays confirmed subscriptions, and waits for a successful LISTEN before resuming. One subscription control lock covers replay/LISTEN and user subscription RPCs through their local commits. Shutdown interrupts replay, including lock acquisition. Disabled or exhausted reconnect closes the channels and ends the role. If the socket closes during replay, the supervisor continues recovery or reports the original failure. If a subscription or LISTEN replay is rejected or times out, the consumer stops and `join()` reports `Error::TcpReplay`. Explicit shutdown and drop cancel the supervisor as well, including during backoff. Runtime/storage policy still determines whether an unacknowledged message is redelivered.
 
 Inbound packages carry their socket generation. Dispatch checks it before invoking
 the handler and again after completion; reply/ACK enqueue rechecks it under the
@@ -198,5 +218,7 @@ The consumer waits for the optional reply and then the ACK to flush on the same 
 Downstream, Runtime `DownStreamMsgContext` looks up uppercase `TTL`, while EventMesh messages carry lowercase `ttl`. The default expiry is 3 seconds. The periodic cleaner can acknowledge and remove the entry before a failed handler disconnects. Sending a longer TTL does not extend this redelivery window on the affected Runtime.
 
 Broadcasts use a driver completion channel to await `Framed::send`, including its socket flush, without waiting for a server ACK. Queue reservation and completion share one control-timeout deadline. A cancelled broadcast still waiting in the outbound queue is skipped; a write already in progress may have reached the server.
+
+Each socket tracks one heartbeat by sequence number. Its control timeout starts after the write. A matched success clears the missed count. A matched rejection or two consecutive timeouts retire the socket. Late or unrelated responses are ignored. If reconnect is disabled or exhausted, `join()` reports the original heartbeat failure.
 
 The driver checks socket cancellation before each iteration. It polls the outbound queue, incoming frames, pending cancellations and heartbeat fairly so a continuous stream of writes cannot monopolize the loop.

@@ -19,7 +19,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV10};
+use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV03, EventBuilderV10};
 use eventmesh::{
     message::Message, subscription::Subscription, webhook::WebhookOptions, MessageHandler, Result,
 };
@@ -79,19 +79,32 @@ async fn http_publish_cloud_event() {
         )
         .build()
         .expect("valid CloudEvent");
-    let receipt = http_producer()
-        .publish(Message::from(event))
-        .await
-        .expect("publish HTTP CloudEvent");
-    assert_eq!(receipt.code, 0);
+    let legacy = EventBuilderV03::from(event.clone())
+        .id("http-ce-e2e-03")
+        .build()
+        .expect("valid CloudEvent 0.3");
+    let producer = http_producer();
+    for outbound in [event, legacy] {
+        let version = outbound.specversion();
+        let receipt = producer
+            .publish(Message::from(outbound))
+            .await
+            .expect("publish HTTP CloudEvent");
+        assert_eq!(receipt.code, 0);
 
-    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
-        .await
-        .expect("timed out waiting for HTTP CloudEvent delivery")
-        .expect("CloudEvent handler channel closed");
-    assert_eq!(received.subject(), Some(topic.as_str()));
-    assert!(serde_json::to_string(&received)
-        .expect("serialize received CloudEvent")
-        .contains("hello from HTTP CloudEvents"));
+        let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
+            .await
+            .expect("timed out waiting for HTTP CloudEvent delivery")
+            .expect("CloudEvent handler channel closed");
+        assert_eq!(received.subject(), Some(topic.as_str()));
+        assert_eq!(received.specversion(), version);
+        assert_eq!(
+            received.extension("protocolversion").unwrap().to_string(),
+            version.as_str()
+        );
+        assert!(serde_json::to_string(&received)
+            .expect("serialize received CloudEvent")
+            .contains("hello from HTTP CloudEvents"));
+    }
     consumer.close().await.expect("close HTTP consumer");
 }

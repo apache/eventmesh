@@ -17,7 +17,7 @@
 
 //! gRPC subscription control shared by explicit operations and heartbeat replay.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::future::Future;
 
 use tokio::sync::{mpsc, Mutex, MutexGuard};
@@ -48,26 +48,79 @@ impl Target {
     }
 }
 
-// One stream, or one batch per webhook URL. Mode and delivery type are
-// immutable while a topic is active. Runtime matches removal by mode as well.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    // Queued on the stream or confirmed by a webhook response.
+    Active,
+    // The first webhook registration may have reached Runtime. Only an
+    // explicit operation on this exact subscription can resolve it.
+    Unconfirmed,
+    // A late removal could undo a new registration. Block all registration
+    // attempts and remember whether close may retry cleanup automatically.
+    Removing { confirmed: bool },
+}
+
+impl State {
+    fn was_confirmed(self) -> bool {
+        matches!(self, Self::Active | Self::Removing { confirmed: true })
+    }
+}
+
+struct Registration {
+    item: Subscription,
+    state: State,
+}
+
+// One stream, or one batch per webhook URL. A single RPC can include both
+// existing and new topics, so the registration state belongs to each topic.
 struct Batch {
     target: Target,
-    topics: BTreeMap<String, Subscription>,
+    topics: BTreeMap<String, Registration>,
 }
 
 impl Batch {
-    fn new(target: Target, items: Vec<Subscription>) -> Self {
+    fn new(target: Target) -> Self {
         Self {
             target,
-            topics: items
-                .into_iter()
-                .map(|item| (item.topic.clone(), item))
-                .collect(),
+            topics: BTreeMap::new(),
         }
     }
 
-    fn items(&self) -> Vec<Subscription> {
-        self.topics.values().cloned().collect()
+    fn activate(&mut self, items: Vec<Subscription>) {
+        for item in items {
+            self.topics.insert(
+                item.topic.clone(),
+                Registration {
+                    item,
+                    state: State::Active,
+                },
+            );
+        }
+    }
+
+    fn active(&self) -> impl Iterator<Item = &Subscription> {
+        self.topics
+            .values()
+            .filter(|r| r.state == State::Active)
+            .map(|r| &r.item)
+    }
+
+    // Reserve before awaiting the RPC. Dropping the future leaves the new
+    // topics reserved without disturbing confirmed or earlier uncertain ones.
+    fn reserve_new<'a>(&mut self, items: &'a [Subscription]) -> Vec<&'a str> {
+        let mut added = Vec::new();
+        if matches!(self.target, Target::Webhook(_)) {
+            for item in items {
+                if let Entry::Vacant(slot) = self.topics.entry(item.topic.clone()) {
+                    slot.insert(Registration {
+                        item: item.clone(),
+                        state: State::Unconfirmed,
+                    });
+                    added.push(item.topic.as_str());
+                }
+            }
+        }
+        added
     }
 }
 
@@ -119,9 +172,9 @@ impl Subscriptions {
         validate_batch(&items)?;
         let event = self.event(None, &items)?;
         let (sender, stream) = self.client.subscribe_stream(event).await?;
-        self.batches
-            .get_mut()
-            .push(Batch::new(Target::Stream(sender.downgrade()), items));
+        let mut batch = Batch::new(Target::Stream(sender.downgrade()));
+        batch.activate(items);
+        self.batches.get_mut().push(batch);
         Ok((sender, stream))
     }
 
@@ -196,30 +249,58 @@ impl Subscriptions {
                         item.topic
                     )));
                 }
-                if old != item {
+                if &old.item != item {
                     return Err(Error::Unsupported(format!(
-                        "cannot change the mode or delivery type for active gRPC topic {:?}",
+                        "cannot change the mode or delivery type for tracked gRPC topic {:?}",
+                        item.topic
+                    )));
+                }
+                if matches!(old.state, State::Removing { .. }) {
+                    return Err(Error::Unsupported(format!(
+                        "retry unsubscribe before registering gRPC topic {:?} again",
                         item.topic
                     )));
                 }
             }
         }
 
-        if let Some(batch) = batches
-            .iter_mut()
-            .find(|batch| batch.target.url() == url.as_deref())
+        let index = match batches
+            .iter()
+            .position(|batch| batch.target.url() == url.as_deref())
         {
-            self.submit(&batch.target, &items).await?;
-            batch
-                .topics
-                .extend(items.into_iter().map(|item| (item.topic.clone(), item)));
-        } else {
-            let target = Target::Webhook(
-                url.ok_or_else(|| Error::ChannelClosed("gRPC stream is not active".into()))?,
-            );
-            self.submit(&target, &items).await?;
-            batches.push(Batch::new(target, items));
+            Some(index) => index,
+            None => {
+                let url =
+                    url.ok_or_else(|| Error::ChannelClosed("gRPC stream is not active".into()))?;
+                batches.push(Batch::new(Target::Webhook(url)));
+                batches.len() - 1
+            }
+        };
+        let batch = &mut batches[index];
+        let added = batch.reserve_new(&items);
+        if let Err(error) = self.submit(&batch.target, &items).await {
+            // SubscribeProcessor rejects malformed headers, bodies and ACLs
+            // before changing the registry. Even status 17 can follow a
+            // successful registration if restarting the broker consumer fails.
+            if matches!(
+                error,
+                Error::Server {
+                    code: StatusCode::PROTOCOL_HEADER_ERR
+                        | StatusCode::PROTOCOL_BODY_ERR
+                        | StatusCode::ACL_ERR,
+                    ..
+                }
+            ) {
+                for topic in added {
+                    batch.topics.remove(topic);
+                }
+                if batch.topics.is_empty() {
+                    batches.swap_remove(index);
+                }
+            }
+            return Err(error);
         }
+        batch.activate(items);
         Ok(())
     }
 
@@ -235,7 +316,7 @@ impl Subscriptions {
             .first()
             .ok_or_else(|| Error::ChannelClosed("gRPC stream is not active".into()))?;
         if let Some(item) = requested {
-            if stream.topics.get(&item.topic) != Some(&item) {
+            if stream.topics.get(&item.topic).map(|r| &r.item) != Some(&item) {
                 return Err(Error::InvalidArgument(format!(
                     "subscription {item} is not on this stream"
                 )));
@@ -246,7 +327,8 @@ impl Subscriptions {
                 ));
             }
         }
-        self.unregister(None, &stream.items()).await?;
+        let items: Vec<_> = stream.active().cloned().collect();
+        self.unregister(None, &items).await?;
         batches.clear();
         self.shutdown.cancel();
         Ok(())
@@ -259,32 +341,67 @@ impl Subscriptions {
     ) -> Result<()> {
         validate_batch(&items)?;
         crate::webhook::validate_webhook_url(&url)?;
-        let mut batches = self.active().await?;
-        for batch in &*batches {
-            for item in &items {
-                if batch
-                    .topics
-                    .get(&item.topic)
-                    .is_some_and(|old| old != item || batch.target.url() != Some(url.as_str()))
-                {
-                    return Err(Error::InvalidArgument(format!(
-                        "subscription {item} does not match the registered webhook"
-                    )));
-                }
-            }
-        }
-        // Allow explicit cleanup even if a previous subscribe timed out before
-        // confirmation. Only confirmed removals change the local records.
-        self.unregister(Some(&url), &items).await?;
-        if let Some(batch) = batches
+        let mut batches = self.batches.lock().await;
+        let stopped = self.shutdown.is_cancelled();
+        let closed = || Error::ChannelClosed("gRPC consumer is shut down".into());
+        let batch = batches
             .iter_mut()
             .find(|batch| batch.target.url() == Some(&url))
-        {
-            for item in items {
-                batch.topics.remove(&item.topic);
+            .ok_or_else(|| {
+                if stopped {
+                    closed()
+                } else {
+                    Error::InvalidArgument("webhook URL is not registered by this consumer".into())
+                }
+            })?;
+        // Runtime 1.12 can remove other clients' heartbeat records for this
+        // topic and mode. Never submit a removal for an untracked registration.
+        for item in &items {
+            let old = batch.topics.get(&item.topic);
+            if stopped && old.is_none_or(|r| r.state.was_confirmed()) {
+                return Err(closed());
             }
-            batches.retain(|batch| !batch.topics.is_empty());
+            if old.map(|r| &r.item) != Some(item) {
+                return Err(Error::InvalidArgument(format!(
+                    "subscription {item} does not match the registered webhook"
+                )));
+            }
         }
+        let mut previous = Vec::new();
+        for item in &items {
+            if let Some(registration) = batch
+                .topics
+                .get_mut(&item.topic)
+                .filter(|r| !matches!(r.state, State::Removing { .. }))
+            {
+                previous.push((&item.topic, registration.state));
+                registration.state = State::Removing {
+                    confirmed: registration.state.was_confirmed(),
+                };
+            }
+        }
+        if let Err(error) = self.unregister(Some(&url), &items).await {
+            // UnsubscribeProcessor validates the header and body before
+            // removing anything. Earlier attempts may still have taken effect.
+            if matches!(
+                error,
+                Error::Server {
+                    code: StatusCode::PROTOCOL_HEADER_ERR | StatusCode::PROTOCOL_BODY_ERR,
+                    ..
+                }
+            ) {
+                for (topic, state) in previous {
+                    if let Some(registration) = batch.topics.get_mut(topic) {
+                        registration.state = state;
+                    }
+                }
+            }
+            return Err(error);
+        }
+        for item in items {
+            batch.topics.remove(&item.topic);
+        }
+        batches.retain(|batch| !batch.topics.is_empty());
         Ok(())
     }
 
@@ -294,18 +411,40 @@ impl Subscriptions {
         let mut batches = self.batches.lock().await;
         self.shutdown.cancel();
         let mut first_error = None;
+        let mut topics = Vec::new();
         for index in (0..batches.len()).rev() {
-            let batch = &batches[index];
-            match self.unregister(batch.target.url(), &batch.items()).await {
+            let batch = &mut batches[index];
+            let mut remove = Vec::new();
+            for registration in batch.topics.values() {
+                if registration.state.was_confirmed() {
+                    remove.push(registration.item.clone());
+                } else {
+                    topics.push(registration.item.topic.clone());
+                }
+            }
+            if remove.is_empty() {
+                continue;
+            }
+            match self.unregister(batch.target.url(), &remove).await {
                 Ok(()) => {
-                    batches.swap_remove(index);
+                    batch.topics.retain(|_, r| !r.state.was_confirmed());
+                    if batch.topics.is_empty() {
+                        batches.swap_remove(index);
+                    }
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        first_error.map_or(Ok(()), Err)
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        if !topics.is_empty() {
+            topics.sort_unstable();
+            return Err(Error::UnconfirmedSubscriptions { topics });
+        }
+        Ok(())
     }
 
     pub(super) async fn heartbeat(&self) -> Result<()> {
@@ -316,16 +455,19 @@ impl Subscriptions {
         let items: Vec<_> = batches
             .iter()
             .flat_map(|batch| {
-                batch.topics.keys().map(|topic| {
+                batch.active().map(|item| {
                     // The codec converts an absent webhook URL into the wire
                     // placeholder used for stream subscriptions.
                     (
-                        topic.clone(),
+                        item.topic.clone(),
                         batch.target.url().unwrap_or_default().to_owned(),
                     )
                 })
             })
             .collect();
+        if items.is_empty() {
+            return Ok(());
+        }
         let event = codec::build_heartbeat(&self.config, self.options.group(), &items)?;
         let response = self.timed(self.client.heartbeat(event)).await?;
         let response = codec::to_response(&response);
@@ -333,7 +475,10 @@ impl Subscriptions {
             return response.ensure_success("heartbeat failed");
         }
         for batch in &*batches {
-            self.submit(&batch.target, &batch.items()).await?;
+            let active: Vec<_> = batch.active().cloned().collect();
+            if !active.is_empty() {
+                self.submit(&batch.target, &active).await?;
+            }
         }
         Ok(())
     }

@@ -22,7 +22,7 @@ use eventmesh::{
     config::{ConsumerOptions, Credentials, Endpoint, EndpointSet, HttpConfig},
     http::codec::{parse_push_body, WebhookReply},
     subscription::Subscription,
-    HttpClient,
+    Error, HttpClient,
 };
 
 async fn webhook(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
@@ -32,7 +32,7 @@ async fn webhook(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     };
     match parse_push_body(body).and_then(|push| push.to_message(&headers)) {
         Ok(message) => {
-            println!("received: {message:?}");
+            println!("received {:?}", message.kind());
             Json(WebhookReply::ok())
         }
         Err(error) => {
@@ -57,13 +57,27 @@ async fn main() -> eventmesh::Result<()> {
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
     let consumer = client.webhook_registration(ConsumerOptions::new("test-consumerGroup"))?;
-    consumer
-        .subscribe(Subscription::new("test-topic-rust-sdk"), webhook_url)
-        .await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    consumer.close().await
+    let operation: eventmesh::Result<()> = async {
+        consumer
+            .subscribe(Subscription::new("test-topic-rust-sdk"), webhook_url)
+            .await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    eprintln!("could not listen for Ctrl-C: {error}");
+                }
+            })
+            .await?;
+        Ok(())
+    }
+    .await;
+
+    // Runtime may have registered the callback even if subscribe returned an error.
+    match (operation, consumer.close().await) {
+        (Err(operation), Err(shutdown)) => Err(Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
+        (operation, shutdown) => operation.and(shutdown),
+    }
 }

@@ -68,7 +68,7 @@ The e2e suite is opt-in so a normal `cargo test` never requires Docker:
 cargo test --features e2e
 ```
 
-The harness starts the `rocketmq` docker-compose profile unless `EVENTMESH_E2E_EXTERNAL=1` points it at an already running runtime. Set `EVENTMESH_E2E_HOST` to use a host other than `127.0.0.1` (standard protocol ports), and `EVENTMESH_E2E_WEBHOOK_HOST` to an address that Runtime can reach for callbacks. An absent runtime is a failure by default. `EVENTMESH_E2E_ALLOW_SKIP=1` is only for an intentional local skip and must not be used for release verification.
+By default the harness starts the local `rocketmq` Docker Compose profile. An occupied admin port fails setup. Set `EVENTMESH_E2E_EXTERNAL=1` explicitly to reuse a dedicated test Runtime. The suite creates topics and asks the admin API to disconnect its test clients. In external mode set `EVENTMESH_E2E_HOST` to use a host other than `127.0.0.1` (standard protocol ports), and `EVENTMESH_E2E_WEBHOOK_HOST` to an address that Runtime can reach for callbacks. An absent runtime is a failure by default. `EVENTMESH_E2E_ALLOW_SKIP=1` is only for an intentional local skip and must not be used for release verification.
 
 The bundled compose file pins the Runtime to `apache/eventmesh:v1.12.0`. Run the bidirectional Rust/Java gRPC, HTTP, and TCP checks with:
 
@@ -88,11 +88,13 @@ cargo test --features interop_e2e --test e2e
 
 The init script builds only the peer and its SDK dependencies. It does not launch or replace the Runtime. The classpath override bypasses Maven entirely, so a missing class fails the test. The six `interop` cases cover native publish and consume in both directions. Other cases exercise the Rust client against the Runtime.
 
-The gRPC CloudEvent regressions check 0.3 version and schema preservation, the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials. The Rust-to-Java native gRPC test checks both default text and bare `application/json`. The forwarding regression receives via gRPC, republishes via HTTP, and verifies an HTTP webhook delivery. Both Runtime 1.12.0 and upstream `da665d1d3` fail to deliver an HTTP CloudEvent directly to a gRPC stream. The Runtime attempts to cast `HttpCommand` to `EventMeshCloudEventWrapper`. Native HTTP messages also failed to reach a gRPC stream on 1.12.0. An HTTP publish receipt alone cannot verify this route.
+The HTTP CloudEvent regression checks that 0.3 and 1.0 callbacks carry the matching `protocolversion` extension. The gRPC CloudEvent regressions check 0.3 version and schema preservation, the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials. The Rust-to-Java native gRPC test checks both default text and bare `application/json`. The forwarding regression receives via gRPC, republishes via HTTP, and verifies an HTTP webhook delivery. Both Runtime 1.12.0 and upstream `da665d1d3` fail to deliver an HTTP CloudEvent directly to a gRPC stream. The Runtime attempts to cast `HttpCommand` to `EventMeshCloudEventWrapper`. Native HTTP messages also failed to reach a gRPC stream on 1.12.0. An HTTP publish receipt alone cannot verify this route.
 
 The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream and HTTP tests exercise partial unsubscribe rejection, continued delivery of both topics and whole-group cleanup.
 
 The RocketMQ forwarding regression checks that two publishes retain the business ID and receive distinct `uniq99key` values. Use the bundled RocketMQ profile for this test. The request/reply cases check business status extensions independently of Runtime rejections, and a fresh TCP CloudEvent reply exercises subject inheritance. The HTTP tests in the normal unit suite also use two local endpoints to check that an incremental registration never reaches another node.
+
+The TCP request/reply test switches a group from two asynchronous sessions to synchronous delivery. It checks the session count after each unsubscribe and requires a business reply from the replacement session.
 
 The TCP reconnect test runs in the normal e2e suite. It uses a unique client subsystem and the Runtime admin API to disconnect only its own TCP sessions, so it does not restart or disrupt the shared Runtime container.
 

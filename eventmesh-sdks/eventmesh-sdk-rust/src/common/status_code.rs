@@ -25,6 +25,9 @@
 pub struct StatusCode;
 #[cfg(feature = "grpc")]
 impl StatusCode {
+    pub const PROTOCOL_HEADER_ERR: i32 = 6;
+    pub const PROTOCOL_BODY_ERR: i32 = 7;
+    pub const ACL_ERR: i32 = 20;
     pub const CLIENT_RESUBSCRIBE: i32 = 30;
 }
 

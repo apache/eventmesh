@@ -43,6 +43,7 @@ pub(super) enum IoExitReason {
     IoError,
     ServerClosed,
     SlowConsumer,
+    HeartbeatFailed(Error),
     Redirect(RedirectInfo),
 }
 
@@ -72,6 +73,13 @@ impl SocketDriver<'_> {
         let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval());
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         heartbeat.tick().await;
+        // Keep at most one outstanding probe on this socket. A short tick
+        // interval must not replace the sequence or extend its deadline.
+        let mut heartbeat_seq = None;
+        let timeout = self.config.control_timeout();
+        let heartbeat_expiry = tokio::time::sleep(timeout);
+        tokio::pin!(heartbeat_expiry);
+        let mut missed_heartbeat = false;
 
         // Check cancellation before each turn, but poll the ready queues,
         // socket and heartbeat fairly even under sustained outbound traffic.
@@ -108,11 +116,12 @@ impl SocketDriver<'_> {
                             }
                         }
                         Some(OutboundCommand::Request { frame, key, response_tx }) => {
-                            if !self.dispatcher.register(key.clone(), response_tx) {
+                            if !self.dispatcher.register(key, response_tx) {
                                 continue;
                             }
                             if let Err((reason, _)) = self.write_frame(frame).await {
-                                self.dispatcher.cancel(&key);
+                                // Let the supervisor retire the generation before
+                                // it wakes pending RPCs, including a replay.
                                 return reason;
                             }
                         }
@@ -125,6 +134,20 @@ impl SocketDriver<'_> {
 
                 result = self.framed.next() => {
                     match result {
+                        Some(Ok(package)) if package.header.cmd == Command::HeartbeatResponse => {
+                            if heartbeat_seq.is_none() || package.header.seq != heartbeat_seq {
+                                debug!("ignoring unmatched TCP heartbeat response");
+                                continue;
+                            }
+                            if let Err(error) = message::response_from_pkg(&package)
+                                .ensure_success("heartbeat rejected")
+                            {
+                                warn!(%error, "TCP heartbeat rejected");
+                                return IoExitReason::HeartbeatFailed(error);
+                            }
+                            heartbeat_seq = None;
+                            missed_heartbeat = false;
+                        }
                         Some(Ok(package)) => {
                             if let Some(reason) = self.handle_inbound(package).await {
                                 return reason;
@@ -141,11 +164,26 @@ impl SocketDriver<'_> {
                     }
                 }
 
-                _ = heartbeat.tick() => {
-                    if let Err((reason, _)) = self.write_frame(message::heartbeat()).await {
+                _ = heartbeat.tick(), if heartbeat_seq.is_none() => {
+                    let probe = message::heartbeat();
+                    heartbeat_seq = probe.header.seq.clone();
+                    if let Err((reason, _)) = self.write_frame(probe).await {
                         return reason;
                     }
+                    match super::deadline_after(timeout) {
+                        Ok(deadline) => heartbeat_expiry.as_mut().reset(deadline),
+                        Err(error) => return IoExitReason::HeartbeatFailed(error),
+                    }
                     debug!("heartbeat sent");
+                }
+
+                _ = &mut heartbeat_expiry, if heartbeat_seq.is_some() => {
+                    warn!(?timeout, "TCP heartbeat timed out");
+                    if missed_heartbeat {
+                        return IoExitReason::HeartbeatFailed(Error::Timeout(timeout));
+                    }
+                    missed_heartbeat = true;
+                    heartbeat_seq = None;
                 }
             }
         }
@@ -157,10 +195,6 @@ impl SocketDriver<'_> {
         // Session control must not wait behind a business handler. In
         // particular, EOF may immediately follow a redirect.
         match package.header.cmd {
-            Command::HeartbeatResponse => {
-                debug!("heartbeat response received");
-                return None;
-            }
             Command::RedirectToClient => {
                 return Some(match package.body {
                     PackageBody::RedirectInfo(info) if !info.ip.is_empty() && info.port != 0 => {

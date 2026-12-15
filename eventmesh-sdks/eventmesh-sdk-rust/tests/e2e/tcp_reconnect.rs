@@ -28,49 +28,14 @@ use tokio::sync::{mpsc, Notify};
 use crate::harness::{
     consumer_options, ensure_topic, let_tcp_subscription_settle, producer_options,
     reject_tcp_subsystem, serialize_tcp_e2e, tcp_client_with_system, unique_topic,
-    CollectingListener,
+    wait_for_tcp_session_count, CollectingListener,
 };
 use crate::require_runtime;
-use crate::runtime::{host, ADMIN_PORT};
 
 #[derive(Clone, Copy)]
 enum HandlerFailure {
     Panic,
     Error,
-}
-
-async fn wait_for_session_count(topic: &str, expected: usize) {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("admin HTTP client");
-    let url = format!(
-        "http://{}:{ADMIN_PORT}/clientManage/showListenClientByTopic",
-        host()
-    );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let body = client
-            .get(&url)
-            .query(&[("topic", topic)])
-            .send()
-            .await
-            .expect("query TCP sessions")
-            .error_for_status()
-            .expect("TCP session query status")
-            .text()
-            .await
-            .expect("TCP session query body");
-        if body.lines().filter(|line| line.starts_with("pid=")).count() == expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected {expected} listening sessions for {topic}, got: {body}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_for: Duration) {
@@ -157,7 +122,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     peer.subscribe(eventmesh::Subscription::new(&topic))
         .await
         .expect("subscribe redelivery target");
-    wait_for_session_count(&topic, 2).await;
+    wait_for_tcp_session_count(&topic, 2).await;
     tokio::time::sleep(hold_for).await;
     release.notify_one();
 
@@ -172,11 +137,11 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     // The failed session has been removed before redelivery. Two sessions now
     // means it has reconnected and replayed its subscription; the second topic
     // also verifies that every confirmed subscription is restored.
-    wait_for_session_count(&topic, 2).await;
-    wait_for_session_count(&other_topic, 1).await;
+    wait_for_tcp_session_count(&topic, 2).await;
+    wait_for_tcp_session_count(&other_topic, 1).await;
     peer.shutdown();
     peer.join().await.expect("join redelivery target");
-    wait_for_session_count(&topic, 1).await;
+    wait_for_tcp_session_count(&topic, 1).await;
 
     for subscribed_topic in [&topic, &other_topic] {
         let receipt = producer

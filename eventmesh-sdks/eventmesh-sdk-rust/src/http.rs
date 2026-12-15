@@ -191,6 +191,9 @@ impl HttpConsumer {
 
     /// Remove a subscription from this consumer's callback URL.
     ///
+    /// The topic, delivery mode and delivery type must match the original
+    /// subscription. A mismatch returns [`Error::InvalidArgument`] locally.
+    ///
     /// If the same Runtime endpoint owns multiple topics for this handle,
     /// returns [`Error::Unsupported`] without contacting Runtime. Use
     /// [`close`](Self::close) to unregister the entire group.
@@ -408,6 +411,47 @@ mod tests {
             }
             other => panic!("expected combined cleanup error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "cloud_events")]
+    async fn publish_keeps_http_version_independent_of_cloud_event_version() {
+        use crate::config::{Endpoint, EndpointSet};
+        use cloudevents::{EventBuilder, EventBuilderV03, EventBuilderV10};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let handler = move |headers: HeaderMap, Form(body): Form<HashMap<String, String>>| async move {
+            tx.send((headers, body)).unwrap();
+            Json(serde_json::json!({"retCode": 0}))
+        };
+        let runtime = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(handler)))
+                .await
+                .unwrap();
+        });
+        let client =
+            HttpClient::new(HttpConfig::new(EndpointSet::new([endpoint]).unwrap())).unwrap();
+        let producer = client.producer(ProducerOptions::new("group")).unwrap();
+        let event = EventBuilderV10::new()
+            .id("event-id")
+            .source("urn:test")
+            .ty("test")
+            .subject("orders")
+            .data("text/plain", "created")
+            .build()
+            .unwrap();
+        let legacy = EventBuilderV03::from(event.clone()).build().unwrap();
+        for (event, version) in [(legacy, "0.3"), (event, "1.0")] {
+            producer.publish(event.into()).await.unwrap();
+            let (headers, form) = requests.try_recv().unwrap();
+            assert_eq!(headers["version"], "1.0");
+            assert_eq!(headers["protocolversion"], version);
+            let body: serde_json::Value = serde_json::from_str(&form["content"]).unwrap();
+            assert_eq!(body["specversion"], version);
+        }
+        runtime.abort();
     }
 
     #[tokio::test]

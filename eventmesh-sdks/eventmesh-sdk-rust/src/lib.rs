@@ -47,7 +47,8 @@
 //! lifecycle: `shutdown` only signals cancellation, while `join` waits for
 //! background work and reports failures. Managed HTTP consumers and both HTTP
 //! and gRPC webhook registrations additionally expose `close` to drain in-flight
-//! heartbeats, stop further scheduling, unregister remotely, and join local work.
+//! heartbeats, stop further scheduling, attempt remote cleanup, and join local work.
+//! Unconfirmed gRPC webhook registrations require explicit removal.
 
 #![deny(missing_docs, unsafe_code)]
 
@@ -78,6 +79,8 @@ pub mod http;
 #[cfg(feature = "tcp")]
 pub mod tcp;
 
+#[cfg(feature = "tcp")]
+pub use error::TcpReplayOperation;
 pub use error::{Error, Result};
 pub use handler::MessageHandler;
 pub use message::{

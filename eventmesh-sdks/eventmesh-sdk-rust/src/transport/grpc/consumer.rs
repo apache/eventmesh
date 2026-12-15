@@ -51,8 +51,6 @@ use crate::transport::grpc::subscription::Subscriptions;
 use crate::transport::task::{combine_cleanup_results, BackgroundTask};
 use crate::MessageHandler;
 
-const DEFAULT_REPLY_PRODUCER_GROUP: &str = "DefaultProducerGroup";
-
 fn encode_message(
     message: &Message,
     config: &GrpcConfig,
@@ -90,6 +88,11 @@ fn encode_message(
 ///
 /// With `cloud_events` enabled, deliveries preserve CloudEvents 0.3 and 1.0
 /// versions. Unknown versions stop the stream with [`Error::Unsupported`].
+/// For peers that label plain text as JSON, enable
+/// `GrpcConsumerOptions::with_json_text_fallback(true)` with `cloud_events`.
+/// Set mislabeled text to `text/plain` before replying. An invalid JSON text
+/// reply fails the stream with [`Error::InvalidMessage`].
+/// Use [`GrpcConsumerOptions::with_reply_producer_group`] to select a reply group.
 ///
 /// # Example
 ///
@@ -130,7 +133,8 @@ impl GrpcStreamConsumer {
     /// Use [`subscribe`](Self::subscribe) to add topics. Both current-thread and
     /// multi-thread Tokio runtimes are supported; keep the channel's runtime
     /// running to drive the stream and its background tasks. Establishment
-    /// waits at most 15 seconds for the server's response headers.
+    /// waits at most 15 seconds for the server's response headers, returning
+    /// [`Error::Timeout`] if this deadline expires.
     ///
     /// Opening the stream does not await subscription acceptance. If the
     /// driver receives a rejection, [`join`](Self::join) reports
@@ -153,7 +157,7 @@ impl GrpcStreamConsumer {
             reply_tx,
             Arc::new(handler),
             subscriptions.config.clone(),
-            options.max_concurrent_handlers(),
+            options,
             subscriptions.shutdown.clone(),
         );
 
@@ -309,6 +313,11 @@ impl GrpcWebhookConsumer {
     /// group for each independent webhook on the same topic.
     /// The Runtime cannot deliver webhook replies. Any synchronous subscription
     /// rejects the whole registration with [`Error::Unsupported`](crate::Error::Unsupported).
+    /// After a timeout, cancellation or uncertain failure, new topics remain
+    /// reserved without heartbeats. Retry with the same parameters, or use
+    /// [`unsubscribe`](Self::unsubscribe) if the group is safe to clean up.
+    /// A delayed registration may still take effect after a removal.
+    ///
     /// The gRPC webhook sends only the data of a CloudEvent. To receive the
     /// original event and its attributes, use [`GrpcStreamConsumer`].
     pub async fn subscribe(
@@ -326,9 +335,11 @@ impl GrpcWebhookConsumer {
 
     /// Remove subscriptions from the same webhook URL used by [`subscribe`](Self::subscribe).
     ///
-    /// For a confirmed topic, a different URL, mode or delivery type returns
-    /// [`Error::InvalidArgument`] before sending the request. For complete cleanup prefer
-    /// [`close`](Self::close), which uses the confirmed subscriptions for each URL.
+    /// Use the tracked topic, URL, mode and delivery type. Runtime 1.12 can
+    /// also remove heartbeat records for other callbacks in the same group.
+    /// An uncertain removal suspends heartbeats for the affected topics. Retry
+    /// the removal or call [`close`](Self::close) for confirmed registrations.
+    /// After shutdown, only unconfirmed registrations can be removed explicitly.
     pub async fn unsubscribe(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
@@ -345,7 +356,10 @@ impl GrpcWebhookConsumer {
     /// Failed unregisters remain tracked for a later `close()`. No new
     /// subscriptions are accepted after closing starts. This can be called
     /// after [`shutdown`](Self::shutdown) or a failed [`join`](Self::join).
-    /// A request whose response was lost may have taken effect remotely.
+    /// Once confirmed removals succeed, [`Error::UnconfirmedSubscriptions`]
+    /// reports registrations whose original request may have taken effect.
+    /// They are not removed automatically. Use [`unsubscribe`](Self::unsubscribe)
+    /// with the original parameters to attempt explicit cleanup.
     pub async fn close(&self) -> Result<()> {
         let unregister = self.subscriptions.close_webhooks().await;
         combine_cleanup_results(unregister, self.join().await)
@@ -391,11 +405,12 @@ fn spawn_stream_driver<L: MessageHandler>(
     reply_tx: mpsc::Sender<PbCloudEvent>,
     listener: Arc<L>,
     config: GrpcConfig,
-    max_concurrent_handlers: usize,
+    options: GrpcConsumerOptions,
     shutdown: CancellationToken,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let config = Arc::new(config);
+        let options = Arc::new(options);
         let mut handlers = JoinSet::new();
         let mut result = loop {
             tokio::select! {
@@ -406,13 +421,13 @@ fn spawn_stream_driver<L: MessageHandler>(
                         break Err(error);
                     }
                 }
-                frame = stream.message(), if handlers.len() < max_concurrent_handlers => {
+                frame = stream.message(), if handlers.len() < options.max_concurrent_handlers() => {
                     let event = match frame {
                         Ok(Some(event)) => event,
                         Ok(None) => break Ok(()),
                         Err(status) => break Err(Error::from(status)),
                     };
-                    match codec::decode_stream_frame(&event) {
+                    match codec::decode_stream_frame(&event, options.json_text_fallback()) {
                         Ok(Some(message)) => {
                             handlers.spawn(handle_one(
                                 event,
@@ -420,6 +435,7 @@ fn spawn_stream_driver<L: MessageHandler>(
                                 Arc::clone(&listener),
                                 reply_tx.clone(),
                                 Arc::clone(&config),
+                                Arc::clone(&options),
                             ));
                         }
                         Ok(None) => debug!("received stream control frame"),
@@ -453,9 +469,10 @@ async fn handle_one<L: MessageHandler>(
     listener: Arc<L>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
     config: Arc<GrpcConfig>,
+    options: Arc<GrpcConsumerOptions>,
 ) -> Result<()> {
     if let Some(reply) = listener.handle(message).await? {
-        let event = build_reply(&reply, &request, &config)?;
+        let event = build_reply(&reply, &request, &config, options.reply_producer_group())?;
         let timeout = config.request_timeout();
         tokio::time::timeout(timeout, reply_tx.send(event))
             .await
@@ -476,11 +493,12 @@ pub(crate) fn build_reply(
     reply: &Message,
     request: &PbCloudEvent,
     config: &GrpcConfig,
+    producer_group: &str,
 ) -> Result<PbCloudEvent> {
     use crate::common::metadata::{classify, WireAttribute};
     use crate::common::ProtocolKey;
 
-    let mut event = encode_message(reply, config, DEFAULT_REPLY_PRODUCER_GROUP)?;
+    let mut event = encode_message(reply, config, producer_group)?;
     let request_schema = codec::schema_key(&request.spec_version);
     for (key, value) in &request.attributes {
         match classify(key) {
@@ -534,6 +552,41 @@ mod tests {
         GrpcConfig::new(crate::config::Endpoint::new("127.0.0.1", 10_205).unwrap())
     }
 
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn fallback_text_requires_relabeling_before_reply() {
+        use cloudevents::{AttributesWriter, EventBuilder, EventBuilderV10};
+
+        let event = EventBuilderV10::new()
+            .id("legacy")
+            .source("urn:orders")
+            .ty("orders.request")
+            .subject("orders")
+            .data("text/plain", "pong")
+            .build()
+            .unwrap();
+        let mut request = codec::from_cloudevent(&event, &config(), "requester").unwrap();
+        request.attributes.insert(
+            ProtocolKey::DATA_CONTENT_TYPE.into(),
+            crate::proto_gen::attr_str("application/order+json"),
+        );
+        let mut reply = codec::decode_stream_frame(&request, true).unwrap().unwrap();
+        assert!(matches!(
+            build_reply(&reply, &request, &config(), "replies"),
+            Err(Error::InvalidMessage(_))
+        ));
+        let Message::CloudEvent(event) = &mut reply else {
+            panic!("expected a CloudEvent");
+        };
+        event.set_datacontenttype(Some("text/plain"));
+        let wire = build_reply(&reply, &request, &config(), "replies").unwrap();
+        assert_eq!(
+            codec::decode_request_reply(&wire).unwrap().kind(),
+            reply.kind()
+        );
+        assert_eq!(codec::get_text_data(&wire), "pong");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reply_waiting_for_queue_capacity_reports_timeout() {
         let config = Arc::new(config());
@@ -543,7 +596,15 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(request.clone()).await.unwrap();
         let listener = Arc::new(|message| async move { Ok(Some(message)) });
-        let result = handle_one(request, message, listener, tx, config).await;
+        let result = handle_one(
+            request,
+            message,
+            listener,
+            tx,
+            config,
+            Arc::new(GrpcConsumerOptions::new("consumer")),
+        )
+        .await;
         assert!(matches!(result, Err(Error::Timeout(value)) if value == timeout));
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
@@ -562,7 +623,7 @@ mod tests {
             crate::proto_gen::attr_str("openmessage"),
         );
 
-        let error = decode_message(&wire).unwrap_err();
+        let error = decode_message(&wire, false).unwrap_err();
         assert!(matches!(
             error,
             Error::Protocol {
@@ -591,7 +652,10 @@ mod tests {
                 .attributes
                 .insert(key.into(), crate::proto_gen::attr_str(value));
         }
-        let decoded = decode_message(&request).unwrap().into_event_mesh().unwrap();
+        let decoded = decode_message(&request, false)
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
         assert!(decoded.properties().is_empty());
         assert_eq!(
             decoded
@@ -605,8 +669,13 @@ mod tests {
             &Message::from(EventMeshMessage::new("orders", "reply").unwrap()),
             &request,
             &config(),
+            "reply-group",
         )
         .unwrap();
+        assert_eq!(
+            reply.attributes[ProtocolKey::PRODUCERGROUP],
+            crate::proto_gen::attr_str("reply-group")
+        );
         for key in ["cluster", "correlation99id", "reply99to99client", "req0sys"] {
             assert_eq!(reply.attributes.get(key), request.attributes.get(key));
         }
@@ -627,7 +696,7 @@ mod tests {
             .ttl_millis(i64::from(i32::MAX) + 1)
             .build()
             .unwrap();
-        let reply = build_reply(&message.into(), &request, &config()).unwrap();
+        let reply = build_reply(&message.into(), &request, &config(), "reply-group").unwrap();
         let decoded = codec::to_event_mesh_message(&reply).unwrap();
         assert_eq!(decoded.ttl_millis(), Some(i64::from(i32::MAX) + 1));
         assert_eq!(decoded.content(), "reply");
@@ -769,7 +838,8 @@ mod tests {
             .build()
             .unwrap();
         let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
-        let Some(Message::CloudEvent(delivered)) = codec::decode_stream_frame(&wire).unwrap()
+        let Some(Message::CloudEvent(delivered)) =
+            codec::decode_stream_frame(&wire, false).unwrap()
         else {
             panic!("expected a CloudEvent delivery")
         };
@@ -789,14 +859,18 @@ mod tests {
             .data("application/json", r#"{"accepted":true}"#)
             .build()
             .unwrap();
-        let fresh = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        let fresh = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
         assert!(fresh.attributes.contains_key("tenant"));
+        assert_eq!(
+            fresh.attributes[ProtocolKey::PRODUCERGROUP],
+            crate::proto_gen::attr_str("reply-group")
+        );
         for key in ["time", "dataschema", "statuscode", "responsemessage"] {
             assert!(!fresh.attributes.contains_key(key), "inherited {key}");
         }
         reply.set_extension("statuscode", "approved");
         reply.set_extension("responsemessage", "done");
-        let marked = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        let marked = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
         let Message::CloudEvent(decoded) = codec::decode_request_reply(&marked).unwrap() else {
             panic!("expected a CloudEvent reply")
         };
@@ -836,14 +910,14 @@ mod tests {
             .data("text/plain", "pong")
             .build()
             .unwrap();
-        let result = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        let result = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
         assert_eq!(codec::get_subject(&result), "orders");
         assert!(!result.attributes.contains_key("schemaurl"));
 
         let mut request = reply.clone();
         request.set_extension("schemaurl", "business");
         let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
-        let result = build_reply(&reply.into(), &wire, &config()).unwrap();
+        let result = build_reply(&reply.into(), &wire, &config(), "reply-group").unwrap();
         assert_eq!(
             crate::proto_gen::attr_as_str(&result.attributes["schemaurl"]),
             "business"
@@ -871,9 +945,10 @@ mod tests {
             crate::proto_gen::attr_str("request-7"),
         );
 
-        let decoded = decode_message(&request).expect("decode CloudEvent request");
+        let decoded = decode_message(&request, false).expect("decode CloudEvent request");
         assert!(matches!(decoded, Message::CloudEvent(_)));
-        let reply = build_reply(&original, &request, &config()).expect("encode reply");
+        let reply =
+            build_reply(&original, &request, &config(), "reply-group").expect("encode reply");
         assert_eq!(
             reply
                 .attributes

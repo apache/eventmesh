@@ -40,7 +40,7 @@ use tracing::info;
 
 use crate::config::TcpConfig;
 use crate::error::{Error, Result};
-use crate::transport::task::BackgroundTask;
+use crate::transport::task::{combine_cleanup_results, BackgroundTask};
 
 use super::codec::EncodedFrame;
 use super::frame::{Command, Package, UserAgent};
@@ -52,7 +52,7 @@ mod supervisor;
 
 use dispatcher::{OutboundCommand, PendingCancellation, PendingKey};
 use driver::DriverChannels;
-use supervisor::{ConnectionState, ConnectionSupervisor};
+use supervisor::{ConnectionState, ConnectionSupervisor, SocketPhase};
 
 /// Default channel capacity for outbound and inbound message queues.
 const CHANNEL_CAPACITY: usize = 256;
@@ -148,7 +148,7 @@ impl TcpConnection {
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(ConnectionState {
             generation: 0,
-            active: true,
+            phase: SocketPhase::Connected,
             socket_cancel: cancel.child_token(),
             delivery_failure: None,
         }));
@@ -246,7 +246,16 @@ impl TcpConnection {
         // lock before invalidating the generation and draining the queue, so a
         // sender that slept on a full channel cannot enqueue onto the next
         // socket after teardown has completed.
-        let generation = self.active_generation().await?;
+        let user_mutation = expected.is_none()
+            && matches!(
+                response_cmd,
+                Command::SubscribeResponse | Command::UnsubscribeResponse
+            );
+        let generation = if user_mutation {
+            self.listening_generation().await?
+        } else {
+            self.active_generation().await?
+        };
         if expected.is_some_and(|expected| expected != generation) {
             return Err(Self::inactive_error());
         }
@@ -269,12 +278,7 @@ impl TcpConnection {
             // the ACK, even when a later step fails on the server. An error
             // or dropped future retires only this socket.
             // The supervisor will replay the last confirmed subscriptions.
-            (expected.is_none()
-                && matches!(
-                    response_cmd,
-                    Command::SubscribeResponse | Command::UnsubscribeResponse
-                ))
-            .then(|| state.socket_cancel.clone().drop_guard())
+            user_mutation.then(|| state.socket_cancel.clone().drop_guard())
         };
 
         let mut pending_cancellation =
@@ -303,6 +307,12 @@ impl TcpConnection {
             _ => return Ok(response),
         };
         message::response_from_pkg(&response).ensure_success(failure)?;
+        if response_cmd == Command::ListenResponse {
+            let mut state = self.state.lock().await;
+            if state.generation == generation && state.is_active() {
+                state.phase = SocketPhase::Listening;
+            }
+        }
         if let Some(guard) = uncertain_subscription {
             guard.disarm();
         }
@@ -417,12 +427,23 @@ impl TcpConnection {
         Ok(())
     }
 
-    pub(super) async fn active_generation(&self) -> Result<u64> {
+    async fn active_generation(&self) -> Result<u64> {
         let state = self.state.lock().await;
         if state.is_active() {
             Ok(state.generation)
         } else {
             Err(Self::inactive_error())
+        }
+    }
+
+    /// A caller can hold the subscription lock or be the old handler that
+    /// must finish before replay starts. Never wait for replay here.
+    pub(super) async fn listening_generation(&self) -> Result<u64> {
+        let state = self.state.lock().await;
+        if state.phase == SocketPhase::Listening && state.is_active() {
+            Ok(state.generation)
+        } else {
+            Err(Error::ChannelClosed("TCP session is not listening".into()))
         }
     }
 
@@ -463,13 +484,13 @@ impl TcpConnection {
         if state.generation != expected_generation {
             return state.generation;
         }
-        let next_generation = if state.active {
+        let next_generation = if state.phase != SocketPhase::Disconnected {
             state.delivery_failure = Some(error);
             state.generation.wrapping_add(1)
         } else {
             state.generation
         };
-        state.active = false;
+        state.phase = SocketPhase::Disconnected;
         state.socket_cancel.cancel();
         next_generation
     }
@@ -512,8 +533,8 @@ impl TcpConnection {
         let driver_result = driver
             .take_result()
             .unwrap_or(Ok(Ok(())))
-            .map_err(|error| Error::Tcp(format!("TCP receive task failed: {error}")))?;
-        connection_result.and(driver_result)
+            .unwrap_or_else(|error| Err(Error::Tcp(format!("TCP receive task failed: {error}"))));
+        combine_cleanup_results(driver_result, connection_result)
     }
 
     /// Wait for connection completion and retain errors across cancelled waits.
@@ -573,7 +594,7 @@ mod tests {
             pending_cancel_tx,
             state: Arc::new(Mutex::new(ConnectionState {
                 generation: 0,
-                active: true,
+                phase: SocketPhase::Connected,
                 socket_cancel: cancel.child_token(),
                 delivery_failure: None,
             })),
@@ -588,6 +609,34 @@ mod tests {
 
     fn blocked_test_connection() -> (Arc<TcpConnection>, mpsc::Receiver<OutboundCommand>) {
         blocked_test_connection_with_timeout(Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn join_preserves_both_replay_and_connection_failures() {
+        let (connection, _outbound) = blocked_test_connection();
+        *connection.join.lock().await = Some(BackgroundTask::new(tokio::spawn(async {
+            Err(Error::ChannelClosed("socket stopped".into()))
+        })));
+        let mut driver = BackgroundTask::new(tokio::spawn(async {
+            Err(Error::TcpReplay {
+                operation: crate::TcpReplayOperation::Listen,
+                source: Box::new(Error::Server {
+                    code: 17,
+                    message: "rejected".into(),
+                }),
+            })
+        }));
+        let error = connection.join_driver(&mut driver).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Cleanup { operation, shutdown }
+                    if matches!(**operation, Error::TcpReplay { .. })
+                        && matches!(**shutdown, Error::ChannelClosed(_))
+            ),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -617,7 +666,7 @@ mod tests {
         outbound_rx: &mut mpsc::Receiver<OutboundCommand>,
     ) {
         let mut state = conn.state.lock().await;
-        state.active = false;
+        state.phase = SocketPhase::Disconnected;
         state.generation = state.generation.wrapping_add(1);
         conn.alive.store(false, Ordering::Release);
         while outbound_rx.try_recv().is_ok() {}

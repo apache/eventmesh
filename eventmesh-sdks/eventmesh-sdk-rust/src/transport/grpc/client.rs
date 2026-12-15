@@ -30,9 +30,6 @@ use crate::proto_gen::{
     PublisherServiceClient,
 };
 
-/// Message produced by tonic when its local `GrpcTimeout` layer expires.
-const TONIC_TIMEOUT_EXPIRED_MESSAGE: &str = "Timeout expired";
-
 // grpc-timeout has at most eight digits and hours are its largest unit.
 // tonic panics in Request::set_timeout when no such representation exists.
 fn validate_deadline(timeout: Duration) -> std::result::Result<(), String> {
@@ -132,11 +129,8 @@ impl ChannelClient {
     /// Await a unary RPC and translate deadline expirations into
     /// [`Error::Timeout`].
     ///
-    /// tonic's local `GrpcTimeout` layer reports an expired `grpc-timeout`
-    /// as a `cancelled` status ("Timeout expired"), while a server that
-    /// observes the deadline replies `deadline-exceeded`. Only that specific
-    /// local cancellation means the per-request deadline passed; other
-    /// `cancelled` statuses are real RPC failures.
+    /// A server can report DEADLINE_EXCEEDED. Tonic's local timeout layer
+    /// instead wraps a typed timeout in CANCELLED. Peer text is arbitrary.
     async fn finish_unary<T, F>(call: F, timeout: Duration) -> Result<T>
     where
         F: std::future::Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
@@ -154,9 +148,15 @@ impl ChannelClient {
     }
 
     fn is_deadline_expiration(status: &tonic::Status) -> bool {
-        status.code() == tonic::Code::DeadlineExceeded
-            || (status.code() == tonic::Code::Cancelled
-                && status.message() == TONIC_TIMEOUT_EXPIRED_MESSAGE)
+        match status.code() {
+            tonic::Code::DeadlineExceeded => true,
+            tonic::Code::Cancelled => {
+                let source = std::error::Error::source(status);
+                std::iter::successors(source, |error| error.source())
+                    .any(|error| error.is::<tonic::TimeoutExpired>())
+            }
+            _ => false,
+        }
     }
 
     /// Subscribe via webhook (server POSTs events to the URL). Returns the
@@ -196,13 +196,7 @@ impl ChannelClient {
             stream_client.subscribe_stream(Request::new(ReceiverStream::new(rx))),
         )
         .await
-        .map_err(|_| Error::Protocol {
-            transport: "grpc",
-            message: format!(
-                "subscribe_stream did not receive server headers within \
-                 {STREAM_OPEN_TIMEOUT:?}"
-            ),
-        })??;
+        .map_err(|_| Error::Timeout(STREAM_OPEN_TIMEOUT))??;
         Ok((tx, response.into_inner()))
     }
 
@@ -276,16 +270,50 @@ mod tests {
 
     #[tokio::test]
     async fn server_cancellation_remains_a_grpc_error() {
-        let result = ChannelClient::finish_unary(
-            async { Err::<tonic::Response<()>, _>(tonic::Status::cancelled("server shutdown")) },
-            Duration::from_secs(1),
-        )
-        .await;
+        // A server can send the same text as tonic's local deadline layer.
+        for reason in ["server shutdown", "Timeout expired"] {
+            let result = ChannelClient::finish_unary(
+                async { Err::<tonic::Response<()>, _>(tonic::Status::cancelled(reason)) },
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(Error::Grpc { code: 1, message, .. }) if message == reason
+            ));
+        }
+    }
 
-        assert!(matches!(
-            result,
-            Err(Error::Grpc { code, message })
-                if code == "The operation was cancelled" && message == "server shutdown"
-        ));
+    #[test]
+    fn unavailable_preserves_the_numeric_code_and_original_status() {
+        let status = tonic::Status::with_details(
+            tonic::Code::Unavailable,
+            "retry later",
+            b"context".as_slice().into(),
+        );
+        let error = Error::from(status);
+        assert!(
+            matches!(&error, Error::Grpc { code: 14, message, .. } if message == "retry later")
+        );
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<tonic::Status>()
+            .unwrap();
+        assert_eq!(source.details(), b"context");
+    }
+
+    #[tokio::test]
+    async fn connect_failure_preserves_the_channel_error() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let config = GrpcConfig::new(EventMeshEndpoint::new("127.0.0.1", port).unwrap());
+        let Err(error) = crate::GrpcChannel::connect(config).await else {
+            panic!("connected to a non-listening socket");
+        };
+        assert!(matches!(error, Error::GrpcTransport(_)));
+        assert!(std::error::Error::source(&error)
+            .unwrap()
+            .is::<tonic::transport::Error>());
     }
 }

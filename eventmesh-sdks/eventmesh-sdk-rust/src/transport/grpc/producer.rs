@@ -34,6 +34,9 @@ use crate::transport::validation::validate_grpc_publish;
 ///
 /// Enable `cloud_events` to publish CloudEvents 0.3 and 1.0. The gRPC
 /// representation preserves each event's declared version and schema.
+/// Publishing, batch publishing and requests reject invalid JSON text with
+/// [`Error::InvalidMessage`] before making an RPC. When forwarding a Java
+/// reply with mislabeled text, set its content type to `text/plain` first.
 pub struct GrpcProducer {
     client: ChannelClient,
     config: GrpcConfig,
@@ -222,6 +225,34 @@ mod tests {
                 producer
                     .request_reply_with_timeout(message.into(), Duration::from_millis(10))
                     .await,
+                Err(Error::InvalidMessage(_))
+            ));
+        }
+        #[cfg(feature = "cloud_events")]
+        for payload in [
+            cloudevents::Data::String("pong".into()),
+            cloudevents::Data::Binary(b"pong".to_vec()),
+        ] {
+            use cloudevents::{EventBuilder, EventBuilderV10};
+            let event = EventBuilderV10::new()
+                .id("wrong-content-type")
+                .source("urn:orders")
+                .ty("test")
+                .subject("orders")
+                .data("application/order+json", payload)
+                .build()
+                .unwrap();
+            let message = Message::CloudEvent(event);
+            assert!(matches!(
+                producer.publish(message.clone()).await,
+                Err(Error::InvalidMessage(_))
+            ));
+            assert!(matches!(
+                producer.publish_batch(vec![message.clone()]).await,
+                Err(Error::InvalidMessage(_))
+            ));
+            assert!(matches!(
+                producer.request_reply(message).await,
                 Err(Error::InvalidMessage(_))
             ));
         }

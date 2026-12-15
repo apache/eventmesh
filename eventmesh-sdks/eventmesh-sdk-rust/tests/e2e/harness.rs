@@ -276,9 +276,13 @@ pub(crate) async fn wait_for_client_group(protocol: &str, group: &str, expected:
     }
 }
 
-/// Poll the Runtime's TCP topic listener inventory until the unique E2E topic
-/// has (or has no) active listening sessions.
+/// Tests using a single TCP session check its presence before publishing.
 pub(crate) async fn wait_for_tcp_topic_listener(topic: &str, expected: bool) {
+    wait_for_tcp_session_count(topic, usize::from(expected)).await;
+}
+
+/// Poll the Runtime's TCP topic inventory across all sessions in the group.
+pub(crate) async fn wait_for_tcp_session_count(topic: &str, expected: usize) {
     let url = format!(
         "http://{}:{ADMIN_PORT}/clientManage/showListenClientByTopic",
         host()
@@ -295,9 +299,14 @@ pub(crate) async fn wait_for_tcp_topic_listener(topic: &str, expected: bool) {
         if let Ok(response) = client.get(&url).query(&[("topic", topic)]).send().await {
             if response.status().is_success() {
                 if let Ok(body) = response.text().await {
-                    let present = !body.trim().is_empty();
+                    let count = body.lines().filter(|line| line.starts_with("pid=")).count();
+                    let matches = if expected == 0 {
+                        body.trim().is_empty()
+                    } else {
+                        count == expected
+                    };
                     last_body = body;
-                    if present == expected {
+                    if matches {
                         return;
                     }
                 }
@@ -305,9 +314,7 @@ pub(crate) async fn wait_for_tcp_topic_listener(topic: &str, expected: bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "Runtime admin TCP listener query did not report topic {topic:?} as {} within 15s; \
-             last response: {last_body:?}",
-            if expected { "present" } else { "absent" }
+            "expected {expected} listening sessions for {topic}, got: {last_body:?}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

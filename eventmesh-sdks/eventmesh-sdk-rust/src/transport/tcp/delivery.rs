@@ -97,18 +97,7 @@ pub(crate) fn inherit_request_metadata(
                     .map(|(key, value)| (key, value.to_string()))
                     .collect(),
             };
-            let ttl = crate::transport::metadata::take_wire_ttl(&mut attributes)?;
-            let sequence = attributes
-                .remove("bizseqno")
-                .or(attributes.remove("seqnum"));
-            let unique_id = attributes.remove("uniqueid");
-            reply.ttl = reply.ttl.or(ttl);
-            if reply.biz_seq_no.is_none() {
-                reply.biz_seq_no = sequence;
-            }
-            if reply.unique_id.is_none() {
-                reply.unique_id = unique_id;
-            }
+            crate::transport::metadata::apply_native_fields(reply, &mut attributes)?;
             reply.delivery_context =
                 Some(Box::new(crate::DeliveryContext::take_from(&mut attributes)));
             for (key, value) in attributes {

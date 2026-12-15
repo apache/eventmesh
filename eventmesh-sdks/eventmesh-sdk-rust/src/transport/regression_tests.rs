@@ -62,8 +62,14 @@ fn text_event(id: &str) -> cloudevents::Event {
 fn text_cloud_event_reply_preserves_decodable_content_type() {
     let event = text_event("reply");
     let request = codec::from_cloudevent(&event, &config(), "group").unwrap();
-    let wire = build_reply(&Message::CloudEvent(event), &request, &config()).unwrap();
-    let result = codec::to_cloudevent(wire);
+    let wire = build_reply(
+        &Message::CloudEvent(event),
+        &request,
+        &config(),
+        "reply-group",
+    )
+    .unwrap();
+    let result = codec::to_cloudevent(wire, false);
     assert!(
         result.is_ok(),
         "text/plain reply became undecodable: {result:?}"
@@ -103,8 +109,14 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
             "data".into(),
             crate::proto_gen::attr_str("request property"),
         );
-        let wire = build_reply(&Message::CloudEvent(reply), &request, &config()).unwrap();
-        let decoded = codec::to_cloudevent(wire).unwrap();
+        let wire = build_reply(
+            &Message::CloudEvent(reply),
+            &request,
+            &config(),
+            "reply-group",
+        )
+        .unwrap();
+        let decoded = codec::to_cloudevent(wire, false).unwrap();
         assert_eq!(decoded.id(), "reply-id");
         assert_eq!(decoded.source().to_string(), "urn:reply");
         assert_eq!(decoded.ty(), "reply-type");
@@ -246,6 +258,10 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("messageid", "broker-id")
         .extension("timeout", "2147483648")
         .extension("uniq99key", "rocketmq-client-id")
+        .extension("retry99topic", "old-topic")
+        .extension("reconsume99time", "3")
+        .extension("origin99message99id", "old-message")
+        .extension("eventmeshsendbacktimes", "2")
         .extension("keys", "business-keys")
         .extension("tags", "business-tags")
         .extension("uniq99key2", "custom")
@@ -253,8 +269,11 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("requestid", "business-request")
         .build()
         .unwrap();
-    let grpc =
-        codec::to_cloudevent(codec::from_cloudevent(&event, &config(), "group").unwrap()).unwrap();
+    let grpc = codec::to_cloudevent(
+        codec::from_cloudevent(&event, &config(), "group").unwrap(),
+        false,
+    )
+    .unwrap();
     let tcp = message::parse_cloud_event(
         &message::build_cloud_event_package(&event, Command::RequestToServer)
             .unwrap()
@@ -276,6 +295,14 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         assert!(outbound.extension("messageid").is_none());
         assert!(outbound.extension("timeout").is_none());
         assert!(outbound.extension("uniq99key").is_none());
+        for key in [
+            "retry99topic",
+            "reconsume99time",
+            "origin99message99id",
+            "eventmeshsendbacktimes",
+        ] {
+            assert!(outbound.extension(key).is_none(), "{key}");
+        }
         for key in ["keys", "tags", "uniq99key2"] {
             assert_eq!(outbound.extension(key), event.extension(key));
         }
@@ -310,7 +337,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
 fn forwarded_cloud_event_drops_previous_sender_token() {
     let source = config().with_credentials(Credentials::new().with_token("source-token"));
     let wire = codec::from_cloudevent(&text_event("source"), &source, "source").unwrap();
-    let received = codec::to_cloudevent(wire).unwrap();
+    let received = codec::to_cloudevent(wire, false).unwrap();
     let forwarded = codec::from_cloudevent(&received, &config(), "destination").unwrap();
     assert!(
         !forwarded.attributes.contains_key("token"),
@@ -330,10 +357,23 @@ fn cloud_event_reply_uses_current_request_routing() {
         .attributes
         .insert("queueid".into(), crate::proto_gen::attr_str("3"));
     reply.set_extension("queueoffset", "old");
+    reply.set_extension("origin99message99id", "old-id");
+    request.attributes.insert(
+        "retry99topic".into(),
+        crate::proto_gen::attr_str("old-topic"),
+    );
     reply.set_extension("correlation99id", "foreign-request");
-    let result = build_reply(&Message::CloudEvent(reply), &request, &config()).unwrap();
+    let result = build_reply(
+        &Message::CloudEvent(reply),
+        &request,
+        &config(),
+        "reply-group",
+    )
+    .unwrap();
     assert!(!result.attributes.contains_key("queueid"));
     assert!(!result.attributes.contains_key("queueoffset"));
+    assert!(!result.attributes.contains_key("origin99message99id"));
+    assert!(!result.attributes.contains_key("retry99topic"));
     assert_eq!(
         crate::proto_gen::attr_as_str(&result.attributes["correlation99id"]),
         "current-request"

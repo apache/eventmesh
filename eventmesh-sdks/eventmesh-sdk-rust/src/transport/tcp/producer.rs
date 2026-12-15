@@ -191,6 +191,9 @@ impl TcpProducer {
     /// A server redirect ends the session and reports the target in [`Error::Tcp`].
     /// If a pushed response cannot be decoded and reconnect is disabled or
     /// exhausted, this returns the original decoding error.
+    /// A rejected heartbeat or two consecutive missing heartbeat responses
+    /// trigger recovery. If recovery is disabled or exhausted, this returns
+    /// [`Error::Server`] or [`Error::Timeout`] respectively.
     pub async fn join(&self) -> Result<()> {
         let mut task = self.response_driver.lock().await;
         match task.as_mut() {

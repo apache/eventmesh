@@ -20,8 +20,7 @@
 //! [`TcpConsumer`] is constructed via [`crate::tcp::TcpClient::consumer`], which opens a
 //! TCP connection, performs the HELLO handshake (role = sub), sends
 //! `LISTEN_REQUEST`, and spawns the receive loop + heartbeat as background
-//! tasks.  Subscribe and unsubscribe RPCs can be called at any time after
-//! construction — they are sent over the same connection via `conn.io()`.
+//! tasks. Subscription changes use the same connection once LISTEN succeeds.
 //!
 //! See [`crate::tcp`] for the public client and consumer API.
 
@@ -35,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{ConsumerOptions, TcpConfig};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, TcpReplayOperation};
 #[cfg(test)]
 use crate::message::Message;
 #[cfg(test)]
@@ -56,7 +55,7 @@ use crate::MessageHandler;
 /// the HELLO handshake (role = sub), sends `LISTEN_REQUEST`, and spawns the
 /// receive loop + heartbeat as background tasks.
 ///
-/// Subscribe and unsubscribe RPCs can be called at any time after construction.
+/// After reconnect, subscription changes resume when replay and LISTEN succeed.
 /// The background tasks are stopped when the consumer is dropped or explicitly
 /// via [`shutdown`](Self::shutdown) / [`join`](Self::join).
 ///
@@ -131,10 +130,12 @@ impl TcpConsumer {
     ///
     /// Repeating the same subscription is idempotent. Changing an active
     /// topic's mode or delivery type requires [`Self::unsubscribe_all`] first.
+    /// Coordinate with every other session in the group. Runtime keeps the
+    /// original settings until the last session leaves that topic.
     /// TCP broadcasts cannot be synchronous. If a queued change is rejected,
     /// times out or is cancelled, its session closes. Reconnection restores
-    /// only confirmed subscriptions. Repeating a subscription while the socket
-    /// is inactive returns [`Error::ChannelClosed`].
+    /// only confirmed subscriptions. A call during reconnect can return
+    /// [`Error::ChannelClosed`] until replay and LISTEN succeed on the new socket.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         let mut subscriptions = self.subscriptions.lock().await;
@@ -152,7 +153,7 @@ impl TcpConsumer {
             .find(|item| item.topic == subscription.topic)
         {
             return if existing == &subscription {
-                self.conn.active_generation().await.map(|_| ())
+                self.conn.listening_generation().await.map(|_| ())
             } else {
                 Err(Error::Unsupported(
                     "cannot change an active TCP subscription without unsubscribe_all".into(),
@@ -171,6 +172,7 @@ impl TcpConsumer {
     /// session. Failed requests keep local subscriptions available for replay.
     /// Rejection, timeout or cancellation of a queued request closes that
     /// session and applies the configured reconnect policy.
+    /// A call during reconnect can return [`Error::ChannelClosed`] before LISTEN.
     pub async fn unsubscribe_all(&self) -> Result<()> {
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
@@ -206,6 +208,14 @@ impl TcpConsumer {
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
     /// malformed push. A successful reconnect clears the failed socket's error.
+    /// A rejected or timed-out subscription or LISTEN replay returns
+    /// [`Error::TcpReplay`] with the [`TcpReplayOperation`] and underlying error.
+    /// Concurrent driver and connection failures are both available in
+    /// [`Error::Cleanup`]. If the socket closes
+    /// during replay, recovery continues under the configured reconnect policy.
+    /// A rejected heartbeat or two consecutive missing heartbeat responses
+    /// trigger recovery. If recovery is disabled or exhausted, this returns
+    /// [`Error::Server`] or [`Error::Timeout`] respectively.
     /// Cancelling this wait preserves task ownership and pending failures.
     /// Call `join()` again to finish waiting, or drop the consumer to abort.
     pub async fn join(&self) -> Result<()> {
@@ -274,10 +284,19 @@ where
                         _ = shutdown.cancelled() => break Ok(()),
                         result = replay_subscriptions(&conn, &subscriptions, generation) => result,
                     };
-                    if let Err(error) = replay {
-                        break Err(error);
+                    match replay {
+                        Ok(()) => recovering_generation = None,
+                        // A retired socket drops its pending RPCs. The supervisor
+                        // owns recovery and the original failure (e.g. a rejected
+                        // heartbeat). Wait for the next HELLO or its terminal result.
+                        Err(Error::TcpReplay { source, .. })
+                            if matches!(*source, Error::ChannelClosed(_))
+                                && !conn.is_generation_active(generation).await =>
+                        {
+                            recovering_generation = Some(generation.wrapping_add(1));
+                        }
+                        Err(error) => break Err(error),
                     }
-                    recovering_generation = None;
                 }
 
                 // Inbound message from the server.
@@ -329,16 +348,19 @@ async fn replay_subscriptions(
         let package = message::subscribe(std::slice::from_ref(item));
         conn.replay_control(package, generation)
             .await
-            .map_err(|error| {
-                Error::Tcp(format!(
-                    "re-subscribe after reconnect failed for topic {:?}: {error}",
-                    item.topic
-                ))
+            .map_err(|source| Error::TcpReplay {
+                operation: TcpReplayOperation::Subscribe {
+                    topic: item.topic.clone(),
+                },
+                source: Box::new(source),
             })?;
     }
     conn.replay_control(message::listen(), generation)
         .await
-        .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect failed: {error}")))
+        .map_err(|source| Error::TcpReplay {
+            operation: TcpReplayOperation::Listen,
+            source: Box::new(source),
+        })
 }
 
 #[cfg(test)]
@@ -816,11 +838,28 @@ mod tests {
         })
         .await
         .expect("I/O reconnect must finish while the handler is blocked");
+        // HELLO completed, but the blocked handler still prevents replay and LISTEN.
+        // Waiting for that handler here would deadlock a call from the handler itself.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for result in [
+                consumer.subscribe(Subscription::new("orders")).await,
+                consumer.subscribe(Subscription::new("new-topic")).await,
+                consumer.unsubscribe_all().await,
+            ] {
+                assert!(matches!(result, Err(Error::ChannelClosed(_))), "{result:?}");
+            }
+        })
+        .await
+        .expect("subscription control must not wait for a suspended handler");
         release_tx.send(()).unwrap();
         let _server_connection = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("late failure must recover on the existing replacement session")
             .unwrap();
+        consumer
+            .subscribe(Subscription::new("orders"))
+            .await
+            .expect("duplicate subscribe must succeed after replay and LISTEN");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         consumer.shutdown();
         let _ = consumer.join().await;
@@ -1009,6 +1048,210 @@ mod tests {
             .with_max_retries(2)
             .with_initial_backoff(Duration::from_millis(20))
             .with_max_backoff(Duration::from_millis(20))
+    }
+
+    const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(200);
+
+    async fn heartbeat_session(
+        policy: ReconnectPolicy,
+    ) -> (TcpConsumer, TcpListener, Framed<TcpStream, TcpCodec>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config = TcpConfig::new(endpoint)
+            .with_reconnect(policy)
+            .with_control_timeout(HEARTBEAT_TIMEOUT)
+            .with_heartbeat_interval(Duration::from_millis(20));
+        let options = ConsumerOptions::new("g");
+        let (consumer, socket) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                TcpConsumer::connect(config, &options, NoopListener),
+                async {
+                    let mut socket =
+                        Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+                    confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse)
+                        .await;
+                    confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse)
+                        .await;
+                    socket
+                }
+            )
+        })
+        .await
+        .expect("heartbeat test handshake timed out");
+        (consumer.unwrap(), listener, socket)
+    }
+
+    async fn next_heartbeat(socket: &mut Framed<TcpStream, TcpCodec>) -> String {
+        let frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.header.cmd, Command::HeartbeatRequest);
+        frame.header.seq.unwrap()
+    }
+
+    async fn reject_heartbeat(socket: &mut Framed<TcpStream, TcpCodec>, seq: String) {
+        let mut rejection = Header::new(Command::HeartbeatResponse, seq);
+        rejection.code = 1;
+        rejection.desc = Some("heartbeat rejected".into());
+        socket.send(Package::new(rejection)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_heartbeat_reconnects_and_restores_listen() {
+        let (consumer, listener, mut socket) = heartbeat_session(short_reconnect_policy()).await;
+        let seq = next_heartbeat(&mut socket).await;
+        reject_heartbeat(&mut socket, seq).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert!(socket.next().await.is_none());
+            let mut second = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
+            confirm_request(
+                &mut second,
+                Command::HeartbeatRequest,
+                Command::HeartbeatResponse,
+            )
+            .await;
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        })
+        .await
+        .expect("heartbeat rejection should retire the socket and trigger replay");
+    }
+
+    #[tokio::test]
+    async fn rejected_heartbeat_retains_server_status_without_recovery() {
+        for policy in [
+            ReconnectPolicy::default().with_enabled(false),
+            short_reconnect_policy().with_max_retries(0),
+        ] {
+            let (consumer, _listener, mut socket) = heartbeat_session(policy).await;
+            let seq = next_heartbeat(&mut socket).await;
+            reject_heartbeat(&mut socket, seq).await;
+            let result = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(Error::Server { code: 1, message })
+                if message == "heartbeat rejected"));
+        }
+    }
+
+    async fn reject_heartbeat_during_replay(command: Command) -> (TcpConsumer, TcpListener) {
+        let (consumer, listener, mut first) = heartbeat_session(short_reconnect_policy()).await;
+        if command == Command::SubscribeRequest {
+            let (result, _) = tokio::join!(
+                consumer.subscribe(Subscription::new("orders")),
+                confirm_request(
+                    &mut first,
+                    Command::SubscribeRequest,
+                    Command::SubscribeResponse
+                ),
+            );
+            result.unwrap();
+        }
+        drop(first);
+        let mut second = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+        confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+        let replay = second.next().await.unwrap().unwrap();
+        assert_eq!(replay.header.cmd, command);
+        // Leave the replay RPC pending when the heartbeat retires its socket.
+        let seq = next_heartbeat(&mut second).await;
+        reject_heartbeat(&mut second, seq).await;
+        assert!(second.next().await.is_none());
+        (consumer, listener)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_failure_during_subscribe_replay_recovers_on_the_next_socket() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener) =
+                reject_heartbeat_during_replay(Command::SubscribeRequest).await;
+            let (socket, _) = tokio::select! {
+                result = listener.accept() => result.unwrap(),
+                result = consumer.join() => panic!("replay stopped recovery: {result:?}"),
+            };
+            let mut third = Framed::new(socket, TcpCodec::new());
+            for (request, response) in [
+                (Command::HelloRequest, Command::HelloResponse),
+                (Command::SubscribeRequest, Command::SubscribeResponse),
+                (Command::ListenRequest, Command::ListenResponse),
+            ] {
+                confirm_request(&mut third, request, response).await;
+            }
+            consumer
+                .subscribe(Subscription::new("orders"))
+                .await
+                .unwrap();
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        })
+        .await
+        .expect("recovery must replay the subscription and LISTEN on the third socket");
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_heartbeat_recovery_after_a_lost_replay() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener) = reject_heartbeat_during_replay(Command::ListenRequest).await;
+            let mut third = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            let hello = third.next().await.unwrap().unwrap();
+            assert_eq!(hello.header.cmd, Command::HelloRequest);
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+            assert!(third.next().await.is_none());
+        })
+        .await
+        .expect("shutdown must interrupt a pending reconnect handshake");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_failure_during_listen_replay_survives_retry_exhaustion() {
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener) = reject_heartbeat_during_replay(Command::ListenRequest).await;
+            drop(listener);
+            consumer.join().await
+        })
+        .await
+        .expect("reconnect attempts must finish");
+        assert!(
+            matches!(&result, Err(Error::Server { code: 1, message })
+            if message == "heartbeat rejected"),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_consecutive_missed_heartbeats_close_the_socket() {
+        let policy = ReconnectPolicy::default().with_enabled(false);
+        let (consumer, _listener, mut socket) = heartbeat_session(policy).await;
+        // The first response arrives late. A timely second response resets
+        // the miss count, and a late rejection cannot retire this session.
+        let first = next_heartbeat(&mut socket).await;
+        let second = next_heartbeat(&mut socket).await;
+        reject_heartbeat(&mut socket, first).await;
+        socket
+            .send(Package::new(Header::new(
+                Command::HeartbeatResponse,
+                second,
+            )))
+            .await
+            .unwrap();
+
+        // The third and fourth probes both expire. A stale success cannot
+        // stand in for the missing fourth response.
+        let third = next_heartbeat(&mut socket).await;
+        let _fourth = next_heartbeat(&mut socket).await;
+        socket
+            .send(Package::new(Header::new(Command::HeartbeatResponse, third)))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::Timeout(HEARTBEAT_TIMEOUT))));
+        assert!(socket.next().await.is_none(), "unexpected fifth heartbeat");
     }
 
     #[tokio::test]
@@ -1682,90 +1925,77 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_reconnect_replay_stops_the_consumer() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        for (rejected, expected_operation) in [
+            (
+                Command::SubscribeRequest,
+                TcpReplayOperation::Subscribe {
+                    topic: "orders".into(),
+                },
+            ),
+            (Command::ListenRequest, TcpReplayOperation::Listen),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
 
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut first = Framed::new(stream, TcpCodec::new());
-            let hello = first.next().await.unwrap().unwrap();
-            assert_eq!(hello.header.cmd, Command::HelloRequest);
-            first
-                .send(Package::new(Header::new(
-                    Command::HelloResponse,
-                    hello.header.seq.unwrap_or_default(),
-                )))
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut first = Framed::new(stream, TcpCodec::new());
+                for (request, response) in [
+                    (Command::HelloRequest, Command::HelloResponse),
+                    (Command::ListenRequest, Command::ListenResponse),
+                    (Command::SubscribeRequest, Command::SubscribeResponse),
+                ] {
+                    confirm_request(&mut first, request, response).await;
+                }
+                drop(first);
+
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut second = Framed::new(stream, TcpCodec::new());
+                confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+                let response = if rejected == Command::ListenRequest {
+                    confirm_request(
+                        &mut second,
+                        Command::SubscribeRequest,
+                        Command::SubscribeResponse,
+                    )
+                    .await;
+                    Command::ListenResponse
+                } else {
+                    Command::SubscribeResponse
+                };
+                let replay = second.next().await.unwrap().unwrap();
+                assert_eq!(replay.header.cmd, rejected);
+                let mut rejection = Header::new(response, replay.header.seq.unwrap());
+                rejection.code = 17;
+                rejection.desc = Some("replay rejected".into());
+                second.send(Package::new(rejection)).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(3), second.next()).await;
+            });
+
+            let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
+                .with_control_timeout(Duration::from_secs(3))
+                .with_reconnect(short_reconnect_policy());
+            let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
                 .await
                 .unwrap();
-            let listen = first.next().await.unwrap().unwrap();
-            assert_eq!(listen.header.cmd, Command::ListenRequest);
-            first
-                .send(Package::new(Header::new(
-                    Command::ListenResponse,
-                    listen.header.seq.unwrap_or_default(),
-                )))
+            consumer
+                .subscribe(Subscription::new("orders"))
                 .await
                 .unwrap();
-            let subscribe = first.next().await.unwrap().unwrap();
-            assert_eq!(subscribe.header.cmd, Command::SubscribeRequest);
-            first
-                .send(Package::new(Header::new(
-                    Command::SubscribeResponse,
-                    subscribe.header.seq.unwrap_or_default(),
-                )))
+            let error = tokio::time::timeout(Duration::from_secs(5), consumer.join())
                 .await
-                .unwrap();
-            drop(first);
-
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut second = Framed::new(stream, TcpCodec::new());
-            let hello = second.next().await.unwrap().unwrap();
-            assert_eq!(hello.header.cmd, Command::HelloRequest);
-            second
-                .send(Package::new(Header::new(
-                    Command::HelloResponse,
-                    hello.header.seq.unwrap_or_default(),
-                )))
-                .await
-                .unwrap();
-            let replay = second.next().await.unwrap().unwrap();
-            assert_eq!(replay.header.cmd, Command::SubscribeRequest);
-            let mut rejection = Header::new(
-                Command::SubscribeResponse,
-                replay.header.seq.unwrap_or_default(),
-            );
-            rejection.code = 17;
-            rejection.desc = Some("replay rejected".into());
-            second.send(Package::new(rejection)).await.unwrap();
-
-            let _ = tokio::time::timeout(Duration::from_secs(3), second.next()).await;
-        });
-
-        let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-            .with_control_timeout(Duration::from_secs(3))
-            .with_heartbeat_interval(Duration::from_secs(60))
-            .with_reconnect(
-                ReconnectPolicy::default()
-                    .with_enabled(true)
-                    .with_initial_backoff(Duration::from_millis(20))
-                    .with_max_backoff(Duration::from_millis(50)),
-            );
-        let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
-            .await
-            .expect("connect");
-        consumer
-            .subscribe(Subscription::new("orders"))
-            .await
-            .expect("initial subscribe");
-
-        let reason = tokio::time::timeout(Duration::from_secs(5), consumer.join())
-            .await
-            .expect("rejected replay must stop the consumer");
-        assert!(matches!(
-            reason,
-            Err(Error::Tcp(message)) if message.contains("re-subscribe")
-        ));
-        server.await.unwrap();
+                .expect("rejected replay must stop the consumer")
+                .unwrap_err();
+            assert!(std::error::Error::source(&error).is_some());
+            let Error::TcpReplay { operation, source } = error else {
+                panic!("expected replay failure, got {error:?}");
+            };
+            assert_eq!(operation, expected_operation);
+            assert!(matches!(
+                *source, Error::Server { code: 17, message } if message == "replay rejected"
+            ));
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

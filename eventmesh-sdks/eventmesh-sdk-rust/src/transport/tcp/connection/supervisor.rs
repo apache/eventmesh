@@ -40,10 +40,19 @@ use super::dispatcher::RpcDispatcher;
 use super::driver::{DriverChannels, IoExitReason, SocketDriver};
 use super::{deadline_after, DeliveryFailure};
 
+/// A successful HELLO permits replay. Only the following LISTEN confirms
+/// that a consumer's subscriptions are ready on this particular socket.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SocketPhase {
+    Disconnected,
+    Connected,
+    Listening,
+}
+
 #[derive(Debug)]
 pub(super) struct ConnectionState {
     pub(super) generation: u64,
-    pub(super) active: bool,
+    pub(super) phase: SocketPhase,
     pub(super) socket_cancel: CancellationToken,
     /// Belongs to this generation only. A recovered delivery failure must
     /// never replace the reason a later session terminates.
@@ -54,7 +63,7 @@ impl ConnectionState {
     /// A cancelled RPC can invalidate its socket synchronously, before the
     /// supervisor gets a chance to advance the generation.
     pub(super) fn is_active(&self) -> bool {
-        self.active && !self.socket_cancel.is_cancelled()
+        self.phase != SocketPhase::Disconnected && !self.socket_cancel.is_cancelled()
     }
 }
 
@@ -138,7 +147,7 @@ impl ConnectionSupervisor {
 
             let delivery_failure = {
                 let mut state = self.state.lock().await;
-                state.active = false;
+                state.phase = SocketPhase::Disconnected;
                 state.generation = state.generation.wrapping_add(1);
                 #[cfg(test)]
                 self.alive.store(false, Ordering::Release);
@@ -147,7 +156,7 @@ impl ConnectionSupervisor {
                 state.delivery_failure.take()
             };
 
-            match reason {
+            let heartbeat_failure = match reason {
                 IoExitReason::Redirect(info) => {
                     return Err(Error::Tcp(format!(
                         "server redirected TCP session to {}:{}",
@@ -156,27 +165,34 @@ impl ConnectionSupervisor {
                 }
                 IoExitReason::Cancelled if !self.cancel.is_cancelled() => {
                     debug!("socket closed for consumer recovery");
+                    None
                 }
                 IoExitReason::Cancelled | IoExitReason::AllSendersDropped => {
                     debug!(?reason, "connection task exiting");
                     return Ok(());
                 }
+                IoExitReason::HeartbeatFailed(error) => Some(error),
                 IoExitReason::IoError | IoExitReason::ServerClosed | IoExitReason::SlowConsumer => {
+                    None
                 }
-            }
+            };
 
             if self.cancel.is_cancelled() {
                 return Ok(());
             }
+            let failure = match delivery_failure {
+                Some(DeliveryFailure::Decode(error)) => Some(error),
+                Some(DeliveryFailure::Processing(error)) if !reconnect.enabled() => {
+                    Some(Error::ChannelClosed(format!(
+                        "TCP session ended with reconnect disabled: {error}"
+                    )))
+                }
+                _ => heartbeat_failure,
+            };
             if !reconnect.enabled() {
-                let reason = match delivery_failure {
-                    Some(DeliveryFailure::Decode(error)) => return Err(error),
-                    Some(DeliveryFailure::Processing(error)) => {
-                        format!("TCP session ended with reconnect disabled: {error}")
-                    }
-                    None => "TCP session ended with reconnect disabled".into(),
-                };
-                return Err(Error::ChannelClosed(reason));
+                return Err(failure.unwrap_or_else(|| {
+                    Error::ChannelClosed("TCP session ended with reconnect disabled".into())
+                }));
             }
 
             let mut backoff = reconnect.initial_backoff();
@@ -189,10 +205,8 @@ impl ConnectionSupervisor {
                         "max reconnect attempts ({}) exceeded, giving up",
                         reconnect.max_retries()
                     );
-                    return Err(match delivery_failure {
-                        Some(DeliveryFailure::Decode(error)) => error,
-                        _ => Error::Tcp("TCP reconnect attempts exhausted".into()),
-                    });
+                    return Err(failure
+                        .unwrap_or_else(|| Error::Tcp("TCP reconnect attempts exhausted".into())));
                 }
 
                 debug!(attempt, ?backoff, "reconnect backoff");
@@ -221,7 +235,7 @@ impl ConnectionSupervisor {
                         let generation = {
                             let mut state = self.state.lock().await;
                             state.socket_cancel = self.cancel.child_token();
-                            state.active = true;
+                            state.phase = SocketPhase::Connected;
                             state.generation
                         };
                         #[cfg(test)]

@@ -75,19 +75,9 @@ impl DeliveryContext {
 /// are the remainder; protocol/routing context can never be published as props.
 pub(crate) fn decode_native_message(
     mut message: crate::EventMeshMessage,
-    mut attributes: std::collections::HashMap<String, String>,
+    mut attributes: HashMap<String, String>,
 ) -> crate::Result<crate::EventMeshMessage> {
-    message.ttl = take_wire_ttl(&mut attributes)?;
-    let sequence = attributes
-        .remove("bizseqno")
-        .or(attributes.remove("seqnum"));
-    let unique_id = attributes.remove("uniqueid");
-    if message.biz_seq_no.is_none() {
-        message.biz_seq_no = sequence;
-    }
-    if message.unique_id.is_none() {
-        message.unique_id = unique_id;
-    }
+    apply_native_fields(&mut message, &mut attributes)?;
     message.data_content_type = attributes.remove("datacontenttype");
     // Topic and content already came from each protocol's authoritative fields.
     for key in ["topic", "subject", "content"] {
@@ -98,13 +88,13 @@ pub(crate) fn decode_native_message(
     Ok(message)
 }
 
-/// Extract native-message TTL from wire attributes without duplicating it in
-/// the business model's extension properties. Inbound values need only fit i64;
-/// publishing applies the outbound range limits separately.
-pub(crate) fn take_wire_ttl(
-    attributes: &mut std::collections::HashMap<String, String>,
-) -> crate::Result<Option<i64>> {
-    attributes
+/// Extract IDs and TTL for incoming messages and TCP replies. Explicit fields
+/// take precedence. Consume both sequence aliases even when an ID is present.
+pub(super) fn apply_native_fields(
+    message: &mut crate::EventMeshMessage,
+    attributes: &mut HashMap<String, String>,
+) -> crate::Result<()> {
+    let ttl = attributes
         .remove(crate::common::ProtocolKey::TTL)
         .map(|value| {
             value.parse().map_err(|_| {
@@ -113,7 +103,19 @@ pub(crate) fn take_wire_ttl(
                 )
             })
         })
-        .transpose()
+        .transpose()?;
+    let sequence = attributes
+        .remove("bizseqno")
+        .or(attributes.remove("seqnum"));
+    let unique_id = attributes.remove("uniqueid");
+    message.ttl = message.ttl.or(ttl);
+    if message.biz_seq_no.is_none() {
+        message.biz_seq_no = sequence;
+    }
+    if message.unique_id.is_none() {
+        message.unique_id = unique_id;
+    }
+    Ok(())
 }
 
 /// Copy a CloudEvent for a new operation without carrying an earlier client's

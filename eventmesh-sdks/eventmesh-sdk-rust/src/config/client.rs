@@ -263,9 +263,9 @@ impl Identity {
 
     /// Override the process identifier sent to EventMesh.
     ///
-    /// HTTP and gRPC send this identifier as text. TCP HELLO carries a signed
-    /// 32-bit integer. A TCP client rejects identifiers outside that format
-    /// with [`crate::Error::Config`] at construction.
+    /// HTTP and gRPC require a non-empty string of ASCII digits and preserve
+    /// leading zeros. TCP HELLO carries a signed 32-bit integer. Invalid IDs
+    /// produce [`crate::Error::Config`] when the client is constructed.
     pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
         self.process_id = process_id.into();
         self
@@ -304,6 +304,16 @@ impl Identity {
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
     pub(crate) fn ip(&self) -> &str {
         &self.ip
+    }
+
+    #[cfg(any(feature = "grpc", feature = "http-client"))]
+    fn validate_decimal_pid(&self) -> Result<()> {
+        if self.process_id.is_empty() || !self.process_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Config(
+                "HTTP and gRPC process IDs must contain only decimal digits".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(any(feature = "grpc", feature = "http-client"))]
@@ -401,6 +411,8 @@ impl ConsumerOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcConsumerOptions {
     consumer: ConsumerOptions,
+    reply_producer_group: String,
+    json_text_fallback: bool,
     max_concurrent_handlers: usize,
 }
 
@@ -409,8 +421,39 @@ impl GrpcConsumerOptions {
     pub fn new(group: impl Into<String>) -> Self {
         Self {
             consumer: ConsumerOptions::new(group),
+            reply_producer_group: "DefaultProducerGroup".into(),
+            json_text_fallback: false,
             max_concurrent_handlers: 1,
         }
+    }
+
+    /// Set the producer group used when this stream sends a business reply.
+    /// Defaults to Java's `DefaultProducerGroup`, independently of the request.
+    pub fn with_reply_producer_group(mut self, group: impl Into<String>) -> Self {
+        self.reply_producer_group = group.into();
+        self
+    }
+
+    /// Allow malformed JSON text in CloudEvent stream deliveries.
+    ///
+    /// With `cloud_events`, some Java peers send plain text labeled as JSON.
+    /// Enable this to receive that text as `cloudevents::Data::String` with
+    /// its original content type. Valid JSON is still decoded as JSON. The
+    /// default is false. This does not relax outbound validation.
+    #[cfg(feature = "cloud_events")]
+    pub fn with_json_text_fallback(mut self, enabled: bool) -> Self {
+        self.json_text_fallback = enabled;
+        self
+    }
+
+    #[cfg(feature = "grpc")]
+    pub(crate) fn reply_producer_group(&self) -> &str {
+        &self.reply_producer_group
+    }
+
+    #[cfg(feature = "grpc")]
+    pub(crate) const fn json_text_fallback(&self) -> bool {
+        self.json_text_fallback
     }
 
     /// Allow up to `max_concurrent_handlers` handlers to run concurrently.
@@ -432,6 +475,7 @@ impl GrpcConsumerOptions {
     #[cfg(feature = "grpc")]
     pub(crate) fn validate(&self) -> Result<()> {
         self.consumer.validate()?;
+        validate_group("reply producer", &self.reply_producer_group)?;
         if self.max_concurrent_handlers == 0 {
             return Err(Error::Config(
                 "gRPC max concurrent handlers must be greater than zero".into(),
@@ -519,6 +563,7 @@ impl GrpcConfig {
 
     #[cfg(feature = "grpc")]
     pub(crate) fn validate(&self) -> Result<()> {
+        self.identity.validate_decimal_pid()?;
         self.options.validate()
     }
 
@@ -634,6 +679,7 @@ impl HttpConfig {
 
     #[cfg(feature = "http-client")]
     pub(crate) fn validate(&self) -> Result<()> {
+        self.identity.validate_decimal_pid()?;
         self.options.validate()
     }
 
@@ -776,7 +822,9 @@ impl TcpConfig {
         self
     }
 
-    /// Override the heartbeat interval.
+    /// Override the interval between TCP heartbeat probes. Each connection
+    /// has at most one outstanding probe. A rejection or two consecutive
+    /// control timeouts triggers the configured recovery policy.
     pub fn with_heartbeat_interval(mut self, heartbeat_interval: Duration) -> Self {
         self.heartbeat_interval = heartbeat_interval;
         self
@@ -788,8 +836,8 @@ impl TcpConfig {
         self
     }
 
-    /// Override the timeout for HELLO, LISTEN, subscribe, and unsubscribe
-    /// responses.
+    /// Override the timeout for HELLO, LISTEN, subscription and heartbeat
+    /// responses. A heartbeat deadline starts after the probe is written.
     pub fn with_control_timeout(mut self, control_timeout: Duration) -> Self {
         self.control_timeout = control_timeout;
         self
@@ -1021,15 +1069,33 @@ mod tests {
 
     #[cfg(all(feature = "http-client", feature = "grpc"))]
     #[test]
-    fn http_and_grpc_accept_text_process_ids() {
-        let identity = Identity::default().with_process_id("worker-42");
+    fn http_and_grpc_require_decimal_process_ids_without_narrowing_to_i32() {
         let endpoint = Endpoint::new("127.0.0.1", 10_205).unwrap();
-        let grpc = GrpcConfig::new(endpoint.clone()).with_identity(identity.clone());
-        let http = HttpConfig::new(EndpointSet::new([endpoint]).unwrap()).with_identity(identity);
-        grpc.validate().unwrap();
-        http.validate().unwrap();
-        assert_eq!(grpc.identity().process_id(), "worker-42");
-        assert_eq!(http.identity().process_id(), "worker-42");
+        let configs = |pid: &str| {
+            let identity = Identity::default().with_process_id(pid);
+            let grpc = GrpcConfig::new(endpoint.clone()).with_identity(identity.clone());
+            let http = HttpConfig::new(EndpointSet::new([endpoint.clone()]).unwrap())
+                .with_identity(identity);
+            (grpc, http)
+        };
+        for pid in ["", " ", "worker-42", "-1", "+42", "42 "] {
+            let (grpc, http) = configs(pid);
+            assert!(matches!(
+                crate::GrpcChannel::connect_lazy(grpc),
+                Err(Error::Config(_))
+            ));
+            assert!(matches!(
+                crate::HttpClient::new(http),
+                Err(Error::Config(_))
+            ));
+        }
+        for pid in ["0042", "2147483648"] {
+            let (grpc, http) = configs(pid);
+            grpc.validate().unwrap();
+            http.validate().unwrap();
+            assert_eq!(grpc.identity().process_id(), pid);
+            assert_eq!(http.identity().process_id(), pid);
+        }
     }
 
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
@@ -1037,6 +1103,14 @@ mod tests {
     fn role_groups_must_not_be_blank() {
         assert!(ProducerOptions::new("  ").validate().is_err());
         assert!(ConsumerOptions::new("").validate().is_err());
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn grpc_reply_producer_has_an_independent_nonblank_group() {
+        let options = GrpcConsumerOptions::new("orders");
+        assert_eq!(options.reply_producer_group(), "DefaultProducerGroup");
+        assert!(options.with_reply_producer_group(" ").validate().is_err());
     }
 
     #[cfg(feature = "grpc")]

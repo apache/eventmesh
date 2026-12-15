@@ -155,15 +155,13 @@ impl HttpClient {
         }
 
         let resp = req.send().await.map_err(|e| {
+            let unsent = e.is_builder() || e.is_connect();
             let error = if e.is_timeout() {
                 Error::Timeout(timeout)
             } else {
-                Error::Http {
-                    status: 0,
-                    message: format!("request failed: {e}"),
-                }
+                Error::HttpTransport(Box::new(e))
             };
-            if e.is_builder() || e.is_connect() {
+            if unsent {
                 RequestFailure::Unchanged(error)
             } else {
                 RequestFailure::Unconfirmed(error)
@@ -178,6 +176,7 @@ impl HttpClient {
                 Error::Http {
                     status,
                     message: format!("failed to read response body: {e}"),
+                    source: Some(Box::new(e)),
                 }
             })
         })?;
@@ -186,6 +185,7 @@ impl HttpClient {
             return Err(RequestFailure::Unconfirmed(Error::Http {
                 status,
                 message: text,
+                source: None,
             }));
         }
 
@@ -269,6 +269,54 @@ mod tests {
         assert_eq!(*hits.lock().await, ["first", "second", "first", "second"]);
         let _ = first_shutdown.send(());
         let _ = second_shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn service_unavailable_keeps_status_even_when_the_body_is_truncated() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for body in ["busy", "bu"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let response =
+                    format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\n{body}");
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", port).unwrap()]).unwrap();
+            let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+            let error = client
+                .post_form("/", &[], &[], Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+
+            let Error::Http {
+                status: 503,
+                message,
+                ..
+            } = &error
+            else {
+                panic!("expected HTTP 503, got {error:?}");
+            };
+            let source = std::error::Error::source(&error);
+            if body == "busy" {
+                assert_eq!(message, "busy");
+                assert!(source.is_none());
+            } else {
+                assert!(source.unwrap().is::<reqwest::Error>());
+            }
+        }
     }
 
     #[tokio::test]

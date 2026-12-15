@@ -31,14 +31,23 @@ async fn main() -> eventmesh::Result<()> {
     let consumer =
         GrpcWebhookConsumer::new(channel, ConsumerOptions::new("test-consumerGroup")).await?;
 
-    consumer
-        .subscribe([Subscription::new(TOPIC)], WEBHOOK_URL)
-        .await?;
-    println!("registered {TOPIC}; press Ctrl-C to unregister and exit");
-    let result = tokio::select! {
-        result = consumer.join() => result,
-        signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
-    };
-    // Unregister even if the heartbeat stopped before Ctrl-C.
-    result.and(consumer.close().await)
+    let result: eventmesh::Result<()> = async {
+        consumer
+            .subscribe([Subscription::new(TOPIC)], WEBHOOK_URL)
+            .await?;
+        println!("registered {TOPIC}, press Ctrl-C to unregister and exit");
+        tokio::select! {
+            result = consumer.join() => result,
+            signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
+        }
+    }
+    .await;
+    // An unconfirmed registration requires an explicit decision before removal.
+    match (result, consumer.close().await) {
+        (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
+        (operation, shutdown) => operation.and(shutdown),
+    }
 }

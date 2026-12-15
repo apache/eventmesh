@@ -377,8 +377,35 @@ fn report_error(error: &Error) {
 }
 ```
 
-`Error` 带 `non_exhaustive`，保留兜底分支。`Error::Grpc` 的状态码和消息是结构化字符串，
-不再要求应用向下转换旧的私有 `EventMeshError::GRpcStatus`。
+`Error` 带 `non_exhaustive`，保留兜底分支。`Error::Grpc` 使用数字状态码和独立的消息字符串，
+例如 `Error::Grpc { code: 14, .. }` 表示 gRPC UNAVAILABLE。`Error::Server` 保留 Runtime 业务错误码。
+未收到响应时 HTTP 传输失败返回 `Error::HttpTransport`，收到响应后可从 `Error::Http` 读取实际状态码。
+`Error::TcpReplay { operation, source }` 将失败操作和原始 SDK 错误分开保存。`Subscribe` 自带主题，`Listen` 无需主题。
+
+启用 `grpc,http-client,tcp` 后，可以直接按状态码和操作匹配。下面的示例只对错误分类。是否重试还要看请求能否幂等处理。
+
+```rust
+use eventmesh::{Error, TcpReplayOperation};
+
+fn classify(error: &Error) -> &'static str {
+    match error {
+        Error::Grpc { code: 14, .. } => "gRPC 服务不可用",
+        Error::GrpcTransport(_) => "gRPC 通道失败",
+        Error::Http { status: 503, .. } => "HTTP 服务不可用",
+        Error::HttpTransport(_) => "未收到 HTTP 响应",
+        Error::TcpReplay {
+            operation: TcpReplayOperation::Subscribe { .. },
+            source,
+        } if matches!(source.as_ref(), Error::Server { .. }) => "订阅重放遭拒",
+        Error::TcpReplay { operation: TcpReplayOperation::Listen, .. } => "恢复监听失败",
+        _ => "其他错误",
+    }
+}
+```
+
+用 `std::error::Error::source(error)` 追溯原始 gRPC 状态、通道错误和 HTTP 请求或正文读取错误。
+HTTP 非成功响应若已完整读出，状态码和正文就是错误信息。SDK 超时仍使用 `Error::Timeout(Duration)`。
+若业务操作和关闭同时失败，`Error::Cleanup` 保留 `operation` 和 `shutdown`，标准错误链指向前者。
 
 ## 7. 保留 CloudEvents 类型
 
@@ -419,12 +446,17 @@ gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 re
 旧版原生 `application/protobuf` 编码把字符串字节放入 `Any.value`。新版要求正文包含完整的序列化
 `google.protobuf.Any`。任意二进制数据无法无损地通过原生 `String` 表达，请用支持二进制数据的 CloudEvent，并与接收方联调。
 
-`subject` 提供目标 topic。接收时保留 CloudEvent 标准属性、业务扩展和数据类型；
-新发布会从发送副本过滤已知传输/投递扩展，身份和认证来自目标客户端，不能依靠事件里的认证扩展覆盖配置。
+`subject` 提供目标 topic。SDK 按接收帧解析 CloudEvent 标准属性、业务扩展和数据类型。
+经过 RocketMQ 后，整数和布尔扩展可能变成字符串。请按业务约定解析，迁移时验证真实存储链路。
+新发布会从发送副本过滤已知传输和投递扩展，包括 RocketMQ 的 `retry99topic`、`origin99message99id`、`reconsume99time` 等重试信息。身份和认证来自目标客户端。
 回复的已知路由属性来自当前请求，业务扩展和内容类型由回复保留。
 新建 gRPC 回复时请显式设置属于回复的 `statuscode`、`responsemessage`、`time` 和 `dataschema`。
 带投递 ID 和 `submessagetype=subscription_reply` 的一元业务回复允许携带业务状态码。
 Java 把纯文本回复标成 `application/json` 时，这类回复的非 JSON 文本保留为 `Data::String`，标签仍为收到的值。
+回复或再次发布错标的纯文本前，引入 `cloudevents::AttributesWriter` 并调用 `event.set_datacontenttype(Some("text/plain"))`。
+gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文本必须是合法 JSON，否则本地返回 `Error::InvalidMessage`。
+需要接收其他客户端误标的普通文本时，启用 `GrpcConsumerOptions::with_json_text_fallback(true)`，保留原始标签和正文。
+响应端可用 `with_reply_producer_group(...)` 指定回复生产组，默认是 `DefaultProducerGroup`。
 原生消息的保留属性禁写规则与 CloudEvent 标准属性/扩展是两个层次，不要把整个 CloudEvent 拆进原生 `props`。
 
 TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevents`、
@@ -447,6 +479,10 @@ TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevent
 旧 `subscribe_webhook(items, url)` 迁移到 `GrpcWebhookConsumer::new(channel, ConsumerOptions::new(group)).await?`
 再调用 `subscribe(items, url).await?`。同一批次的主题必须唯一。活动主题不能直接变更模式或投递类型。
 同一句柄为同一主题注册第二个 URL 会返回 `Error::Unsupported`。独立回调请使用不同的消费组。
+注册超时、请求发出后被取消或结果不确定时，新主题保留原地址、模式和类型，暂停心跳。关闭前可用原参数重试。
+`close()` 成功清理已确认项后，仍有未确认主题时返回 `Error::UnconfirmedSubscriptions`。
+Runtime 1.12 退订可能影响同组同主题同模式的其他回调心跳。确认可以清理后，用原始参数显式 `unsubscribe`，关闭后仍允许此操作。
+退订结果不确定时，暂停心跳、重放和重新注册。未确认主题请显式重试退订，已确认主题也可用 `close()` 重试。
 gRPC 心跳或重新注册收到明确拒绝或无效业务码时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
 该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
@@ -499,9 +535,13 @@ HTTP 托管回调可使用 `webhook::notification_handler` 包装返回 `Result<
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
-TCP 订阅完全相同时在本地成功。修改现有主题的模式或类型前，先调用 `unsubscribe_all()`，再重新订阅需要的完整集合。
+TCP 订阅只有在当前连接完成 LISTEN 后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
+修改主题模式或类型时，`unsubscribe_all()` 只清理本会话。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
+升级前协调所有旧实例退订，再按新配置注册完整集合。切换新消费组时应先确认消费位点和重叠期的去重策略。
+切换到同步投递后，要验证请求方确实收到回复。
 广播仅支持异步投递。订阅或退订入队后收到拒绝、超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
-TCP 的进程 ID 需要能解析为有符号 32 位整数，否则返回 `Error::Config`。
+HTTP 和 gRPC 的进程 ID 必须是非空 ASCII 数字串，保留前导零。TCP 需要有符号 32 位整数。配置无效时返回 `Error::Config`。
+TCP 收到匹配序号的失败心跳，或连续两次心跳超过控制超时，会按配置触发恢复。
 TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
 新请求使用 UUID 作为协议序号。匹配的回复交给等待请求的 future，`producer_with_handler` 只处理未匹配的成功回复。
 迟到的错误响应会被忽略，不影响同一连接上的其他请求。
@@ -515,7 +555,8 @@ JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或�
 TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避从 1 秒到最多 30 秒；
 通过 `TcpConfig::with_reconnect(ReconnectPolicy::...)` 调整。handler 返回错误或发生可展开 panic 时，
 SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连成功后重放确认过的订阅并恢复 LISTEN。
-重试禁用/耗尽或订阅重放失败时角色停止，终止错误通过 `join()` 报告。
+重放期间连接断开仍按重连策略恢复。禁用重试或重试耗尽时，`join()` 报告终止错误。
+重放订阅或 LISTEN 遭拒或超时会终止消费者，`join()` 返回 `Error::TcpReplay`。
 TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
@@ -555,8 +596,9 @@ cargo test --features interop_e2e --test e2e interop
 
 测试 harness 默认使用 SDK 自带 compose 的 RocketMQ profile，Runtime 镜像固定为 `apache/eventmesh:v1.12.0`；
 Java peer 默认使用 Maven 发布的 `eventmesh-sdk-java:1.12.0-release`。
-使用当前源码构建的 Java SDK 和外部 Runtime 复验时，按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests)
-生成并设置 `EVENTMESH_E2E_JAVA_CLASSPATH`。standalone 存储不实现 request/reply，请用 RocketMQ 验证同步消息。
+默认模式下管理端口被占用会导致测试失败。复用已启动的专用测试 Runtime 时，显式设置 `EVENTMESH_E2E_EXTERNAL=1`。
+测试会创建主题并断开测试客户端。请用 RocketMQ 验证同步消息，standalone 存储不实现 request/reply。
+使用当前源码构建的 Java SDK 时，按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests) 生成并设置 `EVENTMESH_E2E_JAVA_CLASSPATH`。
 
 ## 源码与示例索引
 

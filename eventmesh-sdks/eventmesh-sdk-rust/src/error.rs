@@ -19,6 +19,33 @@
 
 use std::time::Duration;
 
+// Preserve the source chain without making transport crates part of the API.
+type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Control operation a TCP consumer was restoring after reconnect.
+#[cfg(feature = "tcp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TcpReplayOperation {
+    /// Restore a previously confirmed subscription.
+    Subscribe {
+        /// Topic of the subscription that failed.
+        topic: String,
+    },
+    /// Resume deliveries after restoring all subscriptions.
+    Listen,
+}
+
+#[cfg(feature = "tcp")]
+impl std::fmt::Display for TcpReplayOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Subscribe { topic } => write!(f, "SUBSCRIBE for topic {topic:?}"),
+            Self::Listen => f.write_str("LISTEN"),
+        }
+    }
+}
+
 /// All errors produced by the EventMesh SDK.
 ///
 /// The type is intentionally public and pattern-matchable.  Protocol adapters
@@ -35,33 +62,62 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// A gRPC transport / status error.
+    /// A gRPC status. Match the numeric code independently of the peer's text.
     #[cfg(feature = "grpc")]
     #[error("grpc error ({code}): {message}")]
     Grpc {
-        /// gRPC status code rendered by the transport.
-        code: String,
+        /// Numeric gRPC status code, e.g. 14 for UNAVAILABLE.
+        code: i32,
         /// Status description returned by the peer.
         message: String,
+        /// Original status, including details and any underlying transport error.
+        #[source]
+        source: BoxError,
     },
 
     /// A gRPC transport layer (channel/connect) error.
     #[cfg(feature = "grpc")]
     #[error("grpc transport error: {0}")]
-    GrpcTransport(String),
+    GrpcTransport(#[source] BoxError),
 
-    /// An HTTP transport error.
+    /// HTTP transport failure without an HTTP response.
+    #[error("http transport error: {0}")]
+    HttpTransport(#[source] BoxError),
+
+    /// A failed HTTP response.
     #[error("http error: status {status}: {message}")]
     Http {
         /// HTTP response status code.
         status: u16,
-        /// Error description returned by the HTTP transport or peer.
+        /// Response body or explanation of why the body could not be read.
         message: String,
+        /// Body read failure, absent for a complete non-success response.
+        #[source]
+        source: Option<BoxError>,
     },
 
     /// A TCP transport error.
     #[error("tcp error: {0}")]
     Tcp(String),
+
+    /// A TCP consumer could not restore its subscriptions after reconnect.
+    #[cfg(feature = "tcp")]
+    #[error("TCP {operation} after reconnect failed: {source}")]
+    TcpReplay {
+        /// Control operation being replayed, including the topic for SUBSCRIBE.
+        operation: TcpReplayOperation,
+        /// Original transport or server error.
+        #[source]
+        source: Box<Error>,
+    },
+
+    /// The caller must resolve these gRPC webhook registrations explicitly.
+    #[cfg(feature = "grpc")]
+    #[error("gRPC webhook registration outcome unknown for topics {topics:?}")]
+    UnconfirmedSubscriptions {
+        /// Topics for which a registration may have taken effect remotely.
+        topics: Vec<String>,
+    },
 
     /// Serialization / deserialization failure.
     #[error("codec error: {0}")]
@@ -105,13 +161,14 @@ pub enum Error {
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
-    /// Both a lifecycle operation and the subsequent shutdown failed.
+    /// Both an operation and the subsequent shutdown failed.
     ///
     /// For example, an HTTP consumer may fail to unregister its remote
     /// subscriptions and then also fail while joining a background task.
     #[error("cleanup failed: operation error: {operation}; shutdown error: {shutdown}")]
     Cleanup {
-        /// Failure from the cleanup operation attempted before shutdown.
+        /// Primary failure, also available through the standard error chain.
+        #[source]
         operation: Box<Error>,
         /// Failure encountered while stopping or joining background work.
         shutdown: Box<Error>,
@@ -125,8 +182,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<tonic::Status> for Error {
     fn from(status: tonic::Status) -> Self {
         Self::Grpc {
-            code: status.code().to_string(),
+            code: status.code().into(),
             message: status.message().to_owned(),
+            source: Box::new(status),
         }
     }
 }
@@ -134,6 +192,6 @@ impl From<tonic::Status> for Error {
 #[cfg(feature = "grpc")]
 impl From<tonic::transport::Error> for Error {
     fn from(err: tonic::transport::Error) -> Self {
-        Self::GrpcTransport(err.to_string())
+        Self::GrpcTransport(Box::new(err))
     }
 }

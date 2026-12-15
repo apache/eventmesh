@@ -200,7 +200,7 @@ pub(crate) fn from_event_mesh_message(
 }
 
 /// Both stream deliveries and unary replies carry their own dialect.
-pub(super) fn decode_message(event: &PbCloudEvent) -> Result<Message> {
+pub(super) fn decode_message(event: &PbCloudEvent, _json_text_fallback: bool) -> Result<Message> {
     let protocol_type = event
         .attributes
         .get(ProtocolKey::PROTOCOL_TYPE)
@@ -208,7 +208,7 @@ pub(super) fn decode_message(event: &PbCloudEvent) -> Result<Message> {
         .unwrap_or_default();
     if protocol_type == EventMeshProtocolType::CloudEvents.as_str() {
         #[cfg(feature = "cloud_events")]
-        return to_cloudevent(event.clone()).map(Message::CloudEvent);
+        return to_cloudevent(event.clone(), _json_text_fallback).map(Message::CloudEvent);
 
         #[cfg(not(feature = "cloud_events"))]
         return Err(Error::Unsupported(
@@ -248,19 +248,22 @@ pub(super) fn decode_request_reply(event: &PbCloudEvent) -> Result<Message> {
     {
         to_response(event).ensure_success("request/reply failed")?;
     }
-    decode_message(event)
+    decode_message(event, false)
 }
 
 /// A subscription response has no delivery IDs. A rejected reply echoes
 /// both its original IDs and the reply marker, with a Runtime status added.
 /// An ordinary delivery can have an extension named `statuscode` on its own.
-pub(super) fn decode_stream_frame(event: &PbCloudEvent) -> Result<Option<Message>> {
+pub(super) fn decode_stream_frame(
+    event: &PbCloudEvent,
+    json_text_fallback: bool,
+) -> Result<Option<Message>> {
     let has_status = event
         .attributes
         .contains_key(ProtocolKey::GRPC_RESPONSE_CODE);
     let reply_response = has_status && is_subscription_reply(event);
     if has_delivery_id(event) && !reply_response {
-        return decode_message(event).map(Some);
+        return decode_message(event, json_text_fallback).map(Some);
     }
     to_response(event).ensure_success(if reply_response {
         "stream reply rejected"
@@ -522,11 +525,21 @@ fn encode_cloud_event_data(data: &cloudevents::Data, content_type: &str) -> Resu
         cloudevents::Data::Json(value) => serde_json::to_vec(value)?,
     };
     if is_text_content(content_type) {
-        String::from_utf8(bytes).map(PbData::TextData).map_err(|_| {
+        let text = String::from_utf8(bytes).map_err(|_| {
             Error::InvalidMessage(format!(
                 "CloudEvent data for {content_type:?} must contain valid UTF-8"
             ))
-        })
+        })?;
+        // Forwarding drops the Java reply marker. The next consumer will
+        // parse JSON text strictly, even when this client accepts legacy input.
+        if !matches!(data, cloudevents::Data::Json(_)) && is_json_content_type(content_type) {
+            serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
+                Error::InvalidMessage(format!(
+                    "CloudEvent data for {content_type:?} must be valid JSON ({error}). Use text/plain for plain text"
+                ))
+            })?;
+        }
+        Ok(PbData::TextData(text))
     } else if is_proto_content(content_type) {
         PbAny::decode(bytes.as_slice())
             .map(PbData::ProtoData)
@@ -543,7 +556,10 @@ fn encode_cloud_event_data(data: &cloudevents::Data, content_type: &str) -> Resu
 /// (Optional) CloudEvents interop: convert the wire CloudEvent back into a
 /// native [`cloudevents::Event`].
 #[cfg(feature = "cloud_events")]
-pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Event> {
+pub(crate) fn to_cloudevent(
+    cloud_event: PbCloudEvent,
+    json_text_fallback: bool,
+) -> Result<cloudevents::Event> {
     use cloudevents::{Data, EventBuilder, EventBuilderV03, EventBuilderV10};
 
     let version = SpecVersion::try_from(cloud_event.spec_version.as_str()).map_err(|_| {
@@ -599,7 +615,7 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
         Some(PbData::TextData(text)) if is_json_content_type(&content_type) => {
             Some(match serde_json::from_str(&text) {
                 Ok(json) => Data::Json(json),
-                Err(_) if allow_reply_text => Data::String(text),
+                Err(_) if allow_reply_text || json_text_fallback => Data::String(text),
                 Err(error) => return Err(error.into()),
             })
         }
@@ -746,7 +762,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            decode_stream_frame(&subscription),
+            decode_stream_frame(&subscription, false),
             Err(Error::Protocol {
                 transport: "grpc",
                 ..
@@ -777,16 +793,16 @@ mod tests {
                 .attributes
                 .insert("responsemessage".into(), attr_str("invalid body"));
             assert!(matches!(
-                decode_stream_frame(&frame),
+                decode_stream_frame(&frame, false),
                 Err(Error::Server { code: 7, message }) if message == "invalid body"
             ));
             frame.attributes.insert("statuscode".into(), attr_int(0));
-            assert!(decode_stream_frame(&frame).unwrap().is_none());
+            assert!(decode_stream_frame(&frame, false).unwrap().is_none());
             frame
                 .attributes
                 .insert("statuscode".into(), attr_str("bad"));
             assert!(matches!(
-                decode_stream_frame(&frame),
+                decode_stream_frame(&frame, false),
                 Err(Error::Protocol { .. })
             ));
         }
@@ -835,7 +851,7 @@ mod tests {
         for key in ["uniqueid", "seqnum"] {
             let mut frame = delivery.clone();
             frame.attributes.remove(key);
-            let message = decode_stream_frame(&frame).unwrap().unwrap();
+            let message = decode_stream_frame(&frame, false).unwrap().unwrap();
             assert_eq!(message.into_event_mesh().unwrap().content(), "created");
         }
     }
@@ -852,12 +868,15 @@ mod tests {
         }
         #[cfg(feature = "cloud_events")]
         assert!(matches!(
-            decode_message(&event),
+            decode_message(&event, false),
             Ok(Message::CloudEvent(event))
                 if event.data() == Some(&cloudevents::Data::Binary(vec![0, 128, 255]))
         ));
         #[cfg(not(feature = "cloud_events"))]
-        assert!(matches!(decode_message(&event), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            decode_message(&event, false),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -1075,13 +1094,19 @@ mod tests {
         wire.attributes.insert("uniqueid".into(), attr_str("id"));
         wire.attributes
             .insert("datacontenttype".into(), attr_str("application/json"));
-        assert!(matches!(to_cloudevent(wire.clone()), Err(Error::Codec(_))));
+        assert!(matches!(
+            to_cloudevent(wire.clone(), false),
+            Err(Error::Codec(_))
+        ));
         mark_as_reply(&mut wire);
         wire.attributes
             .insert("datacontenttype".into(), attr_str("application/order+json"));
-        assert!(matches!(to_cloudevent(wire.clone()), Err(Error::Codec(_))));
+        assert!(matches!(
+            to_cloudevent(wire.clone(), false),
+            Err(Error::Codec(_))
+        ));
         wire.attributes.remove("datacontenttype");
-        assert!(matches!(to_cloudevent(wire), Err(Error::Codec(_))));
+        assert!(matches!(to_cloudevent(wire, false), Err(Error::Codec(_))));
     }
 
     #[cfg(feature = "cloud_events")]
@@ -1109,7 +1134,7 @@ mod tests {
             "https://example.com/schema"
         );
         assert!(!wire.attributes.contains_key(ProtocolKey::DATA_SCHEMA));
-        let received = to_cloudevent(wire).unwrap();
+        let received = to_cloudevent(wire, false).unwrap();
         assert_eq!(received.specversion(), SpecVersion::V03);
         assert_eq!(received.dataschema(), original.dataschema());
         assert_eq!(received.extension("schemaurl"), None);
@@ -1126,7 +1151,7 @@ mod tests {
         let mut wire = base_event(HashMap::new(), None);
         wire.spec_version = "2.0".into();
         assert!(matches!(
-            to_cloudevent(wire),
+            to_cloudevent(wire, false),
             Err(Error::Unsupported(message)) if message.contains("2.0")
         ));
     }
@@ -1189,7 +1214,7 @@ mod tests {
         }
 
         // Round-trip back to a native CE.
-        let back = to_cloudevent(pb).unwrap();
+        let back = to_cloudevent(pb, false).unwrap();
         assert_eq!(back.id(), "my-ce-id");
         assert_eq!(back.ty(), "com.example.event");
         assert!(back.time().is_some());
@@ -1273,7 +1298,7 @@ mod tests {
             .unwrap();
         let wire = from_cloudevent(&event, &cfg(), PRODUCER_GROUP).unwrap();
         assert_eq!(wire.data, Some(PbData::ProtoData(any.clone())));
-        let received = to_cloudevent(wire).unwrap();
+        let received = to_cloudevent(wire, false).unwrap();
         let forwarded = from_cloudevent(&received, &cfg(), PRODUCER_GROUP).unwrap();
         assert_eq!(forwarded.data, Some(PbData::ProtoData(any)));
     }
@@ -1316,7 +1341,7 @@ mod tests {
             .build()
             .unwrap();
         let wire = from_cloudevent(&original, &cfg(), PRODUCER_GROUP).unwrap();
-        let mut received = to_cloudevent(wire).unwrap();
+        let mut received = to_cloudevent(wire, false).unwrap();
         assert_eq!(received.extension("subject"), None);
         received.set_subject(Some("forwarded-topic"));
 
@@ -1361,7 +1386,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(to_cloudevent(pb).unwrap().data().is_none());
+        assert!(to_cloudevent(pb, false).unwrap().data().is_none());
     }
 
     #[cfg(feature = "cloud_events")]
@@ -1385,7 +1410,7 @@ mod tests {
             attr_str(DataContentType::PROTOBUF),
         );
 
-        match to_cloudevent(pb).unwrap().data() {
+        match to_cloudevent(pb, false).unwrap().data() {
             Some(cloudevents::Data::Binary(bytes)) => assert_eq!(bytes, &expected),
             other => panic!("expected encoded protobuf Any bytes, got {other:?}"),
         }
@@ -1408,7 +1433,7 @@ mod tests {
         );
         pb.data = Some(PbData::BinaryData(vec![0, 1, 2, 3]));
 
-        let ce = to_cloudevent(pb).unwrap();
+        let ce = to_cloudevent(pb, false).unwrap();
         assert_eq!(ce.ty(), "com.example.binary");
         match ce.data() {
             Some(cloudevents::Data::Binary(b)) => assert_eq!(b, &[0, 1, 2, 3]),

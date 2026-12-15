@@ -51,5 +51,11 @@ async fn main() -> eventmesh::Result<()> {
         signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
     };
     // Unregister even if the callback server stopped before Ctrl-C.
-    result.and(consumer.close().await)
+    match (result, consumer.close().await) {
+        (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
+        (operation, shutdown) => operation.and(shutdown),
+    }
 }
