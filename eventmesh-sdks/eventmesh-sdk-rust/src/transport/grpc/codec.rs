@@ -24,6 +24,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "cloud_events")]
+use cloudevents::event::SpecVersion;
 use prost::Message as _;
 use prost_types::Any as PbAny;
 
@@ -42,6 +44,7 @@ use crate::subscription::Subscription;
 const CLOUD_EVENT_TYPE: &str = "org.apache.eventmesh";
 /// Default CloudEvent `source` (URI-reference `/`).
 const DEFAULT_SOURCE: &str = "/";
+const DEFAULT_SPEC_VERSION: &str = "1.0";
 
 /// Does this content-type imply text data on the wire?
 pub(crate) fn is_text_content(content_type: &str) -> bool {
@@ -62,6 +65,7 @@ pub(crate) fn is_proto_content(content_type: &str) -> bool {
 pub(crate) fn common_attributes(
     config: &GrpcConfig,
     protocol_type: EventMeshProtocolType,
+    version: &str,
 ) -> HashMap<String, PbCloudEventAttributeValue> {
     let identity = config.identity();
     let credentials = config.credentials();
@@ -81,7 +85,7 @@ pub(crate) fn common_attributes(
         ProtocolKey::PROTOCOL_TYPE.into(),
         attr_str(protocol_type.as_str()),
     );
-    m.insert(ProtocolKey::PROTOCOL_VERSION.into(), attr_str("1.0"));
+    m.insert(ProtocolKey::PROTOCOL_VERSION.into(), attr_str(version));
     if let Some(token) = credentials.token() {
         if !token.is_empty() {
             m.insert("token".into(), attr_str(token));
@@ -104,7 +108,7 @@ pub(crate) fn build_subscription_event(
             "subscription items must not be empty".into(),
         ));
     }
-    let mut attrs = common_attributes(config, protocol_type);
+    let mut attrs = common_attributes(config, protocol_type, DEFAULT_SPEC_VERSION);
     attrs.insert(ProtocolKey::CONSUMERGROUP.into(), attr_str(consumer_group));
     attrs.insert(
         ProtocolKey::DATA_CONTENT_TYPE.into(),
@@ -128,7 +132,7 @@ pub(crate) fn from_event_mesh_message(
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
     let protocol_type = EventMeshProtocolType::EventMeshMessage;
-    let mut attrs = common_attributes(config, protocol_type);
+    let mut attrs = common_attributes(config, protocol_type, DEFAULT_SPEC_VERSION);
 
     let ttl = message
         .ttl
@@ -179,13 +183,8 @@ pub(crate) fn from_event_mesh_message(
     let data = match &message.content {
         content if is_text_content(&data_content_type) => Some(PbData::TextData(content.clone())),
         content if is_proto_content(&data_content_type) => {
-            // Match the Java SDK: content bytes are a serialized
-            // `google.protobuf.Any` message (produced by `Any.pack(...)` or
-            // manual construction, then serialized). Java calls
-            // `Any.parseFrom(content.getBytes(UTF_8))` on the producer side
-            // and `any.toByteArray()` on the consumer side. We mirror both
-            // directions so Rust↔Java `application/protobuf` messages are
-            // wire-compatible.
+            // The Java producer also parses the complete serialized Any.
+            // Java SDK 1.12's native consumer reads only text_data.
             let any = PbAny::decode(content.as_bytes()).map_err(|e| Error::Protocol {
                 transport: "grpc",
                 message: format!(
@@ -346,8 +345,7 @@ pub(crate) fn get_text_data(cloud_event: &PbCloudEvent) -> String {
         Some(PbData::TextData(s)) => s.clone(),
         Some(PbData::BinaryData(b)) => String::from_utf8_lossy(b).into_owned(),
         Some(PbData::ProtoData(any)) => {
-            // Match Java: `new String(protoData.toByteArray(), UTF_8)`.
-            // Re-serializes the `Any` to bytes then decodes as UTF-8 string.
+            // Native content is a string. Use CloudEvents to preserve arbitrary bytes.
             let mut buf = Vec::with_capacity(any.encoded_len());
             let _ = any.encode(&mut buf);
             String::from_utf8_lossy(&buf).into_owned()
@@ -365,7 +363,7 @@ fn base_event(
     PbCloudEvent {
         id: RandomStringUtils::generate_uuid(),
         source: DEFAULT_SOURCE.into(),
-        spec_version: "1.0".into(),
+        spec_version: DEFAULT_SPEC_VERSION.into(),
         r#type: CLOUD_EVENT_TYPE.into(),
         attributes,
         data,
@@ -390,6 +388,13 @@ pub(crate) fn mark_as_reply(cloud_event: &mut PbCloudEvent) {
     );
 }
 
+pub(super) fn schema_key(version: &str) -> &'static str {
+    match version {
+        "0.3" => ProtocolKey::SCHEMA_URL,
+        _ => ProtocolKey::DATA_SCHEMA,
+    }
+}
+
 /// (Optional) CloudEvents interop: convert a native [`cloudevents::Event`]
 /// to the wire CloudEvent.
 #[cfg(feature = "cloud_events")]
@@ -401,7 +406,8 @@ pub(crate) fn from_cloudevent(
     use cloudevents::AttributesReader;
 
     let protocol_type = EventMeshProtocolType::CloudEvents;
-    let mut attrs = common_attributes(config, protocol_type);
+    let version = event.specversion();
+    let mut attrs = common_attributes(config, protocol_type, version.as_str());
 
     let ttl = event
         .extension(ProtocolKey::TTL)
@@ -454,7 +460,7 @@ pub(crate) fn from_cloudevent(
     }
     if let Some(ds) = event.dataschema() {
         attrs.insert(
-            ProtocolKey::DATA_SCHEMA.into(),
+            schema_key(version.as_str()).into(),
             PbCloudEventAttributeValue {
                 attr: Some(PbAttr::CeUri(ds.to_string())),
             },
@@ -464,10 +470,10 @@ pub(crate) fn from_cloudevent(
     // stringifying everything.
     use crate::common::metadata::{classify, WireAttribute};
     for (k, v) in event.iter_extensions() {
+        crate::transport::validation::validate_cloud_event_extension(event, k)?;
         if attrs.contains_key(k) || classify(k) != WireAttribute::Other {
             continue;
         }
-        crate::transport::validate_extension_name(k)?;
         let attr = match v {
             cloudevents::event::ExtensionValue::String(s) => attr_str(s),
             cloudevents::event::ExtensionValue::Boolean(b) => PbCloudEventAttributeValue {
@@ -501,7 +507,7 @@ pub(crate) fn from_cloudevent(
     Ok(PbCloudEvent {
         id: event.id().to_string(),
         source: event.source().to_string(),
-        spec_version: event.specversion().to_string(),
+        spec_version: version.to_string(),
         r#type: event.ty().to_string(),
         attributes: attrs,
         data,
@@ -538,8 +544,14 @@ fn encode_cloud_event_data(data: &cloudevents::Data, content_type: &str) -> Resu
 /// native [`cloudevents::Event`].
 #[cfg(feature = "cloud_events")]
 pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Event> {
-    use cloudevents::{Data, EventBuilder, EventBuilderV10};
+    use cloudevents::{Data, EventBuilder, EventBuilderV03, EventBuilderV10};
 
+    let version = SpecVersion::try_from(cloud_event.spec_version.as_str()).map_err(|_| {
+        Error::Unsupported(format!(
+            "unsupported gRPC CloudEvents version {:?}",
+            cloud_event.spec_version
+        ))
+    })?;
     let topic = get_subject(&cloud_event);
     // Use the protobuf `id` field (the standard CE id) rather than the
     // EventMesh-specific UNIQUE_ID extension, so cross-language consumers
@@ -571,9 +583,10 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
         && has_delivery_id(&cloud_event);
     let content_type = content_type.unwrap_or_else(|| DataContentType::JSON.to_string());
 
+    let schema = schema_key(version.as_str());
     let dataschema = cloud_event
         .attributes
-        .get(ProtocolKey::DATA_SCHEMA)
+        .get(schema)
         .map(attr_as_str)
         .filter(|s| !s.is_empty());
 
@@ -622,13 +635,12 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
     }
 
     for (k, v) in cloud_event.attributes {
-        if matches!(
-            k.as_str(),
-            ProtocolKey::SUBJECT
-                | ProtocolKey::TIME
-                | ProtocolKey::DATA_SCHEMA
-                | ProtocolKey::DATA_CONTENT_TYPE
-        ) {
+        if k == schema
+            || matches!(
+                k.as_str(),
+                ProtocolKey::SUBJECT | ProtocolKey::TIME | ProtocolKey::DATA_CONTENT_TYPE
+            )
+        {
             continue;
         }
         builder = match v.attr {
@@ -652,10 +664,18 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
             None => builder,
         };
     }
-    builder.build().map_err(|e| Error::Protocol {
-        transport: "grpc",
-        message: format!("cloudevents build error: {e}"),
-    })
+    // Both versions share the builder fields. The SDK remaps dataschema
+    // to schemaurl when moving an event into a 0.3 builder.
+    builder
+        .build()
+        .and_then(|event| match version {
+            SpecVersion::V03 => EventBuilderV03::from(event).build(),
+            SpecVersion::V10 => Ok(event),
+        })
+        .map_err(|e| Error::Protocol {
+            transport: "grpc",
+            message: format!("cloudevents build error: {e}"),
+        })
 }
 
 #[cfg(feature = "cloud_events")]
@@ -675,7 +695,11 @@ pub(crate) fn build_heartbeat(
     consumer_group: &str,
     items: &[(String, String)],
 ) -> Result<PbCloudEvent> {
-    let mut attrs = common_attributes(config, EventMeshProtocolType::EventMeshMessage);
+    let mut attrs = common_attributes(
+        config,
+        EventMeshProtocolType::EventMeshMessage,
+        DEFAULT_SPEC_VERSION,
+    );
     attrs.insert(ProtocolKey::CONSUMERGROUP.into(), attr_str(consumer_group));
     attrs.insert(ProtocolKey::CLIENT_TYPE.into(), attr_int(2)); // SUB
     attrs.insert(
@@ -1058,6 +1082,53 @@ mod tests {
         assert!(matches!(to_cloudevent(wire.clone()), Err(Error::Codec(_))));
         wire.attributes.remove("datacontenttype");
         assert!(matches!(to_cloudevent(wire), Err(Error::Codec(_))));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloudevent_v03_roundtrip_uses_schemaurl_and_preserves_version() {
+        use cloudevents::{event::SpecVersion, AttributesReader, EventBuilder, EventBuilderV03};
+
+        let original = EventBuilderV03::new()
+            .id("ce-03")
+            .source("urn:orders")
+            .ty("order.created")
+            .subject("orders")
+            .data_with_schema("text/plain", "https://example.com/schema", "order")
+            .extension("priority", 1_i64)
+            .build()
+            .unwrap();
+        let wire = from_cloudevent(&original, &cfg(), PRODUCER_GROUP).unwrap();
+        assert_eq!(wire.spec_version, "0.3");
+        assert_eq!(
+            attr_as_str(&wire.attributes[ProtocolKey::PROTOCOL_VERSION]),
+            "0.3"
+        );
+        assert_eq!(
+            attr_as_str(&wire.attributes["schemaurl"]),
+            "https://example.com/schema"
+        );
+        assert!(!wire.attributes.contains_key(ProtocolKey::DATA_SCHEMA));
+        let received = to_cloudevent(wire).unwrap();
+        assert_eq!(received.specversion(), SpecVersion::V03);
+        assert_eq!(received.dataschema(), original.dataschema());
+        assert_eq!(received.extension("schemaurl"), None);
+        assert_eq!(
+            received.extension("priority"),
+            original.extension("priority")
+        );
+        assert_eq!(received.data(), original.data());
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn unknown_cloud_event_versions_are_not_silently_upgraded() {
+        let mut wire = base_event(HashMap::new(), None);
+        wire.spec_version = "2.0".into();
+        assert!(matches!(
+            to_cloudevent(wire),
+            Err(Error::Unsupported(message)) if message.contains("2.0")
+        ));
     }
 
     #[cfg(feature = "cloud_events")]

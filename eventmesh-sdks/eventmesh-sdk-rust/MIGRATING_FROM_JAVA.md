@@ -29,6 +29,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该�
 | `Selector` / `SelectorFactory` 的注册中心发现 | 没有对应扩展点；gRPC/TCP 配置单端点，HTTP 配置显式端点集合 |
 
 Rust 的 HTTP/TCP 生产者没有 gRPC `publish_batch` 的对应方法。不要把多次 `publish` 当作一个批量 RPC。
+两种 SDK 的 gRPC 批次成功都只表示 Runtime 接受了批次。需要逐条结果时请逐条调用 `publish`。
 Java HTTP 虽然提供 `request` 方法，当前 Rust SDK 与 stock Runtime 并没有完整的 HTTP responder 路径；
 Rust HTTP 和 gRPC webhook 注册都会在发出请求前拒绝含 `DeliveryType::Sync` 的整个批次。同步处理请用 gRPC 流或 TCP。
 
@@ -82,7 +83,7 @@ Java 通常把身份、认证、组名放在一个配置对象中；Rust 将其�
 | HTTP `liteEventMeshAddr` 的分号分隔地址 | `EndpointSet::new([...])?`，传入 `HttpConfig::new` |
 | HTTP 地址中的权重、`loadBalanceType` | `Endpoint::with_weight(...)`、`HttpConfig::with_load_balance(...)` |
 | `env` / `idc` / `sys`；TCP `UserAgent.subsystem` | `Identity::default().with_env(...).with_idc(...).with_system(...)` |
-| HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)` |
+| HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)`。TCP 要求 PID 可解析为有符号 32 位整数，HTTP 和 gRPC 接受字符串 |
 | `userName` / `password`；TCP `UserAgent.token` | `Credentials::new().with_basic(...).with_token(...)` |
 | `producerGroup` / TCP pub `UserAgent.group` | `ProducerOptions::new(group)` |
 | `consumerGroup` / TCP sub `UserAgent.group` | `ConsumerOptions::new(group)`；gRPC 流用 `GrpcConsumerOptions::new(group)` |
@@ -221,6 +222,7 @@ Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_ev
 
 - **保留字段不再放进业务 properties。** `ttl`、`seqnum`、`uniqueid`、`datacontenttype` 使用专用字段；
   `username`、`cluster` 等使用客户端配置或只读 delivery context。
+  `timeout` 是 Runtime 推送时限，不能用作原生业务属性。发送 CloudEvent 时该扩展也会被过滤。
   builder 的 `prop` / `props` 在 `build()` 时拒绝保留键，`set_prop` / `with_property` 立即返回 `Result`。
 - **构造成功不代表可发布。** 原生消息接收时保留能放入 `i64` 的数值 TTL，畸形值会解码失败；
   新发布、广播和发起请求要求 TTL 为 `1..=i32::MAX` 毫秒，零或负数不表示永不过期。
@@ -373,13 +375,15 @@ async fn main() -> eventmesh::Result<()> {
 
 回调 URL 必须从 Runtime 所在网络可达；容器中的 `127.0.0.1` 不指向宿主机应用。
 托管方式用 `WebhookOptions::with_advertise_url` 设置可达地址。
+内置服务对编码后的完整表单默认限制为 2 MiB，超限返回 HTTP 413。按需用
+`WebhookOptions::with_max_body_bytes` 或 `WebhookServer::with_max_body_bytes` 调整，计算时要计入百分号转义和元数据。
 完整实现见 [托管 HTTP consumer](examples/http/consumer_server.rs) 与 [应用自托管回调](examples/http/consumer_custom.rs)。
 
 gRPC webhook 注册同样需要一个 HTTP 回调服务。仅启用 `grpc` 不会启动服务器；
 若使用 SDK 的 `webhook::WebhookServer`，还需启用 `http-server`。
 **不支持用 gRPC webhook 接收完整 CloudEvent。** 1.12.0 和上游 `da665d1d3` 的回调都只保留数据，
 缺少顶层事件属性。Rust 解码时返回 `Error::Unsupported`，应用应改用 `GrpcStreamConsumer`。
-HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。Runtime 无法将 HTTP 发布的 CloudEvent 转换为 gRPC 流投递，
+HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。HTTP 发布的原生消息和 CloudEvent 都可能无法投递到 gRPC 流，
 即使 HTTP 发布返回成功也可能收不到消息。需要 gRPC 流时请使用 gRPC 发布。
 
 ### TCP：由角色创建完成握手和接收准备
@@ -403,7 +407,7 @@ Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败
 
 `unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；无已跟踪订阅时返回 `Error::InvalidArgument`。
 重复完全相同的订阅在本地成功。相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
-更改订阅时先整体退订，再注册新集合。已入队的订阅或退订如果超时或被取消，SDK 会关闭原会话，
+更改订阅时先整体退订，再注册新集合。已入队的订阅或退订如果遭拒、超时或被取消，SDK 会关闭原会话，
 重连后仅重放已确认的订阅。已开始的业务操作仍可能产生副作用。
 如需保留部分 topic，应重新规划会话，而不是尝试向 TCP unsubscribe 传入子集。
 参考 [TCP consumer](examples/tcp/consumer.rs)、[生产者](examples/tcp/producer.rs) 与 [广播](examples/tcp/broadcast.rs)。
@@ -431,6 +435,12 @@ CloudEvents 接收时保留标准属性、数据和业务扩展；发送过滤�
 CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 EventMesh 业务 ID 和 TTL 保留，
 传输层补齐缺少的必要字段。回复的显式业务扩展优先，缺少的可从请求继承；
 新回复不会自动继承请求的全部标准 CloudEvent 属性。直接返回当前请求作为 echo reply 仍可使用。
+对 CloudEvent 的 `subject`、`data` 等字段请使用标准 setter。使用同名扩展时，Rust 会在发送前返回 `Error::InvalidMessage`。
+gRPC 支持 0.3 和 1.0。请求的 `ttl` 扩展只接受 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。
+
+**向现有 Java gRPC 原生消费者发送 JSON 时，请使用 `application/json`。** Java SDK 1.12 的原生解码器只读取
+`text_data`。`application/json; charset=utf-8` 和 `application/octet-stream` 会选用 `binary_data`，
+这两种消息均可能在发布成功后被 Java 读成空字符串。传递任意字节时，请让收发双方使用支持二进制的 CloudEvent。
 
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
 Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。有投递 ID 且带
@@ -469,6 +479,8 @@ Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败
 每个注册对象使用独立消费组。用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 首次批量注册所有主题。
 同一节点上重复注册可能使整组停止接收，部分退订可能导致整组被删除。
 Rust 对已确认的相同订阅直接返回成功。同组跨节点分批追加主题会造成漏投，即使还有空闲节点也会返回 `Error::Unsupported`。
+确认 Runtime 重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
+恢复原节点上的完整批次。心跳无法恢复丢失的订阅。请勿对健康节点周期性重订。
 另一 URL 只可在空闲节点上注册完全相同的主题和模式集合。变更模式和部分退订同节点的批次也会被拒绝。
 请用 `close()` 整体注销，独立增删的主题使用不同消费组。
 若只想停止本地 HTTP 任务，使用 `shutdown()` 后 `join()`；关闭开始后或 shutdown 后不能再修改订阅，
@@ -493,6 +505,9 @@ Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`�
 Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响应码或只记录日志；迁移时逐个替换这些分支。
 
 ## 9. 仍需遵守的协议限制
+
+- **gRPC 同一主题的独立回调应使用不同组。** 同一 Rust 句柄对同一主题注册第二个 URL 会返回 `Error::Unsupported`。
+  Runtime 只刷新同一客户端身份和主题下首个匹配的注册。
 
 - **gRPC 流订阅成功返回不证明已接受。** `open()` 只建立流，`subscribe()` 只排队请求。
   Rust 接收循环会把收到的订阅或回复拒绝通过 `join()` 报告为 `Error::Server`。Java 流消费者不会向调用方传播这些状态。

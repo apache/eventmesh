@@ -100,6 +100,72 @@ async fn unary_deadline_includes_waiting_for_the_body_after_headers() {
 }
 
 #[tokio::test]
+async fn unencodable_grpc_deadlines_fail_locally() {
+    let config = config(10205);
+    for timeout in [Duration::from_secs(100_000_000 * 3600), Duration::MAX] {
+        let invalid = config
+            .clone()
+            .with_options(ClientOptions::default().with_request_timeout(timeout));
+        assert!(matches!(
+            GrpcChannel::connect(invalid).await,
+            Err(Error::Config(_))
+        ));
+
+        let producer = GrpcProducer::new(
+            GrpcChannel::connect_lazy(config.clone()).unwrap(),
+            ProducerOptions::new("producer"),
+        )
+        .unwrap();
+        let message = EventMeshMessage::new("orders", "order").unwrap();
+        assert!(matches!(
+            producer
+                .request_reply_with_timeout(message.into(), timeout)
+                .await,
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[tokio::test]
+async fn only_cloud_event_requests_require_a_positive_int32_ttl() {
+    use cloudevents::{event::ExtensionValue, EventBuilder, EventBuilderV10};
+
+    let event = |ttl| {
+        EventBuilderV10::new()
+            .id("request")
+            .source("urn:orders")
+            .ty("order.created")
+            .subject("orders")
+            .data("text/plain", "order")
+            .extension("ttl", ttl)
+            .build()
+            .unwrap()
+    };
+    let reply = delivery("receipt", true);
+    let producer =
+        GrpcProducer::new(peer(reply, true).await, ProducerOptions::new("producer")).unwrap();
+    for ttl in [
+        ExtensionValue::Integer(0),
+        ExtensionValue::Integer(i64::from(i32::MAX) + 1),
+        ExtensionValue::String("2147483648".into()),
+        ExtensionValue::String("-1".into()),
+        ExtensionValue::String("bad".into()),
+        ExtensionValue::Boolean(true),
+    ] {
+        let request = event(ttl);
+        // Publish and handler reply encoders can still forward the original extension.
+        codec::from_cloudevent(&request, &config(10205), "producer").unwrap();
+        assert!(matches!(
+            producer.request_reply(request.into()).await,
+            Err(Error::InvalidMessage(reason)) if reason.contains("ttl")
+        ));
+    }
+    let accepted = event(ExtensionValue::Integer(i64::from(i32::MAX)));
+    producer.request_reply(accepted.into()).await.unwrap();
+}
+
+#[tokio::test]
 async fn request_reply_distinguishes_missing_invalid_and_rejected_status() {
     let message = EventMeshMessage::new("orders", "payload").unwrap();
     let config = config(10205);
@@ -456,7 +522,22 @@ async fn conflicting_subscriptions_leave_the_original_registration_intact() {
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(
+        consumer
+            .subscribe(
+                [Subscription::new("payments"), orders.clone()],
+                "http://127.0.0.1:8080/other"
+            )
+            .await,
+        Err(Error::Unsupported(reason)) if reason.contains("orders")
+    ));
+    assert!(matches!(
         consumer.unsubscribe([changed], CALLBACK).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        consumer
+            .unsubscribe([orders.clone()], "http://127.0.0.1:8080/other")
+            .await,
         Err(Error::InvalidArgument(_))
     ));
     consumer.unsubscribe([orders], CALLBACK).await.unwrap();

@@ -28,8 +28,8 @@ use tokio::{
 use crate::{
     harness::{
         ensure_topic, grpc_producer, http_producer, http_warm_topic, let_stream_settle,
-        serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic, wait_for_tcp_topic_listener,
-        warm_topic,
+        serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic, wait_for_client_group,
+        wait_for_tcp_topic_listener, warm_topic,
     },
     require_runtime,
     runtime::webhook_host,
@@ -104,29 +104,38 @@ async fn wait_for_line<R: AsyncRead + Unpin>(lines: &mut Lines<BufReader<R>>, ex
 }
 
 async fn assert_peer_success(child: &mut tokio::process::Child) {
-    assert!(child.wait().await.expect("wait Java peer").success());
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("Java peer exit timeout")
+        .expect("wait Java peer");
+    assert!(status.success(), "Java peer exited with {status}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grpc_rust_publishes_to_java_consumer() {
     require_runtime!();
+    grpc_native_to_java("from-rust-grpc", None).await;
+    grpc_native_to_java(r#"{"id":42}"#, Some("application/json")).await;
+}
+
+async fn grpc_native_to_java(content: &str, content_type: Option<&str>) {
     let topic = unique_topic("interop-grpc-rust-java");
     ensure_topic(&topic).await;
     let mut child = peer("grpc-consume", &topic, None).await;
     let mut lines = BufReader::new(child.stdout.take().expect("peer stdout")).lines();
     wait_for_line(&mut lines, "INTEROP_READY").await;
+    // Java's subscribe call returns before the Runtime registers the stream.
+    wait_for_client_group("grpc", &format!("java-interop-{topic}-consumer"), true).await;
+    let mut message = EventMeshMessage::builder().topic(&topic).content(content);
+    if let Some(content_type) = content_type {
+        message = message.data_content_type(content_type);
+    }
     grpc_producer()
         .await
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "from-rust-grpc").unwrap(),
-        ))
+        .publish(Message::from(message.build().unwrap()))
         .await
         .expect("Rust gRPC publish");
-    wait_for_line(
-        &mut lines,
-        &format!("INTEROP_RECEIVED={topic}\tfrom-rust-grpc"),
-    )
-    .await;
+    wait_for_line(&mut lines, &format!("INTEROP_RECEIVED={topic}\t{content}")).await;
     assert_peer_success(&mut child).await;
 }
 

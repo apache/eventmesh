@@ -200,6 +200,9 @@ Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的
 发送 `order_id`、`orderId` 或 `order-id` 会在本地得到包含键名的 `Error::InvalidMessage`。
 请为旧字段指定互不冲突的新名称。SDK 不自动改名，接收时也不会因名称不符合发送规则而丢弃业务属性。
 
+旧业务字段 `timeout` 请改成 `ordertimeout` 等明确的名称。Runtime 将 `timeout` 用作推送时限。
+新版原生消息将收到的值放入 `delivery_context()`，禁止把它设为业务属性。CloudEvent 发送时也会移除该扩展。
+
 ### TTL、内容类型和投递上下文分开处理
 
 旧 gRPC 解码会把收到的协议属性一起放入 `prop`，编码又允许属性覆盖配置字段。
@@ -330,7 +333,9 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
 
 gRPC `publish_batch(Vec<Message>)` 要求非空且消息类型一致：全是原生消息或全是 CloudEvents。
 空批次返回 `InvalidArgument`，混合两种类型返回 `Unsupported`。HTTP/TCP 没有对应的公开批量方法。
+批次回执只确认 Runtime 接受了批次，后续仍可能有个别消息写入 broker 失败。需要逐条确认时请逐条调用 `publish`。
 
+不要用 `Duration::MAX` 表示无限等待。超出 gRPC 可编码范围的默认时限会返回 `Error::Config`，单次覆盖会返回 `Error::InvalidArgument`。
 旧 `request_reply(message, timeout_ms)` 改为 `request_reply(message)` 使用客户端默认值，
 或者 `request_reply_with_timeout(message, Duration)` 覆盖单次调用：
 
@@ -403,6 +408,17 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 }
 ```
 
+**先核对去重键。** 旧版 Rust gRPC 默认将 CloudEvent 的 `id` 写入 `uniqueid`，另生成顶层 ID。
+新版保留顶层 `id`，缺少 `uniqueid` 时每次发送都会生成新值。旧消费者依赖 `uniqueid` 去重时，
+请在发送前将原来的稳定标识显式写入该扩展。两端都升级后也可以约定使用 `(source, id)` 去重。
+
+gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 request/reply 时，显式的 `ttl` 扩展
+必须是 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。它和客户端等待回复的时限分别生效。
+扩展名与标准属性或载荷字段重名时，编码返回 `Error::InvalidMessage`。例如，请使用 `.subject(...)` 设置主题，避免再添加名为 `subject` 的扩展。
+
+旧版原生 `application/protobuf` 编码把字符串字节放入 `Any.value`。新版要求正文包含完整的序列化
+`google.protobuf.Any`。任意二进制数据无法无损地通过原生 `String` 表达，请用支持二进制数据的 CloudEvent，并与接收方联调。
+
 `subject` 提供目标 topic。接收时保留 CloudEvent 标准属性、业务扩展和数据类型；
 新发布会从发送副本过滤已知传输/投递扩展，身份和认证来自目标客户端，不能依靠事件里的认证扩展覆盖配置。
 回复的已知路由属性来自当前请求，业务扩展和内容类型由回复保留。
@@ -430,6 +446,7 @@ TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevent
 
 旧 `subscribe_webhook(items, url)` 迁移到 `GrpcWebhookConsumer::new(channel, ConsumerOptions::new(group)).await?`
 再调用 `subscribe(items, url).await?`。同一批次的主题必须唯一。活动主题不能直接变更模式或投递类型。
+同一句柄为同一主题注册第二个 URL 会返回 `Error::Unsupported`。独立回调请使用不同的消费组。
 gRPC 心跳或重新注册收到明确拒绝或无效业务码时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
 该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
@@ -437,7 +454,7 @@ HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `Delivery
 gRPC 发布的 CloudEvent 不支持通过 webhook 还原。Runtime 回调仅携带业务数据，缺失事件标识、来源等必填属性。
 `PushMessageRequestBody::to_message` 返回 `Error::Unsupported`。请改用 `GrpcStreamConsumer`。
 原生消息的 gRPC webhook 和 HTTP 发布的 CloudEvent 回调仍可用。
-HTTP 发布的 CloudEvent 无法直接投递到 gRPC 流，即使发布成功也收不到消息。需要流消费时请使用 gRPC 发布。
+HTTP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递到 gRPC 流。需要流消费时请使用 gRPC 发布。
 参见 [完整 gRPC webhook 注册及清理示例](examples/grpc/webhook_consumer.rs)。
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
@@ -474,12 +491,17 @@ HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
 注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
 同一句柄再次注册受影响主题会返回 `Error::Unsupported`。请调用 `close().await` 尝试清理，避免重复注册。
 HTTP 托管回调可使用 `webhook::notification_handler` 包装返回 `Result<()>` 的异步闭包。
+内置回调服务按表单编码后的请求体计算大小，默认上限 2 MiB。可用 `WebhookOptions::with_max_body_bytes`
+或独立服务器的 `WebhookServer::with_max_body_bytes` 调整。超限返回 HTTP 413，不调用 handler。
+确认节点重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
+在原节点恢复整个批次。心跳和重复调用普通 `subscribe` 都无法恢复。请勿定期向健康节点重放订阅。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
 TCP 订阅完全相同时在本地成功。修改现有主题的模式或类型前，先调用 `unsubscribe_all()`，再重新订阅需要的完整集合。
-广播仅支持异步投递。订阅或退订入队后超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
+广播仅支持异步投递。订阅或退订入队后收到拒绝、超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
+TCP 的进程 ID 需要能解析为有符号 32 位整数，否则返回 `Error::Config`。
 TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
 新请求使用 UUID 作为协议序号。匹配的回复交给等待请求的 future，`producer_with_handler` 只处理未匹配的成功回复。
 迟到的错误响应会被忽略，不影响同一连接上的其他请求。
@@ -488,6 +510,7 @@ TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知
 未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
 JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
 推送解码失败时不调用 handler，也不发送 ACK。若未启用重连或重连次数耗尽，`join()` 返回原始解码错误。
+非零状态的推送同样不调用 handler 或发送 ACK，错误保留为 `Error::Server`。
 
 TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避从 1 秒到最多 30 秒；
 通过 `TcpConfig::with_reconnect(ReconnectPolicy::...)` 调整。handler 返回错误或发生可展开 panic 时，

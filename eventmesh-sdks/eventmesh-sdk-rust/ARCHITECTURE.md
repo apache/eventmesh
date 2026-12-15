@@ -44,6 +44,7 @@ Native messages separate business data from delivery context:
 - `decode_native_message` in `src/transport/metadata.rs` separates wire attributes for every native decoder. The same module owns private extraction and reply-context methods. HTTP form fields take precedence over duplicated IDs in `extFields`. Protocol-specific wire representations remain private.
 - Property builders and setters reject reserved names using the shared classification in `src/common/metadata.rs`. Encoders retain the same guard as defense in depth and never serialize a delivery context during normal publish, broadcast, or a new request.
 - Java CloudEvent extension names are checked during outbound encoding. Decoding keeps unknown business fields readable. A key that cannot be sent causes a local error with its original name, avoiding lossy renaming or merging.
+- CloudEvent encoders check the version's attribute names and the structured data fields before serialization. Conflicting user extensions are errors. Reply inheritance skips these keys so a native property named `data` cannot replace a CloudEvent payload. The exact key `timeout` belongs to Runtime push metadata and stays separate from message TTL.
 - TCP `RESPONSE_TO_SERVER` encoding restores known reply-routing attributes from the original request context, including Runtime `req0*`/`rsp0*`, cluster, and RocketMQ `correlation99id`/`reply99to99client`. The consumer attaches the original request context even if the handler returns a message received elsewhere. gRPC replies retain routing from their original protobuf request. ACK correlation continues to use the original wire frame.
 
 TTL has one business source: its dedicated field. HTTP/gRPC retain their 4000 ms outbound default; TCP leaves an unset TTL to the Runtime. Content type is also a dedicated field, encoded as a gRPC attribute, TCP message header, or HTTP `extFields` entry. Decoders reject malformed or out-of-i64-range TTL while preserving numeric values until outbound validation. CloudEvents keep their standard attributes/extensions. TCP replies retain the handler's message dialect and payload; metadata inheritance does not convert a native reply into a CloudEvent.
@@ -77,6 +78,10 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
 
 `PublishResponse::ensure_success` requires an explicit zero for publish receipts and ordinary control responses. Out-of-range or malformed codes produce `Error::Protocol`. A nonzero server rejection preserves its original code in `Error::Server`. A gRPC business reply may omit the status attribute altogether. A normal stream delivery can carry a business extension named `statuscode`, so the decoder identifies control frames before interpreting the value.
 
+The gRPC batch RPC returns a single acceptance status. Runtime can report success before the broker callbacks complete. No individual send results are available to the SDK.
+
+gRPC uses the CloudEvent version for both the protobuf envelope and `protocolversion`. Schema keys are `schemaurl` for 0.3 and `dataschema` for 1.0. Only an outgoing request/reply validates a CloudEvent's explicit TTL against the Runtime's positive 32-bit millisecond range. Unary RPCs check the eight-digit gRPC timeout limit before calling tonic.
+
 ## Consumer lifecycle waits
 
 Consumer lifecycle waits keep task ownership in `transport::task::BackgroundTask`. Waiting borrows the `JoinHandle`; completed results stay in the owner until the remaining cleanup has finished. Cancelling `join()` therefore preserves both unfinished tasks and pending failures for a later wait. Dropping the owner aborts any unfinished task.
@@ -87,7 +92,9 @@ Consumer lifecycle waits keep task ownership in `transport::task::BackgroundTask
 URL, and the topic list for an open stream. Each batch has a typed target.
 Only the wire codec introduces the stream URL placeholder. Runtime matches
 unregisters by mode as well as topic and client, so an active topic cannot
-silently change mode or delivery type. The stream driver owns the sender.
+silently change mode or delivery type. Runtime heartbeats only refresh the
+first matching topic for one identity. A webhook handle therefore rejects
+another callback URL for an already active topic. The stream driver owns the sender.
 A weak sender lets the controller reserve capacity without keeping the stream alive.
 
 The lock spans the remote operation, local commit, heartbeat and replay.
@@ -126,6 +133,10 @@ Each HTTP registration handle tracks one batch per Runtime endpoint. The batch r
 
 Managed HTTP handlers also observe a separate cancellation token for owner drop. Axum may already have dispatched them on connection tasks. Graceful shutdown leaves these handlers running until they finish.
 
+The built-in server enforces the byte limit on the encoded form before extracting the body. An oversized request receives HTTP 413 without invoking the handler. The decoder parses `extFields` once for dialect selection and native metadata.
+
+Explicit `resubscribe` uses the original endpoint, callback URL and complete topic/mode set. The caller must know the registration has been lost. A heartbeat can succeed after a restart even when no subscription exists. If a recovery request definitively failed before applying the change, `NeedsResubscribe` permits another explicit recovery attempt. An uncertain outcome requires cleanup. Only confirmed batches receive heartbeats.
+
 The handle records the batch and node before awaiting a registration or removal.
 The control lock prevents concurrent observers from acting during the request.
 Success commits the change. A construction or connection failure before submission,
@@ -148,13 +159,13 @@ new subscription operations are rejected after shutdown or closing.
 
 ## TCP connection lifecycle
 
-Runtime retains the first subscription for a topic. The consumer handles exact repeats locally and rejects changes until session-wide unsubscribe. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout or dropped future. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation and use the existing replay failure path.
+Runtime retains the first subscription for a topic. The consumer handles exact repeats locally on an active socket and rejects changes until session-wide unsubscribe. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation and use the existing replay failure path.
 
-`tcp/message.rs` decodes business messages for request replies, consumer deliveries and producer pushes. It checks the declared protocol before parsing the body. A missing or unknown protocol produces `Error::Protocol`. A CloudEvent received without the required feature produces `Error::Unsupported`. JSON errors retain their source in `Error::Codec`. Native field validation and unexpected body types produce `Error::InvalidMessage`.
+`tcp/message.rs` decodes business messages for request replies, consumer deliveries and producer pushes. It checks server status first because a rejected push can contain only a command, code and description. On success it checks the declared protocol before parsing the body. A missing or unknown protocol produces `Error::Protocol`. A CloudEvent received without the required feature produces `Error::Unsupported`. JSON errors retain their source in `Error::Codec`. Native field validation and unexpected body types produce `Error::InvalidMessage`.
 
 The socket driver handles framing errors such as invalid magic bytes or a malformed header as connection failures. For a correlated `RESPONSE_TO_CLIENT`, it sends the wire ACK before handing the frame to the requesting future. That future checks the server status and decodes the body. A body error fails only that request. A pushed message reaches the ACK step only after successful decoding and handling.
 
-`tcp/delivery.rs` owns request metadata inheritance, reply encoding and handler dispatch for both kinds of push. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler, reply encoding and socket write failures all trigger session recovery. The failed delivery is left unacknowledged. A handler panic follows the same path. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
+`tcp/delivery.rs` owns request metadata inheritance, reply encoding and handler dispatch for both kinds of push. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler, reply encoding and socket write failures all trigger session recovery. The failed delivery is left unacknowledged. A handler panic follows the same path. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
 
 `DeliveryFailure` distinguishes inbound decoding from later processing. If recovery is disabled or exhausted, `join()` returns the original decoding error. A handler returning its own `Error::Codec` follows the ordinary handler failure path. A successful reconnect discards the previous socket's failure.
 
@@ -187,3 +198,5 @@ The consumer waits for the optional reply and then the ACK to flush on the same 
 Downstream, Runtime `DownStreamMsgContext` looks up uppercase `TTL`, while EventMesh messages carry lowercase `ttl`. The default expiry is 3 seconds. The periodic cleaner can acknowledge and remove the entry before a failed handler disconnects. Sending a longer TTL does not extend this redelivery window on the affected Runtime.
 
 Broadcasts use a driver completion channel to await `Framed::send`, including its socket flush, without waiting for a server ACK. Queue reservation and completion share one control-timeout deadline. A cancelled broadcast still waiting in the outbound queue is skipped; a write already in progress may have reached the server.
+
+The driver checks socket cancellation before each iteration. It polls the outbound queue, incoming frames, pending cancellations and heartbeat fairly so a continuous stream of writes cannot monopolize the loop.

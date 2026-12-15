@@ -221,19 +221,19 @@ impl UserAgent {
     /// the `RSP_IP` CloudEvent extension on every pushed message, so a wrong
     /// value here corrupts tracing/metadata.
     pub fn from_role(
-        identity: &crate::config::Identity,
-        credentials: &crate::config::Credentials,
+        config: &crate::config::TcpConfig,
         group: &str,
-        port: u16,
         purpose: &str,
-    ) -> Self {
-        Self {
+    ) -> crate::Result<Self> {
+        let identity = config.identity();
+        let credentials = config.credentials();
+        Ok(Self {
             env: identity.env().to_string(),
             subsystem: identity.system().to_string(),
             path: String::new(),
-            pid: identity.process_id().parse().unwrap_or(0),
+            pid: config.process_id()?,
             host: identity.ip().to_string(),
-            port: port as i32,
+            port: i32::from(config.endpoint().port()),
             version: "1.0".to_string(),
             username: credentials.username().to_string(),
             password: credentials.password().to_string(),
@@ -242,7 +242,7 @@ impl UserAgent {
             group: group.to_string(),
             purpose: purpose.to_string(),
             unack: 0,
-        }
+        })
     }
 }
 
@@ -354,6 +354,18 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_preserves_representable_process_ids() {
+        use crate::config::{Endpoint, Identity, TcpConfig};
+
+        let endpoint = Endpoint::new("127.0.0.1", 10_000).unwrap();
+        for pid in [i32::MIN, 0, 42, i32::MAX] {
+            let config = TcpConfig::new(endpoint.clone())
+                .with_identity(Identity::default().with_process_id(pid.to_string()));
+            assert_eq!(UserAgent::from_role(&config, "g", "pub").unwrap().pid, pid);
+        }
+    }
 
     /// The Java runtime (Jackson default) serializes `Command` as its enum
     /// constant *name string*, not an ordinal. We must emit the same on the wire.

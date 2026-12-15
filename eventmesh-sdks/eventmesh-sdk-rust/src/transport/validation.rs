@@ -22,6 +22,28 @@
 
 use crate::{Error, EventMeshMessage, Result};
 
+/// The CloudEvents builder accepts extensions even when they would create
+/// duplicate JSON keys or shadow a protobuf attribute.
+#[cfg(feature = "cloud_events")]
+pub(crate) fn is_cloud_event_field(event: &cloudevents::Event, key: &str) -> bool {
+    use cloudevents::{event::SpecVersion, AttributesReader};
+
+    let version = event.specversion();
+    version.attribute_names().contains(&key)
+        || matches!(key, "data" | "data_base64")
+        || (version == SpecVersion::V03 && key == "datacontentencoding")
+}
+
+#[cfg(feature = "cloud_events")]
+pub(crate) fn validate_cloud_event_extension(event: &cloudevents::Event, key: &str) -> Result<()> {
+    if is_cloud_event_field(event, key) {
+        return Err(Error::InvalidMessage(format!(
+            "CloudEvent extension {key:?} conflicts with an envelope field"
+        )));
+    }
+    validate_extension_name(key)
+}
+
 /// Runtime converts custom properties to Java CloudEvent extensions. Validate
 /// only at encoding time so a received key stays readable and is never renamed.
 pub(crate) fn validate_extension_name(key: &str) -> Result<()> {

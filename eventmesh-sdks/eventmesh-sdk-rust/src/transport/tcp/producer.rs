@@ -56,13 +56,7 @@ impl TcpProducer {
     /// The reconnect policy from the config controls automatic reconnection
     /// after I/O failures (enabled by default).
     pub(crate) async fn connect(config: TcpConfig, options: &ProducerOptions) -> Result<Self> {
-        let user_agent = UserAgent::from_role(
-            config.identity(),
-            config.credentials(),
-            options.group(),
-            config.endpoint().port(),
-            "pub",
-        );
+        let user_agent = UserAgent::from_role(&config, options.group(), "pub")?;
         let request_timeout = config.request_timeout();
         let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
 
@@ -133,7 +127,6 @@ impl TcpProducer {
         }
         let package = encode_outbound(&message, Command::RequestToServer)?;
         let response = self.conn.io(package, timeout).await?;
-        message::response_from_pkg(&response).ensure_success("TCP operation failed")?;
         message::decode_message(&response)
     }
 

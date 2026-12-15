@@ -73,14 +73,11 @@ impl SocketDriver<'_> {
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         heartbeat.tick().await;
 
-        loop {
+        // Check cancellation before each turn, but poll the ready queues,
+        // socket and heartbeat fairly even under sustained outbound traffic.
+        while !self.cancel.is_cancelled() {
             tokio::select! {
-                biased;
-
-                _ = self.cancel.cancelled() => {
-                    debug!("socket driver cancelled");
-                    return IoExitReason::Cancelled;
-                }
+                _ = self.cancel.cancelled() => break,
 
                 key = self.channels.pending_cancel_rx.recv() => {
                     if let Some(key) = key {
@@ -152,6 +149,8 @@ impl SocketDriver<'_> {
                 }
             }
         }
+        debug!("socket driver cancelled");
+        IoExitReason::Cancelled
     }
 
     async fn handle_inbound(&mut self, package: Package) -> Option<IoExitReason> {

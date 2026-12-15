@@ -88,6 +88,9 @@ fn encode_message(
 /// Subscribe requests use the open stream. Unsubscribing ends the stream.
 /// Use separate consumers for topics that need independent lifecycles.
 ///
+/// With `cloud_events` enabled, deliveries preserve CloudEvents 0.3 and 1.0
+/// versions. Unknown versions stop the stream with [`Error::Unsupported`].
+///
 /// # Example
 ///
 /// ```no_run
@@ -302,7 +305,8 @@ impl GrpcWebhookConsumer {
     /// Register asynchronous subscriptions to an HTTP webhook URL.
     ///
     /// Topics must be distinct within a batch. Changing an active topic's
-    /// mode or delivery type is unsupported.
+    /// mode, delivery type or URL is unsupported. Use a separate consumer
+    /// group for each independent webhook on the same topic.
     /// The Runtime cannot deliver webhook replies. Any synchronous subscription
     /// rejects the whole registration with [`Error::Unsupported`](crate::Error::Unsupported).
     /// The gRPC webhook sends only the data of a CloudEvent. To receive the
@@ -322,7 +326,8 @@ impl GrpcWebhookConsumer {
 
     /// Remove subscriptions from the same webhook URL used by [`subscribe`](Self::subscribe).
     ///
-    /// Use the original mode and delivery type. For complete cleanup prefer
+    /// For a confirmed topic, a different URL, mode or delivery type returns
+    /// [`Error::InvalidArgument`] before sending the request. For complete cleanup prefer
     /// [`close`](Self::close), which uses the confirmed subscriptions for each URL.
     pub async fn unsubscribe(
         &self,
@@ -476,6 +481,7 @@ pub(crate) fn build_reply(
     use crate::common::ProtocolKey;
 
     let mut event = encode_message(reply, config, DEFAULT_REPLY_PRODUCER_GROUP)?;
+    let request_schema = codec::schema_key(&request.spec_version);
     for (key, value) in &request.attributes {
         match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => continue,
@@ -485,14 +491,25 @@ pub(crate) fn build_reply(
             WireAttribute::Other => {
                 // Status extensions, event time and schema belong to one
                 // particular message. Keep only the responder's own values.
-                if matches!(
-                    key.as_str(),
-                    ProtocolKey::GRPC_RESPONSE_CODE
-                        | ProtocolKey::GRPC_RESPONSE_MESSAGE
-                        | ProtocolKey::GRPC_RESPONSE_TIME
-                        | ProtocolKey::DATA_SCHEMA
-                ) {
+                if key == request_schema
+                    || matches!(
+                        key.as_str(),
+                        ProtocolKey::GRPC_RESPONSE_CODE
+                            | ProtocolKey::GRPC_RESPONSE_MESSAGE
+                            | ProtocolKey::GRPC_RESPONSE_TIME
+                    )
+                {
                     continue;
+                }
+                #[cfg(feature = "cloud_events")]
+                if let Message::CloudEvent(reply) = reply {
+                    // A fresh reply can inherit the topic, but a native request's
+                    // business properties must never replace CloudEvent fields.
+                    if key != ProtocolKey::SUBJECT
+                        && crate::transport::validation::is_cloud_event_field(reply, key)
+                    {
+                        continue;
+                    }
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     event.attributes.entry(key.clone())
@@ -795,6 +812,41 @@ mod tests {
         assert_eq!(
             decoded.data(),
             Some(&Data::Json(serde_json::json!({"accepted": true})))
+        );
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn a_reply_inherits_schemaurl_only_when_it_is_a_business_extension() {
+        use cloudevents::{EventBuilder, EventBuilderV03, EventBuilderV10};
+
+        let request = EventBuilderV03::new()
+            .id("request")
+            .source("urn:orders")
+            .ty("order.requested")
+            .subject("orders")
+            .data_with_schema("text/plain", "https://example.org/request", "ping")
+            .build()
+            .unwrap();
+        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
+        let reply = EventBuilderV10::new()
+            .id("reply")
+            .source("urn:orders")
+            .ty("order.accepted")
+            .data("text/plain", "pong")
+            .build()
+            .unwrap();
+        let result = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        assert_eq!(codec::get_subject(&result), "orders");
+        assert!(!result.attributes.contains_key("schemaurl"));
+
+        let mut request = reply.clone();
+        request.set_extension("schemaurl", "business");
+        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
+        let result = build_reply(&reply.into(), &wire, &config()).unwrap();
+        assert_eq!(
+            crate::proto_gen::attr_as_str(&result.attributes["schemaurl"]),
+            "business"
         );
     }
 

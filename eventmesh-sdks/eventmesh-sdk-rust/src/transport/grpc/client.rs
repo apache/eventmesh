@@ -33,6 +33,22 @@ use crate::proto_gen::{
 /// Message produced by tonic when its local `GrpcTimeout` layer expires.
 const TONIC_TIMEOUT_EXPIRED_MESSAGE: &str = "Timeout expired";
 
+// grpc-timeout has at most eight digits and hours are its largest unit.
+// tonic panics in Request::set_timeout when no such representation exists.
+fn validate_deadline(timeout: Duration) -> std::result::Result<(), String> {
+    if timeout.as_secs() / 3600 > 99_999_999 {
+        return Err("gRPC request timeout must be less than 100000000 hours".into());
+    }
+    Ok(())
+}
+
+fn unary_request<T>(payload: T, timeout: Duration) -> Result<Request<T>> {
+    validate_deadline(timeout).map_err(Error::InvalidArgument)?;
+    let mut request = Request::new(payload);
+    request.set_timeout(timeout);
+    Ok(request)
+}
+
 /// A connection to the EventMesh gRPC server.
 ///
 /// Cheaply cloneable (wraps a multiplexed tonic channel).
@@ -50,6 +66,7 @@ impl ChannelClient {
     }
 
     fn endpoint(config: &GrpcConfig) -> Result<Endpoint> {
+        validate_deadline(config.request_timeout()).map_err(Error::Config)?;
         let uri = format!("http://{}", config.endpoint().authority());
         let endpoint = Endpoint::from_shared(uri.clone())
             .map_err(|e| Error::Config(format!("bad endpoint {uri:?}: {e}")))?
@@ -82,8 +99,7 @@ impl ChannelClient {
         event: PbCloudEvent,
         timeout: Duration,
     ) -> Result<PbCloudEvent> {
-        let mut request = Request::new(event);
-        request.set_timeout(timeout);
+        let request = unary_request(event, timeout)?;
         let mut client = PublisherServiceClient::new(self.channel());
         Self::finish_unary(client.publish(request), timeout).await
     }
@@ -95,8 +111,7 @@ impl ChannelClient {
         events: PbCloudEventBatch,
         timeout: Duration,
     ) -> Result<PbCloudEvent> {
-        let mut request = Request::new(events);
-        request.set_timeout(timeout);
+        let request = unary_request(events, timeout)?;
         let mut client = PublisherServiceClient::new(self.channel());
         Self::finish_unary(client.batch_publish(request), timeout).await
     }
@@ -109,8 +124,7 @@ impl ChannelClient {
         event: PbCloudEvent,
         timeout: Duration,
     ) -> Result<PbCloudEvent> {
-        let mut request = Request::new(event);
-        request.set_timeout(timeout);
+        let request = unary_request(event, timeout)?;
         let mut client = PublisherServiceClient::new(self.channel());
         Self::finish_unary(client.request_reply(request), timeout).await
     }

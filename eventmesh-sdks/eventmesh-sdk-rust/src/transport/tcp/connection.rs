@@ -201,14 +201,18 @@ impl TcpConnection {
         self.io_at_generation(pkg, timeout, None).await
     }
 
-    pub(super) async fn control(&self, pkg: Package) -> Result<Package> {
-        self.io_at_generation(pkg, self.control_timeout, None).await
+    /// A control operation completes only after a successful server response.
+    pub(super) async fn control(&self, pkg: Package) -> Result<()> {
+        self.io_at_generation(pkg, self.control_timeout, None)
+            .await
+            .map(|_| ())
     }
 
     /// Subscription replay is valid only on the socket that requested it.
-    pub(super) async fn replay_control(&self, pkg: Package, generation: u64) -> Result<Package> {
+    pub(super) async fn replay_control(&self, pkg: Package, generation: u64) -> Result<()> {
         self.io_at_generation(pkg, self.control_timeout, Some(generation))
             .await
+            .map(|_| ())
     }
 
     async fn io_at_generation(
@@ -262,7 +266,8 @@ impl TcpConnection {
                 response_tx: tx,
             });
             // Once a mutation is queued the peer may apply it before we see
-            // the ACK. A timeout or dropped future retires only this socket.
+            // the ACK, even when a later step fails on the server. An error
+            // or dropped future retires only this socket.
             // The supervisor will replay the last confirmed subscriptions.
             (expected.is_none()
                 && matches!(
@@ -278,7 +283,7 @@ impl TcpConnection {
         // Wait for the response using the same deadline that bounded queue
         // reservation, so backpressure consumes the caller's timeout budget
         // instead of starting a fresh timer after enqueue.
-        let result = tokio::select! {
+        let response = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(Self::inactive_error()),
             _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout(timeout)),
@@ -288,15 +293,20 @@ impl TcpConnection {
                     "connection task exited while waiting for response".into(),
                 )),
             },
+        }?;
+        // The driver removes the entry before delivering the response.
+        pending_cancellation.disarm();
+        let failure = match response_cmd {
+            Command::ListenResponse => "listen failed",
+            Command::SubscribeResponse => "subscribe failed",
+            Command::UnsubscribeResponse => "unsubscribe failed",
+            _ => return Ok(response),
         };
-        if result.is_ok() {
-            if let Some(guard) = uncertain_subscription {
-                guard.disarm();
-            }
-            // The driver removes the entry before delivering the response.
-            pending_cancellation.disarm();
+        message::response_from_pkg(&response).ensure_success(failure)?;
+        if let Some(guard) = uncertain_subscription {
+            guard.disarm();
         }
-        result
+        Ok(response)
     }
 
     async fn reserve_outbound(
@@ -407,7 +417,7 @@ impl TcpConnection {
         Ok(())
     }
 
-    async fn active_generation(&self) -> Result<u64> {
+    pub(super) async fn active_generation(&self) -> Result<u64> {
         let state = self.state.lock().await;
         if state.is_active() {
             Ok(state.generation)
@@ -865,13 +875,7 @@ mod tests {
             .with_control_timeout(Duration::from_millis(20))
             .with_heartbeat_interval(Duration::from_secs(60))
             .with_reconnect(ReconnectPolicy::default().with_enabled(false));
-        let user_agent = super::super::frame::UserAgent::from_role(
-            config.identity(),
-            config.credentials(),
-            "g",
-            config.endpoint().port(),
-            "pub",
-        );
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
 
         let result = TcpConnection::connect(config, user_agent).await;
         assert!(matches!(
@@ -928,13 +932,7 @@ mod tests {
             .with_control_timeout(Duration::from_secs(1))
             .with_heartbeat_interval(Duration::from_secs(60))
             .with_reconnect(ReconnectPolicy::default().with_enabled(false));
-        let user_agent = super::super::frame::UserAgent::from_role(
-            config.identity(),
-            config.credentials(),
-            "g",
-            config.endpoint().port(),
-            "pub",
-        );
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
         let conn = Arc::new(
             TcpConnection::connect(config, user_agent)
                 .await
@@ -960,6 +958,73 @@ mod tests {
 
         assert!(server.await.expect("server task failed"));
         conn.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ready_ack_and_heartbeat_make_progress_with_a_full_write_queue() {
+        use super::dispatcher::RpcDispatcher;
+        use super::driver::{IoExitReason, SocketDriver};
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let mut peer = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+        let config = TcpConfig::new(Endpoint::new("127.0.0.1", addr.port()).unwrap())
+            .with_heartbeat_interval(Duration::from_secs(1));
+        let (outbound, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (_cancel, pending_cancel_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, _inbound) = mpsc::channel(1);
+        let mut channels = DriverChannels {
+            outbound_rx,
+            pending_cancel_rx,
+            inbound_tx,
+        };
+        let mut dispatcher = RpcDispatcher::new();
+        let (response_tx, mut response) = oneshot::channel();
+        let cmd = Command::AsyncMessageToServerAck;
+        assert!(dispatcher.register(Arc::new((0, cmd, "publish".into())), response_tx));
+        let orphan_responses = AtomicBool::new(false);
+        let driver = SocketDriver {
+            framed: Framed::new(socket, TcpCodec::new()),
+            generation: 0,
+            cancel: CancellationToken::new(),
+            config: &config,
+            channels: &mut channels,
+            dispatcher: &mut dispatcher,
+            deliver_orphan_responses: &orphan_responses,
+        };
+
+        // Start the heartbeat clock, then make all three sources ready
+        // before polling again. Closing the queue bounds the test by frames
+        // instead of CPU speed or the time taken by a load generator.
+        tokio::time::pause();
+        let mut run = Box::pin(driver.run());
+        // Poll through the interval's immediate first tick, which the driver skips.
+        tokio::select! {
+            _ = &mut run => panic!("driver stopped before writes"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        peer.send(Package::new(Header::new(cmd, "publish")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..CHANNEL_CAPACITY {
+            outbound
+                .try_send(OutboundCommand::Send(message::package(
+                    Command::BroadcastMessageToServer,
+                )))
+                .unwrap();
+        }
+        drop(outbound);
+        assert!(matches!(run.await, IoExitReason::AllSendersDropped));
+        response.try_recv().expect("publish ACK starved").unwrap();
+        while let Some(frame) = peer.next().await {
+            if frame.unwrap().header.cmd == Command::HeartbeatRequest {
+                return;
+            }
+        }
+        panic!("heartbeat starved");
     }
 
     #[tokio::test]
@@ -1187,13 +1252,7 @@ mod tests {
                     .with_max_backoff(Duration::from_millis(500)),
             );
 
-        let user_agent = super::super::frame::UserAgent::from_role(
-            config.identity(),
-            config.credentials(),
-            "g",
-            config.endpoint().port(),
-            "pub",
-        );
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
         let conn = TcpConnection::connect(config, user_agent)
             .await
             .expect("initial connect");

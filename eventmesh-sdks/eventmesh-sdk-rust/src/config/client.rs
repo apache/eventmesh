@@ -262,6 +262,10 @@ impl Identity {
     }
 
     /// Override the process identifier sent to EventMesh.
+    ///
+    /// HTTP and gRPC send this identifier as text. TCP HELLO carries a signed
+    /// 32-bit integer. A TCP client rejects identifiers outside that format
+    /// with [`crate::Error::Config`] at construction.
     pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
         self.process_id = process_id.into();
         self
@@ -834,10 +838,18 @@ impl TcpConfig {
     #[cfg(feature = "tcp")]
     pub(crate) fn validate(&self) -> Result<()> {
         self.options.validate()?;
+        self.process_id()?;
         validate_non_zero_duration("TCP heartbeat interval", self.heartbeat_interval)?;
         validate_non_zero_duration("TCP connect timeout", self.connect_timeout)?;
         validate_non_zero_duration("TCP control timeout", self.control_timeout)?;
         self.reconnect.validate()
+    }
+
+    #[cfg(feature = "tcp")]
+    pub(crate) fn process_id(&self) -> Result<i32> {
+        self.identity.process_id().parse().map_err(|_| {
+            Error::Config("TCP process ID must be a signed 32-bit decimal integer".into())
+        })
     }
 
     #[cfg(feature = "tcp")]
@@ -1005,6 +1017,19 @@ mod tests {
             )
             .validate()
             .is_err());
+    }
+
+    #[cfg(all(feature = "http-client", feature = "grpc"))]
+    #[test]
+    fn http_and_grpc_accept_text_process_ids() {
+        let identity = Identity::default().with_process_id("worker-42");
+        let endpoint = Endpoint::new("127.0.0.1", 10_205).unwrap();
+        let grpc = GrpcConfig::new(endpoint.clone()).with_identity(identity.clone());
+        let http = HttpConfig::new(EndpointSet::new([endpoint]).unwrap()).with_identity(identity);
+        grpc.validate().unwrap();
+        http.validate().unwrap();
+        assert_eq!(grpc.identity().process_id(), "worker-42");
+        assert_eq!(http.identity().process_id(), "worker-42");
     }
 
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]

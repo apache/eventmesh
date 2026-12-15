@@ -31,6 +31,9 @@ use crate::transport::grpc::codec;
 use crate::transport::validation::validate_grpc_publish;
 
 /// gRPC publishing capability over a shared channel.
+///
+/// Enable `cloud_events` to publish CloudEvents 0.3 and 1.0. The gRPC
+/// representation preserves each event's declared version and schema.
 pub struct GrpcProducer {
     client: ChannelClient,
     config: GrpcConfig,
@@ -66,6 +69,9 @@ impl GrpcProducer {
     ///
     /// EventMesh and CloudEvents cannot be mixed in one batch because the
     /// Runtime selects one protocol adaptor for the entire batch.
+    /// A receipt confirms that the Runtime accepted the batch. Individual
+    /// broker sends may still fail asynchronously. Use [`Self::publish`] for
+    /// a separate acknowledgement per event.
     pub async fn publish_batch(&self, messages: Vec<Message>) -> Result<PublishReceipt> {
         let kind = messages
             .first()
@@ -96,6 +102,9 @@ impl GrpcProducer {
     /// In a marked business reply, `statuscode` and `responsemessage` are
     /// business attributes. Java may label plain text replies as JSON. In
     /// that case the SDK preserves the CloudEvent's label and text.
+    /// An explicit CloudEvent `ttl` must be an integer number of milliseconds
+    /// in `1..=i32::MAX`. It controls the Runtime's request separately from
+    /// the caller's deadline.
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
         self.request_reply_with_timeout(message, self.config.request_timeout())
             .await
@@ -105,6 +114,7 @@ impl GrpcProducer {
     ///
     /// The reply is decoded as in [`Self::request_reply`]. Expiry is reported
     /// as [`Error::Timeout`](crate::Error::Timeout).
+    /// A zero or unencodable gRPC timeout returns [`Error::InvalidArgument`].
     pub async fn request_reply_with_timeout(
         &self,
         message: Message,
@@ -114,6 +124,10 @@ impl GrpcProducer {
             return Err(Error::InvalidArgument(
                 "request/reply timeout must be greater than zero".into(),
             ));
+        }
+        #[cfg(feature = "cloud_events")]
+        if let Message::CloudEvent(event) = &message {
+            validate_request_ttl(event)?;
         }
         let event = self.encode_publish(&message)?;
         let response = self.client.request_reply(event, timeout).await?;
@@ -132,6 +146,26 @@ impl GrpcProducer {
             }
         }
     }
+}
+
+// Only the request/reply RPC parses the CloudEvent ttl as a Java int.
+#[cfg(feature = "cloud_events")]
+fn validate_request_ttl(event: &cloudevents::Event) -> Result<()> {
+    use cloudevents::event::ExtensionValue;
+
+    let ttl = match event.extension(crate::common::ProtocolKey::TTL) {
+        None => return Ok(()),
+        Some(ExtensionValue::Integer(value)) => i32::try_from(*value).ok(),
+        Some(ExtensionValue::String(value)) => value.parse::<i32>().ok(),
+        Some(ExtensionValue::Boolean(_)) => None,
+    };
+    if !matches!(ttl, Some(1..)) {
+        return Err(Error::InvalidMessage(format!(
+            "gRPC CloudEvent request ttl must be between 1 and {} milliseconds",
+            i32::MAX
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

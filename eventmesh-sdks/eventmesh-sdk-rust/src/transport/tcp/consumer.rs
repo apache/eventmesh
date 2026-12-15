@@ -87,21 +87,14 @@ impl TcpConsumer {
         options: &ConsumerOptions,
         listener: L,
     ) -> Result<Self> {
-        let user_agent = UserAgent::from_role(
-            config.identity(),
-            config.credentials(),
-            options.group(),
-            config.endpoint().port(),
-            "sub",
-        );
+        let user_agent = UserAgent::from_role(&config, options.group(), "sub")?;
         let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
 
         let shutdown = CancellationToken::new();
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
 
         // Send LISTEN_REQUEST and verify it succeeds.
-        let listen_resp = conn.control(message::listen()).await?;
-        message::response_from_pkg(&listen_resp).ensure_success("listen failed")?;
+        conn.control(message::listen()).await?;
         debug!("LISTEN ok, entering receive loop");
 
         // Take the inbound receiver (only available once).
@@ -138,9 +131,10 @@ impl TcpConsumer {
     ///
     /// Repeating the same subscription is idempotent. Changing an active
     /// topic's mode or delivery type requires [`Self::unsubscribe_all`] first.
-    /// TCP broadcasts cannot be synchronous. If a queued change times out or
-    /// is cancelled, its session closes. The configured reconnect policy
-    /// applies and only confirmed subscriptions are restored.
+    /// TCP broadcasts cannot be synchronous. If a queued change is rejected,
+    /// times out or is cancelled, its session closes. Reconnection restores
+    /// only confirmed subscriptions. Repeating a subscription while the socket
+    /// is inactive returns [`Error::ChannelClosed`].
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         let mut subscriptions = self.subscriptions.lock().await;
@@ -158,7 +152,7 @@ impl TcpConsumer {
             .find(|item| item.topic == subscription.topic)
         {
             return if existing == &subscription {
-                Ok(())
+                self.conn.active_generation().await.map(|_| ())
             } else {
                 Err(Error::Unsupported(
                     "cannot change an active TCP subscription without unsubscribe_all".into(),
@@ -166,8 +160,7 @@ impl TcpConsumer {
             };
         }
         let package = message::subscribe(std::slice::from_ref(&subscription));
-        let response = self.conn.control(package).await?;
-        message::response_from_pkg(&response).ensure_success("subscribe failed")?;
+        self.conn.control(package).await?;
         subscriptions.push(subscription);
         Ok(())
     }
@@ -176,7 +169,7 @@ impl TcpConsumer {
     ///
     /// The Java Runtime ignores the unsubscribe body and clears the entire
     /// session. Failed requests keep local subscriptions available for replay.
-    /// Cancelling a queued request or waiting past its timeout closes that
+    /// Rejection, timeout or cancellation of a queued request closes that
     /// session and applies the configured reconnect policy.
     pub async fn unsubscribe_all(&self) -> Result<()> {
         let mut subscriptions = self.subscriptions.lock().await;
@@ -186,8 +179,7 @@ impl TcpConsumer {
                 "TCP consumer has no active subscriptions".into(),
             ));
         }
-        let response = self.conn.control(message::unsubscribe()).await?;
-        message::response_from_pkg(&response).ensure_success("unsubscribe failed")?;
+        self.conn.control(message::unsubscribe()).await?;
         subscriptions.clear();
         Ok(())
     }
@@ -211,9 +203,9 @@ impl TcpConsumer {
     /// Wait for shutdown and report terminal task or transport failures.
     ///
     /// A server redirect ends the session and reports the target in [`Error::Tcp`].
-    /// If delivery decoding fails and reconnect is disabled or exhausted,
-    /// this returns the original decoding error. A successful reconnect
-    /// clears the failed socket's error.
+    /// If reconnect is disabled or exhausted, this returns the original
+    /// [`Error::Server`] for a rejected push or the decoding error for a
+    /// malformed push. A successful reconnect clears the failed socket's error.
     /// Cancelling this wait preserves task ownership and pending failures.
     /// Call `join()` again to finish waiting, or drop the consumer to abort.
     pub async fn join(&self) -> Result<()> {
@@ -335,8 +327,7 @@ async fn replay_subscriptions(
     let subscriptions = subscriptions.lock().await;
     for item in subscriptions.iter() {
         let package = message::subscribe(std::slice::from_ref(item));
-        let response = conn
-            .replay_control(package, generation)
+        conn.replay_control(package, generation)
             .await
             .map_err(|error| {
                 Error::Tcp(format!(
@@ -344,22 +335,10 @@ async fn replay_subscriptions(
                     item.topic
                 ))
             })?;
-        message::response_from_pkg(&response)
-            .ensure_success("subscribe failed")
-            .map_err(|error| {
-                Error::Tcp(format!(
-                    "re-subscribe after reconnect rejected for topic {:?}: {error}",
-                    item.topic
-                ))
-            })?;
     }
-    let response = conn
-        .replay_control(message::listen(), generation)
+    conn.replay_control(message::listen(), generation)
         .await
-        .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect failed: {error}")))?;
-    message::response_from_pkg(&response)
-        .ensure_success("listen failed")
-        .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect rejected: {error}")))
+        .map_err(|error| Error::Tcp(format!("re-LISTEN after reconnect failed: {error}")))
 }
 
 #[cfg(test)]
@@ -973,6 +952,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_push_preserves_the_server_error_without_ack() {
+        let mut header = Header::new(Command::AsyncMessageToClient, "rejected");
+        header.code = 1;
+        header.desc = Some("conversion failed".into());
+        let (consumer, _listener) = consume_failed_delivery(
+            ReconnectPolicy::default().with_enabled(false),
+            Package::new(header),
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Server { code: 1, message } if message == "conversion failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn malformed_delivery_preserves_the_decode_error_without_ack() {
         let mut header = Header::new(Command::AsyncMessageToClient, "broken");
         header.set_property("protocoltype", "eventmeshmessage");
@@ -1254,7 +1253,7 @@ mod tests {
         )
         .unwrap();
         let mut reply = Message::from(reply);
-        inherit_request_metadata(&mut reply, &Message::from(request)).unwrap();
+        inherit_request_metadata(&mut reply, (&Message::from(request)).into()).unwrap();
         let pkg = encode_reply(&reply).expect("encode reply");
         let encoded = message::parse_message(&pkg.body).expect("decode reply");
 
@@ -1288,7 +1287,7 @@ mod tests {
             .expect("build reply");
 
         let mut reply = Message::from(reply);
-        inherit_request_metadata(&mut reply, &Message::from(request)).unwrap();
+        inherit_request_metadata(&mut reply, (&Message::from(request)).into()).unwrap();
         assert_eq!(
             match reply {
                 Message::CloudEvent(reply) => reply.extension("cluster").unwrap().to_string(),
@@ -1298,24 +1297,58 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum MutationFailure {
+        Cancel,
+        Timeout,
+        Rejected,
+    }
+
     #[tokio::test]
     async fn cancelled_subscribe_discards_early_push_and_replays_confirmed_topics() {
-        uncertain_subscription(Command::SubscribeRequest, true, short_reconnect_policy()).await;
+        uncertain_subscription(
+            Command::SubscribeRequest,
+            MutationFailure::Cancel,
+            short_reconnect_policy(),
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn timed_out_unsubscribe_discards_early_push_and_replays_confirmed_topics() {
-        uncertain_subscription(Command::UnsubscribeRequest, false, short_reconnect_policy()).await;
+        uncertain_subscription(
+            Command::UnsubscribeRequest,
+            MutationFailure::Timeout,
+            short_reconnect_policy(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejected_mutations_discard_early_push_and_replay_confirmed_topics() {
+        for command in [Command::SubscribeRequest, Command::UnsubscribeRequest] {
+            uncertain_subscription(command, MutationFailure::Rejected, short_reconnect_policy())
+                .await;
+        }
     }
 
     #[tokio::test]
     async fn uncertain_mutations_stop_the_consumer_when_reconnect_is_disabled() {
         let disabled = ReconnectPolicy::default().with_enabled(false);
-        uncertain_subscription(Command::SubscribeRequest, false, disabled.clone()).await;
-        uncertain_subscription(Command::UnsubscribeRequest, true, disabled).await;
+        for (command, failure) in [
+            (Command::SubscribeRequest, MutationFailure::Timeout),
+            (Command::UnsubscribeRequest, MutationFailure::Cancel),
+            (Command::UnsubscribeRequest, MutationFailure::Rejected),
+        ] {
+            uncertain_subscription(command, failure, disabled.clone()).await;
+        }
     }
 
-    async fn uncertain_subscription(command: Command, cancel: bool, policy: ReconnectPolicy) {
+    async fn uncertain_subscription(
+        command: Command,
+        failure: MutationFailure,
+        policy: ReconnectPolicy,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
@@ -1350,7 +1383,18 @@ mod tests {
                 .unwrap();
             let response = first.next().await.unwrap().unwrap();
             assert_eq!(response.header.cmd, Command::ServerGoodbyeResponse);
-            seen_tx.send(()).unwrap();
+            if matches!(failure, MutationFailure::Rejected) {
+                let response = match command {
+                    Command::SubscribeRequest => Command::SubscribeResponse,
+                    _ => Command::UnsubscribeResponse,
+                };
+                let mut rejected = Header::new(response, mutation.header.seq.unwrap());
+                rejected.code = 1;
+                rejected.desc = Some("partial failure".into());
+                first.send(Package::new(rejected)).await.unwrap();
+            } else {
+                seen_tx.send(()).unwrap();
+            }
             assert!(
                 !matches!(first.next().await, Some(Ok(_))),
                 "unexpected ACK on retired socket"
@@ -1405,14 +1449,25 @@ mod tests {
                 _ => consumer.unsubscribe_all().await,
             }
         });
-        tokio::select! {
-            result = &mut mutation => panic!("mutation finished before peer read it: {result:?}"),
-            seen = seen_rx => seen.unwrap(),
-        }
-        if cancel {
-            drop(mutation);
-        } else {
-            assert!(matches!(mutation.await, Err(Error::Timeout(_))));
+        match failure {
+            MutationFailure::Rejected => {
+                assert!(
+                    matches!(mutation.await, Err(Error::Server { code: 1, message }) if message == "partial failure")
+                );
+                // A repeated subscription must not succeed from the old cache.
+                assert!(matches!(
+                    consumer.subscribe(Subscription::new("confirmed")).await,
+                    Err(Error::ChannelClosed(_))
+                ));
+            }
+            MutationFailure::Cancel => {
+                tokio::select! {
+                    result = &mut mutation => panic!("mutation finished before peer read it: {result:?}"),
+                    seen = seen_rx => seen.unwrap(),
+                }
+                drop(mutation);
+            }
+            MutationFailure::Timeout => assert!(matches!(mutation.await, Err(Error::Timeout(_)))),
         }
         let _socket = tokio::time::timeout(Duration::from_secs(3), server)
             .await

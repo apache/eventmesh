@@ -63,8 +63,9 @@ pub enum Message {
 
 /// Confirmation returned by a successful EventMesh publish operation.
 ///
-/// A broker-side rejection is returned as [`crate::Error::Server`], so a
-/// receipt always represents an accepted operation.
+/// EventMesh reports explicit rejections as [`crate::Error::Server`].
+/// For gRPC batch publishes this confirms that the Runtime accepted the
+/// batch. Individual broker writes can still fail asynchronously.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishReceipt {
     /// The server's acknowledgement code (normally zero).

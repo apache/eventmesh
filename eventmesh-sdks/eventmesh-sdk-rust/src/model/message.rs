@@ -297,6 +297,7 @@ mod tests {
     fn business_properties_reject_reserved_metadata() {
         for key in [
             "ttl",
+            "timeout",
             "protocoldesc",
             "sys",
             "passwd",

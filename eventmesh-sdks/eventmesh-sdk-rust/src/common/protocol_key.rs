@@ -63,6 +63,7 @@ impl ProtocolKey {
     // ---- CloudEvents spec attributes (lowercased for the attributes map) ----
     pub const DATA_CONTENT_TYPE: &str = "datacontenttype";
     pub const DATA_SCHEMA: &str = "dataschema";
+    pub const SCHEMA_URL: &str = "schemaurl";
     pub const SUBJECT: &str = "subject";
     #[cfg(feature = "cloud_events")]
     pub const TIME: &str = "time";

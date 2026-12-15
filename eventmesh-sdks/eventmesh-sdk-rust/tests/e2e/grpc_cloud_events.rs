@@ -95,6 +95,48 @@ async fn grpc_publish_cloud_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn grpc_cloud_event_v03_preserves_version_and_schema() {
+    use cloudevents::{event::SpecVersion, EventBuilderV03};
+
+    require_runtime!();
+    let topic = unique_topic("grpc-ce-03");
+    ensure_topic(&topic).await;
+    let (tx, mut receiver) = mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic)],
+        CloudEventListener(tx),
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+
+    let event = EventBuilderV03::new()
+        .id("grpc-ce-03")
+        .source("urn:rust:grpc")
+        .ty("test.legacy")
+        .subject(&topic)
+        .data_with_schema("text/plain", "https://example.com/schema", "order")
+        .build()
+        .unwrap();
+    grpc_producer()
+        .await
+        .publish(event.clone().into())
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
+        .await
+        .expect("gRPC CloudEvent 0.3 delivery timed out")
+        .expect("CloudEvent handler channel closed");
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+    assert_eq!(received.specversion(), SpecVersion::V03);
+    assert_eq!(received.dataschema(), event.dataschema());
+    assert_eq!(received.data(), event.data());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn grpc_cloud_event_payload_variants_match_runtime_validation() {
     use prost::Message as _;
 

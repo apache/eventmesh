@@ -8,11 +8,11 @@ Each example is a small executable with one responsibility. They use the default
 | gRPC | `grpc_consumer` | Stream consumption with `MessageHandler` | `cargo run --example grpc_consumer --features grpc` |
 | gRPC | `grpc_webhook_consumer` | Register an application-owned webhook and explicitly unregister it on exit | `cargo run --example grpc_webhook_consumer --features grpc` |
 | gRPC | `grpc_producer_cloud_events` | Publish a CloudEvent | `cargo run --example grpc_producer_cloud_events --features grpc,cloud_events` |
-| gRPC | `grpc_batch` | Publish several native messages with one batch RPC | `cargo run --example grpc_batch --features grpc` |
+| gRPC | `grpc_batch` | Submit a batch and check Runtime acceptance | `cargo run --example grpc_batch --features grpc` |
 | gRPC | `grpc_request_reply` | Run a synchronous subscriber and complete request/reply | `cargo run --example grpc_request_reply --features grpc` |
 | HTTP | `http_producer` | Publish over HTTP | `cargo run --example http_producer --features http-client` |
 | HTTP | `http_producer_cloud_events` | Publish a CloudEvent over HTTP | `cargo run --example http_producer_cloud_events --features http-client,cloud_events` |
-| HTTP | `http_consumer_server` | SDK-managed axum callback with a `Result<()>` notification handler | `cargo run --example http_consumer_server --features http-server` |
+| HTTP | `http_consumer_server` | SDK-managed axum callback with a custom form size limit and a `Result<()>` notification handler | `cargo run --example http_consumer_server --features http-server` |
 | HTTP | `http_consumer_custom` | Application-owned axum webhook endpoint | `cargo run --example http_consumer_custom --features http-server` |
 | TCP | `tcp_producer` | Connected TCP publish | `cargo run --example tcp_producer --features tcp` |
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |

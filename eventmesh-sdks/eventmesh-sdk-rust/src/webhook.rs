@@ -44,12 +44,16 @@ where
     }
 }
 
+#[cfg(feature = "http-server")]
+pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 /// Network settings for an SDK-managed HTTP webhook consumer.
 #[cfg(feature = "http-server")]
 #[derive(Debug, Clone)]
 pub struct WebhookOptions {
     bind_addr: std::net::SocketAddr,
     advertise_url: Option<String>,
+    pub(crate) max_body_bytes: usize,
 }
 
 #[cfg(feature = "http-server")]
@@ -59,6 +63,7 @@ impl WebhookOptions {
         Self {
             bind_addr,
             advertise_url: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
 
@@ -68,6 +73,14 @@ impl WebhookOptions {
     /// runs in a container or on another host.
     pub fn with_advertise_url(mut self, url: impl Into<String>) -> Self {
         self.advertise_url = Some(url.into());
+        self
+    }
+
+    /// Limit the complete form-encoded callback body in bytes (default 2 MiB).
+    /// Include metadata and percent-encoding overhead when sizing this limit.
+    /// Larger requests receive HTTP 413 before the handler runs.
+    pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = bytes;
         self
     }
 

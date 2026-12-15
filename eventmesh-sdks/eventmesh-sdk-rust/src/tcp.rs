@@ -91,6 +91,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tcp_rejects_process_ids_that_cannot_be_encoded_in_hello() {
+        let config = TcpConfig::new(Endpoint::new("127.0.0.1", 10_000).unwrap());
+        for pid in ["", "worker-42", "2147483648", "-2147483649"] {
+            let identity = crate::config::Identity::default().with_process_id(pid);
+            assert!(
+                matches!(
+                    TcpClient::new(config.clone().with_identity(identity)),
+                    Err(Error::Config(message)) if message.contains("process ID")
+                ),
+                "{pid:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn publishing_operations_reject_invalid_payloads_before_sending() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

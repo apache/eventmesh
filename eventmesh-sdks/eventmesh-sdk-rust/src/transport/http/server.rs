@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::{routing::post, Router};
+use axum::{extract::DefaultBodyLimit, routing::post, Router};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -53,6 +53,7 @@ pub struct WebhookServer {
     addr: SocketAddr,
     listener: tokio::net::TcpListener,
     advertise_url: Option<String>,
+    max_body_bytes: usize,
     shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
 }
 
@@ -84,6 +85,7 @@ impl WebhookServer {
             addr,
             listener,
             advertise_url: None,
+            max_body_bytes: crate::webhook::DEFAULT_MAX_BODY_BYTES,
             shutdown: None,
         })
     }
@@ -110,6 +112,14 @@ impl WebhookServer {
         self
     }
 
+    /// Limit the complete form-encoded callback body in bytes (default 2 MiB).
+    /// Larger requests receive HTTP 413 before the handler runs. For a managed
+    /// consumer, use [`crate::webhook::WebhookOptions::with_max_body_bytes`].
+    pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body_bytes = bytes;
+        self
+    }
+
     /// Attach a graceful shutdown signal. When `signal` resolves, the server
     /// stops accepting new connections and drains active ones.
     pub fn with_graceful_shutdown(
@@ -131,12 +141,14 @@ impl IntoFuture for WebhookServer {
             addr,
             listener,
             advertise_url: _,
+            max_body_bytes,
             shutdown,
         } = self;
 
         Box::pin(async move {
             info!("webhook server listening on http://{addr}{DEFAULT_WEBHOOK_PATH}");
 
+            let router = router.layer(DefaultBodyLimit::max(max_body_bytes));
             let serve = axum::serve(listener, router);
             let result = if let Some(signal) = shutdown {
                 serve.with_graceful_shutdown(signal).await

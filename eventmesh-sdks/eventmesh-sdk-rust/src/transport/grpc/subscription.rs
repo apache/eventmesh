@@ -186,7 +186,17 @@ impl Subscriptions {
         let mut batches = self.active().await?;
         for batch in &*batches {
             for item in &items {
-                if batch.topics.get(&item.topic).is_some_and(|old| old != item) {
+                let Some(old) = batch.topics.get(&item.topic) else {
+                    continue;
+                };
+                // The Runtime refreshes only the first URL for a client and topic.
+                if batch.target.url() != url.as_deref() {
+                    return Err(Error::Unsupported(format!(
+                        "gRPC topic {:?} already has a webhook URL. Use a separate consumer group for another callback",
+                        item.topic
+                    )));
+                }
+                if old != item {
                     return Err(Error::Unsupported(format!(
                         "cannot change the mode or delivery type for active gRPC topic {:?}",
                         item.topic
@@ -250,12 +260,13 @@ impl Subscriptions {
         validate_batch(&items)?;
         crate::webhook::validate_webhook_url(&url)?;
         let mut batches = self.active().await?;
-        let batch = batches
-            .iter_mut()
-            .find(|batch| batch.target.url() == Some(&url));
-        if let Some(batch) = &batch {
+        for batch in &*batches {
             for item in &items {
-                if batch.topics.get(&item.topic).is_some_and(|old| old != item) {
+                if batch
+                    .topics
+                    .get(&item.topic)
+                    .is_some_and(|old| old != item || batch.target.url() != Some(url.as_str()))
+                {
                     return Err(Error::InvalidArgument(format!(
                         "subscription {item} does not match the registered webhook"
                     )));
@@ -265,7 +276,10 @@ impl Subscriptions {
         // Allow explicit cleanup even if a previous subscribe timed out before
         // confirmation. Only confirmed removals change the local records.
         self.unregister(Some(&url), &items).await?;
-        if let Some(batch) = batch {
+        if let Some(batch) = batches
+            .iter_mut()
+            .find(|batch| batch.target.url() == Some(&url))
+        {
             for item in items {
                 batch.topics.remove(&item.topic);
             }

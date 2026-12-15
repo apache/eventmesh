@@ -33,7 +33,8 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
     match key {
         "protocoltype" | "protocolversion" | "protocoldesc" | "code" | "version" | "env"
         | "idc" | "ip" | "pid" | "sys" | "username" | "passwd" | "token" | "language"
-        | "producergroup" => WireAttribute::Transport,
+        // Runtime reads timeout as the HTTP push deadline, independently of ttl.
+        | "producergroup" | "timeout" => WireAttribute::Transport,
         "queueid"
         | "queueoffset"
         | "destination"

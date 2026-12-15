@@ -40,21 +40,61 @@ pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
     }
 }
 
-pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -> Result<()> {
+/// Retain the request route while the handler owns the message. The payload
+/// can be several MiB and is never needed to construct a reply.
+pub(crate) enum RequestMetadata {
+    Native {
+        #[cfg(feature = "cloud_events")]
+        topic: String,
+        attributes: std::collections::HashMap<String, String>,
+    },
+    #[cfg(feature = "cloud_events")]
+    CloudEvent {
+        subject: Option<String>,
+        extensions: Vec<(String, cloudevents::event::ExtensionValue)>,
+    },
+}
+
+impl From<&Message> for RequestMetadata {
+    fn from(request: &Message) -> Self {
+        match request {
+            Message::EventMesh(message) => Self::Native {
+                #[cfg(feature = "cloud_events")]
+                topic: message.topic().to_owned(),
+                attributes: native_reply_attributes(message),
+            },
+            #[cfg(feature = "cloud_events")]
+            Message::CloudEvent(event) => {
+                use cloudevents::AttributesReader;
+
+                Self::CloudEvent {
+                    subject: event.subject().map(str::to_owned),
+                    extensions: event
+                        .iter_extensions()
+                        .map(|(key, value)| (key.to_owned(), value.clone()))
+                        .collect(),
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn inherit_request_metadata(
+    reply: &mut Message,
+    request: RequestMetadata,
+) -> Result<()> {
     use crate::common::metadata::is_reserved_property;
     #[cfg(feature = "cloud_events")]
     use crate::common::metadata::{classify, WireAttribute};
 
     match reply {
         Message::EventMesh(reply) => {
-            // Only metadata crosses dialects. The original payload and the
-            // reply's chosen representation never participate in conversion.
             let mut attributes = match request {
-                Message::EventMesh(request) => native_reply_attributes(request),
+                RequestMetadata::Native { attributes, .. } => attributes,
                 #[cfg(feature = "cloud_events")]
-                Message::CloudEvent(request) => request
-                    .iter_extensions()
-                    .map(|(key, value)| (key.to_owned(), value.to_string()))
+                RequestMetadata::CloudEvent { extensions, .. } => extensions
+                    .into_iter()
+                    .map(|(key, value)| (key, value.to_string()))
                     .collect(),
             };
             let ttl = crate::transport::metadata::take_wire_ttl(&mut attributes)?;
@@ -79,14 +119,15 @@ pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -
         }
         #[cfg(feature = "cloud_events")]
         Message::CloudEvent(reply) => {
+            use crate::transport::validation::is_cloud_event_field;
             use cloudevents::{AttributesReader, AttributesWriter};
 
             // Java needs a topic before it can apply the broker reply route.
             // Leave the handler's payload and explicit subject untouched.
             if reply.subject().is_none() {
-                let topic = match request {
-                    Message::EventMesh(message) => Some(message.topic()),
-                    Message::CloudEvent(event) => event.subject(),
+                let topic = match &request {
+                    RequestMetadata::Native { topic, .. } => Some(topic.as_str()),
+                    RequestMetadata::CloudEvent { subject, .. } => subject.as_deref(),
                 };
                 reply.set_subject(topic);
             }
@@ -100,23 +141,25 @@ pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -
             for key in stale {
                 reply.remove_extension(&key);
             }
+            let mut inherit = |key: String, value: cloudevents::event::ExtensionValue| {
+                if is_cloud_event_field(reply, &key) {
+                    return;
+                }
+                match classify(&key) {
+                    WireAttribute::Transport | WireAttribute::Storage => {}
+                    WireAttribute::Other if reply.extension(&key).is_some() => {}
+                    _ => reply.set_extension(&key, value),
+                }
+            };
             match request {
-                Message::EventMesh(request) => {
-                    for (key, value) in native_reply_attributes(request) {
-                        if classify(&key) == WireAttribute::ReplyRoute
-                            || reply.extension(&key).is_none()
-                        {
-                            reply.set_extension(&key, value);
-                        }
+                RequestMetadata::Native { attributes, .. } => {
+                    for (key, value) in attributes {
+                        inherit(key, value.into());
                     }
                 }
-                Message::CloudEvent(request) => {
-                    for (key, value) in request.iter_extensions() {
-                        match classify(key) {
-                            WireAttribute::Transport | WireAttribute::Storage => continue,
-                            WireAttribute::Other if reply.extension(key).is_some() => continue,
-                            _ => reply.set_extension(key, value.clone()),
-                        }
+                RequestMetadata::CloudEvent { extensions, .. } => {
+                    for (key, value) in extensions {
+                        inherit(key, value);
                     }
                 }
             }
@@ -160,8 +203,8 @@ pub(super) async fn dispatch<H: MessageHandler>(
         return Ok(());
     }
     let message = message::decode_message(&delivery.package).map_err(DeliveryFailure::Decode)?;
-    let request =
-        (delivery.package.header.cmd == Command::RequestToClient).then(|| message.clone());
+    let request = (delivery.package.header.cmd == Command::RequestToClient)
+        .then(|| RequestMetadata::from(&message));
     let handled = AssertUnwindSafe(async { handler.handle(message).await })
         .catch_unwind()
         .await;
@@ -185,7 +228,7 @@ pub(super) async fn dispatch<H: MessageHandler>(
         .into());
     }
     let reply = if let Some(mut reply) = reply {
-        if let Some(request) = request.as_ref() {
+        if let Some(request) = request {
             inherit_request_metadata(&mut reply, request)?;
         }
         Some(encode_reply(&reply)?)
@@ -232,7 +275,7 @@ mod tests {
             Message::CloudEvent(request),
         ] {
             let mut reply = Message::CloudEvent(event.clone());
-            inherit_request_metadata(&mut reply, &original).unwrap();
+            inherit_request_metadata(&mut reply, (&original).into()).unwrap();
             let wire = encode_reply(&reply).unwrap();
             let decoded = message::parse_cloud_event(&wire.body).unwrap();
             assert_eq!(decoded.subject(), Some("orders"));
@@ -245,7 +288,8 @@ mod tests {
         let request = message::parse_message(&super::super::frame::PackageBody::Text(
             serde_json::json!({
                 "topic": "requests", "body": "request",
-                "properties": {"ttl": "5000", "cluster": "current", "custom": "request"}
+                "properties": {"ttl": "5000", "cluster": "current", "custom": "request",
+                    "data": "original request property", "data_base64": "conflict"}
             })
             .to_string(),
         ))
@@ -263,11 +307,13 @@ mod tests {
             .unwrap();
         let mut reply = Message::CloudEvent(event.clone());
 
-        inherit_request_metadata(&mut reply, &Message::EventMesh(request)).unwrap();
+        inherit_request_metadata(&mut reply, (&Message::EventMesh(request)).into()).unwrap();
         let Message::CloudEvent(reply) = reply else {
             panic!("reply dialect changed")
         };
         assert_eq!(reply.data(), event.data());
+        assert!(reply.extension("data").is_none());
+        assert!(reply.extension("data_base64").is_none());
         assert!(matches!(reply.data(), Some(Data::Binary(bytes)) if bytes == &[0, 255, 128]));
         assert_eq!(reply.id(), event.id());
         assert_eq!(reply.source(), event.source());
@@ -300,7 +346,7 @@ mod tests {
             .unwrap();
         let mut reply = Message::EventMesh(native);
 
-        inherit_request_metadata(&mut reply, &Message::CloudEvent(request)).unwrap();
+        inherit_request_metadata(&mut reply, (&Message::CloudEvent(request)).into()).unwrap();
         let Message::EventMesh(reply) = reply else {
             panic!("reply dialect changed")
         };

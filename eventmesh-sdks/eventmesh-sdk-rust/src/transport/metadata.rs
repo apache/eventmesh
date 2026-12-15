@@ -136,7 +136,7 @@ pub(crate) fn outbound_cloud_event(
         if remove {
             outbound.remove_extension(key);
         } else {
-            super::validate_extension_name(key)?;
+            super::validation::validate_cloud_event_extension(event, key)?;
         }
     }
     Ok(outbound)

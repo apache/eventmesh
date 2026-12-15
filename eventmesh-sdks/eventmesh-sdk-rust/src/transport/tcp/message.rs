@@ -254,6 +254,9 @@ pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
 /// Decode a business frame using the dialect advertised by the sender.
 /// Control frames do not require a protocol type and bypass this decoder.
 pub(crate) fn decode_message(pkg: &Package) -> Result<Message> {
+    // Runtime can signal a failed push with only the original command,
+    // status and description. Check that status before requiring a dialect.
+    response_from_pkg(pkg).ensure_success("TCP operation failed")?;
     match pkg.header.get_string_property(PROTOCOL_TYPE_KEY) {
         Some(EM_MESSAGE_PROTOCOL) => {
             let mut message = parse_message(&pkg.body)?;

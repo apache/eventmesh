@@ -34,9 +34,8 @@
 //!   [`PushMessageRequestBody`].
 //! - [`PushMessageRequestBody::to_message`] — decode it with the request
 //!   headers into a [`Message`], preserving its EventMesh or CloudEvents dialect.
-//! - [`WebhookReply`] — the JSON acknowledgment the runtime expects
-//!   ([`WebhookReply::ok()`] returns `retCode: 1`; the runtime also accepts
-//!   `retCode: 0`. A non-zero code other than 1 requests retry).
+//! - [`WebhookReply`] — acknowledge delivery with [`WebhookReply::ok()`]
+//!   (code 1) or request redelivery with [`WebhookReply::retry`] (code 2).
 //!
 //! See the `http_consumer_custom` example for a complete, runnable version.
 
@@ -207,23 +206,8 @@ impl PushMessageRequestBody {
                 })
             })
             .transpose()?;
-        let extensions = self
-            .extfields
-            .as_deref()
-            .filter(|fields| !fields.trim().is_empty())
-            .map(|fields| {
-                serde_json::from_str::<HashMap<String, String>>(fields).map_err(|error| {
-                    Error::Protocol {
-                        transport: "http",
-                        message: format!("failed to parse extFields JSON: {error}"),
-                    }
-                })
-            })
-            .transpose()?;
-        let extension_protocol_type = extensions
-            .as_ref()
-            .and_then(|fields| fields.get("protocoltype"))
-            .map(String::as_str);
+        let extensions = self.extensions()?;
+        let extension_protocol_type = extensions.get("protocoltype").map(String::as_str);
 
         if let (Some(header), Some(extension)) = (header_protocol_type, extension_protocol_type) {
             if header != extension {
@@ -253,8 +237,7 @@ impl PushMessageRequestBody {
                     .get("protocoldesc")
                     .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT)
                     || extensions
-                        .as_ref()
-                        .and_then(|fields| fields.get("protocoldesc"))
+                        .get("protocoldesc")
                         .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT);
                 // The data can itself be a CloudEvent. Do not mistake a
                 // nested event for the missing outer envelope.
@@ -281,7 +264,7 @@ impl PushMessageRequestBody {
             });
         }
 
-        let mut message = self.to_event_mesh_message()?;
+        let mut message = self.native_message(extensions)?;
         if let Some(context) = message.delivery_context.as_mut() {
             for (key, value) in headers {
                 if let Ok(value) = value.to_str() {
@@ -308,21 +291,24 @@ impl PushMessageRequestBody {
     /// in `extFields`. With RocketMQ, Runtime can omit it from native HTTP
     /// callbacks. The HTTP request content type describes the form itself.
     pub fn to_event_mesh_message(&self) -> Result<EventMeshMessage> {
+        self.native_message(self.extensions()?)
+    }
+
+    fn extensions(&self) -> Result<HashMap<String, String>> {
+        match self.extfields.as_deref().map(str::trim) {
+            None | Some("") => Ok(HashMap::new()),
+            Some(fields) => serde_json::from_str(fields).map_err(|error| Error::Protocol {
+                transport: "http",
+                message: format!("failed to parse extFields JSON: {error}"),
+            }),
+        }
+    }
+
+    fn native_message(&self, props: HashMap<String, String>) -> Result<EventMeshMessage> {
         let topic = self
             .topic
             .clone()
             .ok_or_else(|| Error::InvalidMessage("topic is required".into()))?;
-        let mut props = HashMap::new();
-        if let Some(ext) = &self.extfields {
-            let trimmed = ext.trim();
-            if !trimmed.is_empty() {
-                props = serde_json::from_str(trimmed).map_err(|e| Error::Protocol {
-                    transport: "http",
-                    message: format!("failed to parse extFields JSON: {e}"),
-                })?;
-            }
-        }
-
         let mut builder = EventMeshMessage::builder()
             .topic(topic)
             .content(self.content.clone());
@@ -739,6 +725,30 @@ mod tests {
         let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
         assert_eq!(props.get("key1"), Some(&"val1".to_string()));
         assert_eq!(props.get("key2"), Some(&"val2".to_string()));
+    }
+
+    #[test]
+    fn delivery_timeout_is_never_forwarded_as_a_business_property() {
+        let form = form_encode(&[
+            ("topic".into(), "orders".into()),
+            ("content".into(), "created".into()),
+            ("extFields".into(), r#"{"timeout":"2147483648"}"#.into()),
+        ]);
+        let push = parse_push_body(&form).unwrap();
+        let message = push
+            .to_message(&HeaderMap::new())
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        assert_eq!(message.get_prop("timeout"), None);
+        assert_eq!(
+            message.delivery_context().unwrap().attribute("timeout"),
+            Some("2147483648")
+        );
+        assert_eq!(message.ttl_millis(), None);
+        assert!(!encode_publish(&message, "group")
+            .iter()
+            .any(|(k, _)| k == "extFields"));
     }
 
     #[test]

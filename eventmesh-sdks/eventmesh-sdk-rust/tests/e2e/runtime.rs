@@ -288,13 +288,21 @@ fn wait_for_admin(timeout: Duration) -> bool {
     false
 }
 
-/// Try a single TCP connect to the admin port within `per_attempt` (capped).
+/// Try the admin addresses for this host within one capped connection budget.
 fn probe_admin(per_attempt: Duration) -> bool {
-    use std::net::TcpStream;
+    use std::net::{TcpStream, ToSocketAddrs};
+
     let addr = format!("{}:{ADMIN_PORT}", host());
-    TcpStream::connect_timeout(
-        &addr.parse().expect("valid admin addr"),
-        per_attempt.min(Duration::from_secs(2)),
-    )
-    .is_ok()
+    let mut addresses = match addr.to_socket_addrs() {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            warn!("cannot resolve admin address {addr}: {error}");
+            return false;
+        }
+    };
+    let deadline = std::time::Instant::now() + per_attempt.min(Duration::from_secs(2));
+    addresses.any(|address| {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        !remaining.is_zero() && TcpStream::connect_timeout(&address, remaining).is_ok()
+    })
 }

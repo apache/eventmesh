@@ -95,7 +95,8 @@ impl HttpClient {
         let abort_handlers = CancellationToken::new();
         let mut server =
             WebhookServer::bind_with_abort(webhook.bind_addr(), handler, abort_handlers.clone())
-                .await?;
+                .await?
+                .with_max_body_bytes(webhook.max_body_bytes);
         if let Some(url) = webhook.advertise_url() {
             server = server.with_advertise_url(url);
         }
@@ -172,10 +173,20 @@ impl HttpConsumer {
     /// while subscribed returns [`Error::Unsupported`] without contacting
     /// Runtime, even when another endpoint is available.
     /// Pass all topics to [`HttpClient::consumer`] at startup when possible.
+    /// Use [`Self::resubscribe`] to recover a lost registration.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         self.registration
             .subscribe(subscription, self.webhook_url.clone())
             .await
+    }
+
+    /// Restore all topics on the original Runtime node without restarting
+    /// the callback server. Only call this after confirming the Runtime lost
+    /// the registration. Repeating a healthy registration can stop delivery
+    /// for the group. See [`WebhookRegistration::resubscribe`] for retry and
+    /// cleanup behavior.
+    pub async fn resubscribe(&self) -> Result<()> {
+        self.registration.resubscribe(&self.webhook_url).await
     }
 
     /// Remove a subscription from this consumer's callback URL.
@@ -428,6 +439,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_limit_counts_encoded_bytes_before_dispatch() {
+        let (client, _, runtime) = mock_runtime(0, 0).await;
+        let address = "127.0.0.1:0".parse().unwrap();
+        let content = "中".repeat(240_000);
+        let form =
+            serde_urlencoded::to_string([("topic", "orders"), ("content", &content)]).unwrap();
+        assert!(content.len() < 2 * 1024 * 1024 && form.len() > 2 * 1024 * 1024);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = |url: &str| http.post(url).body(form.clone()).send();
+
+        let server = WebhookServer::bind(address, |_| async { Ok(None) })
+            .await
+            .unwrap();
+        let url = server.url();
+        let task = tokio::spawn(async move { server.await });
+        assert_eq!(post(&url).await.unwrap().status(), 413);
+        task.abort();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let consumer = client
+            .consumer(
+                ConsumerOptions::new("group"),
+                WebhookOptions::new(address).with_max_body_bytes(form.len()),
+                [Subscription::new("orders")],
+                crate::webhook::notification_handler(move |msg| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(msg).unwrap();
+                        Ok(())
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let url = consumer.webhook_url();
+        assert_eq!(post(url).await.unwrap().status(), 200);
+        let message = rx.try_recv().unwrap();
+        assert_eq!(message.as_event_mesh().unwrap().content(), content);
+        let over = http
+            .post(url)
+            .body(format!("{form}x"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over.status(), 413);
+        assert!(rx.try_recv().is_err());
+        consumer.close().await.unwrap();
+        runtime.abort();
+    }
+
+    #[tokio::test]
     async fn managed_consumer_binds_before_registering() {
         let (client, codes, runtime) = mock_runtime(0, 0).await;
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -446,6 +508,45 @@ mod tests {
         assert!(
             codes.lock().await.is_empty(),
             "registration must not start before bind"
+        );
+        runtime.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_resubscribe_keeps_the_bound_callback() {
+        use crate::common::status_code::RequestCode;
+
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
+        let consumer = client
+            .consumer(
+                ConsumerOptions::new("group"),
+                WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+                [Subscription::new("orders"), Subscription::new("payments")],
+                |_message| async { Ok(None) },
+            )
+            .await
+            .unwrap();
+        let url = consumer.webhook_url().to_owned();
+        consumer.resubscribe().await.unwrap();
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url)
+            .form(&[("content", "created"), ("topic", "orders")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        consumer.close().await.unwrap();
+        assert_eq!(
+            *codes.lock().await,
+            [
+                RequestCode::SUBSCRIBE,
+                RequestCode::SUBSCRIBE,
+                RequestCode::UNSUBSCRIBE,
+            ]
         );
         runtime.abort();
     }

@@ -99,6 +99,10 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
             "requestid".into(),
             crate::proto_gen::attr_str("business-id"),
         );
+        request.attributes.insert(
+            "data".into(),
+            crate::proto_gen::attr_str("request property"),
+        );
         let wire = build_reply(&Message::CloudEvent(reply), &request, &config()).unwrap();
         let decoded = codec::to_cloudevent(wire).unwrap();
         assert_eq!(decoded.id(), "reply-id");
@@ -106,6 +110,7 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
         assert_eq!(decoded.ty(), "reply-type");
         assert_eq!(decoded.datacontenttype(), Some(content_type));
         assert_eq!(decoded.data(), Some(&data));
+        assert!(decoded.extension("data").is_none());
         assert_eq!(
             decoded.extension("tenant").unwrap().to_string(),
             "reply-tenant"
@@ -145,7 +150,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         .build()
         .unwrap();
     let mut reply = Message::CloudEvent(reply);
-    inherit_request_metadata(&mut reply, &Message::CloudEvent(current)).unwrap();
+    inherit_request_metadata(&mut reply, (&Message::CloudEvent(current)).into()).unwrap();
     let Message::CloudEvent(event) = reply else {
         unreachable!()
     };
@@ -171,6 +176,56 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
 }
 
 #[test]
+fn cloud_event_extensions_cannot_shadow_envelope_fields() {
+    use crate::transport::{http, tcp};
+    use cloudevents::AttributesReader;
+
+    let mut event = EventBuilderV10::new()
+        .id("stable")
+        .source("urn:test")
+        .ty("order")
+        .subject("orders")
+        .data("application/cloudevents+json", serde_json::json!({"id":42}))
+        .build()
+        .unwrap();
+    for key in [
+        "subject",
+        "data",
+        "data_base64",
+        "id",
+        "source",
+        "type",
+        "specversion",
+        "dataschema",
+        "datacontenttype",
+        "time",
+    ] {
+        event.set_extension(key, "changed");
+        for err in [
+            http::codec::encode_cloud_event(&event, "group").unwrap_err(),
+            tcp::message::build_cloud_event_package(&event, Command::RequestToServer).unwrap_err(),
+            codec::from_cloudevent(&event, &config(), "group").unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, crate::Error::InvalidMessage(ref reason) if reason.contains(key)),
+                "{key}: {err}"
+            );
+        }
+        assert_eq!(event.subject(), Some("orders"));
+        event.remove_extension(key);
+    }
+    let mut legacy = cloudevents::EventBuilderV03::from(event).build().unwrap();
+    for key in ["schemaurl", "datacontentencoding"] {
+        legacy.set_extension(key, "changed");
+        assert!(matches!(
+            http::codec::encode_cloud_event(&legacy, "group"),
+            Err(crate::Error::InvalidMessage(reason)) if reason.contains(key)
+        ));
+        legacy.remove_extension(key);
+    }
+}
+
+#[test]
 fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() {
     use crate::transport::{metadata::outbound_cloud_event, tcp::message};
     use cloudevents::AttributesReader;
@@ -189,6 +244,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("correlation99id", "old-route")
         .extension("queueoffset", "42")
         .extension("messageid", "broker-id")
+        .extension("timeout", "2147483648")
         .extension("uniq99key", "rocketmq-client-id")
         .extension("keys", "business-keys")
         .extension("tags", "business-tags")
@@ -218,6 +274,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         assert!(outbound.extension("correlation99id").is_none());
         assert!(outbound.extension("queueoffset").is_none());
         assert!(outbound.extension("messageid").is_none());
+        assert!(outbound.extension("timeout").is_none());
         assert!(outbound.extension("uniq99key").is_none());
         for key in ["keys", "tags", "uniq99key2"] {
             assert_eq!(outbound.extension(key), event.extension(key));

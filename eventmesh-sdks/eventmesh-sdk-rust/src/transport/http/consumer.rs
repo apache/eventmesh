@@ -59,9 +59,18 @@ struct Registrations {
 struct RegistrationBatch {
     url: String,
     topics: HashMap<String, DeliveryMode>,
-    // False while a mutation is outstanding or its outcome is unknown. Keep
-    // the endpoint reserved for cleanup, but never refresh this batch.
-    confirmed: bool,
+    state: BatchState,
+}
+
+#[derive(PartialEq, Eq)]
+enum BatchState {
+    Confirmed,
+    // The application reported a lost registration and the recovery attempt
+    // did not reach Runtime or was rejected before it could take effect.
+    NeedsResubscribe,
+    // A mutation is outstanding or its outcome is unknown. Reserve the
+    // endpoint for cleanup without refreshing or replaying this batch.
+    Unconfirmed,
 }
 
 impl RegistrationBatch {
@@ -75,6 +84,20 @@ impl Registrations {
     fn ensure_running(&self, shutdown: &CancellationToken) -> Result<()> {
         if self.phase != Phase::Running || shutdown.is_cancelled() {
             return Err(Error::ChannelClosed("HTTP registration is closed".into()));
+        }
+        Ok(())
+    }
+
+    fn ensure_can_register(&self, shutdown: &CancellationToken) -> Result<()> {
+        self.ensure_running(shutdown)?;
+        if self
+            .batches
+            .values()
+            .any(|batch| batch.state == BatchState::Unconfirmed)
+        {
+            return Err(Error::Unsupported(
+                "HTTP registration is unconfirmed. Call close() before registering again".into(),
+            ));
         }
         Ok(())
     }
@@ -137,6 +160,7 @@ impl WebhookRegistration {
     /// handle, and list each Runtime node only once in the client configuration.
     ///
     /// Repeating an already confirmed topic, URL and mode succeeds locally.
+    /// If the Runtime has lost a registration, use [`Self::resubscribe`].
     /// A different callback URL requires an unused endpoint and the same
     /// complete set of topics and delivery modes, including broadcast topics.
     /// Changing an existing batch or violating these constraints
@@ -171,17 +195,17 @@ impl WebhookRegistration {
         }
 
         let mut registrations = self.registrations.lock().await;
-        registrations.ensure_running(&self.shutdown)?;
-        if registrations.batches.values().any(|batch| !batch.confirmed) {
-            return Err(Error::Unsupported(
-                "HTTP registration is unconfirmed. Call close() before registering again".into(),
-            ));
-        }
+        registrations.ensure_can_register(&self.shutdown)?;
         if let Some(batch) = registrations
             .batches
             .values()
             .find(|batch| batch.url == url)
         {
+            if batch.state == BatchState::NeedsResubscribe {
+                return Err(Error::Unsupported(
+                    "HTTP registration was lost. Retry resubscribe() or call close()".into(),
+                ));
+            }
             if topics
                 .iter()
                 .all(|(topic, mode)| batch.topics.get(topic) == Some(mode))
@@ -221,15 +245,55 @@ impl WebhookRegistration {
             .insert_entry(RegistrationBatch {
                 url,
                 topics,
-                confirmed: false,
+                state: BatchState::Unconfirmed,
             });
         match control_request(&self.client, entry.key(), RequestCode::SUBSCRIBE, &body).await {
             Ok(()) => {
-                entry.get_mut().confirmed = true;
+                entry.get_mut().state = BatchState::Confirmed;
                 Ok(())
             }
             Err(RequestFailure::Unchanged(error)) => {
                 entry.remove();
+                Err(error)
+            }
+            Err(RequestFailure::Unconfirmed(error)) => Err(error),
+        }
+    }
+
+    /// Restore the full batch for one callback on its original Runtime node.
+    ///
+    /// Call only after confirming that the node lost this registration, for
+    /// example after a Runtime restart. Heartbeats alone do not restore lost
+    /// subscriptions. Replaying a healthy registration can stop delivery for
+    /// the entire group. Other callback URLs are left untouched.
+    ///
+    /// An unknown callback returns [`Error::InvalidArgument`]. If the request
+    /// fails before changing Runtime state, call this method again to retry.
+    /// A cancellation in flight or an uncertain result blocks further
+    /// registration until cleanup with [`Self::close`]. Only confirmed batches
+    /// receive heartbeats.
+    pub async fn resubscribe(&self, webhook_url: &str) -> Result<()> {
+        let mut registrations = self.registrations.lock().await;
+        registrations.ensure_can_register(&self.shutdown)?;
+        let (endpoint, batch) = registrations
+            .batches
+            .iter_mut()
+            .find(|(_, batch)| batch.url == webhook_url)
+            .ok_or_else(|| Error::InvalidArgument("webhook URL is not registered".into()))?;
+        let items: Vec<_> = batch
+            .topics
+            .iter()
+            .map(|(topic, &mode)| Subscription::new(topic).with_delivery_mode(mode))
+            .collect();
+        let body = codec::encode_subscribe(&items, &batch.url, self.options.group());
+        batch.state = BatchState::Unconfirmed;
+        match control_request(&self.client, endpoint, RequestCode::SUBSCRIBE, &body).await {
+            Ok(()) => {
+                batch.state = BatchState::Confirmed;
+                Ok(())
+            }
+            Err(RequestFailure::Unchanged(error)) => {
+                batch.state = BatchState::NeedsResubscribe;
                 Err(error)
             }
             Err(RequestFailure::Unconfirmed(error)) => Err(error),
@@ -290,14 +354,14 @@ impl WebhookRegistration {
         }
         let endpoint = endpoint.clone();
         let body = batch.unsubscribe_body(self.options.group());
-        let was_confirmed = std::mem::replace(&mut batch.confirmed, false);
+        let previous = std::mem::replace(&mut batch.state, BatchState::Unconfirmed);
         match control_request(&self.client, &endpoint, RequestCode::UNSUBSCRIBE, &body).await {
             Ok(()) => {
                 registrations.batches.remove(&endpoint);
                 Ok(())
             }
             Err(RequestFailure::Unchanged(error)) => {
-                batch.confirmed = was_confirmed;
+                batch.state = previous;
                 Err(error)
             }
             Err(RequestFailure::Unconfirmed(error)) => Err(error),
@@ -409,7 +473,7 @@ fn spawn_heartbeat(
             // registration lock until all submitted requests have completed.
             let mut requests = JoinSet::new();
             for (endpoint, batch) in &state.batches {
-                if !batch.confirmed {
+                if batch.state != BatchState::Confirmed {
                     continue;
                 }
                 let items: Vec<_> = batch
@@ -582,6 +646,95 @@ mod tests {
             handle.close().await.unwrap();
             assert_eq!(a.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
             assert_eq!(b.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+        }
+
+        #[tokio::test]
+        async fn resubscribe_replays_only_the_selected_callbacks_complete_batch() {
+            let (first, mut a) = peer([]).await;
+            let (second, mut b) = peer([]).await;
+            let handle = registration([first, second]);
+            let other_url = "http://127.0.0.1:9999/other";
+            let batch = [Subscription::new("orders"), broadcast("payments")];
+            assert!(matches!(
+                handle.resubscribe(URL).await,
+                Err(Error::InvalidArgument(_))
+            ));
+            handle.subscribe_all(batch.clone(), URL).await.unwrap();
+            handle
+                .subscribe_all(batch.clone(), other_url)
+                .await
+                .unwrap();
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+            assert_eq!(b.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+
+            handle.resubscribe(other_url).await.unwrap();
+            let (code, form) = b.try_recv().unwrap();
+            assert_eq!(code, RequestCode::SUBSCRIBE);
+            assert_eq!(form["url"], other_url);
+            assert_eq!(form["consumerGroup"], "group");
+            let mut items: Vec<Subscription> = serde_json::from_str(&form["topic"]).unwrap();
+            items.sort_by(|a, b| a.topic.cmp(&b.topic));
+            assert_eq!(items, batch);
+            handle.subscribe_all(batch, other_url).await.unwrap();
+            handle.close().await.unwrap();
+            assert!(matches!(
+                handle.resubscribe(other_url).await,
+                Err(Error::ChannelClosed(_))
+            ));
+            for mut requests in [a, b] {
+                assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+                assert!(requests.try_recv().is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn rejected_resubscribe_can_be_retried_without_claiming_local_success() {
+            let (node, mut requests) = peer([
+                Some(SUCCESS.into_response()),
+                Some(r#"{"retCode":7}"#.into_response()),
+            ])
+            .await;
+            let handle = registration([node]);
+            let subscribe = || handle.subscribe(Subscription::new("orders"), URL);
+            subscribe().await.unwrap();
+            assert!(matches!(
+                handle.resubscribe(URL).await,
+                Err(Error::Server { code: 7, .. })
+            ));
+            assert!(matches!(subscribe().await, Err(Error::Unsupported(_))));
+            handle.resubscribe(URL).await.unwrap();
+            subscribe().await.unwrap();
+            handle.close().await.unwrap();
+            for expected in [
+                RequestCode::SUBSCRIBE,
+                RequestCode::SUBSCRIBE,
+                RequestCode::SUBSCRIBE,
+                RequestCode::UNSUBSCRIBE,
+            ] {
+                assert_eq!(requests.try_recv().unwrap().0, expected);
+            }
+            assert!(requests.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn cancelled_resubscribe_reserves_the_batch_for_cleanup() {
+            let (node, mut requests) = peer([Some(SUCCESS.into_response()), None]).await;
+            let handle = registration([node]);
+            let subscribe = || handle.subscribe(Subscription::new("orders"), URL);
+            subscribe().await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+            tokio::select! {
+                result = handle.resubscribe(URL) => panic!("{result:?}"),
+                request = requests.recv() => assert_eq!(request.unwrap().0, RequestCode::SUBSCRIBE),
+            }
+            assert!(matches!(subscribe().await, Err(Error::Unsupported(_))));
+            assert!(matches!(
+                handle.resubscribe(URL).await,
+                Err(Error::Unsupported(_))
+            ));
+            handle.close().await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+            assert!(requests.try_recv().is_err());
         }
 
         #[tokio::test]
