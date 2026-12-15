@@ -24,9 +24,11 @@ import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
-import org.apache.eventmesh.runtime.boot.UniRuntime;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
+import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
+import org.apache.eventmesh.runtime.push.PushService;
+import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -40,6 +42,8 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -62,26 +66,55 @@ class SseReconnectIntegrationTest {
 
     private static final String TOPIC = "sse-recon-" + System.nanoTime();
 
-    private UniRuntime runtime;
+    private UniIngressService ingress;
     private UniHttpServer http;
+    private ScheduledExecutorService pullDriver;
+    private ScheduledExecutorService tickDriver;
     private int httpPort;
 
     @AfterEach
     void tearDown() {
+        if (pullDriver != null) {
+            pullDriver.shutdownNow();
+        }
+        if (tickDriver != null) {
+            tickDriver.shutdownNow();
+        }
         if (http != null) {
             http.stop();
         }
-        if (runtime != null) {
-            runtime.shutdown();
-        }
     }
 
-    /** Boot a full UniRuntime (pull driver + dispatcher tick — nack → retry actually runs). */
+    /** Boot a controllable-ackTimeout harness (ACK timeout 1 s, not the 30 s production default). */
     private void bootRuntime() throws Exception {
-        runtime = new UniRuntime(new InMemoryStorage(), new InMemoryOffsetStore(), 50L, 200L, 100, 500L);
-        runtime.start();
-        http = new UniHttpServer(runtime.ingress(), new UniAdminService(runtime.ingress()));
+        ingress = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore(),
+            new SubscriptionManager(), new PushService(), 1_000L, 6, System::currentTimeMillis);
+        http = new UniHttpServer(ingress, new UniAdminService(ingress));
         httpPort = http.start(0);
+        pullDriver = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "sse-recon-pull");
+            t.setDaemon(true);
+            return t;
+        });
+        pullDriver.scheduleAtFixedRate(() -> {
+            try {
+                ingress.pullAndDispatch(TOPIC, 100, 0L);
+            } catch (Exception ignored) {
+                // best-effort
+            }
+        }, 0, 100, TimeUnit.MILLISECONDS);
+        tickDriver = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "sse-recon-tick");
+            t.setDaemon(true);
+            return t;
+        });
+        tickDriver.scheduleAtFixedRate(() -> {
+            try {
+                ingress.getDispatcher().tick();
+            } catch (Exception ignored) {
+                // best-effort
+            }
+        }, 0, 200, TimeUnit.MILLISECONDS);
     }
 
     /** Subscribe + open the SSE stream, then publish {@code id}. Reader thread collects data frames. */
@@ -115,7 +148,7 @@ class SseReconnectIntegrationTest {
         CloudEvent event = CloudEventBuilder.v1()
             .withId(id).withSource(java.net.URI.create("it")).withType("it.event")
             .withDataContentType("text/plain").withData(("hi-" + id).getBytes(StandardCharsets.UTF_8)).build();
-        runtime.ingress().publish(TOPIC, event).get(10, TimeUnit.SECONDS);
+        ingress.publish(TOPIC, event).get(10, TimeUnit.SECONDS);
     }
 
     private String post(String path, String jsonBody) throws Exception {
@@ -170,6 +203,10 @@ class SseReconnectIntegrationTest {
         Thread.sleep(500);
 
         // Reconnect with the same clientId: the buffered events must be pushed onto the new stream.
+        // The worst legal path is the full ACK timeout (30 s default): the dying connection may
+        // accept the write silently (half-open TCP), so the events only come back via the
+        // dispatcher timeout redelivery. 45 s covers it; the happy path (write fails → nack →
+        // tick redelivery) returns in well under a second.
         List<String> secondSession = new CopyOnWriteArrayList<>();
         openStream("recon-1", secondSession);
         assertTrue(await(secondSession, "during-1", 15_000), "first buffered event must arrive after reconnect");

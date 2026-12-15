@@ -26,10 +26,12 @@ import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
-import org.apache.eventmesh.runtime.boot.UniRuntime;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.http.UniWsServer;
+import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
+import org.apache.eventmesh.runtime.push.PushService;
+import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -40,6 +42,8 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -61,37 +65,67 @@ class WsBoundaryIntegrationTest {
 
     private static final String TOPIC = "ws-boundary-" + System.nanoTime();
 
-    private UniRuntime runtime;
+    private UniIngressService ingress;
     private UniHttpServer http;
     private UniWsServer ws;
     private int wsPort;
     private int httpPort;
     private String clientId = "ws-boundary-" + System.nanoTime();
+    private ScheduledExecutorService pullDriver;
+    private ScheduledExecutorService tickDriver;
 
     @AfterEach
     void tearDown() {
+        if (pullDriver != null) {
+            pullDriver.shutdownNow();
+        }
+        if (tickDriver != null) {
+            tickDriver.shutdownNow();
+        }
         if (ws != null) {
             ws.stop();
         }
         if (http != null) {
             http.stop();
         }
-        if (runtime != null) {
-            runtime.shutdown();
-        }
     }
 
     /**
-     * Boot a full UniRuntime (pull driver + dispatcher tick — nack → retry actually runs) with the
-     * WS server wired to the same ingress.
+     * Boot a controllable-ackTimeout harness (ACK timeout 1 s, not the 30 s production default)
+     * with the WS server wired to the same ingress. Explicit pull + dispatcher-tick drivers —
+     * nack → retry actually runs, and a half-open-TCP write comes back within ~1-2 s.
      */
     private void bootRuntime() throws Exception {
-        runtime = new UniRuntime(new InMemoryStorage(), new InMemoryOffsetStore(), 50L, 200L, 100, 500L);
-        runtime.start();
-        http = new UniHttpServer(runtime.ingress(), new UniAdminService(runtime.ingress()));
+        ingress = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore(),
+            new SubscriptionManager(), new PushService(), 1_000L, 6, System::currentTimeMillis);
+        http = new UniHttpServer(ingress, new UniAdminService(ingress));
         httpPort = http.start(0);
-        ws = new UniWsServer(runtime.ingress());
+        ws = new UniWsServer(ingress);
         wsPort = ws.start(0);
+        pullDriver = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "ws-boundary-pull");
+            t.setDaemon(true);
+            return t;
+        });
+        pullDriver.scheduleAtFixedRate(() -> {
+            try {
+                ingress.pullAndDispatch(TOPIC, 100, 0L);
+            } catch (Exception ignored) {
+                // best-effort
+            }
+        }, 0, 100, TimeUnit.MILLISECONDS);
+        tickDriver = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "ws-boundary-tick");
+            t.setDaemon(true);
+            return t;
+        });
+        tickDriver.scheduleAtFixedRate(() -> {
+            try {
+                ingress.getDispatcher().tick();
+            } catch (Exception ignored) {
+                // best-effort
+            }
+        }, 0, 200, TimeUnit.MILLISECONDS);
     }
 
     private java.net.http.HttpClient newClient() {
@@ -146,7 +180,7 @@ class WsBoundaryIntegrationTest {
         CloudEvent event = CloudEventBuilder.v1()
             .withId(id).withSource(java.net.URI.create("it")).withType("it.event")
             .withDataContentType("text/plain").withData(("hi-" + id).getBytes(StandardCharsets.UTF_8)).build();
-        runtime.ingress().publish(TOPIC, event).get(10, TimeUnit.SECONDS);
+        ingress.publish(TOPIC, event).get(10, TimeUnit.SECONDS);
     }
 
     private String post(String path, String jsonBody) throws Exception {
@@ -223,10 +257,10 @@ class WsBoundaryIntegrationTest {
         // The ACK is asynchronous — poll until the dispatcher resolves the delivery (no pending
         // deliveries left for this test's single publish).
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (runtime.ingress().getDispatcher().pendingCount() > 0 && System.nanoTime() < deadline) {
+        while (ingress.getDispatcher().pendingCount() > 0 && System.nanoTime() < deadline) {
             Thread.sleep(50);
         }
-        assertEquals(0, runtime.ingress().getDispatcher().pendingCount(),
+        assertEquals(0, ingress.getDispatcher().pendingCount(),
             "the WS control-frame ACK must resolve the delivery");
 
         // A duplicate ACK must be accepted as a no-op, not blow up the connection.
