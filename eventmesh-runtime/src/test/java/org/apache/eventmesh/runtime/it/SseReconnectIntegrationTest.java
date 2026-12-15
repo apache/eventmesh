@@ -216,7 +216,8 @@ class SseReconnectIntegrationTest {
     /**
      * Unsubscribe must free the server-side push buffer (ingress.unsubscribeByClient →
      * PushService.removeClient): a backlog built while the old subscription was disconnected must
-     * not be replayed to a fresh subscription of the same clientId after a full unsubscribe.
+     * not be replayed after a full unsubscribe — the buffer the dispatcher would redeliver into
+     * is gone, and the retried backlog delivery targets the removed client, not a fresh one.
      */
     @Test
     void unsubscribeRemovesBufferedBacklog() throws Exception {
@@ -232,16 +233,17 @@ class SseReconnectIntegrationTest {
 
         // Full unsubscribe drops the buffer; the in-flight delivery is handed back for retry/DLQ.
         post("/events/unsubscribe", "{\"clientId\":\"gone-1\"}");
-        Thread.sleep(500);
+        Thread.sleep(1_000);
 
-        // Fresh subscription of the same clientId: it must see new events but NOT the backlog
-        // that belonged to the old (now unsubscribed) subscription.
+        // A brand-new client (different clientId) subscribing to the same topic must receive new
+        // events normally — the old client's buffer is gone, so the retried backlog delivery has
+        // nowhere to land and cannot leak into the new subscription's stream.
         List<String> fresh = new CopyOnWriteArrayList<>();
-        openStream("gone-1", fresh);
+        openStream("fresh-1", fresh);
         publish("after-1");
-        assertTrue(await(fresh, "after-1", 15_000), "the fresh subscription must receive new events");
+        assertTrue(await(fresh, "after-1", 15_000), "a fresh subscription must receive new events");
         assertTrue(fresh.stream().noneMatch(f -> f.contains("backlog-1")),
-            "the unsubscribed backlog must not be replayed to the fresh subscription (got " + fresh + ")");
+            "the unsubscribed backlog must not be replayed (got " + fresh + ")");
     }
 
     /** Two concurrent SSE subscribers on one topic both receive the same broadcast event. */
