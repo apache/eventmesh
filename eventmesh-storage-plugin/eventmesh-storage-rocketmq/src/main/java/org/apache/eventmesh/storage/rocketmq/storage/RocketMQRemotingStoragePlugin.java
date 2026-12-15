@@ -337,6 +337,12 @@ public class RocketMQRemotingStoragePlugin
         persistPullOffsets();
         if (remotingClient != null) {
             remotingClient.shutdown();
+            // Null the field so the idempotent init() guard re-creates the client next time. This
+            // plugin is a shared SPI singleton, so when one test's storage.shutdown() (or
+            // app.shutdown() -> runtime.shutdown()) stops the client, leaving it non-null would make
+            // every later test in the same JVM reuse a dead client (fast "connect failed").
+            // Also keeps isStarted()/isClosed() consistent with the actual client state.
+            remotingClient = null;
         }
     }
 
