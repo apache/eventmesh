@@ -32,13 +32,13 @@ import org.apache.eventmesh.runtime.state.TaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
 import org.apache.eventmesh.runtime.state.fault.MetaPartitionSwitch;
+import org.apache.eventmesh.storage.memory.MemoryMeshStoragePlugin;
 
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -47,8 +47,6 @@ import org.junit.jupiter.api.Test;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
-
-import org.apache.eventmesh.storage.memory.MemoryMeshStoragePlugin;
 
 /**
  * Multi-instance HA verification for the A2A gateway (in-process form of issue #5347 D2b,
