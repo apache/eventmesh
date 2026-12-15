@@ -96,7 +96,7 @@ class ConnectionPushPumpTest {
         assertEquals(1, pump.pumpOnce(10), "first event pushed before the connection died");
         assertEquals(List.of("d-2", "d-3"), nacked, "remaining events nacked back for redelivery");
         assertEquals(0, push.pending("client-1"), "no orphaned events left in the buffer");
-        assertEquals(0, push.callbackCount(), "nacked callbacks are not retained");
+        assertEquals(1, push.callbackCount(), "the sent event keeps its ACK callback; only the nacked ones are released");
     }
 
     /**

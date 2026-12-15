@@ -25,7 +25,7 @@ import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
-import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.boot.UniRuntime;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
 import java.io.BufferedReader;
@@ -40,12 +40,9 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.cloudevents.CloudEvent;
@@ -65,39 +62,26 @@ class SseReconnectIntegrationTest {
 
     private static final String TOPIC = "sse-recon-" + System.nanoTime();
 
-    private UniIngressService ingress;
+    private UniRuntime runtime;
     private UniHttpServer http;
     private int httpPort;
-    private ScheduledExecutorService driver;
-
-    @BeforeEach
-    void boot() throws Exception {
-        ingress = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
-        UniAdminService admin = new UniAdminService(ingress);
-        http = new UniHttpServer(ingress, admin);
-        httpPort = http.start(0);
-        driver = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "sse-recon-driver");
-            t.setDaemon(true);
-            return t;
-        });
-        driver.scheduleAtFixedRate(() -> {
-            try {
-                ingress.pullAndDispatch(TOPIC, 100, 0L);
-            } catch (Exception ignored) {
-                // best-effort
-            }
-        }, 0, 100, TimeUnit.MILLISECONDS);
-    }
 
     @AfterEach
     void tearDown() {
-        if (driver != null) {
-            driver.shutdownNow();
-        }
         if (http != null) {
             http.stop();
         }
+        if (runtime != null) {
+            runtime.shutdown();
+        }
+    }
+
+    /** Boot a full UniRuntime (pull driver + dispatcher tick — nack → retry actually runs). */
+    private void bootRuntime() throws Exception {
+        runtime = new UniRuntime(new InMemoryStorage(), new InMemoryOffsetStore(), 50L, 200L, 100, 500L);
+        runtime.start();
+        http = new UniHttpServer(runtime.ingress(), new UniAdminService(runtime.ingress()));
+        httpPort = http.start(0);
     }
 
     /** Subscribe + open the SSE stream, then publish {@code id}. Reader thread collects data frames. */
@@ -131,7 +115,7 @@ class SseReconnectIntegrationTest {
         CloudEvent event = CloudEventBuilder.v1()
             .withId(id).withSource(java.net.URI.create("it")).withType("it.event")
             .withDataContentType("text/plain").withData(("hi-" + id).getBytes(StandardCharsets.UTF_8)).build();
-        ingress.publish(TOPIC, event).get(10, TimeUnit.SECONDS);
+        runtime.ingress().publish(TOPIC, event).get(10, TimeUnit.SECONDS);
     }
 
     private String post(String path, String jsonBody) throws Exception {
@@ -173,6 +157,7 @@ class SseReconnectIntegrationTest {
      */
     @Test
     void eventsPublishedWhileDisconnectedArriveOnReconnect() throws Exception {
+        bootRuntime();
         List<String> firstSession = new CopyOnWriteArrayList<>();
         HttpURLConnection stream = openStream("recon-1", firstSession);
         publish("before-1");
@@ -193,31 +178,39 @@ class SseReconnectIntegrationTest {
 
     /**
      * Unsubscribe must free the server-side push buffer (ingress.unsubscribeByClient →
-     * PushService.removeClient): after a full unsubscribe, a fresh subscription + stream must not
-     * receive the events published to the old subscription.
+     * PushService.removeClient): a backlog built while the old subscription was disconnected must
+     * not be replayed to a fresh subscription of the same clientId after a full unsubscribe.
      */
     @Test
     void unsubscribeRemovesBufferedBacklog() throws Exception {
+        bootRuntime();
+        // Subscribe, then disconnect WITHOUT consuming — the runtime dispatches the event into
+        // the per-client buffer where it waits (reconnect would push it).
         List<String> session = new CopyOnWriteArrayList<>();
-        openStream("gone-1", session);
-        publish("stale-1");
-        assertTrue(await(session, "stale-1", 15_000), "event must arrive while subscribed");
-
-        post("/events/unsubscribe", "{\"clientId\":\"gone-1\"}");
-        // Give the unsubscribe a moment to land before publishing the next batch.
+        HttpURLConnection stream = openStream("gone-1", session);
+        publish("backlog-1");
+        Thread.sleep(800);
+        stream.disconnect();
         Thread.sleep(500);
-        publish("post-unsub");
 
+        // Full unsubscribe drops the buffer; the in-flight delivery is handed back for retry/DLQ.
+        post("/events/unsubscribe", "{"clientId":"gone-1"}");
+        Thread.sleep(500);
+
+        // Fresh subscription of the same clientId: it must see new events but NOT the backlog
+        // that belonged to the old (now unsubscribed) subscription.
         List<String> fresh = new CopyOnWriteArrayList<>();
         openStream("gone-1", fresh);
-        Thread.sleep(1_500);
-        assertTrue(fresh.stream().noneMatch(f -> f.contains("post-unsub")),
-            "post-unsubscribe events must not be pushed to the re-subscribed stream without a new publish");
+        publish("after-1");
+        assertTrue(await(fresh, "after-1", 15_000), "the fresh subscription must receive new events");
+        assertTrue(fresh.stream().noneMatch(f -> f.contains("backlog-1")),
+            "the unsubscribed backlog must not be replayed to the fresh subscription (got " + fresh + ")");
     }
 
     /** Two concurrent SSE subscribers on one topic both receive the same broadcast event. */
     @Test
     void broadcastReachesTwoConcurrentStreams() throws Exception {
+        bootRuntime();
         List<String> s1 = new CopyOnWriteArrayList<>();
         List<String> s2 = new CopyOnWriteArrayList<>();
         openStream("bc-1", s1);
