@@ -34,7 +34,6 @@ import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.tcp.MeshMessagePackageRouter;
 import org.apache.eventmesh.runtime.tcp.TcpAckRegistry;
 import org.apache.eventmesh.runtime.tcp.UniTcpServer;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -99,11 +98,8 @@ class LegacyTcpClusterBrokerIntegrationTest {
         final String nacos = System.getProperty("it.nacos");
         final String selfInstance = "it-tcp-" + System.nanoTime();
 
-        // 1. Real RocketMQ storage via SPI + ensure the topic exists.
-        storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
-        if (storage == null) {
-            throw new IllegalStateException("no MeshStoragePlugin registered for '" + storageType + "'");
-        }
+        // 1. Real RocketMQ storage (fresh instance, not the SPI singleton) + ensure the topic exists.
+        storage = E2EConfig.newStoragePlugin(storageType);
         Properties props = new Properties();
         props.setProperty("namesrvAddr", namesrv);
         props.setProperty("eventMesh.server.kafka.namesrvAddr", namesrv);

@@ -195,7 +195,7 @@ abstract class ClusterBalanceE2ESuite extends ClusterE2EHarness {
         List<String> onB = new CopyOnWriteArrayList<>();
         client(urlA, "c-lb-sub-a").subscribe(topic, "LOAD_BALANCE", e -> onA.add(e.getId()));
         client(urlB, "c-lb-sub-b").subscribe(topic, "LOAD_BALANCE", e -> onB.add(e.getId()));
-        Thread.sleep(6_000L); // ownership assign + cluster subscription propagation
+        waitForSubscriptionsReady(40_000L, "c-lb-sub-a", "c-lb-sub-b");
 
         publishVia(urlA, "lb", 20);
         waitFor("all 20 events delivered across the two subscribers", 60_000L,
@@ -233,7 +233,7 @@ abstract class ClusterBalanceE2ESuite extends ClusterE2EHarness {
         List<String> onB = new CopyOnWriteArrayList<>();
         client(urlA, "c-key-sub-a").subscribe(topic, "LOAD_BALANCE", e -> onA.add(e.getId()));
         client(urlB, "c-key-sub-b").subscribe(topic, "LOAD_BALANCE", e -> onB.add(e.getId()));
-        Thread.sleep(6_000L);
+        waitForSubscriptionsReady(40_000L, "c-key-sub-a", "c-key-sub-b");
 
         CloudEventsClient pub = client(urlA, "pub-key");
         publishWithPartitionKey(pub, "order-42", "k42", 8);

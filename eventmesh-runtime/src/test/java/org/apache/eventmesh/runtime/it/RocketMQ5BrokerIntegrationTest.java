@@ -17,7 +17,6 @@
 
 package org.apache.eventmesh.runtime.it;
 
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
@@ -26,7 +25,6 @@ import org.apache.eventmesh.api.exception.OnExceptionContext;
 import org.apache.eventmesh.api.storage.LiteTopicCapable;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 import org.apache.eventmesh.storage.rocketmq5.storage.RocketMQ5RemotingStoragePlugin;
 
 import java.net.URI;
@@ -37,6 +35,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -70,8 +69,7 @@ class RocketMQ5BrokerIntegrationTest {
     @BeforeAll
     void boot() throws Exception {
         String namesrv = System.getProperty("it.namesrv5", "localhost:9876");
-        storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, "rocketmq5");
-        assertNotNull(storage, "no MeshStoragePlugin registered for 'rocketmq5'");
+        storage = E2EConfig.newStoragePlugin("rocketmq5");
         Properties props = new Properties();
         props.setProperty("namesrvAddr", namesrv);
         props.setProperty("eventmesh.server.rocketmq5.namesrvAddr", namesrv);
@@ -121,6 +119,14 @@ class RocketMQ5BrokerIntegrationTest {
      */
     @Test
     void liteTopicRoundTrip() throws Exception {
+        // LiteTopic is a 5.5+ server-side feature (RIP-83): the broker must be started with
+        // enableLmq=true, enableMultiDispatch=true and storeType=defaultRocksDB. Without them the
+        // broker accepts the topic attribute but never routes __LITE_TOPIC into the LMQ, so this
+        // test would fail on configuration — skip with an actionable message instead.
+        Assumptions.assumeTrue(E2EConfig.rocketmq5LiteEnabled(),
+            "skipping lite-topic round-trip: the RocketMQ 5.x broker has LiteTopic disabled "
+                + "(start it with enableLmq=true, enableMultiDispatch=true, storeType=defaultRocksDB; "
+                + "or pass -Dit.rocketmq5.lite=true if the config RPC is unavailable)");
         assertTrue(storage instanceof LiteTopicCapable, "rocketmq5 plugin must implement LiteTopicCapable");
         LiteTopicCapable lite = (LiteTopicCapable) storage;
 

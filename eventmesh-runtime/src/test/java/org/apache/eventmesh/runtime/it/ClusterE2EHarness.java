@@ -93,6 +93,19 @@ abstract class ClusterE2EHarness {
     protected static final String NACOS = System.getProperty("it.nacos", "127.0.0.1:8848");
     private static final String STORAGE_PROPS_PREFIX = "eventmesh.offset.path";
 
+    /**
+     * Control-plane credential for the cluster E2E instances. {@code POST /internal/forward}
+     * (cross-instance delivery) and {@code GET /session/recommend} both require an admin token;
+     * without one, remote subscribers silently starve and recommend returns 403. The in-process
+     * apps read {@code eventmesh.admin.token} from the JVM system properties, child JVMs are
+     * handed it explicitly in {@link #spawnChildInstance}, and {@link #recommendVia} sends it as
+     * a Bearer credential. Honour an operator-supplied value so -D overrides stay consistent.
+     */
+    protected static final String ADMIN_TOKEN = System.getProperty("eventmesh.admin.token", "e2e-admin-token");
+
+    /** Prior value of {@code eventmesh.admin.token}, restored in tearDown so sibling tests are unaffected. */
+    private String previousAdminToken;
+
     /** Storage backend under test — the single thing a concrete suite has to declare. */
     protected abstract ClusterStorageBackend backend();
 
@@ -138,6 +151,10 @@ abstract class ClusterE2EHarness {
     @BeforeEach
     void setUp() throws Exception {
         assumeBackendUp();
+        // Enable cross-instance forwarding (/internal/forward) + the admin-protected
+        // /session/recommend for every app booted by this test. Restored in tearDown.
+        previousAdminToken = System.getProperty("eventmesh.admin.token");
+        System.setProperty("eventmesh.admin.token", ADMIN_TOKEN);
         dataRoot = Files.createTempDirectory("em-lb-" + backend().label());
         nacosProbe = new NacosMetaStore(NACOS);
         // Clean slate: drop any leftover /em/instances/* registrations (zombies from previous
@@ -173,6 +190,11 @@ abstract class ClusterE2EHarness {
 
     @AfterEach
     void tearDown() throws Exception {
+        if (previousAdminToken == null) {
+            System.clearProperty("eventmesh.admin.token");
+        } else {
+            System.setProperty("eventmesh.admin.token", previousAdminToken);
+        }
         if (crashChild != null) {
             crashChild.destroyForcibly();
             crashChild.waitFor(10, TimeUnit.SECONDS);
@@ -291,6 +313,9 @@ abstract class ClusterE2EHarness {
         jvmArgs.add("-Deventmesh.http.port=" + port);
         jvmArgs.add("-Deventmesh.admin.port=" + adminPort);
         jvmArgs.add("-Deventmesh.instance.id=" + instanceId);
+        // The child needs the same control-plane credential for /internal/forward and
+        // /session/recommend as the in-process apps (setUp sets it for the parent JVM).
+        jvmArgs.add("-Deventmesh.admin.token=" + ADMIN_TOKEN);
         jvmArgs.add("-Deventmesh.meta.type=nacos");
         jvmArgs.add("-Deventmesh.meta.addr=" + NACOS);
         jvmArgs.add("-Deventmesh.http.advertisedAddr=localhost:" + port);
@@ -362,6 +387,9 @@ abstract class ClusterE2EHarness {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5_000);
             conn.setReadTimeout(10_000);
+            // /session/recommend is admin-protected; without the Bearer credential the server
+            // answers 403 and every recommend assertion silently sees an empty instanceUrl.
+            conn.setRequestProperty("Authorization", "Bearer " + ADMIN_TOKEN);
             if (conn.getResponseCode() >= 400) {
                 return "";
             }
@@ -464,6 +492,27 @@ abstract class ClusterE2EHarness {
     /** The cluster subscription record for (topic, clientId), or null when absent. */
     protected String clusterSubscription(String targetTopic, String clientId) {
         return nacosProbe.get(ClusterSubscriptionStore.SUB_PREFIX + targetTopic + "/" + clientId);
+    }
+
+    /**
+     * Wait until the given client subscriptions are visible cluster-wide (and, on
+     * client-assigned backends, partition ownership has settled) before publishing.
+     *
+     * <p>Replaces a fixed {@code Thread.sleep(6000)}: Nacos 2.x naming events are asynchronous, so
+     * a remote instance can miss a subscription that is not yet in the shared Meta. Publishing in
+     * that window loses events (the classic "20 published / 0 received" flake). A condition wait
+     * is both faster in the common case and safe under a slow registry.</p>
+     */
+    protected void waitForSubscriptionsReady(long timeoutMs, String... clientIds) {
+        waitFor("subscriptions visible cluster-wide: " + String.join(",", clientIds), timeoutMs, () -> {
+            for (String id : clientIds) {
+                if (clusterSubscription(topic, id) == null) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        waitForCompleteOwnership(topic, timeoutMs);
     }
 
     /** Wait until every partition of {@code targetTopic} has exactly one live owner. */

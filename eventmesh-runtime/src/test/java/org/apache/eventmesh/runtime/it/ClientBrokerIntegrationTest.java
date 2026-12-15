@@ -25,7 +25,6 @@ import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.client.cloudevents.CloudEventsClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -74,10 +73,7 @@ class ClientBrokerIntegrationTest {
         String topic = System.getProperty("it.topic", "em-it-client");
         String namesrv = System.getProperty("it.namesrv", "localhost:9092");
 
-        storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
-        if (storage == null) {
-            throw new IllegalStateException("no MeshStoragePlugin registered for '" + storageType + "'");
-        }
+        storage = E2EConfig.newStoragePlugin(storageType);
         Properties props = new Properties();
         props.setProperty("namesrvAddr", namesrv);
         props.setProperty("eventMesh.server.kafka.namesrvAddr", namesrv);

@@ -17,6 +17,8 @@
 
 package org.apache.eventmesh.runtime.it;
 
+import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
@@ -61,10 +63,113 @@ public final class E2EConfig {
     private E2EConfig() {
     }
 
+    // -------------------- storage plugin factory --------------------
+
+    /**
+     * Create a FRESH storage plugin instance for a single test.
+     *
+     * <p>{@code MeshStoragePlugin} is an SPI singleton ({@code isSingleton = true}), so
+     * {@link org.apache.eventmesh.spi.EventMeshExtensionFactory#getExtension} hands every test in
+     * the same JVM the SAME object. RocketMQ 4.x's {@code shutdown()} closes its remoting client
+     * but does not null the field, so a later test in the full suite reuses a dead client
+     * ("connect to ... failed"). RocketMQ 5.x happens to null it; Kafka/memory do not own a
+     * remoting client. To make the E2E suite order-independent, each test must own its instance.
+     * We instantiate reflectively by class name so the 4.x-only test JVM (which excludes the
+     * rocketmq5 module from its classpath) never resolves the 5.x class in its constant pool.</p>
+     *
+     * @param storageType SPI key: rocketmq / rocketmq4 / rocketmq5 / kafka / memory
+     * @return a new, uninitialised plugin instance
+     */
+    public static MeshStoragePlugin newStoragePlugin(String storageType) {
+        final String className;
+        switch (storageType) {
+            case "rocketmq":
+            case "rocketmq4":
+                className = "org.apache.eventmesh.storage.rocketmq.storage.RocketMQRemotingStoragePlugin";
+                break;
+            case "rocketmq5":
+                className = "org.apache.eventmesh.storage.rocketmq5.storage.RocketMQ5RemotingStoragePlugin";
+                break;
+            case "kafka":
+                className = "org.apache.eventmesh.storage.kafka.storage.KafkaMeshStoragePlugin";
+                break;
+            case "memory":
+                className = "org.apache.eventmesh.storage.memory.MemoryMeshStoragePlugin";
+                break;
+            default:
+                throw new IllegalArgumentException("unknown storage type: " + storageType);
+        }
+        try {
+            Class<?> type = Class.forName(className);
+            return (MeshStoragePlugin) type.getDeclaredConstructor().newInstance();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot instantiate storage plugin " + className
+                + " for type '" + storageType + "' — is the module on the test classpath?", e);
+        }
+    }
+
     // -------------------- availability probes --------------------
 
     public static boolean rocketmq5Available() {
         return portOpen(firstHostPort(ROCKETMQ5_NAMESRV));
+    }
+
+    /**
+     * Whether the RocketMQ 5.x broker has LiteTopic (RIP-83) enabled.
+     *
+     * <p>Since 5.5.0 LiteTopic moved behind three broker-side switches — {@code enableLmq=true},
+     * {@code enableMultiDispatch=true} and {@code storeType=defaultRocksDB}. Without them the broker
+     * accepts {@code +message.type=LITE} but routes {@code __LITE_TOPIC} messages into the parent's
+     * normal queue, so {@code pullLite} sees {@code NO_MESSAGE_IN_QUEUE}; that is a broker
+     * configuration gap, NOT an EventMesh plugin regression (verified: the same tests pass against
+     * a 5.5 broker started with the switches, and pass on 5.3.1 where LMQ is on by default).</p>
+     *
+     * <p>Resolution order: (1) explicit {@code -Dit.rocketmq5.lite=true|false} override — set it
+     * when your broker hides its config from the admin RPC; (2) live probe of the broker's
+     * {@code enableLmq} property via {@code DefaultMQAdminExt.getBrokerConfig}. If the probe is
+     * inconclusive the method returns {@code true} so older brokers (5.3.x, where LMQ is implicit)
+     * are not silently skipped.</p>
+     */
+    public static boolean rocketmq5LiteEnabled() {
+        String override = System.getProperty("it.rocketmq5.lite");
+        if (override != null && !override.isEmpty()) {
+            return Boolean.parseBoolean(override);
+        }
+        // Reflective probe: rocketmq-tools 4.9.5 is on the test classpath for both e2e JVMs and its
+        // getBrokerConfig remoting command works against a 5.x broker. Reflection keeps this helper
+        // loadable even if the tools jar is dropped from a future classpath.
+        try {
+            Class<?> adminClass = Class.forName("org.apache.rocketmq.tools.admin.DefaultMQAdminExt");
+            Object admin = adminClass.getDeclaredConstructor().newInstance();
+            adminClass.getMethod("setNamesrvAddr", String.class).invoke(admin, ROCKETMQ5_NAMESRV);
+            adminClass.getMethod("start").invoke(admin);
+            try {
+                Object clusterInfo = adminClass.getMethod("examineBrokerClusterInfo").invoke(admin);
+                java.util.Map<?, ?> brokerAddrs = (java.util.Map<?, ?>) clusterInfo.getClass()
+                    .getMethod("getBrokerAddrTable").invoke(clusterInfo);
+                java.lang.reflect.Method getConfig = adminClass.getMethod("getBrokerConfig", String.class);
+                for (Object entryVal : brokerAddrs.values()) {
+                    Object brokerData = entryVal;
+                    java.util.Map<?, ?> addrs = (java.util.Map<?, ?>) brokerData.getClass()
+                        .getMethod("getBrokerAddrs").invoke(brokerData);
+                    for (Object addr : addrs.values()) {
+                        Object cfg = getConfig.invoke(admin, String.valueOf(addr));
+                        if (cfg instanceof java.util.Properties) {
+                            String enableLmq = ((java.util.Properties) cfg).getProperty("enableLmq");
+                            if (enableLmq != null) {
+                                return Boolean.parseBoolean(enableLmq.trim());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                adminClass.getMethod("shutdown").invoke(admin);
+            }
+        } catch (Throwable t) {
+            log.debug("rocketmq5LiteEnabled probe inconclusive ({}); assuming enabled", t.toString());
+        }
+        // Probe failed/property absent → do not silently skip older brokers (5.3.x, LMQ implicit).
+        return true;
     }
 
     public static boolean rocketmq4Available() {

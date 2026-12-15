@@ -23,7 +23,6 @@ import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.client.cloudevents.CloudEventsClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.net.URI;
 import java.util.HashSet;
@@ -85,7 +84,7 @@ class LoadThroughputIntegrationTest {
         props.setProperty("eventMesh.server.kafka.namesrvAddr", namesrv);
         props.setProperty("eventMesh.server.rocketmq.namesrvAddr", namesrv);
 
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
+        MeshStoragePlugin storage = E2EConfig.newStoragePlugin(storageType);
         app = new EventMeshApplication(storage, new InMemoryOffsetStore(), 0, 0);
         app.runtime().withStorageConfig(props);
         app.start();

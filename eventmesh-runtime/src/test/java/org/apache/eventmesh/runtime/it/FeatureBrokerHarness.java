@@ -20,7 +20,6 @@ package org.apache.eventmesh.runtime.it;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.runtime.boot.UniRuntime;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.util.Properties;
 
@@ -111,12 +110,14 @@ final class FeatureBrokerHarness implements AutoCloseable {
     }
 
     private static MeshStoragePlugin lookup(String type) {
-        MeshStoragePlugin p = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, type);
-        if (p == null) {
-            throw newAssumed("no MeshStoragePlugin registered for '" + type
-                + "' — declare the storage plugin on the runtime test classpath");
+        // Fresh instance per harness: the SPI plugin is a singleton and RocketMQ 4.x's shutdown()
+        // leaves a dead remoting client, which breaks feature tests later in the same JVM.
+        try {
+            return E2EConfig.newStoragePlugin(type);
+        } catch (IllegalStateException e) {
+            throw newAssumed("no MeshStoragePlugin available for '" + type
+                + "' — declare the storage plugin on the runtime test classpath: " + e.getMessage());
         }
-        return p;
     }
 
     /** Boot the runtime and settle the broker connection (the pull consumer needs ~3s for rebalance). */
