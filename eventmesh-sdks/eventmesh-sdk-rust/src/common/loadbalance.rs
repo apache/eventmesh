@@ -21,8 +21,6 @@
 
 use std::sync::Mutex;
 
-use rand::Rng;
-
 use crate::config::{Endpoint, EndpointSet, LoadBalance};
 
 /// EndpointSet guarantees a nonempty slice, nonzero weights and a bounded sum.
@@ -55,9 +53,9 @@ impl LoadBalanceSelector {
     pub(crate) fn select(&self) -> &Endpoint {
         let nodes = self.endpoints.endpoints();
         match self.strategy {
-            LoadBalance::Random => &nodes[rand::thread_rng().gen_range(0..nodes.len())],
+            LoadBalance::Random => &nodes[rand::random_range(0..nodes.len())],
             LoadBalance::WeightedRandom => {
-                self.select_weighted(rand::thread_rng().gen_range(0..self.total_weight))
+                self.select_weighted(rand::random_range(0..self.total_weight))
             }
             LoadBalance::WeightedRoundRobin => {
                 let mut counters = self.counters.lock().expect("counter lock poisoned");

@@ -20,7 +20,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(any(feature = "grpc", feature = "http-client"))]
-use rand::Rng;
+use rand::RngExt;
 #[cfg(any(feature = "grpc", all(test, feature = "http-client")))]
 use uuid::Uuid;
 
@@ -50,9 +50,9 @@ impl RandomStringUtils {
 
     /// A numeric string of the given length.
     pub fn generate_num(len: usize) -> String {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         (0..len)
-            .map(|_| char::from_digit(rng.gen_range(0..10), 10).unwrap())
+            .map(|_| char::from(rng.random_range(b'0'..=b'9')))
             .collect()
     }
 }

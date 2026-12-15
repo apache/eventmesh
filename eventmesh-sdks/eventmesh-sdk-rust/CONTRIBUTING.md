@@ -4,12 +4,12 @@ This guide covers `eventmesh-sdks/eventmesh-sdk-rust`. Repository-wide Apache Ev
 
 ## Prerequisites
 
-- Rust 1.86.0 or newer (the crate MSRV)
+- Rust 1.89.0 or newer (the crate MSRV)
 - `protoc` on `PATH` for builds that enable `grpc`, `full`, or `e2e`
 - Docker and a compatible EventMesh runtime only for live end-to-end tests
 - Java 8 and either Maven (published Java SDK) or the Gradle wrapper (checkout Java SDK) for the optional cross-SDK tests
 
-`build.rs` invokes `tonic-build`; generated protobuf code lives in `OUT_DIR` and must not be edited or committed.
+`build.rs` invokes `tonic-prost-build`. Generated protobuf code lives in `OUT_DIR` and must not be edited or committed.
 
 ## Local checks
 
@@ -34,10 +34,31 @@ cargo check --no-default-features --features tcp --all-targets
 ```
 
 Repeat transport checks with `cloud_events` when changing dialect handling. Run
-these with Rust 1.86.0 to verify the MSRV. `http-client` must not enable axum in
-its normal dependency tree. The `http` aggregate includes the managed server.
+these with Rust 1.89.0 to verify the MSRV. Neither `grpc` nor `http-client` should
+pull axum into its normal dependency tree. The `http` aggregate includes the managed server.
 
 Use `cargo test --features full --test codec_test` for the codec test binary. Examples are feature-gated in `Cargo.toml`; compile the one you changed with its documented `cargo run --example ... --features ...` command, or compile all supported paths with `cargo check --examples --features full`.
+
+### Verify a fresh install at the MSRV
+
+After dependency changes, run this from the SDK directory with Rust 1.89.0 installed.
+The SDK's local `Cargo.lock` is ignored by Git. A new edition 2021 application
+resolves its own dependencies without Cargo's edition 2024 MSRV fallback.
+Use Cargo's default resolver settings for this check.
+
+```bash
+(
+    set -eu
+    sdk="$PWD"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    cd "$tmp"
+    cargo +1.89.0 new --edition 2021 --vcs none consumer
+    cd consumer
+    cargo +1.89.0 add --path "$sdk" --features full
+    cargo +1.89.0 check
+)
+```
 
 ## End-to-end tests
 

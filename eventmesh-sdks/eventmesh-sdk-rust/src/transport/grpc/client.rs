@@ -30,7 +30,7 @@ use crate::proto_gen::{
     PublisherServiceClient,
 };
 
-/// Message produced by tonic 0.12 when its local `GrpcTimeout` layer expires.
+/// Message produced by tonic when its local `GrpcTimeout` layer expires.
 const TONIC_TIMEOUT_EXPIRED_MESSAGE: &str = "Timeout expired";
 
 /// A connection to the EventMesh gRPC server.

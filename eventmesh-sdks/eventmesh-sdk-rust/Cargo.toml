@@ -19,7 +19,7 @@
 name = "eventmesh"
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.86.0"
+rust-version = "1.89.0"
 authors = ["Apache EventMesh <dev@eventmesh.apache.org>"]
 license = "Apache-2.0"
 description = "Apache EventMesh Rust SDK"
@@ -46,7 +46,8 @@ grpc = [
     "dep:tonic",
     "dep:prost",
     "dep:prost-types",
-    "dep:tonic-build",
+    "dep:tonic-prost",
+    "dep:tonic-prost-build",
     "dep:tokio",
     "dep:tokio-util",
     "dep:tracing",
@@ -98,7 +99,7 @@ e2e = ["grpc", "http", "tcp", "cloud_events"]
 interop_e2e = ["e2e"]
 
 [dependencies]
-tokio = { version = "1", optional = true, features = [
+tokio = { version = "1.54.2", optional = true, features = [
     "macros",
     "net",
     "rt-multi-thread",
@@ -106,40 +107,47 @@ tokio = { version = "1", optional = true, features = [
     "sync",
     "time",
 ] }
-tokio-stream = { version = "0.1", optional = true, features = ["net"] }
-tokio-util = { version = "0.7", optional = true }
-futures = { version = "0.3", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "1"
-bytes = { version = "1", optional = true }
-rand = { version = "0.8", optional = true }
-uuid = { version = "1", optional = true, features = ["v4"] }
-tracing = { version = "0.1", optional = true }
-http = { version = "1", optional = true }
+tokio-stream = { version = "0.1.19", optional = true, features = ["net"] }
+tokio-util = { version = "0.7.20", optional = true }
+futures = { version = "0.3.34", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+bytes = { version = "1.12.2", optional = true }
+rand = { version = "0.10.5", optional = true }
+uuid = { version = "1.29.3", optional = true, features = ["v4"] }
+tracing = { version = "0.1.45", optional = true }
+http = { version = "1.6.0", optional = true }
 # gRPC transport.
-tonic = { version = "0.12", optional = true }
-prost = { version = "0.13", optional = true }
-prost-types = { version = "0.13", optional = true }
+tonic = { version = "0.14.10", optional = true, default-features = false, features = ["channel", "codegen"] }
+tonic-prost = { version = "0.14.10", optional = true }
+prost = { version = "0.14.6", optional = true }
+prost-types = { version = "0.14.6", optional = true }
 # CloudEvents interop.
-cloudevents = { package = "cloudevents-sdk", version = "0.7", optional = true }
-chrono = { version = "0.4", optional = true, default-features = false, features = ["std", "clock"] }
+cloudevents = { package = "cloudevents-sdk", version = "0.9.0", optional = true }
+chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std", "clock"] }
 # HTTP transport.
-reqwest = { version = "0.12", optional = true, features = ["json"] }
-serde_urlencoded = { version = "0.7", optional = true }
-axum = { version = "0.7", optional = true }
+# Keep the native TLS backend used by reqwest 0.12.
+reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
+    "native-tls-no-alpn",
+    "charset",
+    "http2",
+    "system-proxy",
+    "form",
+] }
+serde_urlencoded = { version = "0.7.1", optional = true }
+axum = { version = "0.8.9", optional = true }
 
 [build-dependencies]
-tonic-build = { version = "0.12", optional = true }
+tonic-prost-build = { version = "0.14.10", optional = true }
 
 [dev-dependencies]
 # Exercise HTTP/2 response framing and flow control against a local gRPC peer.
-h2 = "0.4"
-tokio = { version = "1", features = ["full", "test-util"] }
-tracing-subscriber = { version = "0.3", features = ["fmt"] }
-# e2e test harness (only referenced under the `e2e` feature):
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
-ctor = "0.2"
+h2 = "0.4.21"
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3.24", features = ["fmt"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
+dtor = "1.0.7"
 
 [[example]]
 name = "grpc_producer"

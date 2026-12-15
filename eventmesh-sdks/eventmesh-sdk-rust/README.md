@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Rust 1.86 or newer. If dependency resolution selects crates with a higher MSRV, see the [Cargo compatibility settings](MIGRATION.md#1-先调整工具链和-cargo-features).
+- Rust 1.89.0 or newer. See the [migration guide](MIGRATION.md#1-先调整工具链和-cargo-features) for existing projects.
 - `protoc` 3.15 or newer when enabling `grpc` (including `full` or `e2e`)
 - A compatible EventMesh runtime for network operations. The [transport guide](#transport-guide) covers limitations observed on the 1.12.0 release and upstream `master` at `da665d1d3`.
 
@@ -19,7 +19,7 @@ The default feature set is empty. Enable the transport(s) your application uses;
 | `http-server` | `http-client` plus the managed axum callback server |
 | `http` | Convenience aggregate of `http-client` and `http-server` |
 | `tcp` | `TcpClient`, connected producer/consumer, broadcast, and reconnect |
-| `cloud_events` | `Message::CloudEvent(cloudevents::Event)` support |
+| `cloud_events` | `Message::CloudEvent(cloudevents::Event)` support. Use `cloudevents-sdk = "0.9"` to build events in your application. |
 | `full` | All transports and CloudEvents support |
 | `e2e` | Live-runtime integration tests; implies all runtime features |
 | `interop_e2e` | Bidirectional Rust/Java gRPC, HTTP, and TCP tests using the release or [checkout Java SDK](CONTRIBUTING.md#end-to-end-tests). Implies `e2e` |

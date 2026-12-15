@@ -3,7 +3,7 @@
 本文对照当前仓库中的 `eventmesh-sdk-java` 与 `eventmesh-sdk-rust` 源码，面向将 Java 应用迁移到 Rust 的开发者。
 两者使用 EventMesh 的 gRPC、HTTP、TCP 协议，但公开 API、功能范围和部分处理语义不同，不能只替换类名。
 
-Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.86.0`；该声明不代表已发布到 crates.io，
+Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该声明不代表已发布到 crates.io，
 也不要求 Runtime 的版本号为 2。安装与公共行为以 [README.md](README.md) 和 rustdoc 为准。
 旧 Rust SDK 到当前 Rust SDK 的迁移见 [MIGRATION.md](MIGRATION.md)，与本文的 Java 迁移范围不同。
 
@@ -58,7 +58,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
 使用 CloudEvents 时增加 `cloud_events` feature。应用直接构造 CloudEvent 时还需声明
-`cloudevents-sdk = "0.7"`，通过 `cloudevents::{EventBuilder, EventBuilderV10}` 导入 builder。
+`cloudevents-sdk = "0.9"`，通过 `cloudevents::{EventBuilder, EventBuilderV10}` 导入 builder。
 应用自行初始化日志，例如配置 `tracing-subscriber`。
 
 网络调用使用 Tokio。连接、消费循环和心跳依赖运行中的 Tokio runtime：

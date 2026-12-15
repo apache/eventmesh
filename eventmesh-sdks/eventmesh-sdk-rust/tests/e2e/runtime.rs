@@ -22,7 +22,7 @@
 //! healthcheck passes (`up --wait`). Subsequent callers (other parallel test
 //! threads) reuse the already-running server.
 //!
-//! If **we** started the stack, a [`ctor::dtor`] brings it down once the test
+//! If **we** started the stack, a [`dtor::dtor`] brings it down once the test
 //! binary exits. Set `EVENTMESH_E2E_EXTERNAL=1` to skip Docker entirely and use
 //! a server you started yourself.
 
@@ -247,26 +247,23 @@ fn initialize() -> Mode {
 
 /// Best-effort teardown of the stack we started. Runs exactly once, at process
 /// exit (including panic unwind under the default test profile).
-#[ctor::dtor]
+// SAFETY: only the test binary owns this hook. At process exit avoid logging,
+// Tokio, and any dependency on test thread-local state or other destructors.
+#[dtor::dtor(unsafe)]
 fn teardown() {
     if !TEARDOWN_NEEDED.load(Ordering::SeqCst) {
         return;
     }
-    let compose = compose_file();
-    let project_dir = PathBuf::from(MANIFEST_DIR);
-    info!("stopping EventMesh via docker compose");
     let _ = Command::new("docker")
         .args([
             "compose",
             "-f",
-            compose.to_str().expect("utf-8 compose path"),
-            "--project-directory",
-            project_dir.to_str().expect("utf-8 project dir"),
+            "docker-compose.yml",
             "--profile",
             "rocketmq",
             "down",
         ])
-        .current_dir(&project_dir)
+        .current_dir(MANIFEST_DIR)
         .status();
 }
 

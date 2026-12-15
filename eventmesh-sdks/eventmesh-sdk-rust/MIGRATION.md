@@ -11,7 +11,7 @@
 | 项目 | 旧版 | 新版 |
 | --- | --- | --- |
 | SDK `Cargo.toml` 版本 | `1.9.0` | `2.0.0` |
-| Rust 版本声明 | `msrv = "1.75.0"` | Cargo 标准字段 `rust-version = "1.86.0"` |
+| Rust 版本声明 | `msrv = "1.75.0"` | Cargo 标准字段 `rust-version = "1.89.0"` |
 | 协议实现 | gRPC | gRPC、HTTP、TCP |
 
 `2.0.0` 是源码版本声明，不表示该版本已经发布到 crates.io，也不要求 Runtime 的版本号为 2。
@@ -19,17 +19,13 @@
 
 ## 1. 先调整工具链和 Cargo features
 
-升级到 Rust 1.86.0 或更高版本。启用 `grpc`、`full` 或 `e2e` 时还需要 `protoc` 3.15 或更高版本；
+升级到 Rust 1.89.0 或更高版本。启用 `grpc`、`full` 或 `e2e` 时还需要 `protoc` 3.15 或更高版本，
 仅使用原生消息模型、HTTP 或 TCP 时不需要生成 gRPC 代码。
 
-使用 Rust 1.86 的下游工程应在 `Cargo.toml` 中声明 `rust-version = "1.86"`。
-Cargo 1.86 的默认解析器可能选中要求更高 Rust 版本的依赖，例如 `uuid 1.28.0`。
-可在应用的 `.cargo/config.toml` 启用兼容回退。已有锁文件时，核对不兼容的依赖并定向更新，再用 `cargo +1.86.0 check --locked` 验证。
-
-```toml
-[resolver]
-incompatible-rust-versions = "fallback"
-```
+当前三个传输协议都依赖 `uuid 1.29.3`，它要求 Rust 1.89.0。SDK 对所有 feature 统一声明这个最低版本。
+此前在 Rust 1.86 上使用 Cargo 兼容回退的应用需要升级工具链，并同步调整应用的 `rust-version` 和 CI。
+使用 Rust 1.89.0 时无需专门配置依赖回退。升级依赖后先运行 `cargo +1.89.0 check`，审核应用的
+`Cargo.lock` 变更，再用 `cargo +1.89.0 check --locked` 验证可重复构建。
 
 | 旧版 feature / 默认行为 | 新版 | 迁移动作 |
 | --- | --- | --- |
@@ -54,11 +50,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 
 使用 CloudEvents 时改成 `features = ["grpc", "cloud_events"]`；应用自己构造 CloudEvents 时，
-还需直接声明 `cloudevents-sdk = "0.7"`。SDK 没有重新导出该依赖的 builder。
+还需直接声明 `cloudevents-sdk = "0.9"`。旧版 0.7 和 0.9 的 `Event` 是不同的 Rust 类型，
+请同步升级应用中构造或传递这些事件的依赖。SDK 没有重新导出该依赖的 builder。
 
 `#[eventmesh::main]` 和 `eventmesh::eventmesh` 的 Tokio 重新导出已移除，改用直接依赖的 `#[tokio::main]`。
 `eventmesh::log::init_logger()` 也已移除，由应用初始化 `tracing` 日志订阅者。
-gRPC 依赖由 tonic 0.10 / prost 0.12 升到 tonic 0.12 / prost 0.13；应用应移除对 SDK 内部 protobuf 类型的依赖。
+gRPC 依赖由 tonic 0.10 / prost 0.12 升到 tonic 0.14 / prost 0.14。应用应移除对 SDK 内部 protobuf 类型的依赖。
 
 ## 2. 公共 API 对照
 
