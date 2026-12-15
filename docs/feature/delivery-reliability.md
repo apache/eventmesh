@@ -69,6 +69,49 @@ The one thing recovery never does is *pretend the absent client ACKed*:
 that would convert an unacknowledged delivery into acknowledged progress and
 skip the event (the bug class fixed by issue #5379).
 
+## Push transports: one contract, three wires
+
+Long-polling (`POST /events/poll`), SSE (`GET /events/stream`) and WebSocket
+(`ws://…/events/stream`) are three *wires* over one *contract*. Every
+delivery — regardless of transport — goes through the same pipeline:
+
+```
+poll/dispatch → PushService buffer (per clientId, bounded)
+            → drained by (a) the client's long-poll, or
+                         (b) a per-connection push pump (SSE / WS)
+            → ACK (HTTP POST / WS control frame / auto-ACK on handler return)
+            → ReliableDispatcher → offset advance / retry / DLQ
+```
+
+Because the buffer and the ACK callback are shared, all three transports
+inherit the same reliability semantics — none of them can drop an event the
+dispatcher has not seen an ACK for. The per-transport differences are
+deliberately confined to *how* the bytes reach the subscriber:
+
+| | Long-polling | SSE | WebSocket |
+| --- | --- | --- | --- |
+| Direction | client pulls | server pushes | server pushes, bi-directional |
+| Port | HTTP port (10105) | HTTP port (10105) | separate WS port (10107) |
+| ACK channel | handler return / `POST /events/ack` | auto-ACK on handler return (`POST /events/ack`) | auto-ACK on handler return, or the `{"type":"ack","deliveryId":…}` control frame |
+| Idle connection | n/a (request scoped) | held open until disconnect | held open until disconnect |
+| Frames | JSON array of events | `data: {"deliveryId":…,"event":…}` SSE frames | one text frame per event, same JSON shape |
+
+**Disconnect semantics (identical for SSE and WS, by construction):**
+
+- Events published while the subscriber is disconnected stay in the
+  per-client buffer (bounded, default 10 000 pending) and are pushed when
+  the client reconnects *with the same clientId*.
+- A connection dying **mid-batch** — events already drained from the buffer
+  but not yet written to the socket — nacks every undelivered event back to
+  the dispatcher, so the retry state machine re-dispatches them promptly
+  instead of waiting out the ACK timeout (the failure-matrix row below).
+- A full `POST /events/unsubscribe {clientId}` drops the buffer
+  (`PushService.removeClient`): there is no stale backlog for a fresh
+  subscription of the same clientId.
+- A buffer that stays full (slow consumer) degrades the client through
+  `HEALTHY → SLOW → STALLED → EVICTED`; eviction nacks all buffered
+  deliveries back for retry/DLQ — events are never silently dropped.
+
 ## Multi-instance fencing
 
 When several instances run with a meta store, each topic partition is owned
@@ -98,4 +141,4 @@ Full per-store failure behavior:
 | DLQ ledger (meta, clustered) | `eventmesh-runtime/.../state/MetaBackedDeadLetterStore.java` |
 | Offset store | `eventmesh-runtime/.../offset/RocksDBOffsetStore.java` |
 | Push transports (nack on failure) | `eventmesh-runtime/.../push/ConnectionPushPump.java` |
-| Tests | `RecoveryRedispatchTest`, `DeliveryRecoveryTest`, `CrossStoreFaultInjectionTest`, `AckTimeoutRedeliveryIntegrationTest` |
+| Tests | `RecoveryRedispatchTest`, `DeliveryRecoveryTest`, `CrossStoreFaultInjectionTest`, `AckTimeoutRedeliveryIntegrationTest`, `SseReconnectIntegrationTest`, `WsBoundaryIntegrationTest` |

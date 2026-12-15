@@ -62,7 +62,19 @@ public class ConnectionPushPump {
             if (!connection.isOpen()) {
                 // P0-1 fix: connection closed mid-batch — nack the remaining events so the
                 // dispatcher redelivers promptly (instead of waiting for ackTimeoutMs).
-                log.debug("connection closed mid-batch for {}; remaining events will time out", clientId);
+                // The events were already drained from the buffer by poll(), so skipping the
+                // nack would leave them neither pushed nor ackable — they could only come back
+                // via the dispatcher's ACK timeout, which is exactly the delay the contract
+                // (delivery-reliability.md "Push write failure" row) promises to avoid.
+                log.debug("connection closed mid-batch for {}; nacking {} remaining events", clientId, batch.size() - pushed);
+                for (int i = pushed; i < batch.size(); i++) {
+                    BufferedEvent remaining = batch.get(i);
+                    if (!pushService.nack(remaining.getDeliveryId(),
+                        new java.io.IOException("connection closed mid-batch: " + clientId))) {
+                        // Already resolved (raced an ACK/nack) — nothing to redeliver.
+                        log.debug("delivery {} already resolved, skip nack", remaining.getDeliveryId());
+                    }
+                }
                 break;
             }
             try {
