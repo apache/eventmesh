@@ -93,6 +93,9 @@ impl GrpcProducer {
     ///
     /// The returned variant follows the reply's wire protocol, independently
     /// of the request variant. Receiving a CloudEvent requires `cloud_events`.
+    /// In a marked business reply, `statuscode` and `responsemessage` are
+    /// business attributes. Java may label plain text replies as JSON. In
+    /// that case the SDK preserves the CloudEvent's label and text.
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
         self.request_reply_with_timeout(message, self.config.request_timeout())
             .await
@@ -114,15 +117,7 @@ impl GrpcProducer {
         }
         let event = self.encode_publish(&message)?;
         let response = self.client.request_reply(event, timeout).await?;
-        // Successful business replies may omit statuscode. A present but
-        // malformed status must never be interpreted as a successful reply.
-        if response
-            .attributes
-            .contains_key(crate::common::ProtocolKey::GRPC_RESPONSE_CODE)
-        {
-            codec::to_response(&response).ensure_success("request/reply failed")?;
-        }
-        codec::decode_message(&response)
+        codec::decode_request_reply(&response)
     }
 
     fn encode_publish(&self, message: &Message) -> Result<PbCloudEvent> {

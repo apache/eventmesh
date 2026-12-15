@@ -34,6 +34,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::Json;
 use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::transport::http::codec::{parse_push_body, WebhookReply};
@@ -41,20 +42,16 @@ use crate::MessageHandler;
 
 /// Shared state for the webhook handler, holding the message listener.
 pub(crate) struct WebhookState<L: MessageHandler> {
-    listener: Arc<L>,
+    listener: L,
+    abort_handlers: CancellationToken,
 }
 
 impl<L: MessageHandler> WebhookState<L> {
     /// Create state wrapping the given listener.
-    pub(crate) fn new(listener: Arc<L>) -> Self {
-        Self { listener }
-    }
-}
-
-impl<L: MessageHandler> Clone for WebhookState<L> {
-    fn clone(&self) -> Self {
+    pub(crate) fn new(listener: L, abort_handlers: CancellationToken) -> Self {
         Self {
-            listener: Arc::clone(&self.listener),
+            listener,
+            abort_handlers,
         }
     }
 }
@@ -71,7 +68,7 @@ impl WebhookHandler {
     /// form-urlencoded push body, dispatches to the listener, and returns the
     /// JSON acknowledgment `{"retCode": <int>}`.
     pub(crate) async fn handle<L: MessageHandler>(
-        State(state): State<WebhookState<L>>,
+        State(state): State<Arc<WebhookState<L>>>,
         headers: HeaderMap,
         body: Bytes,
     ) -> impl IntoResponse {
@@ -101,7 +98,16 @@ impl WebhookHandler {
 
         debug!("webhook received a message");
 
-        match state.listener.handle(msg).await {
+        let result = tokio::select! {
+            biased;
+            _ = state.abort_handlers.cancelled() => {
+                return Json(WebhookReply::retry("consumer dropped")).into_response();
+            }
+            // Defer construction too, as a handler can do work before
+            // returning its future.
+            result = async { state.listener.handle(msg).await } => result,
+        };
+        match result {
             Ok(Some(reply)) => {
                 // The listener produced a reply, but the HTTP webhook transport
                 // cannot deliver it: the runtime's protocol adaptor does not

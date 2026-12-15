@@ -131,7 +131,7 @@ pub struct Header {
     /// Optional description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desc: Option<String>,
-    /// Correlation key (random 10-char string generated per request).
+    /// Opaque correlation key. Client requests use UUIDs, ACKs echo the original key.
     ///
     /// Optional on the wire: the Java runtime sends some server-initiated
     /// frames (`SERVER_GOODBYE_REQUEST`, `REDIRECT_TO_CLIENT`) with `seq =

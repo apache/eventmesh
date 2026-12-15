@@ -28,6 +28,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::{routing::post, Router};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::error::{Error, Result};
@@ -62,11 +63,22 @@ impl WebhookServer {
     where
         H: MessageHandler,
     {
+        Self::bind_with_abort(addr, handler, CancellationToken::new()).await
+    }
+
+    pub(crate) async fn bind_with_abort<H>(
+        addr: SocketAddr,
+        handler: H,
+        abort_handlers: CancellationToken,
+    ) -> Result<Self>
+    where
+        H: MessageHandler,
+    {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let router = Router::new()
             .route(DEFAULT_WEBHOOK_PATH, post(WebhookHandler::handle))
-            .with_state(WebhookState::new(Arc::new(handler)));
+            .with_state(Arc::new(WebhookState::new(handler, abort_handlers)));
         Ok(Self {
             router,
             addr,

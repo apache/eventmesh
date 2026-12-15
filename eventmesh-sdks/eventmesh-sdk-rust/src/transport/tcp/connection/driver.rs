@@ -192,11 +192,11 @@ impl SocketDriver<'_> {
             if package.header.cmd == Command::ResponseToClient {
                 let ack = message::response_to_client_ack(&package);
                 if let Err((reason, _)) = self.write_frame(ack).await {
-                    let _ = response_tx.send(package);
+                    let _ = response_tx.send(Ok(package));
                     return Some(reason);
                 }
             }
-            let _ = response_tx.send(package);
+            let _ = response_tx.send(Ok(package));
             return None;
         }
 
@@ -206,7 +206,11 @@ impl SocketDriver<'_> {
             Command::AsyncMessageToClient
             | Command::BroadcastMessageToClient
             | Command::RequestToClient => {}
-            Command::ResponseToClient if self.deliver_orphan_responses.load(Ordering::Acquire) => {}
+            // A late rejection can be header-only. It is an RPC status,
+            // never a business push or a reason to reconnect the session.
+            Command::ResponseToClient
+                if package.header.code == 0
+                    && self.deliver_orphan_responses.load(Ordering::Acquire) => {}
             cmd => {
                 debug!(?cmd, "dropping unmatched TCP response");
                 return None;

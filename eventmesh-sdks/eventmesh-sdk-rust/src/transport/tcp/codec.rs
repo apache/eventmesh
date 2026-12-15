@@ -100,14 +100,16 @@ impl Encoder<Package> for TcpCodec {
         let body_len = body_bytes.len();
         let total_len = PREFIX_LEN + header_len + body_len;
 
-        if total_len > FRAME_MAX_LENGTH {
+        // Netty's LengthFieldBasedFrameDecoder checks the adjusted frame
+        // length, including both u32 fields omitted from the wire length.
+        let frame_len = total_len + 8;
+        if frame_len > FRAME_MAX_LENGTH {
             return Err(Error::InvalidArgument(format!(
-                "message size {total_len} exceeds limit {FRAME_MAX_LENGTH}"
+                "message size {frame_len} exceeds limit {FRAME_MAX_LENGTH}"
             )));
         }
 
         // Reserve enough space for the entire frame.
-        let frame_len = PREFIX_LEN + 4 + 4 + header_len + body_len;
         buf.reserve(frame_len);
 
         // Write frame.
@@ -297,6 +299,26 @@ mod tests {
         assert_eq!(decoded.header.seq.as_deref(), Some("1234567890"));
         assert!(matches!(decoded.body, PackageBody::Empty));
         assert!(buf.is_empty(), "buffer should be fully consumed");
+    }
+
+    #[test]
+    fn outbound_limit_counts_both_length_fields() {
+        let header = Header::new(Command::AsyncMessageToServer, "seq");
+        let overhead = PREFIX_LEN + 8 + serde_json::to_vec(&header).unwrap().len();
+        for length in [FRAME_MAX_LENGTH - 1, FRAME_MAX_LENGTH, FRAME_MAX_LENGTH + 1] {
+            let package = Package::new(header.clone())
+                .with_body(PackageBody::Text("x".repeat(length - overhead)));
+            let mut buf = BytesMut::new();
+            let result = TcpCodec.encode(package, &mut buf);
+            if length <= FRAME_MAX_LENGTH {
+                result.unwrap();
+                assert_eq!(buf.len(), length);
+                assert_eq!((&buf[PREFIX_LEN..]).get_u32() as usize, length - 8);
+            } else {
+                assert!(matches!(result, Err(Error::InvalidArgument(_))));
+                assert!(buf.is_empty());
+            }
+        }
     }
 
     #[test]

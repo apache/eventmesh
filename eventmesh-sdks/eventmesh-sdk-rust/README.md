@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Rust 1.86 or newer
+- Rust 1.86 or newer. If dependency resolution selects crates with a higher MSRV, see the [Cargo compatibility settings](MIGRATION.md#1-先调整工具链和-cargo-features).
 - `protoc` 3.15 or newer when enabling `grpc` (including `full` or `e2e`)
 - A compatible EventMesh runtime for network operations. The [transport guide](#transport-guide) covers limitations observed on the 1.12.0 release and upstream `master` at `da665d1d3`.
 
@@ -56,7 +56,7 @@ async fn main() -> eventmesh::Result<()> {
 }
 ```
 
-For a consumer, implement `MessageHandler`. Return `Ok(None)` to acknowledge an asynchronous delivery, `Ok(Some(reply))` for request/reply, and `Err(_)` to report application failure to the transport.
+For a consumer, implement `MessageHandler`. Return `Ok(None)` after processing a notification, `Ok(Some(reply))` for request/reply, and `Err(_)` to report application failure. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
 
 ```rust,ignore
 struct Log;
@@ -87,12 +87,18 @@ For an application-owned endpoint, use `HttpClient::webhook_registration` with `
 
 Register all topics for a callback together with `HttpClient::consumer` or `WebhookRegistration::subscribe_all`. Use a dedicated consumer group per registration handle. With RocketMQ, a second registration on the same Runtime can stop delivery even after a successful response. Removing one topic can remove the entire group.
 
-- An identical confirmed subscription succeeds locally. A new batch requires an unused Runtime endpoint. Changing an active mode, extending a batch on the same endpoint or removing one of its topics returns `Error::Unsupported`.
+- An identical confirmed subscription succeeds locally. A second callback URL requires an unused endpoint and the same complete set of topics and modes. Splitting a group across nodes with different subscriptions can silently miss deliveries. Adding topics incrementally, changing an active mode or removing part of a batch returns `Error::Unsupported`.
 - Use `close().await` for the whole registration. For independently managed topics, use separate groups. Another handle or process cannot see this handle's registrations.
 - HTTP publishes still use the shared load balancer. Heartbeats, unregisters and cleanup retries go back to the accepting endpoint. Use a distinct address for each node or configure session affinity at the proxy. Configure the final Runtime URL. The HTTP client reports redirects as `Error::Http` to avoid resending a POST to another endpoint.
 - If a registration or removal times out, is cancelled in flight, or receives an ambiguous response, the handle keeps the batch and suspends its heartbeats. Re-registering an affected topic returns `Error::Unsupported`. Use `close().await` to attempt cleanup. The Runtime may still process a delayed registration after acknowledging the removal.
 
+Use `close().await` to drain managed callbacks. Dropping the consumer signals cancellation of pending handler futures. It cannot undo completed work, stop tasks spawned by the application, or unregister remotely.
+
+The native HTTP form can encode an empty body, but RocketMQ rejects it. A native webhook may omit `data_content_type()` even when sent. Runtime 1.12 with RocketMQ forwards only the CloudEvent extensions in `extFields`, omitting the standard media type.
+
 ### TCP delivery
+
+Identical subscriptions on a session are idempotent. Call `unsubscribe_all()` before changing a topic's mode or delivery type. Broadcast subscriptions only support asynchronous delivery. If a queued subscribe or unsubscribe times out or is cancelled, the SDK closes that session. Reconnect replays only confirmed subscriptions. An in-flight handler can already have performed work.
 
 TCP unsubscribe is session-wide, so its API is `unsubscribe_all()`. TCP `broadcast().await` waits for the local socket write. A subsequent `shutdown().await` will not discard a completed broadcast from the SDK queue. Queueing and writing share the TCP control timeout. The SDK consumes Runtime broadcast ACKs without waiting for them.
 
@@ -101,6 +107,8 @@ A publish, broadcast or request that exceeds the TCP frame limit (4 MiB includin
 TCP `request_reply()` reports decoding errors directly. `Error::Protocol` indicates a missing or unsupported `protocoltype`. A CloudEvent received without the `cloud_events` feature yields `Error::Unsupported`. `Error::Codec` retains the JSON deserializer error. An unexpected body or an invalid native field such as `ttl` yields `Error::InvalidMessage`.
 
 A matched reply is acknowledged before body decoding. For consumer and publisher pushes, a decoding failure skips both the handler and the ACK and triggers session recovery. If reconnect is disabled or attempts run out, `join()` returns the original decoding error. Successful recovery clears it. A corrupt frame header remains a connection failure.
+
+`producer_with_handler` receives unmatched successful replies. Matched replies go to the requesting future. Late error responses are discarded. TCP CloudEvents require data and a nonblank subject. A fresh reply may omit the subject to inherit it from the current request.
 
 A TCP consumer finishing an in-flight handler during shutdown waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt.
 
@@ -134,6 +142,8 @@ Use distinct topics within a gRPC batch. An active topic cannot change mode or d
 
 Both HTTP and gRPC webhook registration reject `DeliveryType::Sync` with `Error::Unsupported` before registering any topic. Use a gRPC stream or TCP for request/reply. A gRPC reply can have a different message type from the request. Match on the returned `Message` and enable `cloud_events` to receive CloudEvent replies.
 
+On gRPC, an identified CloudEvent reply marked `submessagetype=subscription_reply` can carry business `statuscode` and `responsemessage` extensions. Set these explicitly on a new reply. Java may label plain text as `application/json`. If this marked reply contains invalid JSON text, the SDK preserves the label and returns `Data::String`. Ordinary JSON deliveries still require valid JSON.
+
 **gRPC CloudEvents cannot be decoded from webhook callbacks.** The Runtime sends the data without the required event attributes. The webhook decoder returns `Error::Unsupported` before the business handler runs. Use `GrpcStreamConsumer` to receive the full event. Native gRPC webhooks and HTTP-published CloudEvents delivered to HTTP webhooks remain supported.
 
 **HTTP CloudEvent → gRPC stream is also unsupported.** The HTTP publish can succeed before the Runtime fails to convert the event for the stream. Use an HTTP webhook for HTTP-origin events or publish via gRPC for stream delivery.
@@ -146,7 +156,9 @@ Both HTTP and gRPC webhook registration reject `DeliveryType::Sync` with `Error:
 
 `properties()` and `get_prop()` expose only business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer reply paths automatically restore the original request's routing; ACKs continue to use the received transport frame.
 
-Read broker attributes such as `queueid`, `queueoffset`, `messageid` and `destination` with `message.delivery_context().and_then(|ctx| ctx.attribute("queueoffset"))` on a native message. The SDK keeps these out of business properties. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its extensions.
+Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its extensions. The exact key `uniq99key` is reserved. Business keys such as `keys`, `tags` and `uniq99key2` are preserved.
+
+Use nonempty lowercase ASCII letters and digits for extension names. Encoding a key such as `order_id` or `orderId` for Java Runtime returns `Error::InvalidMessage` with the offending name. Map these keys explicitly to avoid merging unrelated fields.
 
 Reserved names cannot be injected through business properties. `builder.prop(...)` and `builder.props(...)` report `Error::InvalidArgument` at `build()` for reserved keys; `set_prop` and `with_property` now return `Result` and reject them immediately. For example:
 

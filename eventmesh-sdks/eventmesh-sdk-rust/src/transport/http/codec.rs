@@ -303,6 +303,10 @@ impl PushMessageRequestBody {
     /// `uniqueId`, `extFields`) is taken from the form-level fields. Wire TTL
     /// is extracted into the dedicated TTL field and excluded from properties;
     /// a present value that cannot be parsed as i64 is rejected.
+    ///
+    /// Content type is available only if Runtime includes `datacontenttype`
+    /// in `extFields`. With RocketMQ, Runtime can omit it from native HTTP
+    /// callbacks. The HTTP request content type describes the form itself.
     pub fn to_event_mesh_message(&self) -> Result<EventMeshMessage> {
         let topic = self
             .topic
@@ -444,7 +448,7 @@ pub(crate) fn encode_cloud_event(
             "CloudEvent subject (topic) must not be blank".into(),
         ));
     }
-    let mut event = crate::transport::metadata::outbound_cloud_event(event, false);
+    let mut event = crate::transport::metadata::outbound_cloud_event(event, false)?;
     for key in ["bizseqno", "uniqueid"] {
         if event
             .extension(key)
@@ -547,6 +551,25 @@ mod tests {
 
     fn credentials() -> Credentials {
         Credentials::new()
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloud_event_rejects_invalid_extension_names() {
+        use cloudevents::{EventBuilder, EventBuilderV10};
+
+        let event = EventBuilderV10::new()
+            .id("event-id")
+            .source("urn:test")
+            .ty("test")
+            .subject("orders")
+            .extension("order_id", "42")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            encode_cloud_event(&event, "group"),
+            Err(Error::InvalidMessage(message)) if message.contains("order_id")
+        ));
     }
 
     #[cfg(feature = "cloud_events")]
@@ -919,6 +942,30 @@ mod tests {
         assert_eq!(msg.content(), business_json);
         assert_eq!(msg.topic(), "test-topic");
         assert_eq!(msg.biz_seq_no.as_deref(), Some("seq-1"));
+    }
+
+    #[test]
+    fn native_webhook_does_not_infer_missing_payload_type_from_form_headers() {
+        let body = form_encode(&[
+            ("content".into(), "hello".into()),
+            ("topic".into(), "orders".into()),
+            (
+                "extFields".into(),
+                r#"{"tenant":"acme","protocoldesc":"http"}"#.into(),
+            ),
+        ]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let message = parse_push_body(&body)
+            .unwrap()
+            .to_message(&headers)
+            .unwrap();
+        let native = message.as_event_mesh().unwrap();
+        assert_eq!(native.get_prop("tenant"), Some("acme"));
+        assert_eq!(native.data_content_type(), None);
     }
 
     #[test]

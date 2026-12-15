@@ -92,13 +92,30 @@ async fn tcp_publish_cloud_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tcp_cloud_event_numeric_ttl() {
+async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
     let _tcp_e2e_guard = serialize_tcp_e2e().await;
     require_runtime!();
     let topic = unique_topic("tcp-ce-request-ttl");
     ensure_topic(&topic).await;
     let consumer = tcp_client()
         .consumer(consumer_options(), |message: Message| async move {
+            if let Message::CloudEvent(event) = &message {
+                if event.id() == "fresh-reply" {
+                    // A fresh reply has no subject. The encoder must recover
+                    // it from this request for Runtime to accept the reply.
+                    let reply = EventBuilderV10::new()
+                        .id(event.id())
+                        .source("urn:tcp:reply")
+                        .ty("order.accepted")
+                        .data(
+                            "application/cloudevents+json",
+                            serde_json::json!({"ok":true}),
+                        )
+                        .build()
+                        .unwrap();
+                    return Ok(Some(reply.into()));
+                }
+            }
             Ok(Some(message))
         })
         .await
@@ -113,6 +130,7 @@ async fn tcp_cloud_event_numeric_ttl() {
     for (id, ttl) in [
         ("string-ttl", ExtensionValue::from("4000")),
         ("integer-ttl", ExtensionValue::Integer(4000)),
+        ("fresh-reply", ExtensionValue::from("4000")),
     ] {
         let request = EventBuilderV10::new()
             .id(id)
@@ -134,6 +152,9 @@ async fn tcp_cloud_event_numeric_ttl() {
             panic!("expected CloudEvent echo for {id}");
         };
         assert_eq!(reply.id(), id);
+        if id == "fresh-reply" {
+            assert_eq!(reply.ty(), "order.accepted");
+        }
     }
 
     producer.shutdown().await;

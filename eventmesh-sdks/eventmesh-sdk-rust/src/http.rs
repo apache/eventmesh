@@ -92,7 +92,10 @@ impl HttpClient {
         let lifecycle = CancellationToken::new();
         let registration =
             WebhookRegistration::new(self.clone(), options, lifecycle.child_token())?;
-        let mut server = WebhookServer::bind(webhook.bind_addr(), handler).await?;
+        let abort_handlers = CancellationToken::new();
+        let mut server =
+            WebhookServer::bind_with_abort(webhook.bind_addr(), handler, abort_handlers.clone())
+                .await?;
         if let Some(url) = webhook.advertise_url() {
             server = server.with_advertise_url(url);
         }
@@ -111,6 +114,7 @@ impl HttpClient {
             registration,
             webhook_url,
             lifecycle,
+            abort_handlers,
             server_handle: Mutex::new(BackgroundTask::new(server_handle)),
         };
 
@@ -147,11 +151,16 @@ impl HttpClient {
 }
 
 /// An SDK-managed HTTP consumer with an embedded axum callback server.
+///
+/// [`Self::close`] drains running callbacks. Dropping the consumer cancels
+/// pending handler futures and requests redelivery where the connection
+/// remains available. It cannot undo side effects or stop detached work.
 #[cfg(feature = "http-server")]
 pub struct HttpConsumer {
     registration: WebhookRegistration,
     webhook_url: String,
     lifecycle: CancellationToken,
+    abort_handlers: CancellationToken,
     server_handle: Mutex<BackgroundTask<Result<()>>>,
 }
 
@@ -159,9 +168,9 @@ pub struct HttpConsumer {
 impl HttpConsumer {
     /// Add a subscription to this consumer's callback URL.
     ///
-    /// Exact repeats are local no-ops. New topics require an unused Runtime
-    /// endpoint. If none is available or an existing topic's mode changes,
-    /// this returns [`Error::Unsupported`] without contacting Runtime.
+    /// Exact repeats are local no-ops. Adding a topic or changing a mode
+    /// while subscribed returns [`Error::Unsupported`] without contacting
+    /// Runtime, even when another endpoint is available.
     /// Pass all topics to [`HttpClient::consumer`] at startup when possible.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         self.registration
@@ -225,6 +234,9 @@ impl HttpConsumer {
 #[cfg(feature = "http-server")]
 impl Drop for HttpConsumer {
     fn drop(&mut self) {
+        // Axum runs each connection in its own task. Aborting the listener
+        // alone would leave in-flight callbacks running after the owner drops.
+        self.abort_handlers.cancel();
         self.lifecycle.cancel();
     }
 }
@@ -240,7 +252,8 @@ fn server_join_error(error: tokio::task::JoinError) -> Error {
 #[cfg(all(test, feature = "http-server"))]
 mod tests {
     use super::*;
-    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use axum::{extract::State, http::HeaderMap, routing::post, Form, Json, Router};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
@@ -254,6 +267,7 @@ mod tests {
     async fn runtime_reply(
         State(state): State<RuntimeState>,
         headers: HeaderMap,
+        Form(body): Form<HashMap<String, String>>,
     ) -> Json<serde_json::Value> {
         let code = headers
             .get("code")
@@ -261,6 +275,11 @@ mod tests {
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
         state.codes.lock().await.push(code);
+        if code == crate::common::status_code::RequestCode::MSG_SEND_ASYNC
+            && body.get("content").is_some_and(String::is_empty)
+        {
+            return Json(serde_json::json!({"retCode": 15, "retMsg": "empty message body"}));
+        }
         let reject_unsubscribe = if code == crate::common::status_code::RequestCode::UNSUBSCRIBE {
             let counter = &state.rejected_unsubscribes_remaining;
             let mut remaining = counter.load(Ordering::Relaxed);
@@ -381,6 +400,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_native_payload_reaches_runtime_and_preserves_storage_rejection() {
+        let (client, _, runtime) = mock_runtime(0, 0).await;
+        let producer = client.producer(ProducerOptions::new("group")).unwrap();
+        let message = crate::EventMeshMessage::new("orders", "").unwrap();
+        assert!(matches!(
+            producer.publish(message.into()).await,
+            Err(Error::Server { code: 15, message }) if message == "empty message body"
+        ));
+        runtime.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_native_property_names_never_reach_runtime() {
+        let (client, codes, runtime) = mock_runtime(0, 0).await;
+        let producer = client.producer(ProducerOptions::new("group")).unwrap();
+        let message = crate::EventMeshMessage::new("orders", "created")
+            .unwrap()
+            .with_property("order_id", "42")
+            .unwrap();
+        assert!(matches!(
+            producer.publish(message.into()).await,
+            Err(Error::InvalidMessage(message)) if message.contains("order_id")
+        ));
+        assert!(codes.lock().await.is_empty());
+        runtime.abort();
+    }
+
+    #[tokio::test]
     async fn managed_consumer_binds_before_registering() {
         let (client, codes, runtime) = mock_runtime(0, 0).await;
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -404,8 +451,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_consumer_serves_and_unregisters_on_close() {
-        let (client, codes, runtime) = mock_runtime(0, 0).await;
+    async fn managed_consumer_keeps_serving_after_rejecting_incremental_registration() {
+        use crate::config::{EndpointSet, LoadBalance};
+        let (first, codes, runtime) = mock_runtime(0, 0).await;
+        let (second, other_codes, other_runtime) = mock_runtime(0, 0).await;
+        let endpoints = EndpointSet::new(
+            [first, second].map(|client| client.config().endpoints().endpoints()[0].clone()),
+        )
+        .unwrap();
+        let client = HttpClient::new(
+            HttpConfig::new(endpoints).with_load_balance(LoadBalance::WeightedRoundRobin),
+        )
+        .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let consumer = client
             .consumer(
@@ -426,6 +483,14 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(matches!(
+            consumer.subscribe(Subscription::new("payments")).await,
+            Err(Error::Unsupported(_))
+        ));
+        consumer
+            .subscribe(Subscription::new("orders"))
+            .await
+            .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         for (content, ack) in [("retry", 2), ("created", 1)] {
             let receipt: serde_json::Value = http
@@ -449,9 +514,16 @@ mod tests {
 
         consumer.close().await.unwrap();
         let codes = codes.lock().await.clone();
-        assert!(codes.contains(&crate::common::status_code::RequestCode::SUBSCRIBE));
-        assert!(codes.contains(&crate::common::status_code::RequestCode::UNSUBSCRIBE));
+        assert_eq!(
+            codes,
+            [
+                crate::common::status_code::RequestCode::SUBSCRIBE,
+                crate::common::status_code::RequestCode::UNSUBSCRIBE,
+            ]
+        );
+        assert!(other_codes.lock().await.is_empty());
         runtime.abort();
+        other_runtime.abort();
     }
 
     #[tokio::test]
@@ -576,34 +648,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_join_then_drop_aborts_http_server_task() {
+    async fn cancelled_join_then_drop_cancels_all_inflight_http_handlers() {
         let (client, _, runtime) = mock_runtime(0, 0).await;
+        let (entered, mut running) = mpsc::unbounded_channel();
         let consumer = client
             .consumer(
                 ConsumerOptions::new("group"),
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders")],
-                |_| async { Ok(None) },
+                move |_| {
+                    let entered = entered.clone();
+                    async move {
+                        let (_alive, dropped) = tokio::sync::oneshot::channel::<()>();
+                        entered.send(dropped).unwrap();
+                        std::future::pending().await
+                    }
+                },
             )
             .await
             .unwrap();
-        let (alive, dropped) = tokio::sync::oneshot::channel::<()>();
-        *consumer.server_handle.lock().await = BackgroundTask::new(tokio::spawn(async move {
-            let _alive = alive;
-            std::future::pending::<Result<()>>().await
-        }));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let request = http
+                .post(consumer.webhook_url())
+                .form(&[("content", "created"), ("topic", "orders")]);
+            requests.push(tokio::spawn(request.send()));
+        }
+        let deadline = std::time::Duration::from_secs(3);
+        let mut handlers = Vec::new();
+        for _ in 0..2 {
+            let dropped = tokio::time::timeout(deadline, running.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            handlers.push(dropped);
+        }
+        consumer.shutdown();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), consumer.join())
                 .await
                 .is_err()
         );
         drop(consumer);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), dropped)
+        for dropped in handlers {
+            tokio::time::timeout(deadline, dropped)
                 .await
-                .expect("Drop must abort the retained server task")
-                .is_err()
-        );
+                .expect("Drop must cancel in-flight handlers")
+                .unwrap_err();
+        }
+        for request in requests {
+            let response = tokio::time::timeout(deadline, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let reply: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(reply["retCode"], 2);
+        }
         runtime.abort();
     }
 

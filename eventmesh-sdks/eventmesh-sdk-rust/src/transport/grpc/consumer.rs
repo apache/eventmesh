@@ -473,6 +473,7 @@ pub(crate) fn build_reply(
     config: &GrpcConfig,
 ) -> Result<PbCloudEvent> {
     use crate::common::metadata::{classify, WireAttribute};
+    use crate::common::ProtocolKey;
 
     let mut event = encode_message(reply, config, DEFAULT_REPLY_PRODUCER_GROUP)?;
     for (key, value) in &request.attributes {
@@ -482,10 +483,23 @@ pub(crate) fn build_reply(
                 event.attributes.insert(key.clone(), value.clone());
             }
             WireAttribute::Other => {
-                event
-                    .attributes
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
+                // Status extensions, event time and schema belong to one
+                // particular message. Keep only the responder's own values.
+                if matches!(
+                    key.as_str(),
+                    ProtocolKey::GRPC_RESPONSE_CODE
+                        | ProtocolKey::GRPC_RESPONSE_MESSAGE
+                        | ProtocolKey::GRPC_RESPONSE_TIME
+                        | ProtocolKey::DATA_SCHEMA
+                ) {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    event.attributes.entry(key.clone())
+                {
+                    crate::transport::validate_extension_name(key)?;
+                    entry.insert(value.clone());
+                }
             }
         }
     }
@@ -722,6 +736,70 @@ mod tests {
 
     #[cfg(feature = "cloud_events")]
     #[test]
+    fn cloud_event_reply_owns_its_status_time_and_schema() {
+        use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV10};
+
+        let request = EventBuilderV10::new()
+            .id("request")
+            .source("urn:orders")
+            .ty("order.requested")
+            .subject("orders")
+            .time("2025-01-01T00:00:00Z")
+            .data_with_schema("text/plain", "https://example.org/request", "ping")
+            .extension("statuscode", "processing")
+            .extension("responsemessage", "received")
+            .extension("tenant", "store")
+            .build()
+            .unwrap();
+        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
+        let Some(Message::CloudEvent(delivered)) = codec::decode_stream_frame(&wire).unwrap()
+        else {
+            panic!("expected a CloudEvent delivery")
+        };
+        assert_eq!(
+            delivered.extension("statuscode"),
+            request.extension("statuscode")
+        );
+        assert_eq!(
+            delivered.extension("responsemessage"),
+            request.extension("responsemessage")
+        );
+        let mut reply = EventBuilderV10::new()
+            .id("reply")
+            .source("urn:orders")
+            .ty("order.accepted")
+            .subject("orders")
+            .data("application/json", r#"{"accepted":true}"#)
+            .build()
+            .unwrap();
+        let fresh = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        assert!(fresh.attributes.contains_key("tenant"));
+        for key in ["time", "dataschema", "statuscode", "responsemessage"] {
+            assert!(!fresh.attributes.contains_key(key), "inherited {key}");
+        }
+        reply.set_extension("statuscode", "approved");
+        reply.set_extension("responsemessage", "done");
+        let marked = build_reply(&reply.clone().into(), &wire, &config()).unwrap();
+        let Message::CloudEvent(decoded) = codec::decode_request_reply(&marked).unwrap() else {
+            panic!("expected a CloudEvent reply")
+        };
+        assert_eq!(
+            decoded.extension("statuscode"),
+            reply.extension("statuscode")
+        );
+        assert_eq!(
+            decoded.extension("responsemessage"),
+            reply.extension("responsemessage")
+        );
+        assert_eq!(decoded.time(), None);
+        assert_eq!(
+            decoded.data(),
+            Some(&Data::Json(serde_json::json!({"accepted": true})))
+        );
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
     fn public_message_preserves_cloud_event_protocol_and_reply_metadata() {
         use cloudevents::{EventBuilder, EventBuilderV10};
 
@@ -737,7 +815,7 @@ mod tests {
         let mut request =
             encode_message(&original, &config(), "producer").expect("encode CloudEvent request");
         request.attributes.insert(
-            "correlation-id".into(),
+            "correlationid".into(),
             crate::proto_gen::attr_str("request-7"),
         );
 
@@ -755,7 +833,7 @@ mod tests {
         assert_eq!(
             reply
                 .attributes
-                .get("correlation-id")
+                .get("correlationid")
                 .map(crate::proto_gen::attr_as_str)
                 .as_deref(),
             Some("request-7")

@@ -65,8 +65,8 @@ impl fmt::Display for EventMeshMessage {
 impl EventMeshMessage {
     /// Construct a native EventMesh message with its required fields.
     ///
-    /// Blank topics are rejected. An empty payload is preserved because it is
-    /// valid on the HTTP transport and may be delivered by another SDK.
+    /// Blank topics are rejected. The model preserves empty payloads received
+    /// from other SDKs. HTTP can encode them, but RocketMQ rejects empty bodies.
     pub fn new(topic: impl Into<String>, content: impl Into<String>) -> Result<Self> {
         Self::builder().topic(topic).content(content).build()
     }
@@ -96,7 +96,8 @@ impl EventMeshMessage {
         self.unique_id.as_deref()
     }
 
-    /// Return the payload's media type, if supplied.
+    /// Return the payload's media type, if supplied. A native HTTP callback
+    /// may omit the original type even when the publisher set it.
     pub fn data_content_type(&self) -> Option<&str> {
         self.data_content_type.as_deref()
     }
@@ -132,6 +133,8 @@ impl EventMeshMessage {
     /// Reserved names such as `ttl`, `protocoldesc`, and `cluster` return
     /// [`crate::Error::InvalidArgument`]. Use dedicated builder fields for
     /// business metadata and client configuration for transport settings.
+    /// When encoding a CloudEvents extension for Java Runtime, the SDK requires
+    /// a nonempty name made of lowercase ASCII letters and digits.
     pub fn set_prop(
         &mut self,
         key: impl Into<String>,

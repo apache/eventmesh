@@ -22,6 +22,15 @@
 升级到 Rust 1.86.0 或更高版本。启用 `grpc`、`full` 或 `e2e` 时还需要 `protoc` 3.15 或更高版本；
 仅使用原生消息模型、HTTP 或 TCP 时不需要生成 gRPC 代码。
 
+使用 Rust 1.86 的下游工程应在 `Cargo.toml` 中声明 `rust-version = "1.86"`。
+Cargo 1.86 的默认解析器可能选中要求更高 Rust 版本的依赖，例如 `uuid 1.28.0`。
+可在应用的 `.cargo/config.toml` 启用兼容回退。已有锁文件时，核对不兼容的依赖并定向更新，再用 `cargo +1.86.0 check --locked` 验证。
+
+```toml
+[resolver]
+incompatible-rust-versions = "fallback"
+```
+
 | 旧版 feature / 默认行为 | 新版 | 迁移动作 |
 | --- | --- | --- |
 | 默认启用 `grpc`、`eventmesh_message` | `default = []` | 显式启用应用需要的传输协议 |
@@ -185,8 +194,14 @@ async fn main() -> eventmesh::Result<()> {
 | 未填业务 ID | 仍可省略，由传输编码补齐；需要稳定幂等键时继续显式传入 ID |
 
 topic 不能为空白，builder 必须提供 content，但构造阶段允许空字符串。
-新原生发布、广播和请求在发送阶段进一步验证：gRPC 拒绝空内容，TCP 拒绝空白内容，HTTP 允许空内容。
-这些发布限制不重新施加在 handler 回复上。
+新原生发布、广播和请求在发送阶段进一步验证。gRPC 拒绝空内容，TCP 拒绝空白内容。
+HTTP 表单可以编码空字符串，但 RocketMQ 会拒绝零长度正文。应用应处理 `Error::Server`。
+这些发布限制不重新施加在 handler 回复上。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
+`datacontenttype`，此时 `data_content_type()` 返回 `None`。需要传递媒体类型时可选用 gRPC，或与消费方明确约定业务字段。
+
+Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的小写 ASCII 字母和数字组合。
+发送 `order_id`、`orderId` 或 `order-id` 会在本地得到包含键名的 `Error::InvalidMessage`。
+请为旧字段指定互不冲突的新名称。SDK 不自动改名，接收时也不会因名称不符合发送规则而丢弃业务属性。
 
 ### TTL、内容类型和投递上下文分开处理
 
@@ -208,6 +223,8 @@ topic 不能为空白，builder 必须提供 content，但构造阶段允许空�
 `set_prop` / `with_property` 立即返回 `Error::InvalidArgument`，调用处需要处理 `Result`。
 `queueid`、`queueoffset`、`messageid`、`destination` 以及已知存储时间和位置字段只描述本次投递。
 转发和回复都会移除这类字段。需要持久保留的业务标识请使用独立业务键。
+RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` 读取，转发时不继承。
+业务 `unique_id()` 与此键相互独立。`keys`、`tags`、`requestid` 和 `uniq99key2` 等仍保留。
 完整保留名称分类见 [common/metadata.rs](src/common/metadata.rs)。
 
 本地构造的消息没有 `DeliveryContext`。重新发布收到的原生消息时，SDK 忽略该上下文，
@@ -285,6 +302,7 @@ async fn main() -> eventmesh::Result<()> {
 gRPC 按回复自身声明的协议解码，即使请求是原生消息，回复也可以是 `Message::CloudEvent`。
 需要接收这类回复时启用 `cloud_events`，否则会得到 `Error::Unsupported`。
 原生消息和 CloudEvent 的回复都保留各自声明的内容类型。
+gRPC 流没有单条业务 ACK。Runtime 可能在 handler 完成前推进消费进度，handler 失败后不能依赖自动重投。
 
 gRPC handler 默认串行执行；用 `GrpcConsumerOptions::with_max_concurrent_handlers(n)` 启用有界并发时，
 完成及回复顺序可能改变。串行模式先检查上一个 handler 的执行结果，再分派下一条消息。
@@ -309,6 +327,7 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
 ## 6. 批量发布、request/reply 与错误处理
 
 `publish`、`publish_batch` 成功返回 `PublishReceipt { code, message, server_time_millis }`。
+`server_time_millis` 表示服务端响应的 Unix 毫秒时间戳，缺失时为 `None`。需要统计耗时时请在调用方使用 `Instant`。
 旧发布路径把 Runtime 返回包装成 `EventMeshResponse`，非成功业务码也可能处在 `Ok` 中；
 新版发布路径要求明确成功状态，拒绝或不完整响应走错误路径，不应继续解析旧响应的 Display 字符串。
 
@@ -390,6 +409,9 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 `subject` 提供目标 topic。接收时保留 CloudEvent 标准属性、业务扩展和数据类型；
 新发布会从发送副本过滤已知传输/投递扩展，身份和认证来自目标客户端，不能依靠事件里的认证扩展覆盖配置。
 回复的已知路由属性来自当前请求，业务扩展和内容类型由回复保留。
+新建 gRPC 回复时请显式设置属于回复的 `statuscode`、`responsemessage`、`time` 和 `dataschema`。
+带投递 ID 和 `submessagetype=subscription_reply` 的一元业务回复允许携带业务状态码。
+Java 把纯文本回复标成 `application/json` 时，这类回复的非 JSON 文本保留为 `Data::String`，标签仍为收到的值。
 原生消息的保留属性禁写规则与 CloudEvent 标准属性/扩展是两个层次，不要把整个 CloudEvent 拆进原生 `props`。
 
 TCP CloudEvents 仍受 Runtime 编解码约束：使用 `protocoltype=cloudevents`、
@@ -423,6 +445,8 @@ HTTP 发布的 CloudEvent 无法直接投递到 gRPC 流，即使发布成功也
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
 对于 HTTP 和 gRPC webhook，`shutdown()` 只停止本地任务，`join()` 等待任务结束，`close()` 还会清理远端注册。
+托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。直接 drop 会通知 SDK 取消回调 future，
+无法撤回已产生的副作用，也无法停止应用自行启动的任务。
 HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
 HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但不会撤销 Runtime 已接受的订阅。
 
@@ -446,8 +470,9 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
 用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 一次注册一个回调的所有主题。
 同一节点上分次注册可能使已有消费者停止收消息，部分退订可能删除整个组。
-已确认的相同订阅在本地直接成功。已有主题变更投递模式、没有空闲端点时新增订阅，以及对同节点批次部分退订，
-都会返回 `Error::Unsupported`。使用独立消费组管理需要分别增删的主题。
+已确认的相同订阅在本地直接成功。同一消费组在不同节点订阅不同主题会造成漏投。
+即使有空闲端点，分次追加主题、变更模式、部分退订同一批次也会返回 `Error::Unsupported`。
+第二个回调 URL 需要空闲节点和完全相同的主题及模式集合。使用独立消费组管理需要分别增删的主题。
 心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
 注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
 同一句柄再次注册受影响主题会返回 `Error::Unsupported`。请调用 `close().await` 尝试清理，避免重复注册。
@@ -456,7 +481,11 @@ HTTP 托管回调可使用 `webhook::notification_handler` 包装返回 `Result<
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
-TCP 发布、广播和请求若编码后超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
+TCP 订阅完全相同时在本地成功。修改现有主题的模式或类型前，先调用 `unsubscribe_all()`，再重新订阅需要的完整集合。
+广播仅支持异步投递。订阅或退订入队后超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
+TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
+新请求使用 UUID 作为协议序号。匹配的回复交给等待请求的 future，`producer_with_handler` 只处理未匹配的成功回复。
+迟到的错误响应会被忽略，不影响同一连接上的其他请求。
 若服务器发送重定向，`join()` 会通过 `Error::Tcp` 报告目标地址，应用决定如何建立新连接。
 TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知时返回 `Error::Protocol`，
 未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
@@ -469,6 +498,8 @@ SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连成功后�
 重试禁用/耗尽或订阅重放失败时角色停止，终止错误通过 `join()` 报告。
 TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。
+TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
+无法编码的回复会触发投递失败，不发送 ACK。
 Runtime 计算下行未确认消息的到期时间时查找大写 `TTL`，无法识别小写 `ttl`。即使消息 TTL 更长，
 清理任务仍可能在默认的 3 秒期限后提前确认消息。慢处理失败后的重投没有保证。
 跨重连完成的旧 handler 不会向新 session 写入 ACK/reply；实际重投由 Runtime/存储及 TTL 决定，业务仍需幂等处理。

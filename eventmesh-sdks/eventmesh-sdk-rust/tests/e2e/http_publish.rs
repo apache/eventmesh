@@ -37,17 +37,31 @@ async fn http_publish_single() {
     require_runtime!();
     let topic = unique_topic("http-pub-single");
     ensure_topic(&topic).await;
-    let (_handle, mut receiver) = http_warm_topic(&topic).await;
+    let (handle, mut receiver) = http_warm_topic(&topic).await;
 
     let receipt = http_producer()
         .publish(Message::from(
-            EventMeshMessage::new(&topic, "hello from rust http e2e").unwrap(),
+            EventMeshMessage::builder()
+                .topic(&topic)
+                .content("hello from rust http e2e")
+                .data_content_type("text/plain")
+                .unique_id("business-id")
+                .prop("tenant", "sales")
+                .build()
+                .unwrap(),
         ))
         .await
         .expect("HTTP publish");
     assert_eq!(receipt.code, 0, "HTTP publish should succeed: {receipt:?}");
-    assert_eq!(
-        receive(&mut receiver).await.content(),
-        "hello from rust http e2e"
-    );
+    let delivery = receive(&mut receiver).await;
+    assert_eq!(delivery.content(), "hello from rust http e2e");
+    assert_eq!(delivery.unique_id(), Some("business-id"));
+    assert_eq!(delivery.get_prop("tenant"), Some("sales"));
+    assert_eq!(delivery.get_prop("uniq99key"), None);
+    // Runtime 1.12 forwards only extensions for native callbacks. A Runtime
+    // that includes the standard media type must preserve its value.
+    if let Some(media_type) = delivery.data_content_type() {
+        assert_eq!(media_type, "text/plain");
+    }
+    handle.close().await.unwrap();
 }

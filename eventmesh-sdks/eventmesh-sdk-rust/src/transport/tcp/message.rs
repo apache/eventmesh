@@ -28,9 +28,6 @@ use crate::subscription::Subscription as TopicSubscription;
 
 use super::frame::{Command, Header, Package, PackageBody, Subscription, UserAgent};
 
-/// Length of the random correlation seq (matches Java `SEQ_LENGTH = 10`).
-const SEQ_LEN: usize = 10;
-
 const PROTOCOL_TYPE_KEY: &str = "protocoltype";
 const PROTOCOL_VERSION_KEY: &str = "protocolversion";
 const PROTOCOL_DESC_KEY: &str = "protocoldesc";
@@ -115,15 +112,10 @@ impl TryFrom<TcpWireMessage> for EventMeshMessage {
     }
 }
 
-/// Generate a random numeric string of length [`SEQ_LEN`] (mirrors Java
-/// `MessageUtils.generateRandomString`).
-fn random_seq() -> String {
-    crate::common::RandomStringUtils::generate_num(SEQ_LEN)
-}
-
-/// Build a bare package with the given command and a fresh random seq.
+/// Java echoes this opaque sequence in RPC responses and also uses it as
+/// the native message's CloudEvent ID with a shared source across clients.
 pub fn package(cmd: Command) -> Package {
-    Package::new(Header::new(cmd, random_seq()))
+    Package::new(Header::new(cmd, uuid::Uuid::new_v4().to_string()))
 }
 
 /// Build an ACK package for an inbound `in_pkg`, copying its seq and body.
@@ -220,6 +212,9 @@ pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Pac
                 wire.properties.insert(key.clone(), value.clone());
             }
         }
+    }
+    for key in wire.properties.keys() {
+        crate::transport::validate_extension_name(key)?;
     }
     let json = serde_json::to_string(&wire)?;
     pkg.body = PackageBody::Text(json);
@@ -361,7 +356,7 @@ pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Re
     // runtime's `EventFormatProvider.resolveFormat(JsonFormat.CONTENT_TYPE)`
     // expects on decode.
     let mut outbound =
-        crate::transport::metadata::outbound_cloud_event(event, cmd == Command::ResponseToServer);
+        crate::transport::metadata::outbound_cloud_event(event, cmd == Command::ResponseToServer)?;
     // Java SessionSender uses Long.parseLong((String) ttl) only for requests.
     if cmd == Command::RequestToServer {
         use cloudevents::event::ExtensionValue;
@@ -390,16 +385,36 @@ fn validate_cloud_event(event: &cloudevents::Event) -> Result<()> {
     use cloudevents::AttributesReader;
 
     match event.datacontenttype() {
-        Some(REQUIRED_CE_DATA_CONTENT_TYPE) => Ok(()),
-        Some(other) => Err(Error::InvalidMessage(format!(
-            "TCP transport requires datacontenttype = \"{REQUIRED_CE_DATA_CONTENT_TYPE}\", \
+        Some(REQUIRED_CE_DATA_CONTENT_TYPE) => {}
+        Some(other) => {
+            return Err(Error::InvalidMessage(format!(
+                "TCP transport requires datacontenttype = \"{REQUIRED_CE_DATA_CONTENT_TYPE}\", \
              got \"{other}\" — the EventMesh Java TCP codec cannot serialize other values"
-        ))),
-        None => Err(Error::InvalidMessage(format!(
-            "TCP transport requires datacontenttype = \"{REQUIRED_CE_DATA_CONTENT_TYPE}\", \
+            )))
+        }
+        None => {
+            return Err(Error::InvalidMessage(format!(
+                "TCP transport requires datacontenttype = \"{REQUIRED_CE_DATA_CONTENT_TYPE}\", \
              but none is set — the EventMesh Java TCP codec requires it as a serializer selector"
-        ))),
+            )))
+        }
     }
+    // Runtime reads data and indexes the session's send topics by subject
+    // before routing even a RESPONSE_TO_SERVER to its reply topic.
+    if event
+        .subject()
+        .is_none_or(|subject| subject.trim().is_empty())
+    {
+        return Err(Error::InvalidMessage(
+            "TCP CloudEvent subject is required".into(),
+        ));
+    }
+    if event.data().is_none() {
+        return Err(Error::InvalidMessage(
+            "TCP CloudEvent data is required".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a CloudEvents body ([`PackageBody::Text`] or [`PackageBody::Bytes`])
@@ -427,18 +442,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn random_seq_length() {
-        let s = random_seq();
-        assert_eq!(s.len(), SEQ_LEN);
-        assert!(s.chars().all(|c| c.is_ascii_digit()));
+    fn new_sequences_are_unique_cloud_event_ids() {
+        let first = package(Command::RequestToServer).header.seq.unwrap();
+        let second = package(Command::RequestToServer).header.seq.unwrap();
+        assert_ne!(first, second);
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
     }
 
     #[test]
     fn ack_preserves_seq() {
-        let pkg = package(Command::AsyncMessageToClient);
+        let pkg = Package::new(Header::new(Command::AsyncMessageToClient, "000123"));
         let ack_pkg = ack(Command::AsyncMessageToClientAck, &pkg);
         assert_eq!(ack_pkg.header.seq, pkg.header.seq);
         assert_eq!(ack_pkg.header.cmd, Command::AsyncMessageToClientAck);
+    }
+
+    #[test]
+    fn native_property_names_are_validated_only_when_encoding() {
+        let body = PackageBody::Text(
+            r#"{"topic":"orders","body":"value","properties":{"invalid-key":"value"}}"#.into(),
+        );
+        let message = parse_message(&body).unwrap();
+        assert_eq!(message.get_prop("invalid-key"), Some("value"));
+        for command in [Command::AsyncMessageToServer, Command::ResponseToServer] {
+            assert!(matches!(
+                build_message_package(&message, command),
+                Err(Error::InvalidMessage(reason)) if reason.contains("invalid-key")
+            ));
+        }
     }
 
     #[test]
@@ -610,6 +641,38 @@ mod tests {
         assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);
         // Body must be Bytes (raw JSON, not re-encoded).
         assert!(matches!(pkg.body, PackageBody::Bytes(_)));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloud_event_encoding_rejects_missing_runtime_fields_and_invalid_extensions() {
+        use cloudevents::{AttributesWriter, EventBuilder, EventBuilderV10};
+
+        let mut event = EventBuilderV10::new()
+            .id("reply")
+            .source("urn:reply")
+            .ty("reply")
+            .data(REQUIRED_CE_DATA_CONTENT_TYPE, "reply")
+            .build()
+            .unwrap();
+        let check = |event: &cloudevents::Event, field: &str| {
+            for command in [Command::BroadcastMessageToServer, Command::ResponseToServer] {
+                assert!(matches!(
+                    build_cloud_event_package(event, command),
+                    Err(Error::InvalidMessage(message)) if message.contains(field)
+                ));
+            }
+        };
+        check(&event, "subject");
+        event.set_subject(Some(" "));
+        check(&event, "subject");
+        event.set_subject(Some("orders"));
+        event.set_extension("invalid-key", "value");
+        check(&event, "invalid-key");
+        event.remove_extension("invalid-key");
+        event.take_data();
+        event.set_datacontenttype(Some(REQUIRED_CE_DATA_CONTENT_TYPE));
+        check(&event, "data is required");
     }
 
     #[cfg(feature = "cloud_events")]

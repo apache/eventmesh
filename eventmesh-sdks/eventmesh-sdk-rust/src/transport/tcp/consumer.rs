@@ -40,7 +40,7 @@ use crate::error::{Error, Result};
 use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
-use crate::subscription::Subscription;
+use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
 use crate::transport::task::BackgroundTask;
 use crate::transport::tcp::connection::{InboundPackage, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
@@ -63,6 +63,10 @@ use crate::MessageHandler;
 /// The Java Runtime's TCP cleaner can acknowledge an outstanding delivery
 /// after three seconds, even when the message has a longer `ttl`. A handler
 /// that fails after this point cannot rely on redelivery after reconnect.
+///
+/// A CloudEvent reply with no subject inherits the current request's topic.
+/// Replies require data and a nonblank subject. Invalid replies fail the
+/// delivery before an ACK is written.
 pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
     shutdown: CancellationToken,
@@ -131,14 +135,39 @@ impl TcpConsumer {
     }
 
     /// Subscribe to one topic, recording it after the server confirms.
+    ///
+    /// Repeating the same subscription is idempotent. Changing an active
+    /// topic's mode or delivery type requires [`Self::unsubscribe_all`] first.
+    /// TCP broadcasts cannot be synchronous. If a queued change times out or
+    /// is cancelled, its session closes. The configured reconnect policy
+    /// applies and only confirmed subscriptions are restored.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
+        if subscription.delivery_mode == DeliveryMode::Broadcast
+            && subscription.delivery_type == DeliveryType::Sync
+        {
+            return Err(Error::Unsupported(
+                "TCP broadcasts do not support synchronous delivery".into(),
+            ));
+        }
+        // Java's session and group both keep the first item for a topic.
+        if let Some(existing) = subscriptions
+            .iter()
+            .find(|item| item.topic == subscription.topic)
+        {
+            return if existing == &subscription {
+                Ok(())
+            } else {
+                Err(Error::Unsupported(
+                    "cannot change an active TCP subscription without unsubscribe_all".into(),
+                ))
+            };
+        }
         let package = message::subscribe(std::slice::from_ref(&subscription));
         let response = self.conn.control(package).await?;
         message::response_from_pkg(&response).ensure_success("subscribe failed")?;
-        subscriptions.retain(|existing| existing.topic != subscription.topic);
         subscriptions.push(subscription);
         Ok(())
     }
@@ -147,6 +176,8 @@ impl TcpConsumer {
     ///
     /// The Java Runtime ignores the unsubscribe body and clears the entire
     /// session. Failed requests keep local subscriptions available for replay.
+    /// Cancelling a queued request or waiting past its timeout closes that
+    /// session and applies the configured reconnect policy.
     pub async fn unsubscribe_all(&self) -> Result<()> {
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
@@ -260,6 +291,15 @@ where
                 // Inbound message from the server.
                 pkg = inbound_rx.recv(), if recovering_generation.is_none() => {
                     let Some(delivery) = pkg else { break Ok(()) };
+                    // Runtime can push a message before confirming SUBSCRIBE.
+                    // Wait for the mutation to commit or invalidate its socket
+                    // before dispatch checks the generation. Never hold the
+                    // lock while invoking application code.
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break Ok(()),
+                        guard = subscriptions.lock() => drop(guard),
+                    }
                     let ack = match delivery.package.header.cmd {
                         Command::RequestToClient => Command::RequestToClientAck,
                         Command::AsyncMessageToClient => Command::AsyncMessageToClientAck,
@@ -1194,13 +1234,13 @@ mod tests {
             .topic("request-topic")
             .content("request")
             .ttl_millis(4000)
-            .prop("correlation-id", "request-id")
+            .prop("correlationid", "request-id")
             .build()
             .unwrap();
         let reply = EventMeshMessage::builder()
             .topic("reply-topic")
             .content("reply")
-            .prop("correlation-id", "reply-id")
+            .prop("correlationid", "reply-id")
             .build()
             .unwrap();
 
@@ -1208,7 +1248,7 @@ mod tests {
             request,
             std::collections::HashMap::from([
                 ("cluster".into(), "remote-cluster".into()),
-                ("correlation-id".into(), "request-id".into()),
+                ("correlationid".into(), "request-id".into()),
                 ("ttl".into(), "4000".into()),
             ]),
         )
@@ -1225,7 +1265,7 @@ mod tests {
             encoded.delivery_context().unwrap().attribute("cluster"),
             Some("remote-cluster")
         );
-        assert_eq!(encoded.get_prop("correlation-id"), Some("reply-id"));
+        assert_eq!(encoded.get_prop("correlationid"), Some("reply-id"));
     }
 
     #[cfg(feature = "cloud_events")]
@@ -1256,6 +1296,139 @@ mod tests {
             },
             "remote-cluster"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_subscribe_discards_early_push_and_replays_confirmed_topics() {
+        uncertain_subscription(Command::SubscribeRequest, true, short_reconnect_policy()).await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_unsubscribe_discards_early_push_and_replays_confirmed_topics() {
+        uncertain_subscription(Command::UnsubscribeRequest, false, short_reconnect_policy()).await;
+    }
+
+    #[tokio::test]
+    async fn uncertain_mutations_stop_the_consumer_when_reconnect_is_disabled() {
+        let disabled = ReconnectPolicy::default().with_enabled(false);
+        uncertain_subscription(Command::SubscribeRequest, false, disabled.clone()).await;
+        uncertain_subscription(Command::UnsubscribeRequest, true, disabled).await;
+    }
+
+    async fn uncertain_subscription(command: Command, cancel: bool, policy: ReconnectPolicy) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let reconnect = policy.enabled();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut first = Framed::new(stream, TcpCodec::new());
+            confirm_request(&mut first, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut first, Command::ListenRequest, Command::ListenResponse).await;
+            confirm_request(
+                &mut first,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse,
+            )
+            .await;
+            let mutation = first.next().await.unwrap().unwrap();
+            assert_eq!(mutation.header.cmd, command);
+            // The peer can start sending before confirming the mutation.
+            let push = |topic, content| {
+                message::build_message_package(
+                    &EventMeshMessage::new(topic, content).unwrap(),
+                    Command::AsyncMessageToClient,
+                )
+                .unwrap()
+            };
+            first.send(push("pending", "stale")).await.unwrap();
+            // The driver can only answer this control frame after it has
+            // queued the preceding delivery.
+            first
+                .send(message::package(Command::ServerGoodbyeRequest))
+                .await
+                .unwrap();
+            let response = first.next().await.unwrap().unwrap();
+            assert_eq!(response.header.cmd, Command::ServerGoodbyeResponse);
+            seen_tx.send(()).unwrap();
+            assert!(
+                !matches!(first.next().await, Some(Ok(_))),
+                "unexpected ACK on retired socket"
+            );
+
+            if !reconnect {
+                return None;
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut second = Framed::new(stream, TcpCodec::new());
+            confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+            let replay = confirm_request(
+                &mut second,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse,
+            )
+            .await;
+            let PackageBody::Subscription(replay) = replay.body else {
+                panic!("missing subscription")
+            };
+            assert_eq!(replay.topic_list, [Subscription::new("confirmed")]);
+            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
+            let fresh = push("confirmed", "fresh");
+            second.send(fresh.clone()).await.unwrap();
+            let ack = second.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+            assert_eq!(ack.header.seq, fresh.header.seq);
+            Some(second)
+        });
+        let (handled, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+        let consumer = TcpConsumer::connect(
+            TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
+                .with_control_timeout(Duration::from_millis(500))
+                .with_reconnect(policy),
+            &ConsumerOptions::new("g"),
+            move |message: Message| {
+                handled
+                    .send(message.into_event_mesh().unwrap().content().to_owned())
+                    .unwrap();
+                async { Ok(None) }
+            },
+        )
+        .await
+        .unwrap();
+        consumer
+            .subscribe(Subscription::new("confirmed"))
+            .await
+            .unwrap();
+        let mut mutation = Box::pin(async {
+            match command {
+                Command::SubscribeRequest => consumer.subscribe(Subscription::new("pending")).await,
+                _ => consumer.unsubscribe_all().await,
+            }
+        });
+        tokio::select! {
+            result = &mut mutation => panic!("mutation finished before peer read it: {result:?}"),
+            seen = seen_rx => seen.unwrap(),
+        }
+        if cancel {
+            drop(mutation);
+        } else {
+            assert!(matches!(mutation.await, Err(Error::Timeout(_))));
+        }
+        let _socket = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        if reconnect {
+            assert_eq!(deliveries.try_recv().unwrap(), "fresh");
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        } else {
+            let result = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(Error::ChannelClosed(_))));
+        }
+        assert!(deliveries.try_recv().is_err());
     }
 
     /// Session-wide unsubscribe removes all confirmed subscriptions locally.
@@ -1319,9 +1492,28 @@ mod tests {
 
         // Subscribe to two topics. Each call records into `self.subscriptions`.
         let item_a = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
-        let item_b = Subscription::new("B").with_delivery_type(DeliveryType::Sync);
-        consumer.subscribe(item_a).await.expect("subscribe A");
+        let item_b = Subscription::new("B");
+        consumer
+            .subscribe(item_a.clone())
+            .await
+            .expect("subscribe A");
+        consumer
+            .subscribe(item_a)
+            .await
+            .expect("idempotent subscribe");
         consumer.subscribe(item_b).await.expect("subscribe B");
+        for invalid in [
+            Subscription::new("A"),
+            Subscription::new("B").with_delivery_mode(DeliveryMode::Broadcast),
+            Subscription::new("C")
+                .with_delivery_type(DeliveryType::Sync)
+                .with_delivery_mode(DeliveryMode::Broadcast),
+        ] {
+            assert!(matches!(
+                consumer.subscribe(invalid).await,
+                Err(Error::Unsupported(_))
+            ));
+        }
         {
             let subs = consumer.subscriptions.lock().await;
             assert_eq!(subs.len(), 2, "both subscriptions should be recorded");

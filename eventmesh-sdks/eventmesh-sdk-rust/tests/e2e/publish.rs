@@ -47,10 +47,44 @@ async fn publish_single() {
         .await
         .expect("publish");
     assert_eq!(receipt.code, 0, "publish should succeed: {receipt:?}");
+    assert!(receipt.server_time_millis.is_some_and(|time| time > 0));
     assert_eq!(
         receive(&mut receiver).await.content(),
         "hello from rust e2e"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarding_keeps_the_business_id_but_gets_a_new_rocketmq_id() {
+    require_runtime!();
+    let topic = unique_topic("forward");
+    ensure_topic(&topic).await;
+    let (consumer, mut receiver) = warm_topic(&topic).await;
+    let producer = grpc_producer().await;
+    let original = EventMeshMessage::builder()
+        .topic(&topic)
+        .content("forward me")
+        .unique_id("order-42")
+        .prop("tenant", "sales")
+        .build()
+        .unwrap();
+    let mut outgoing = original;
+    let mut broker_ids = Vec::new();
+    for _ in 0..2 {
+        producer.publish(outgoing.into()).await.unwrap();
+        outgoing = receive(&mut receiver).await;
+        assert_eq!(outgoing.unique_id(), Some("order-42"));
+        assert_eq!(outgoing.get_prop("tenant"), Some("sales"));
+        assert_eq!(outgoing.get_prop("uniq99key"), None);
+        let id = outgoing
+            .delivery_context()
+            .and_then(|context| context.attribute("uniq99key"))
+            .expect("RocketMQ client message ID");
+        broker_ids.push(id.to_owned());
+    }
+    assert_ne!(broker_ids[0], broker_ids[1]);
+    consumer.shutdown();
+    consumer.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

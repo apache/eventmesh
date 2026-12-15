@@ -17,17 +17,19 @@
 
 //! Request-response correlation for the TCP transport.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
+use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 use super::super::codec::EncodedFrame;
 use super::super::frame::{Command, Package};
 
-/// Socket generation, expected response command, and request sequence.
-pub(super) type PendingKey = (u64, Command, String);
+/// Responses match by generation, command and sequence. Cancellation also
+/// checks the allocation identity to distinguish callers with identical keys.
+pub(super) type PendingKey = Arc<(u64, Command, String)>;
 
 pub(super) enum OutboundCommand {
     Send(Package),
@@ -38,14 +40,14 @@ pub(super) enum OutboundCommand {
     Request {
         frame: EncodedFrame,
         key: PendingKey,
-        response_tx: oneshot::Sender<Package>,
+        response_tx: oneshot::Sender<Result<Package>>,
     },
 }
 
 /// Owns all pending requests. It is driven exclusively by `SocketDriver`, so
 /// request correlation never requires a shared map or an asynchronous lock.
 pub(super) struct RpcDispatcher {
-    pending: HashMap<PendingKey, oneshot::Sender<Package>>,
+    pending: HashMap<PendingKey, oneshot::Sender<Result<Package>>>,
 }
 
 impl RpcDispatcher {
@@ -61,13 +63,21 @@ impl RpcDispatcher {
     pub(super) fn register(
         &mut self,
         key: PendingKey,
-        response_tx: oneshot::Sender<Package>,
+        response_tx: oneshot::Sender<Result<Package>>,
     ) -> bool {
         if response_tx.is_closed() {
             return false;
         }
-        self.pending.insert(key, response_tx);
-        true
+        match self.pending.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(response_tx);
+                true
+            }
+            Entry::Occupied(_) => {
+                let _ = response_tx.send(Err(Error::Tcp("duplicate TCP request sequence".into())));
+                false
+            }
+        }
     }
 
     pub(super) fn take_response(
@@ -75,12 +85,20 @@ impl RpcDispatcher {
         generation: u64,
         command: Command,
         seq: String,
-    ) -> Option<oneshot::Sender<Package>> {
-        self.pending.remove(&(generation, command, seq))
+    ) -> Option<oneshot::Sender<Result<Package>>> {
+        self.pending
+            .remove(&(generation, command, seq))
+            .filter(|sender| !sender.is_closed())
     }
 
     pub(super) fn cancel(&mut self, key: &PendingKey) {
-        self.pending.remove(key);
+        if self
+            .pending
+            .get_key_value(key)
+            .is_some_and(|(owner, _)| Arc::ptr_eq(owner, key))
+        {
+            self.pending.remove(key);
+        }
     }
 
     pub(super) fn connection_lost(&mut self) {
@@ -113,5 +131,51 @@ impl Drop for PendingCancellation {
         if let Some(key) = self.key.take() {
             let _ = self.cancel_tx.send(key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colliding_rpc_and_late_cancellation_cannot_steal_a_response() {
+        let mut dispatcher = RpcDispatcher::new();
+        let cmd = Command::ResponseToClient;
+        let original = Arc::new((1, cmd, "same".to_owned()));
+        let duplicate = Arc::new((*original).clone());
+        let (tx, mut rx) = oneshot::channel();
+        let (other, mut error) = oneshot::channel();
+        assert!(dispatcher.register(original.clone(), tx));
+        assert!(!dispatcher.register(duplicate.clone(), other));
+        assert!(matches!(error.try_recv(), Ok(Err(Error::Tcp(_)))));
+        dispatcher.cancel(&duplicate);
+        let original_reply = dispatcher.take_response(1, cmd, "same".into()).unwrap();
+        let package = Package::new(super::super::super::frame::Header::new(cmd, "same"));
+        original_reply.send(Ok(package)).unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().header.seq.as_deref(),
+            Some("same")
+        );
+
+        let (tx, _rx) = oneshot::channel();
+        assert!(dispatcher.register(duplicate.clone(), tx));
+        dispatcher.cancel(&original);
+        assert_eq!(dispatcher.pending.len(), 1);
+        dispatcher.cancel(&duplicate);
+        assert!(dispatcher.pending.is_empty());
+    }
+
+    #[test]
+    fn cancelled_request_ignores_a_response_before_the_cancel_command_arrives() {
+        let mut dispatcher = RpcDispatcher::new();
+        let cmd = Command::ResponseToClient;
+        let key = Arc::new((1, cmd, "late".to_owned()));
+        let (tx, rx) = oneshot::channel();
+        assert!(dispatcher.register(key.clone(), tx));
+        drop(rx);
+        assert!(dispatcher.take_response(1, cmd, "late".into()).is_none());
+        dispatcher.cancel(&key);
+        assert!(dispatcher.pending.is_empty());
     }
 }

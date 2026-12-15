@@ -171,6 +171,7 @@ pub(crate) fn from_event_mesh_message(
     // credentials when forwarding a received message.
     for (k, v) in &message.props {
         if !crate::common::metadata::is_reserved_property(k) {
+            crate::transport::validate_extension_name(k)?;
             attrs.entry(k.clone()).or_insert_with(|| attr_str(v));
         }
     }
@@ -226,20 +227,40 @@ pub(super) fn decode_message(event: &PbCloudEvent) -> Result<Message> {
     to_event_mesh_message(event).map(Message::EventMesh)
 }
 
+fn has_delivery_id(event: &PbCloudEvent) -> bool {
+    !get_seq_num(event).is_empty() || !get_unique_id(event).is_empty()
+}
+
+fn is_subscription_reply(event: &PbCloudEvent) -> bool {
+    matches!(
+        event.attributes.get(ProtocolKey::SUB_MESSAGE_TYPE).and_then(|v| v.attr.as_ref()),
+        Some(PbAttr::CeString(value)) if value == ProtocolKey::SUBSCRIPTION_REPLY
+    )
+}
+
+/// On the unary RPC a marked reply comes from the responder. Runtime errors
+/// are standalone responses or echo our original, unmarked request. The same
+/// marker has a different meaning on the responder's subscription stream.
+pub(super) fn decode_request_reply(event: &PbCloudEvent) -> Result<Message> {
+    if event
+        .attributes
+        .contains_key(ProtocolKey::GRPC_RESPONSE_CODE)
+        && !(is_subscription_reply(event) && has_delivery_id(event))
+    {
+        to_response(event).ensure_success("request/reply failed")?;
+    }
+    decode_message(event)
+}
+
 /// A subscription response has no delivery IDs. A rejected reply echoes
 /// both its original IDs and the reply marker, with a Runtime status added.
 /// An ordinary delivery can have an extension named `statuscode` on its own.
 pub(super) fn decode_stream_frame(event: &PbCloudEvent) -> Result<Option<Message>> {
-    let has_id = !get_seq_num(event).is_empty() || !get_unique_id(event).is_empty();
     let has_status = event
         .attributes
         .contains_key(ProtocolKey::GRPC_RESPONSE_CODE);
-    let reply_response = has_status
-        && event
-            .attributes
-            .get(ProtocolKey::SUB_MESSAGE_TYPE)
-            .is_some_and(|value| attr_as_str(value) == ProtocolKey::SUBSCRIPTION_REPLY);
-    if has_id && !reply_response {
+    let reply_response = has_status && is_subscription_reply(event);
+    if has_delivery_id(event) && !reply_response {
         return decode_message(event).map(Some);
     }
     to_response(event).ensure_success(if reply_response {
@@ -280,7 +301,15 @@ pub(crate) fn to_response(cloud_event: &PbCloudEvent) -> PublishResponse {
     let time = cloud_event
         .attributes
         .get(ProtocolKey::GRPC_RESPONSE_TIME)
-        .and_then(|v| attr_as_str(v).parse::<i64>().ok());
+        .and_then(|v| match v.attr.as_ref()? {
+            PbAttr::CeTimestamp(ts) if (0..1_000_000_000).contains(&ts.nanos) => ts
+                .seconds
+                .checked_mul(1_000)?
+                .checked_add(i64::from(ts.nanos / 1_000_000)),
+            PbAttr::CeString(s) => s.parse().ok(),
+            PbAttr::CeInteger(i) => Some(i64::from(*i)),
+            _ => None,
+        });
     PublishResponse::new("grpc", code, message, time)
 }
 
@@ -438,6 +467,7 @@ pub(crate) fn from_cloudevent(
         if attrs.contains_key(k) || classify(k) != WireAttribute::Other {
             continue;
         }
+        crate::transport::validate_extension_name(k)?;
         let attr = match v {
             cloudevents::event::ExtensionValue::String(s) => attr_str(s),
             cloudevents::event::ExtensionValue::Boolean(b) => PbCloudEventAttributeValue {
@@ -533,8 +563,13 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
         .attributes
         .get(ProtocolKey::DATA_CONTENT_TYPE)
         .map(attr_as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DataContentType::JSON.to_string());
+        .filter(|s| !s.is_empty());
+    // Java SubStreamHandler relabels even plain-text replies as JSON. Keep
+    // the declared type and original text if parsing that reply fails.
+    let allow_reply_text = content_type.as_deref() == Some(DataContentType::JSON)
+        && is_subscription_reply(&cloud_event)
+        && has_delivery_id(&cloud_event);
+    let content_type = content_type.unwrap_or_else(|| DataContentType::JSON.to_string());
 
     let dataschema = cloud_event
         .attributes
@@ -549,7 +584,11 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
     // only its value bytes as UTF-8.
     let data = match cloud_event.data {
         Some(PbData::TextData(text)) if is_json_content_type(&content_type) => {
-            Some(Data::Json(serde_json::from_str(&text)?))
+            Some(match serde_json::from_str(&text) {
+                Ok(json) => Data::Json(json),
+                Err(_) if allow_reply_text => Data::String(text),
+                Err(error) => return Err(error.into()),
+            })
         }
         Some(PbData::TextData(text)) => Some(Data::String(text)),
         Some(PbData::BinaryData(bytes)) => Some(Data::Binary(bytes)),
@@ -585,9 +624,7 @@ pub(crate) fn to_cloudevent(cloud_event: PbCloudEvent) -> Result<cloudevents::Ev
     for (k, v) in cloud_event.attributes {
         if matches!(
             k.as_str(),
-            ProtocolKey::GRPC_RESPONSE_CODE
-                | ProtocolKey::GRPC_RESPONSE_MESSAGE
-                | ProtocolKey::SUBJECT
+            ProtocolKey::SUBJECT
                 | ProtocolKey::TIME
                 | ProtocolKey::DATA_SCHEMA
                 | ProtocolKey::DATA_CONTENT_TYPE
@@ -729,6 +766,37 @@ mod tests {
                 Err(Error::Protocol { .. })
             ));
         }
+    }
+
+    #[test]
+    fn unary_status_requires_a_marked_delivery_to_be_a_business_extension() {
+        let mut event = from_event_mesh_message(
+            &EventMeshMessage::new("orders", "reply").unwrap(),
+            &cfg(),
+            PRODUCER_GROUP,
+        )
+        .unwrap();
+        event.attributes.insert("statuscode".into(), attr_str("22"));
+        // Runtime failures can echo the entire request, including its IDs.
+        assert!(matches!(
+            decode_request_reply(&event),
+            Err(Error::Server { code: 22, .. })
+        ));
+        mark_as_reply(&mut event);
+        let reply = decode_request_reply(&event)
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        assert_eq!(
+            reply.delivery_context().unwrap().attribute("statuscode"),
+            Some("22")
+        );
+        event.attributes.remove("seqnum");
+        event.attributes.remove("uniqueid");
+        assert!(matches!(
+            decode_request_reply(&event),
+            Err(Error::Server { code: 22, .. })
+        ));
     }
 
     #[test]
@@ -921,6 +989,77 @@ mod tests {
         assert_eq!(resp.message.as_deref(), Some("ok"));
     }
 
+    #[test]
+    fn response_time_decodes_java_timestamps_as_epoch_millis() {
+        let mut wire = PbCloudEvent::default();
+        for (seconds, nanos, expected) in [
+            (1_735_689_600, 987_654_321, Some(1_735_689_600_987)),
+            (-1, 999_999_999, Some(-1)),
+            (0, -1, None),
+            (0, 1_000_000_000, None),
+            (i64::MAX, 0, None),
+            (i64::MAX / 1_000, 999_000_000, None),
+        ] {
+            wire.attributes.insert(
+                ProtocolKey::GRPC_RESPONSE_TIME.into(),
+                PbCloudEventAttributeValue {
+                    attr: Some(PbAttr::CeTimestamp(prost_types::Timestamp {
+                        seconds,
+                        nanos,
+                    })),
+                },
+            );
+            assert_eq!(to_response(&wire).time, expected);
+        }
+        wire.attributes.insert("time".into(), attr_str("1234"));
+        assert_eq!(to_response(&wire).time, Some(1234));
+    }
+
+    #[test]
+    fn encoders_reject_invalid_java_extension_names_without_renaming() {
+        let message = EventMeshMessage::new("orders", "payload")
+            .unwrap()
+            .with_property("order-id", "42")
+            .unwrap();
+        assert!(matches!(
+            from_event_mesh_message(&message, &cfg(), PRODUCER_GROUP),
+            Err(Error::InvalidMessage(reason)) if reason.contains("order-id")
+        ));
+        #[cfg(feature = "cloud_events")]
+        {
+            use cloudevents::{EventBuilder, EventBuilderV10};
+            let event = EventBuilderV10::new()
+                .id("id")
+                .source("/")
+                .ty("orders")
+                .subject("orders")
+                .data("text/plain", "payload")
+                .extension("orderId", "42")
+                .build()
+                .unwrap();
+            assert!(matches!(
+                from_cloudevent(&event, &cfg(), PRODUCER_GROUP),
+                Err(Error::InvalidMessage(reason)) if reason.contains("orderId")
+            ));
+        }
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn malformed_json_remains_an_error_outside_java_reply_compatibility() {
+        let mut wire = base_event(HashMap::new(), Some(PbData::TextData("pong".into())));
+        wire.attributes.insert("uniqueid".into(), attr_str("id"));
+        wire.attributes
+            .insert("datacontenttype".into(), attr_str("application/json"));
+        assert!(matches!(to_cloudevent(wire.clone()), Err(Error::Codec(_))));
+        mark_as_reply(&mut wire);
+        wire.attributes
+            .insert("datacontenttype".into(), attr_str("application/order+json"));
+        assert!(matches!(to_cloudevent(wire.clone()), Err(Error::Codec(_))));
+        wire.attributes.remove("datacontenttype");
+        assert!(matches!(to_cloudevent(wire), Err(Error::Codec(_))));
+    }
+
     #[cfg(feature = "cloud_events")]
     #[test]
     fn cloudevent_roundtrip_preserves_fields() {
@@ -936,9 +1075,9 @@ mod tests {
                 "http://example.com/schema",
                 r#"{"k":"v"}"#.to_string(),
             )
-            .extension("bool-ext", true)
-            .extension("int-ext", 42i64)
-            .extension("str-ext", "hello")
+            .extension("boolext", true)
+            .extension("intext", 42i64)
+            .extension("strext", "hello")
             .build()
             .unwrap();
 
@@ -969,13 +1108,13 @@ mod tests {
         }
 
         // Typed extensions preserve their wire types.
-        match pb.attributes.get("bool-ext").and_then(|v| v.attr.as_ref()) {
+        match pb.attributes.get("boolext").and_then(|v| v.attr.as_ref()) {
             Some(PbAttr::CeBoolean(true)) => {}
-            other => panic!("expected CeBoolean(true) for bool-ext, got {other:?}"),
+            other => panic!("expected CeBoolean(true) for boolext, got {other:?}"),
         }
-        match pb.attributes.get("int-ext").and_then(|v| v.attr.as_ref()) {
+        match pb.attributes.get("intext").and_then(|v| v.attr.as_ref()) {
             Some(PbAttr::CeInteger(42)) => {}
-            other => panic!("expected CeInteger(42) for int-ext, got {other:?}"),
+            other => panic!("expected CeInteger(42) for intext, got {other:?}"),
         }
 
         // Round-trip back to a native CE.
@@ -985,11 +1124,11 @@ mod tests {
         assert!(back.time().is_some());
         assert!(back.dataschema().is_some());
         assert!(matches!(
-            back.extension("bool-ext"),
+            back.extension("boolext"),
             Some(ExtensionValue::Boolean(true))
         ));
         assert!(matches!(
-            back.extension("int-ext"),
+            back.extension("intext"),
             Some(ExtensionValue::Integer(42))
         ));
         assert!(matches!(
@@ -1129,14 +1268,14 @@ mod tests {
             .id("id")
             .source("/")
             .ty("test")
-            .extension("too-large", i64::from(i32::MAX) + 1)
+            .extension("toolarge", i64::from(i32::MAX) + 1)
             .build()
             .unwrap();
 
         assert!(matches!(
             from_cloudevent(&event, &cfg(), PRODUCER_GROUP),
             Err(Error::InvalidMessage(message))
-                if message.contains("too-large") && message.contains("int32")
+                if message.contains("toolarge") && message.contains("int32")
         ));
     }
 

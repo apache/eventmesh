@@ -137,22 +137,24 @@ impl WebhookRegistration {
     /// handle, and list each Runtime node only once in the client configuration.
     ///
     /// Repeating an already confirmed topic, URL and mode succeeds locally.
-    /// New topics go to an unused endpoint. Changing an existing mode or adding
-    /// topics without an unused endpoint returns [`Error::Unsupported`] before
-    /// sending any request. Heartbeats and cleanup use the accepting node.
+    /// A different callback URL requires an unused endpoint and the same
+    /// complete set of topics and delivery modes, including broadcast topics.
+    /// Changing an existing batch or violating these constraints
+    /// returns [`Error::Unsupported`] before sending any request. Heartbeats
+    /// and cleanup use the accepting node.
     ///
     /// A timeout, cancellation, invalid response or Runtime error after submission
     /// may leave a registration in place. For example, Runtime can return code
     /// 19 after updating its records. The handle retains uncertain batches without
-    /// sending heartbeats. Re-registering an affected topic, even at a
-    /// different URL, returns [`Error::Unsupported`]. Call [`close`](Self::close)
+    /// sending heartbeats. Until resolved, further registration on this
+    /// handle returns [`Error::Unsupported`]. Call [`close`](Self::close)
     /// to attempt remote cleanup before starting a new registration.
     pub async fn subscribe_all(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
         webhook_url: impl Into<String>,
     ) -> Result<()> {
-        let mut items: Vec<_> = subscriptions.into_iter().collect();
+        let items: Vec<_> = subscriptions.into_iter().collect();
         let url = webhook_url.into();
         crate::webhook::validate_registration(&items, &url)?;
         let mut topics = HashMap::with_capacity(items.len());
@@ -170,30 +172,38 @@ impl WebhookRegistration {
 
         let mut registrations = self.registrations.lock().await;
         registrations.ensure_running(&self.shutdown)?;
-        for batch in registrations.batches.values() {
-            for item in &items {
-                if let Some(mode) = batch.topics.get(&item.topic) {
-                    if !batch.confirmed {
-                        return Err(Error::Unsupported(format!(
-                            "HTTP registration for topic {:?} is unconfirmed. Call close() before registering again",
-                            item.topic,
-                        )));
-                    }
-                    if batch.url != url {
-                        continue;
-                    }
-                    if *mode != item.delivery_mode {
-                        return Err(Error::Unsupported(format!(
-                            "cannot change HTTP delivery mode for active topic {:?}",
-                            item.topic,
-                        )));
-                    }
-                    topics.remove(&item.topic);
-                }
-            }
+        if registrations.batches.values().any(|batch| !batch.confirmed) {
+            return Err(Error::Unsupported(
+                "HTTP registration is unconfirmed. Call close() before registering again".into(),
+            ));
         }
-        if topics.is_empty() {
-            return Ok(());
+        if let Some(batch) = registrations
+            .batches
+            .values()
+            .find(|batch| batch.url == url)
+        {
+            if topics
+                .iter()
+                .all(|(topic, mode)| batch.topics.get(topic) == Some(mode))
+            {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(
+                "cannot extend or change an active HTTP registration; register all topics together"
+                    .into(),
+            ));
+        }
+        // RocketMQ tracks the subscription set per group, including the
+        // separate broadcast group. A node with a different set can remove
+        // another node's topics from the broker on its next heartbeat.
+        if registrations
+            .batches
+            .values()
+            .any(|batch| batch.topics != topics)
+        {
+            return Err(Error::Unsupported(
+                "all Runtime nodes in one HTTP consumer group must subscribe to the same topics and modes".into(),
+            ));
         }
         let endpoint = self
             .client
@@ -202,7 +212,6 @@ impl WebhookRegistration {
             .ok_or_else(|| Error::Unsupported(
                 "incremental HTTP registration can stop delivery; register topics together or use a separate consumer group".into(),
             ))?;
-        items.retain(|item| topics.contains_key(&item.topic));
         let body = codec::encode_subscribe(&items, &url, self.options.group());
         // Persist intent before yielding. Dropping this future releases the
         // lock but cannot undo an already submitted POST.
@@ -437,6 +446,11 @@ mod tests {
     use crate::subscription::DeliveryType;
 
     #[cfg(feature = "http-server")]
+    fn broadcast(topic: &str) -> Subscription {
+        Subscription::new(topic).with_delivery_mode(DeliveryMode::Broadcast)
+    }
+
+    #[cfg(feature = "http-server")]
     mod outcomes {
         use super::*;
         use crate::config::{ClientOptions, Endpoint, EndpointSet, HttpConfig, LoadBalance};
@@ -523,10 +537,83 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn cancelled_subscribe_blocks_duplicate_routes_and_skips_heartbeat() {
-            let (first, mut pending) = peer([None]).await;
-            let (second, mut active) = peer([]).await;
+        async fn topics_and_modes_must_match_across_runtime_nodes_and_callback_urls() {
+            let (first, mut a) = peer([]).await;
+            let (second, mut b) = peer([]).await;
             let handle = registration([first, second]);
+            let other_url = "http://127.0.0.1:9999/other";
+            let orders = Subscription::new("orders");
+            let payments = broadcast("payments");
+            let batch = [orders.clone(), payments.clone()];
+            handle.subscribe_all(batch.clone(), URL).await.unwrap();
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+            handle.subscribe(orders.clone(), URL).await.unwrap();
+            handle.subscribe_all(batch.clone(), URL).await.unwrap();
+            for (items, url) in [
+                (vec![Subscription::new("receipts")], URL),
+                (vec![orders.clone(), Subscription::new("receipts")], URL),
+                (vec![orders.clone()], other_url),
+                (
+                    vec![orders.clone(), Subscription::new("payments")],
+                    other_url,
+                ),
+                (vec![orders.clone(), broadcast("notifications")], other_url),
+                (vec![Subscription::new("shipments")], other_url),
+            ] {
+                assert!(matches!(
+                    handle.subscribe_all(items, url).await,
+                    Err(Error::Unsupported(_))
+                ));
+            }
+            assert!(a.try_recv().is_err());
+            assert!(b.try_recv().is_err());
+
+            handle
+                .subscribe_all([payments, orders], other_url)
+                .await
+                .unwrap();
+            let (code, form) = b.try_recv().unwrap();
+            assert_eq!(code, RequestCode::SUBSCRIBE);
+            assert_eq!(form["url"], other_url);
+            assert!(matches!(
+                handle.unsubscribe(Subscription::new("orders"), URL).await,
+                Err(Error::Unsupported(_))
+            ));
+            handle.close().await.unwrap();
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+            assert_eq!(b.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+        }
+
+        #[tokio::test]
+        async fn uncertain_registration_also_reserves_the_group() {
+            let (first, mut a) = peer([Some(r#"{"retCode":19}"#.into_response())]).await;
+            let (second, mut b) = peer([]).await;
+            let handle = registration([first, second]);
+            assert!(matches!(
+                handle.subscribe(Subscription::new("a"), URL).await,
+                Err(Error::Server { code: 19, .. })
+            ));
+            assert!(matches!(
+                handle.subscribe(Subscription::new("b"), URL).await,
+                Err(Error::Unsupported(_))
+            ));
+            handle.close().await.unwrap();
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+            assert!(b.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn cancelled_subscribe_blocks_duplicate_routes_and_skips_heartbeat() {
+            let (first, mut active) = peer([]).await;
+            let (second, mut pending) = peer([None]).await;
+            let handle = registration([first, second]);
+            let active_url = "http://127.0.0.1:9998/active";
+            handle
+                .subscribe(Subscription::new("a"), active_url)
+                .await
+                .unwrap();
+            assert_eq!(active.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
             tokio::select! {
                 result = handle.subscribe(Subscription::new("a"), URL) => panic!("{result:?}"),
                 request = pending.recv() => assert_eq!(request.unwrap().0, RequestCode::SUBSCRIBE),
@@ -537,8 +624,6 @@ mod tests {
                     Err(Error::Unsupported(_))
                 ));
             }
-            handle.subscribe(Subscription::new("b"), URL).await.unwrap();
-            assert_eq!(active.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
             tokio::time::pause();
             tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
             tokio::time::resume();
@@ -548,10 +633,11 @@ mod tests {
                 .unwrap();
             assert_eq!(heartbeat.0, RequestCode::HEARTBEAT);
             handle.close().await.unwrap();
-            for (mut requests, topic) in [(pending, "a"), (active, "b")] {
+            for (mut requests, url) in [(pending, URL), (active, active_url)] {
                 let (code, form) = requests.try_recv().unwrap();
                 assert_eq!(code, RequestCode::UNSUBSCRIBE);
-                assert_eq!(form["topic"], format!(r#"["{topic}"]"#));
+                assert_eq!(form["topic"], r#"["a"]"#);
+                assert_eq!(form["url"], url);
                 assert!(requests.try_recv().is_err());
             }
         }
@@ -645,170 +731,69 @@ mod tests {
             assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
             assert!(requests.try_recv().is_err());
         }
-    }
 
-    #[cfg(feature = "http-server")]
-    #[tokio::test]
-    async fn heartbeat_unsubscribe_and_close_retry_use_the_registering_node() {
-        use crate::config::{Endpoint, EndpointSet, HttpConfig, LoadBalance};
-        use crate::model::HeartbeatItem;
-        use axum::{http::HeaderMap, routing::post, Form, Router};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::sync::mpsc;
+        #[tokio::test]
+        async fn heartbeat_unsubscribe_and_close_retry_use_the_registering_node() {
+            use crate::model::HeartbeatItem;
 
-        let mut endpoints = Vec::new();
-        let mut servers = Vec::new();
-        let (hits, mut requests) = mpsc::unbounded_channel();
-        for node in ["a", "b"] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            // The first two weighted picks both return A. The second new
-            // registration must therefore search for the unused node B.
-            endpoints.push(
-                Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port())
+            let (first, mut a) = peer([]).await;
+            let (second, mut b) = peer([
+                Some(SUCCESS.into_response()),
+                Some(SUCCESS.into_response()),
+                Some(r#"{"retCode":17}"#.into_response()),
+            ])
+            .await;
+            // The first two weighted picks both return A. Registration must
+            // still find the unused node B for the second callback.
+            let handle = registration([first.with_weight(3).unwrap(), second]);
+            let other_url = "http://127.0.0.1:8081/other";
+            for (url, requests) in [(URL, &mut a), (other_url, &mut b)] {
+                handle.subscribe(broadcast("orders"), url).await.unwrap();
+                let (code, form) = requests.try_recv().unwrap();
+                assert_eq!(code, RequestCode::SUBSCRIBE);
+                assert_eq!(form["url"], url);
+                assert_eq!(
+                    serde_json::from_str::<Vec<Subscription>>(&form["topic"]).unwrap(),
+                    [broadcast("orders")]
+                );
+            }
+
+            tokio::time::pause();
+            tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
+            tokio::time::resume();
+            for (url, requests) in [(URL, &mut a), (other_url, &mut b)] {
+                let (code, form) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                    .await
                     .unwrap()
-                    .with_weight(if node == "a" { 3 } else { 1 })
-                    .unwrap(),
-            );
-            let reject_once = Arc::new(AtomicBool::new(node == "b"));
-            let hits = hits.clone();
-            let handler = move |headers: HeaderMap, Form(body): Form<HashMap<String, String>>| {
-                let hits = hits.clone();
-                let reject_once = reject_once.clone();
-                async move {
-                    let code = headers["code"].to_str().unwrap().parse::<i32>().unwrap();
-                    hits.send((node, code, body)).unwrap();
-                    if code == RequestCode::UNSUBSCRIBE
-                        && reject_once.swap(false, Ordering::Relaxed)
-                    {
-                        r#"{"retCode":17}"#
-                    } else {
-                        r#"{"retCode":0}"#
-                    }
-                }
+                    .unwrap();
+                assert_eq!(code, RequestCode::HEARTBEAT);
+                let items: Vec<HeartbeatItem> =
+                    serde_json::from_str(&form["heartbeatEntities"]).unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].topic, "orders");
+                assert_eq!(items[0].url, url);
+            }
+
+            let check_unsubscribe = |(code, form): Request, url: &str| {
+                assert_eq!(code, RequestCode::UNSUBSCRIBE);
+                assert_eq!(form["url"], url);
+                assert_eq!(form["topic"], r#"["orders"]"#);
             };
-            let app = Router::new()
-                .route(uri::ROOT, post(handler.clone()))
-                .route(uri::HEARTBEAT, post(handler));
-            servers.push(tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap()
-            }));
-        }
-        let client = HttpClient::new(
-            HttpConfig::new(EndpointSet::new(endpoints).unwrap())
-                .with_load_balance(LoadBalance::WeightedRoundRobin),
-        )
-        .unwrap();
-        let registration = client
-            .webhook_registration(ConsumerOptions::new("group"))
-            .unwrap();
-        let url = "http://127.0.0.1:8080/callback";
-        registration
-            .subscribe(Subscription::new("orders"), url)
-            .await
-            .unwrap();
-        assert_eq!(requests.try_recv().unwrap().0, "a");
-        assert!(matches!(
-            registration
-                .subscribe_all(
-                    [
-                        Subscription::new("payments"),
-                        Subscription::new("orders").with_delivery_mode(DeliveryMode::Broadcast),
-                    ],
-                    url,
-                )
-                .await,
-            Err(Error::Unsupported(_))
-        ));
-        assert!(requests.try_recv().is_err());
-        registration
-            .subscribe_all(
-                [
-                    Subscription::new("orders"),
-                    Subscription::new("payments"),
-                    Subscription::new("receipts"),
-                ],
-                url,
-            )
-            .await
-            .unwrap();
-        let (node, code, body) = requests.try_recv().unwrap();
-        assert_eq!((node, code), ("b", RequestCode::SUBSCRIBE));
-        assert_eq!(
-            serde_json::from_str::<Vec<Subscription>>(&body["topic"]).unwrap(),
-            [Subscription::new("payments"), Subscription::new("receipts")]
-        );
-        // Re-registering must not send a second request to either node.
-        registration
-            .subscribe(Subscription::new("payments"), url)
-            .await
-            .unwrap();
-        assert!(requests.try_recv().is_err());
+            handle.unsubscribe(broadcast("orders"), URL).await.unwrap();
+            check_unsubscribe(a.try_recv().unwrap(), URL);
+            handle.subscribe(broadcast("orders"), URL).await.unwrap();
+            assert_eq!(a.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
 
-        tokio::time::pause();
-        tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
-        tokio::time::resume();
-        let mut heartbeats = HashMap::new();
-        for _ in 0..2 {
-            let (node, code, body) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(code, RequestCode::HEARTBEAT);
-            let items: Vec<HeartbeatItem> =
-                serde_json::from_str(&body["heartbeatEntities"]).unwrap();
-            let mut topics: Vec<_> = items.into_iter().map(|item| item.topic).collect();
-            topics.sort();
-            heartbeats.insert(node, topics);
-        }
-        assert_eq!(heartbeats["a"], ["orders"]);
-        assert_eq!(heartbeats["b"], ["payments", "receipts"]);
-
-        // Removing the last callback for payments would also drop receipts.
-        assert!(matches!(
-            registration
-                .unsubscribe(Subscription::new("payments"), url)
-                .await,
-            Err(Error::Unsupported(_))
-        ));
-        assert!(requests.try_recv().is_err());
-        // A separate node can still unregister its only topic independently.
-        registration
-            .unsubscribe(Subscription::new("orders"), url)
-            .await
-            .unwrap();
-        let (node, code, body) = requests.try_recv().unwrap();
-        assert_eq!((node, code), ("a", RequestCode::UNSUBSCRIBE));
-        assert_eq!(body["url"], url);
-        assert_eq!(body["topic"], r#"["orders"]"#);
-        let other_url = "http://127.0.0.1:8081/shipments";
-        registration
-            .subscribe(Subscription::new("shipments"), other_url)
-            .await
-            .unwrap();
-        assert_eq!(requests.try_recv().unwrap().0, "a");
-
-        let mut next_unsubscribe = || {
-            let (node, code, body) = requests.try_recv().unwrap();
-            assert_eq!(code, RequestCode::UNSUBSCRIBE);
-            assert_eq!(body["url"], if node == "a" { other_url } else { url });
-            let mut topics = serde_json::from_str::<Vec<String>>(&body["topic"]).unwrap();
-            topics.sort();
-            (node, topics)
-        };
-        assert!(matches!(
-            registration.close().await,
-            Err(Error::Server { code: 17, .. })
-        ));
-        let closed = HashMap::from([next_unsubscribe(), next_unsubscribe()]);
-        assert_eq!(closed["a"], ["shipments"]);
-        assert_eq!(closed["b"], ["payments", "receipts"]);
-        registration.close().await.unwrap();
-        let (node, topics) = next_unsubscribe();
-        assert_eq!(node, "b");
-        assert_eq!(topics, ["payments", "receipts"]);
-        assert!(requests.try_recv().is_err());
-        for task in servers {
-            task.abort();
+            assert!(matches!(
+                handle.close().await,
+                Err(Error::Server { code: 17, .. })
+            ));
+            check_unsubscribe(a.try_recv().unwrap(), URL);
+            check_unsubscribe(b.try_recv().unwrap(), other_url);
+            handle.close().await.unwrap();
+            check_unsubscribe(b.try_recv().unwrap(), other_url);
+            assert!(a.try_recv().is_err());
+            assert!(b.try_recv().is_err());
         }
     }
 

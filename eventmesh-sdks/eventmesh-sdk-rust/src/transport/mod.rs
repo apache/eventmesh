@@ -35,6 +35,7 @@ mod metadata;
 mod validation;
 
 pub(crate) use metadata::decode_native_message;
+pub(crate) use validation::validate_extension_name;
 
 #[cfg(all(test, feature = "grpc", feature = "http-client", feature = "tcp"))]
 mod forwarding_tests {
@@ -52,6 +53,7 @@ mod forwarding_tests {
             ("queueoffset", "42"),
             ("destination", "old"),
             ("messageid", "broker-id"),
+            ("uniq99key", "rocketmq-client-id"),
             ("storehost", "broker"),
             ("storetime", "100"),
             ("min99offset", "0"),
@@ -60,6 +62,8 @@ mod forwarding_tests {
         ];
         let mut attributes = HashMap::from(storage);
         attributes.insert("tenant", "sales");
+        attributes.insert("keys", "business-keys");
+        attributes.insert("uniq99key2", "custom");
         attributes.insert("correlation99id", "route");
         let form = serde_urlencoded::to_string([
             ("topic", "orders"),
@@ -84,6 +88,11 @@ mod forwarding_tests {
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(response["properties"]["correlation99id"], "route");
         assert_eq!(attr_as_str(&forwarded.attributes["tenant"]), "sales");
+        for key in ["keys", "uniq99key2"] {
+            assert_eq!(message.get_prop(key), Some(attributes[key]));
+            assert_eq!(attr_as_str(&forwarded.attributes[key]), attributes[key]);
+            assert_eq!(response["properties"][key], attributes[key]);
+        }
         for (key, value) in storage {
             assert_eq!(
                 message.delivery_context().unwrap().attribute(key),

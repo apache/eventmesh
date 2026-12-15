@@ -71,6 +71,8 @@ The gRPC CloudEvent regressions check the Runtime content-type/oneof matrix, pro
 
 The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream and HTTP tests exercise partial unsubscribe rejection, continued delivery of both topics and whole-group cleanup.
 
+The RocketMQ forwarding regression checks that two publishes retain the business ID and receive distinct `uniq99key` values. Use the bundled RocketMQ profile for this test. The request/reply cases check business status extensions independently of Runtime rejections, and a fresh TCP CloudEvent reply exercises subject inheritance. The HTTP tests in the normal unit suite also use two local endpoints to check that an incremental registration never reaches another node.
+
 The TCP reconnect test runs in the normal e2e suite. It uses a unique client subsystem and the Runtime admin API to disconnect only its own TCP sessions, so it does not restart or disrupt the shared Runtime container.
 
 TCP handler failure tests verify redelivery to another session after a prompt failure, followed by reconnect and replay. One optional capability probe checks whether a long TTL keeps an unacknowledged delivery eligible for retry past the default expiry. It is expected to fail on 1.12.0 and upstream `da665d1d3`, which look up `TTL` instead of `ttl`. Run it separately when evaluating other Runtime versions.

@@ -26,7 +26,7 @@ pub struct PublishResponse {
     pub code: Option<i64>,
     /// Human-readable response message.
     pub message: Option<String>,
-    /// Server-side processing time, milliseconds.
+    /// Server response timestamp in milliseconds since the Unix epoch.
     pub time: Option<i64>,
 }
 

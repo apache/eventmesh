@@ -247,10 +247,10 @@ impl TcpConnection {
             return Err(Self::inactive_error());
         }
         let permit = self.reserve_outbound(deadline, timeout).await?;
-        let pending_key = (generation, response_cmd, seq);
-        {
+        let pending_key = Arc::new((generation, response_cmd, seq));
+        let uncertain_subscription = {
             let state = self.state.lock().await;
-            if self.cancel.is_cancelled() || !state.active || state.generation != generation {
+            if !state.is_active() || state.generation != generation {
                 return Err(Self::inactive_error());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -261,7 +261,16 @@ impl TcpConnection {
                 key: pending_key.clone(),
                 response_tx: tx,
             });
-        }
+            // Once a mutation is queued the peer may apply it before we see
+            // the ACK. A timeout or dropped future retires only this socket.
+            // The supervisor will replay the last confirmed subscriptions.
+            (expected.is_none()
+                && matches!(
+                    response_cmd,
+                    Command::SubscribeResponse | Command::UnsubscribeResponse
+                ))
+            .then(|| state.socket_cancel.clone().drop_guard())
+        };
 
         let mut pending_cancellation =
             PendingCancellation::new(pending_key, self.pending_cancel_tx.clone());
@@ -274,13 +283,16 @@ impl TcpConnection {
             _ = self.cancel.cancelled() => Err(Self::inactive_error()),
             _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout(timeout)),
             response = rx => match response {
-                Ok(response) => Ok(response),
+                Ok(response) => response,
                 Err(_) => Err(Error::ChannelClosed(
                     "connection task exited while waiting for response".into(),
                 )),
             },
         };
         if result.is_ok() {
+            if let Some(guard) = uncertain_subscription {
+                guard.disarm();
+            }
             // The driver removes the entry before delivering the response.
             pending_cancellation.disarm();
         }
@@ -332,7 +344,7 @@ impl TcpConnection {
 
     pub(super) async fn is_generation_active(&self, generation: u64) -> bool {
         let state = self.state.lock().await;
-        !self.cancel.is_cancelled() && state.active && state.generation == generation
+        state.is_active() && state.generation == generation
     }
 
     /// Wait for the package to be flushed to the local socket, without
@@ -385,7 +397,7 @@ impl TcpConnection {
         }
         let permit = self.reserve_outbound(deadline, timeout).await?;
         let state = self.state.lock().await;
-        if self.cancel.is_cancelled() || !state.active || state.generation != generation {
+        if !state.is_active() || state.generation != generation {
             return Err(Self::inactive_error());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -397,7 +409,7 @@ impl TcpConnection {
 
     async fn active_generation(&self) -> Result<u64> {
         let state = self.state.lock().await;
-        if state.active {
+        if state.is_active() {
             Ok(state.generation)
         } else {
             Err(Self::inactive_error())
@@ -948,6 +960,70 @@ mod tests {
 
         assert!(server.await.expect("server task failed"));
         conn.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_server_rejection_is_not_delivered_as_a_publisher_push() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = Framed::new(stream, TcpCodec::new());
+            let hello = socket.next().await.unwrap().unwrap();
+            socket
+                .send(Package::new(Header::new(
+                    Command::HelloResponse,
+                    hello.header.seq.unwrap(),
+                )))
+                .await
+                .unwrap();
+            let publish = socket.next().await.unwrap().unwrap();
+            let mut rejection = Header::new(Command::ResponseToClient, "expired-request");
+            rejection.code = 1;
+            socket.send(Package::new(rejection)).await.unwrap();
+            let push = message::build_message_package(
+                &EventMeshMessage::new("orders", "valid push").unwrap(),
+                Command::ResponseToClient,
+            )
+            .unwrap();
+            socket.send(push.clone()).await.unwrap();
+            let ack = socket.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::ResponseToClientAck);
+            assert_eq!(ack.header.seq, push.header.seq);
+            socket
+                .send(Package::new(Header::new(
+                    Command::AsyncMessageToServerAck,
+                    publish.header.seq.unwrap(),
+                )))
+                .await
+                .unwrap();
+            socket
+        });
+        let (handled, mut deliveries) = mpsc::unbounded_channel();
+        let producer = crate::tcp::TcpClient::new(
+            TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_enabled(false)),
+        )
+        .unwrap()
+        .producer_with_handler(ProducerOptions::new("g"), move |message: crate::Message| {
+            handled
+                .send(message.into_event_mesh().unwrap().content().to_owned())
+                .unwrap();
+            async { Ok(None) }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            producer.publish(EventMeshMessage::new("orders", "pending").unwrap().into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _socket = server.await.unwrap();
+        assert_eq!(deliveries.try_recv().unwrap(), "valid push");
+        assert!(deliveries.try_recv().is_err());
+        producer.shutdown().await;
+        producer.join().await.unwrap();
     }
 
     /// Loopback test: a request/reply round-trip must produce a

@@ -24,10 +24,10 @@ use crate::message::Message;
 
 /// Handles a delivered EventMesh message.
 ///
-/// Return `Ok(None)` to acknowledge an asynchronous message, or
-/// `Ok(Some(reply))` to reply to a synchronous delivery.  Returning an error
-/// reports application failure to the transport adapter rather than treating
-/// it as a successful business acknowledgement.
+/// Return `Ok(None)` after processing a notification or `Ok(Some(reply))`
+/// to answer a synchronous request. TCP sends an ACK after success and HTTP
+/// returns a webhook result. A gRPC stream sends no separate ACK and a handler
+/// error ends the stream. A failed handler does not guarantee redelivery.
 ///
 /// Native messages expose received metadata through
 /// [`crate::EventMeshMessage::delivery_context`]. Return a newly built business

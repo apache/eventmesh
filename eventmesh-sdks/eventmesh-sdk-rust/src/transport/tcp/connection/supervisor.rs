@@ -50,6 +50,14 @@ pub(super) struct ConnectionState {
     pub(super) delivery_failure: Option<DeliveryFailure>,
 }
 
+impl ConnectionState {
+    /// A cancelled RPC can invalidate its socket synchronously, before the
+    /// supervisor gets a chance to advance the generation.
+    pub(super) fn is_active(&self) -> bool {
+        self.active && !self.socket_cancel.is_cancelled()
+    }
+}
+
 /// Owns the connection's configuration, channels and shared lifecycle state
 /// across all socket generations.
 pub(super) struct ConnectionSupervisor {

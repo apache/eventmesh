@@ -125,6 +125,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     current.set_extension("correlation99id", "current-request");
     current.set_extension("reply99to99client", "current-client");
     current.set_extension("queueoffset", "42");
+    current.set_extension("uniq99key", "request-id");
     current.set_extension("tenant", "request-tenant");
     let reply = EventBuilderV10::new()
         .id("reply")
@@ -138,6 +139,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         .extension("correlation99id", "foreign-request")
         .extension("reply99to99client", "foreign-client")
         .extension("queueid", "old")
+        .extension("uniq99key", "foreign-id")
         .extension("username", "foreign-user")
         .extension("tenant", "reply-tenant")
         .build()
@@ -165,6 +167,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     assert!(decoded.extension("username").is_none());
     assert!(decoded.extension("queueid").is_none());
     assert!(decoded.extension("queueoffset").is_none());
+    assert!(decoded.extension("uniq99key").is_none());
 }
 
 #[test]
@@ -186,6 +189,10 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("correlation99id", "old-route")
         .extension("queueoffset", "42")
         .extension("messageid", "broker-id")
+        .extension("uniq99key", "rocketmq-client-id")
+        .extension("keys", "business-keys")
+        .extension("tags", "business-tags")
+        .extension("uniq99key2", "custom")
         .extension("tenant", "store-a")
         .extension("requestid", "business-request")
         .build()
@@ -198,7 +205,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
             .body,
     )
     .unwrap();
-    let http = outbound_cloud_event(&event, false);
+    let http = outbound_cloud_event(&event, false).unwrap();
     for outbound in [grpc, tcp, http] {
         assert_eq!(outbound.id(), event.id());
         assert_eq!(outbound.data(), event.data());
@@ -211,6 +218,10 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         assert!(outbound.extension("correlation99id").is_none());
         assert!(outbound.extension("queueoffset").is_none());
         assert!(outbound.extension("messageid").is_none());
+        assert!(outbound.extension("uniq99key").is_none());
+        for key in ["keys", "tags", "uniq99key2"] {
+            assert_eq!(outbound.extension(key), event.extension(key));
+        }
         assert_ne!(
             outbound
                 .extension("username")
@@ -228,6 +239,10 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
     }
     assert_eq!(event.extension("token").unwrap().to_string(), "old-secret");
     assert_eq!(event.extension("queueoffset").unwrap().to_string(), "42");
+    assert_eq!(
+        event.extension("uniq99key").unwrap().to_string(),
+        "rocketmq-client-id"
+    );
     assert_eq!(
         event.extension("correlation99id").unwrap().to_string(),
         "old-route"

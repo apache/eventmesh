@@ -76,8 +76,9 @@ impl TcpProducer {
 
     /// Publish one message and wait for the server acknowledgement.
     ///
-    /// CloudEvents require `datacontenttype = application/cloudevents+json`:
-    /// the Java TCP codec uses this value to select its event serializer.
+    /// CloudEvents require a nonblank subject, data and
+    /// `datacontenttype = application/cloudevents+json`. The Java TCP codec
+    /// uses the content type to select its event serializer.
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
         let package = encode_outbound(&message, Command::AsyncMessageToServer)?;
         let response = self.conn.io(package, self.request_timeout).await?;

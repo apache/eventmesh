@@ -19,12 +19,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+#[cfg(any(feature = "grpc", feature = "http-client"))]
 use rand::Rng;
-#[cfg(any(
-    feature = "grpc",
-    all(test, any(feature = "grpc", feature = "http-client", feature = "tcp"))
-))]
+#[cfg(any(feature = "grpc", all(test, feature = "http-client")))]
 use uuid::Uuid;
 
 /// Best-effort local IPv4 (used to populate the `ip` attribute / header).
@@ -41,15 +38,12 @@ pub fn local_ip_v4() -> String {
 }
 
 /// Random string generators used for `bizSeqNo` / `uniqueId` / CloudEvent id.
-#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+#[cfg(any(feature = "grpc", feature = "http-client"))]
 pub struct RandomStringUtils;
-#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+#[cfg(any(feature = "grpc", feature = "http-client"))]
 impl RandomStringUtils {
     /// A random UUID v4 (lowercase, hyphenated).
-    #[cfg(any(
-        feature = "grpc",
-        all(test, any(feature = "grpc", feature = "http-client", feature = "tcp"))
-    ))]
+    #[cfg(any(feature = "grpc", all(test, feature = "http-client")))]
     pub fn generate_uuid() -> String {
         Uuid::new_v4().to_string()
     }
@@ -75,7 +69,7 @@ pub fn now_millis() -> u64 {
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+    #[cfg(any(feature = "grpc", feature = "http-client"))]
     #[test]
     fn uuid_is_unique() {
         assert_ne!(
@@ -84,7 +78,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+    #[cfg(any(feature = "grpc", feature = "http-client"))]
     #[test]
     fn num_length() {
         let s = RandomStringUtils::generate_num(30);

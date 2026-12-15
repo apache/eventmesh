@@ -15,12 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Validation for new native publishes, broadcasts, and outgoing requests.
+//! Validation for outbound messages and Java CloudEvents extensions.
 //!
 //! Producer operations apply these policies before encoding. Shared encoders
 //! also serve handler replies and must not impose producer-only restrictions.
 
 use crate::{Error, EventMeshMessage, Result};
+
+/// Runtime converts custom properties to Java CloudEvent extensions. Validate
+/// only at encoding time so a received key stays readable and is never renamed.
+pub(crate) fn validate_extension_name(key: &str) -> Result<()> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(Error::InvalidMessage(format!(
+            "invalid CloudEvents extension name {key:?}, expected lowercase ASCII letters or digits"
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_native_publish(message: &EventMeshMessage) -> Result<()> {
     if message.topic().trim().is_empty() {
@@ -58,6 +73,23 @@ pub(crate) fn validate_tcp_publish(message: &EventMeshMessage) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_validation_never_normalizes_a_business_key() {
+        for key in ["requestid", "order1", "keys", "tag", "x99custom"] {
+            validate_extension_name(key).unwrap();
+        }
+        for key in ["", "order_id", "orderId", "order-id", "订单"] {
+            let message = EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_property(key, "value")
+                .unwrap();
+            let error = validate_extension_name(key).unwrap_err();
+            assert!(matches!(error, Error::InvalidMessage(_)));
+            assert!(error.to_string().contains(&format!("{key:?}")));
+            assert_eq!(message.get_prop(key), Some("value"));
+        }
+    }
 
     #[cfg(all(feature = "grpc", feature = "tcp"))]
     #[test]

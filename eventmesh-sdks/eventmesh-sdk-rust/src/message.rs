@@ -71,7 +71,7 @@ pub struct PublishReceipt {
     pub code: i64,
     /// Optional acknowledgement text.
     pub message: Option<String>,
-    /// Optional server processing time in milliseconds.
+    /// Server response timestamp in milliseconds since the Unix epoch, when supplied.
     pub server_time_millis: Option<i64>,
 }
 

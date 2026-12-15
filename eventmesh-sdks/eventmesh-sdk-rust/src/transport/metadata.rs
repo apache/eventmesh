@@ -125,19 +125,19 @@ pub(crate) fn take_wire_ttl(
 pub(crate) fn outbound_cloud_event(
     event: &cloudevents::Event,
     keep_reply_route: bool,
-) -> cloudevents::Event {
+) -> crate::Result<cloudevents::Event> {
     let mut outbound = event.clone();
-    let removed: Vec<_> = event
-        .iter_extensions()
-        .map(|(key, _)| key)
-        .filter(|key| match classify(key) {
+    for (key, _) in event.iter_extensions() {
+        let remove = match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => true,
             WireAttribute::ReplyRoute => !keep_reply_route,
             WireAttribute::Other => false,
-        })
-        .collect();
-    for key in removed {
-        outbound.remove_extension(key);
+        };
+        if remove {
+            outbound.remove_extension(key);
+        } else {
+            super::validate_extension_name(key)?;
+        }
     }
-    outbound
+    Ok(outbound)
 }

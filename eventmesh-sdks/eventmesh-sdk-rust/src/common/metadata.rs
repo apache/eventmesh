@@ -38,6 +38,9 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "queueoffset"
         | "destination"
         | "messageid"
+        // RocketMQ maps UNIQ_KEY to this exact name and restores it on send.
+        // Other broker properties such as keys and tags are application-owned.
+        | "uniq99key"
         | "bornhost"
         | "borntimestamp"
         | "storehost"

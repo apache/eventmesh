@@ -19,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-use cloudevents::{Data, EventBuilder, EventBuilderV10};
+use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV10};
 use eventmesh::{
     grpc::GrpcStreamConsumer,
     message::{EventMeshMessage, Message},
@@ -102,6 +102,60 @@ async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
         panic!("expected CloudEvent reply");
     };
     assert_eq!(event.data(), Some(&Data::Binary(vec![0, 128, 255])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_event_business_status_survives_request_reply() {
+    require_runtime!();
+    let topic = unique_topic("business-status");
+    ensure_topic(&topic).await;
+    let consumer = GrpcStreamConsumer::open(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
+        |message: Message| async move {
+            let Message::CloudEvent(request) = message else {
+                panic!("expected CloudEvent request")
+            };
+            assert_eq!(request.extension("statuscode").unwrap().to_string(), "202");
+            let reply = EventBuilderV10::new()
+                .id("accepted")
+                .source("urn:orders")
+                .ty("order.accepted")
+                .subject(request.subject().unwrap())
+                .data("text/plain", "pong")
+                .extension("statuscode", "201")
+                .build()
+                .unwrap();
+            Ok(Some(reply.into()))
+        },
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+    let request = EventBuilderV10::new()
+        .id("request")
+        .source("urn:orders")
+        .ty("order.request")
+        .subject(&topic)
+        .data("text/plain", "ping")
+        .extension("statuscode", "202")
+        .extension("responsemessage", "processing")
+        .build()
+        .unwrap();
+    let reply = grpc_producer()
+        .await
+        .request_reply(request.into())
+        .await
+        .unwrap();
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+    let Message::CloudEvent(reply) = reply else {
+        panic!("expected CloudEvent reply")
+    };
+    assert_eq!(reply.data(), Some(&Data::String("pong".into())));
+    assert_eq!(reply.extension("statuscode").unwrap().to_string(), "201");
+    assert!(reply.extension("responsemessage").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

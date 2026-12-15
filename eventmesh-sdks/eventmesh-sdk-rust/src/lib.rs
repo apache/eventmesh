@@ -41,8 +41,8 @@
 //!
 //! # Delivery and lifecycle
 //!
-//! A [`MessageHandler`] returns `Ok(None)` to acknowledge an asynchronous
-//! delivery, `Ok(Some(reply))` to reply to a synchronous delivery, or `Err(_)`
+//! A [`MessageHandler`] returns `Ok(None)` after processing a notification,
+//! `Ok(Some(reply))` to reply to a synchronous delivery, or `Err(_)`
 //! to report application failure. Long-lived consumers use a two-step
 //! lifecycle: `shutdown` only signals cancellation, while `join` waits for
 //! background work and reports failures. Managed HTTP consumers and both HTTP

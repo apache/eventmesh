@@ -79,6 +79,17 @@ pub(crate) fn inherit_request_metadata(reply: &mut Message, request: &Message) -
         }
         #[cfg(feature = "cloud_events")]
         Message::CloudEvent(reply) => {
+            use cloudevents::{AttributesReader, AttributesWriter};
+
+            // Java needs a topic before it can apply the broker reply route.
+            // Leave the handler's payload and explicit subject untouched.
+            if reply.subject().is_none() {
+                let topic = match request {
+                    Message::EventMesh(message) => Some(message.topic()),
+                    Message::CloudEvent(event) => event.subject(),
+                };
+                reply.set_subject(topic);
+            }
             // A handler may return a previously received event. Remove all
             // foreign delivery routing, including keys absent on this request.
             let stale: Vec<_> = reply
@@ -195,6 +206,39 @@ pub(super) async fn dispatch<H: MessageHandler>(
 mod tests {
     use super::*;
     use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV10};
+
+    #[test]
+    fn cloud_event_reply_inherits_only_a_missing_subject_from_either_request_kind() {
+        let event = EventBuilderV10::new()
+            .id("reply")
+            .source("urn:test")
+            .ty("response")
+            .data(
+                "application/cloudevents+json",
+                serde_json::json!({"result": "ok"}),
+            )
+            .build()
+            .unwrap();
+        let request = EventBuilderV10::new()
+            .id("request")
+            .source("urn:test")
+            .ty("request")
+            .subject("orders")
+            .data("application/cloudevents+json", "request")
+            .build()
+            .unwrap();
+        for original in [
+            Message::EventMesh(crate::EventMeshMessage::new("orders", "request").unwrap()),
+            Message::CloudEvent(request),
+        ] {
+            let mut reply = Message::CloudEvent(event.clone());
+            inherit_request_metadata(&mut reply, &original).unwrap();
+            let wire = encode_reply(&reply).unwrap();
+            let decoded = message::parse_cloud_event(&wire.body).unwrap();
+            assert_eq!(decoded.subject(), Some("orders"));
+            assert_eq!(decoded.data(), event.data());
+        }
+    }
 
     #[test]
     fn native_request_keeps_cloud_event_reply_data_and_replaces_foreign_route() {

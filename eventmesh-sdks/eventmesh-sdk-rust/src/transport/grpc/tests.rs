@@ -128,6 +128,49 @@ async fn request_reply_distinguishes_missing_invalid_and_rejected_status() {
     }
 }
 
+#[cfg(feature = "cloud_events")]
+#[tokio::test]
+async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
+    use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV10};
+
+    let event = EventBuilderV10::new()
+        .id("reply")
+        .source("urn:orders")
+        .ty("order.accepted")
+        .subject("orders")
+        .data("text/plain", "pong")
+        .extension("statuscode", "201")
+        .extension("responsemessage", "created")
+        .build()
+        .unwrap();
+    let mut wire = codec::from_cloudevent(&event, &config(10205), "producer").unwrap();
+    // Java SubStreamHandler overrides the label without changing textData.
+    codec::mark_as_reply(&mut wire);
+    wire.attributes
+        .insert("datacontenttype".into(), attr_str("application/json"));
+    let producer =
+        GrpcProducer::new(peer(frame(&wire), true).await, ProducerOptions::new("p")).unwrap();
+    let reply = producer
+        .request_reply(EventMeshMessage::new("orders", "ping").unwrap().into())
+        .await
+        .unwrap();
+    let Message::CloudEvent(reply) = reply else {
+        panic!("expected a CloudEvent reply")
+    };
+    assert_eq!(reply.datacontenttype(), Some("application/json"));
+    assert_eq!(reply.data(), Some(&Data::String("pong".into())));
+    assert_eq!(reply.extension("statuscode").unwrap().to_string(), "201");
+    assert_eq!(
+        reply.extension("responsemessage").unwrap().to_string(),
+        "created"
+    );
+    // The same frame on the responder's stream indicates a rejected reply.
+    assert!(matches!(
+        codec::decode_stream_frame(&wire),
+        Err(Error::Server { code: 201, .. })
+    ));
+}
+
 #[tokio::test]
 async fn unique_id_is_sufficient_for_a_stream_delivery() {
     let (tx, mut rx) = mpsc::unbounded_channel();

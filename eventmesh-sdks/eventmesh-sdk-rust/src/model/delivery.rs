@@ -53,8 +53,8 @@ impl DeliveryContext {
     /// Inspect a received identity, routing, or other known protocol attribute.
     ///
     /// Values are an inbound snapshot, not configuration for a future publish.
-    /// Broker attributes such as `queueid`, `queueoffset`, `messageid` and
-    /// `destination` are available here when supplied by the Runtime. Business
+    /// Broker attributes such as `queueid`, `queueoffset`, `messageid`,
+    /// `uniq99key` and `destination` are available here when supplied by Runtime. Business
     /// IDs, TTL and content type have dedicated message accessors.
     pub fn attribute(&self, key: &str) -> Option<&str> {
         match key {

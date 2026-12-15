@@ -38,10 +38,18 @@ impl HttpProducer {
     }
 
     /// Publish one native EventMesh message or CloudEvent and await acceptance.
+    ///
+    /// Runtime maps business properties to CloudEvents extensions. Names must
+    /// contain only lowercase ASCII letters and digits. Invalid names return
+    /// [`crate::Error::InvalidMessage`] before contacting Runtime. HTTP preserves
+    /// an empty native payload on the wire, but RocketMQ rejects empty bodies.
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
         let (body, protocol_type) = match message {
             Message::EventMesh(message) => {
                 crate::transport::validation::validate_native_publish(&message)?;
+                for key in message.properties().keys() {
+                    crate::transport::validate_extension_name(key)?;
+                }
                 (
                     codec::encode_publish(&message, self.options.group()),
                     EventMeshProtocolType::EventMeshMessage,

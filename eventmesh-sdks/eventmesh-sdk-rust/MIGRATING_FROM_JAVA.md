@@ -22,7 +22,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.86.0`；该�
 | Java HTTP 的显式 `heartBeat(items, url)` | Rust HTTP 注册管理器自动维护心跳，无需单独启动 |
 | `EventMeshTCPClientFactory`、`init()`、`listen()` | `TcpClient` 创建生产者/消费者时完成连接和握手；消费者还自动执行 LISTEN |
 | TCP `publish`、`broadcast`、`rr` / `asyncRR` | `TcpProducer::{publish, broadcast, request_reply}`；通过 future 取得结果，不暴露 Java `Package` |
-| TCP `registerBusiHandler(...)` | 消费者在 `consumer(options, handler)` 时传入；生产者推送回调用 `producer_with_handler(...)` |
+| TCP `registerBusiHandler(...)` | 消费者在 `consumer(options, handler)` 时传入。生产者在 `request_reply().await?` 后处理正常回复，`producer_with_handler(...)` 只接收未匹配的成功回复 |
 | TCP `unsubscribe()` | `TcpConsumer::unsubscribe_all().await`；注销整个会话的订阅 |
 | HTTP/TCP 的 OpenMessaging `Message` | 不支持；先转换为原生 `EventMeshMessage` 或 CloudEvent |
 | `EventMeshCatalogClient`、`EventMeshWorkflowClient` | 没有对应客户端，需要另行实现或保留现有服务调用 |
@@ -148,14 +148,15 @@ Rust 所有传输统一使用公共 `EventMeshMessage`，由传输层负责 wire
 | `uniqueId`；TCP properties 的 `uniqueid` | `unique_id()` / builder `unique_id(...)` |
 | `getProp("ttl")`；TCP properties 的 `ttl` | `ttl_millis()` / builder `ttl_millis(i64)` |
 | `getProp("datacontenttype")`；TCP headers 的同名键 | `data_content_type()` / builder `data_content_type(...)` |
-| 业务 `prop` / properties / headers | `properties()`、`get_prop(...)`、builder `prop(...)`、`set_prop(...)?` |
-| RocketMQ 的 `queueid`、`queueoffset`、`messageid`、`destination` | `delivery_context().and_then(|ctx| ctx.attribute("queueoffset"))` 等只读访问 |
+| 业务 `prop` / properties | `properties()`、`get_prop(...)`、builder `prop(...)`、`set_prop(...)?` |
+| RocketMQ 的 `queueid`、`queueoffset`、`messageid`、`destination`、`uniq99key` | `delivery_context().and_then(\|ctx\| ctx.attribute("uniq99key"))` 等只读访问 |
 | 收到的协议描述、身份、内部路由属性 | `delivery_context()`，再读取 `protocol_description()` / `attribute(...)` |
 
 存储位置、Broker 消息 ID 和存储时间只描述原始投递。SDK 在重新发布和回复时过滤这些字段。
 原生消息的业务 ID 请继续使用 `unique_id()` 和 `biz_seq_no()`。
 
-Java TCP 的业务 headers 读取时合并到 Rust 业务属性中，没有独立的公共 headers map；重新发送时按 Rust 的字段规则编码。
+Java TCP 示例中的 `keys` 用 `get_prop("keys")` 读取。Java Runtime 只从原生消息 headers 中提取
+`datacontenttype`，其他业务字段应放入 properties。Rust 会合并实际收到的 headers，无法恢复上游已丢弃的字段。
 `EventMeshMessage` 不是可直接替换 Java JSON DTO 的稳定序列化契约，不要自行拼装它来代替传输层编码。
 
 例如，Java gRPC 发布代码片段：
@@ -228,6 +229,12 @@ Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_ev
 - **HTTP 原生属性发送范围不同。** Java HTTP 原生 producer 只组装固定字段，不发送完整业务 `prop` map；
   Rust 会将业务属性和显式内容类型编码进 `extFields`，并在缺少业务 ID 时补齐。
   原先在 Java HTTP 中未发出的业务属性，迁移后可能开始到达消费者。
+  Runtime 1.12 经 RocketMQ 投递的原生 HTTP 回调可能缺少标准内容类型，此时 `data_content_type()` 返回 `None`。
+  HTTP 表单可编码空字符串，RocketMQ 仍会拒绝零长度正文。
+
+Java 可以把任意字符串放进 `prop`，Runtime 转换为 CloudEvents 扩展时只接受小写 ASCII 字母和数字组成的非空名称。
+Rust 在出站编码时对非法名称返回 `Error::InvalidMessage`，包含原始键名。请显式映射 `order_id`、`orderId` 等名称，
+避免把不同属性归并到同一个键。原始消息不因编码失败被改写。
 
 ## 5. 将回调迁移为 `MessageHandler`
 
@@ -382,6 +389,10 @@ Java 的 `init → registerBusiHandler → subscribe → listen` 改为
 创建消费者时已完成 HELLO 和 LISTEN；不再手工调用 `init`、`listen` 或维护心跳。
 生产者也在 `client.producer(options).await` 时连接并握手。
 
+Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的回复直接交给请求 future。
+把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
+迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。ACK 保留收到的序号。
+
 Rust 默认启用断线重连，重试次数不设上限，指数退避从 1 秒增长到最多 30 秒。
 TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 `Error::Protocol`，
 缺少 CloudEvents 功能会返回 `Error::Unsupported`。JSON 解码错误由 `Error::Codec` 保留，
@@ -391,6 +402,9 @@ TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 
 Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败只被吞掉，不能照搬其错误观察方式。
 
 `unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；无已跟踪订阅时返回 `Error::InvalidArgument`。
+重复完全相同的订阅在本地成功。相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
+更改订阅时先整体退订，再注册新集合。已入队的订阅或退订如果超时或被取消，SDK 会关闭原会话，
+重连后仅重放已确认的订阅。已开始的业务操作仍可能产生副作用。
 如需保留部分 topic，应重新规划会话，而不是尝试向 TCP unsubscribe 传入子集。
 参考 [TCP consumer](examples/tcp/consumer.rs)、[生产者](examples/tcp/producer.rs) 与 [广播](examples/tcp/broadcast.rs)。
 
@@ -410,6 +424,8 @@ Java 的自动重连由心跳检查连接状态触发，部分订阅重放失败
 原生消息的 `DeliveryContext` 只读，生产者开启新操作时忽略它。不要把它复制到业务 properties；
 回复路由由 SDK 从当前请求恢复，ACK 仍关联原接收帧。保留键按确切名称分类，不是按前缀过滤，
 例如业务属性 `requestid` 不会因为以 `req` 开头而被删除。
+RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检查原始投递，转发和回复会去掉它。
+如有同名自定义字段，请在发送前改名。其他键如 `keys`、`tag`、`tags`、`uniq99key2` 仍作为业务属性保留。
 
 CloudEvents 接收时保留标准属性、数据和业务扩展；发送过滤不修改原始事件。
 CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 EventMesh 业务 ID 和 TTL 保留，
@@ -417,13 +433,20 @@ CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 Ev
 新回复不会自动继承请求的全部标准 CloudEvent 属性。直接返回当前请求作为 echo reply 仍可使用。
 
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
-Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。Rust 保留收到的标签与正文，不能仅凭标签推断正文可解析为 JSON。
+Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。有投递 ID 且带
+`submessagetype=subscription_reply` 的此类回复按 JSON 解析，失败时保留标签并将文本放入 `Data::String`。
+原始媒体类型无法恢复。普通 JSON 投递仍要求合法 JSON。
+在 gRPC 一元请求的这类业务回复中，`statuscode` 与 `responsemessage` 可作为业务扩展。
+未标记的一元响应仍会检查服务端状态。订阅流中带标记和状态的帧表示 Runtime 对回复的处理结果。
+新回复不隐式继承请求的状态、时间或 schema，需要这些值时请显式设置。
 RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
 gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
 Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/plain` 不能替代此值。
 这项 TCP 限制不因 gRPC 支持文本/二进制回复而消失。
+TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求主题，空白 subject 会被拒绝。
+回复编码失败时不会向 Runtime 发送成功 ACK。
 
 ## 8. 显式关闭资源并观察失败
 
@@ -445,8 +468,9 @@ Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败
 各主题与 URL 的心跳、退订及重试都使用接受订阅的 Runtime 端点。若通过代理连接，应配置会话保持。
 每个注册对象使用独立消费组。用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 首次批量注册所有主题。
 同一节点上重复注册可能使整组停止接收，部分退订可能导致整组被删除。
-Rust 对已确认的相同订阅直接返回成功。修改已注册主题的投递模式、无空闲端点时追加主题，以及部分退订同节点的批量订阅，
-会在本地返回 `Error::Unsupported`。请用 `close()` 整体注销。
+Rust 对已确认的相同订阅直接返回成功。同组跨节点分批追加主题会造成漏投，即使还有空闲节点也会返回 `Error::Unsupported`。
+另一 URL 只可在空闲节点上注册完全相同的主题和模式集合。变更模式和部分退订同节点的批次也会被拒绝。
+请用 `close()` 整体注销，独立增删的主题使用不同消费组。
 若只想停止本地 HTTP 任务，使用 `shutdown()` 后 `join()`；关闭开始后或 shutdown 后不能再修改订阅，
 会返回 `Error::ChannelClosed`，重启须创建新角色。HTTP 客户端遇到 3xx 会返回 `Error::Http`，请直接配置最终地址。
 注册或退订的结果不确定时，SDK 会保留节点和主题、暂停该批次的心跳并阻止重复注册。
@@ -458,11 +482,14 @@ gRPC 流会等待已开始的 handler，回复入队受请求超时限制。TCP 
 上述写操作失败时应检查 `join()`。TCP producer 的显式 shutdown 会取消进行中的推送 handler。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 
-TCP 发布、广播和请求编码后的帧若超过 4 MiB，Rust 会在入队前返回 `Error::InvalidArgument`。
+HTTP 托管消费者正常关闭会等待回调结束。直接 drop 会通知 SDK 取消回调 future，已提交的操作和应用自行创建的任务不受影响。
+
+TCP 发布、广播和请求编码后的完整帧（含两个长度字段）若超过 4 MiB，Rust 会在入队前返回 `Error::InvalidArgument`。
 其他请求和连接继续工作。收到服务端重定向时，`join()` 以 `Error::Tcp` 报告目标地址，应用自行决定是否连接。
 
 Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`、`InvalidMessage`、`Timeout`、
 `Server { code, message }`、`ChannelClosed` 和传输错误。发布成功返回 `PublishReceipt`，不表示消费者业务已完成。
+`server_time_millis` 是服务端响应时间的 Unix 毫秒时间戳，未提供时为 `None`，计时请使用本地 `Instant`。
 Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响应码或只记录日志；迁移时逐个替换这些分支。
 
 ## 9. 仍需遵守的协议限制
