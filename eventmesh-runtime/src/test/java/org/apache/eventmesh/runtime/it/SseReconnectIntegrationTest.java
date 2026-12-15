@@ -194,7 +194,7 @@ class SseReconnectIntegrationTest {
         Thread.sleep(500);
 
         // Full unsubscribe drops the buffer; the in-flight delivery is handed back for retry/DLQ.
-        post("/events/unsubscribe", "{"clientId":"gone-1"}");
+        post("/events/unsubscribe", "{\"clientId\":\"gone-1\"}");
         Thread.sleep(500);
 
         // Fresh subscription of the same clientId: it must see new events but NOT the backlog
