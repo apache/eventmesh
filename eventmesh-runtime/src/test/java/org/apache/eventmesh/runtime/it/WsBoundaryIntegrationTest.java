@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.it;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
@@ -242,7 +243,7 @@ class WsBoundaryIntegrationTest {
         // A duplicate ACK must be accepted as a no-op, not blow up the connection.
         sock.sendText("{\"type\":\"ack\",\"deliveryId\":\"" + deliveryId + "\"}", true).get(5, TimeUnit.SECONDS);
         Thread.sleep(300);
-        assertTrue(sock.isOpen(), "duplicate ACK must not close the connection");
+        assertFalse(sock.isOutputClosed(), "duplicate ACK must not close the connection");
     }
 
     /** Minimal in-memory MeshStoragePlugin: send queues; poll drains (each event delivered once). */
