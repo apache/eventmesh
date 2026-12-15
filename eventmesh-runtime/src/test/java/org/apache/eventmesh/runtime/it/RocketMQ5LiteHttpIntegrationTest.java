@@ -23,7 +23,6 @@ import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.client.cloudevents.CloudEventsClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 import org.apache.eventmesh.storage.rocketmq5.storage.RocketMQ5RemotingStoragePlugin;
 
 import java.nio.charset.StandardCharsets;
@@ -32,6 +31,7 @@ import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -62,8 +62,15 @@ class RocketMQ5LiteHttpIntegrationTest {
 
     @BeforeEach
     void boot() throws Exception {
+        // LiteTopic needs server-side support (5.5 RIP-83): broker must run with
+        // enableLmq=true / enableMultiDispatch=true / storeType=defaultRocksDB. Skip early so a
+        // misconfigured broker never turns into a false "publishLite/poll empty" failure.
+        Assumptions.assumeTrue(E2EConfig.rocketmq5LiteEnabled(),
+            "skipping lite-topic-over-HTTP: the RocketMQ 5.x broker has LiteTopic disabled "
+                + "(start with enableLmq=true, enableMultiDispatch=true, storeType=defaultRocksDB; "
+                + "or pass -Dit.rocketmq5.lite=true if the config RPC is unavailable)");
         String namesrv = System.getProperty("it.namesrv5", "localhost:9876");
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, "rocketmq5");
+        MeshStoragePlugin storage = E2EConfig.newStoragePlugin("rocketmq5");
         Properties props = new Properties();
         props.setProperty("namesrvAddr", namesrv);
         props.setProperty("eventMesh.server.rocketmq5.namesrvAddr", namesrv);

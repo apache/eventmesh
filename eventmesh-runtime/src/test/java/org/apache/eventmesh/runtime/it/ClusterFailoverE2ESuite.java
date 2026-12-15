@@ -183,6 +183,13 @@ abstract class ClusterFailoverE2ESuite extends ClusterE2EHarness {
         // --- A restarts on the same port with the same instance id → rejoins the live set ---
         appA = bootInstance(instanceA, PORT_A, ADMIN_A, "A");
         waitForHeartbeats(instanceA, instanceB);
+        // The restarted instance heartbeats immediately, but the stale key left by the previous
+        // incarnation can linger briefly in Nacos under full-suite load. Wait for the live set to
+        // converge to exactly A+B instead of asserting at a fixed instant (avoids a false 3==2).
+        waitFor("live set converges to 2 after A rejoins", 20_000L, () -> {
+            Map<String, String> s = nacosProbe.getWithPrefix(ClusterMembership.INSTANCE_PREFIX);
+            return s.size() == 2;
+        });
         Map<String, String> live = nacosProbe.getWithPrefix(ClusterMembership.INSTANCE_PREFIX);
         assertEquals(2, live.size(), "restarted instance must rejoin the live set: " + live.keySet());
 

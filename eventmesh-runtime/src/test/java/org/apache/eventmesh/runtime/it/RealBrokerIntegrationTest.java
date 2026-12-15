@@ -22,7 +22,6 @@ import org.apache.eventmesh.runtime.boot.UniRuntime;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.net.URI;
 import java.nio.file.Files;
@@ -67,12 +66,10 @@ class RealBrokerIntegrationTest {
         String namesrv = System.getProperty("it.namesrv", "localhost:9092");
         String clientId = "it-client-1";
 
-        // 1. Load the storage plugin via SPI (the same path the real runtime uses).
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
-        if (storage == null) {
-            throw new IllegalStateException("no MeshStoragePlugin registered for '" + storageType
-                + "' — check the SPI file META-INF/eventmesh/org.apache.eventmesh.api.storage.MeshStoragePlugin");
-        }
+        // 1. Load a fresh storage plugin instance. A fresh instance (not the SPI singleton) keeps
+        //    this test order-independent: RocketMQ 4.x's singleton reuses a dead remoting client
+        //    after an earlier test shut it down in the same JVM.
+        MeshStoragePlugin storage = E2EConfig.newStoragePlugin(storageType);
 
         // 2. Configure + boot the runtime. The thin adapter forwards these properties to the
         // underlying Kafka/RocketMQ client; the @Config-injected namesrvAddr comes from the

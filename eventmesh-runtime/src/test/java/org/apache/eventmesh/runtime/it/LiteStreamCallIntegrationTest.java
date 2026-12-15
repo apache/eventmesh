@@ -131,6 +131,13 @@ class LiteStreamCallIntegrationTest {
             E2EConfig.logStatus();
             org.junit.jupiter.api.Assumptions.assumeTrue(E2EConfig.rocketmq5Available(),
                 "skipping: rocketmq5 broker not reachable at " + E2EConfig.ROCKETMQ5_NAMESRV);
+            // The v2 session channels are lite topics: 5.5 brokers need RIP-83 switches enabled
+            // (enableLmq / enableMultiDispatch / storeType=defaultRocksDB), else no reply is ever
+            // routed into the LMQ and the session times out on configuration, not on EventMesh.
+            org.junit.jupiter.api.Assumptions.assumeTrue(E2EConfig.rocketmq5LiteEnabled(),
+                "skipping: rocketmq5 broker has LiteTopic disabled — start it with "
+                    + "enableLmq=true, enableMultiDispatch=true, storeType=defaultRocksDB "
+                    + "(or pass -Dit.rocketmq5.lite=true)");
             if (useRealLlm()) {
                 // Skip before booting anything: a real-LLM test that can't reach the gateway shouldn't
                 // churn the broker (createLiteCapableTopic + app.start) just to be skipped.
@@ -302,7 +309,11 @@ class LiteStreamCallIntegrationTest {
             conn.setRequestProperty("Authorization", "Bearer " + CONTROL_TOKEN);
             conn.setReadTimeout(realLlm ? 120_000 : 60_000);
             try (OutputStream os = conn.getOutputStream()) {
-                os.write(("{\"prompt\":\"" + prompt + "\"}").getBytes(StandardCharsets.UTF_8));
+                // #5454/#5480: the control plane is an unbound admin credential, so the caller
+                // must assert which session participant it acts for. The clientId here is the
+                // one that opened the session (see openSession), so the participant check passes.
+                os.write(("{\"clientId\":\"" + clientId + "\",\"prompt\":\""
+                    + prompt + "\"}").getBytes(StandardCharsets.UTF_8));
             }
             List<StreamChunk> out = new ArrayList<>();
             try (BufferedReader reader = new BufferedReader(

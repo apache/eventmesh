@@ -26,7 +26,6 @@ import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.net.URI;
 import java.util.List;
@@ -96,7 +95,7 @@ class AckTimeoutRedeliveryIntegrationTest {
         ensureTopic(namesrv, TOPIC, storageType);
         ensureTopic(namesrv, TOPIC + "_DLQ", storageType); // DLQ topic must exist (broker autoCreateTopicEnable=false)
 
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
+        MeshStoragePlugin storage = E2EConfig.newStoragePlugin(storageType);
         storage.init(props); // UniRuntime.start would do this; we boot UniIngressService directly.
         storage.start();
         // Test-friendly ingress: short ACK timeout + low maxAttempts so the test runs in seconds.

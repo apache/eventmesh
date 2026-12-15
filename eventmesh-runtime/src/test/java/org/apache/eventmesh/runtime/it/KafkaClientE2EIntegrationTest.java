@@ -17,14 +17,12 @@
 
 package org.apache.eventmesh.runtime.it;
 
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.client.cloudevents.CloudEventsClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 import org.apache.eventmesh.storage.kafka.storage.KafkaMeshStoragePlugin;
 
 import java.nio.charset.StandardCharsets;
@@ -77,8 +75,7 @@ class KafkaClientE2EIntegrationTest {
         final String user = E2EConfig.KAFKA_USER;
         final String pass = E2EConfig.KAFKA_PASSWORD;
 
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, "kafka");
-        assertNotNull(storage, "no MeshStoragePlugin registered for 'kafka'");
+        final MeshStoragePlugin storage = E2EConfig.newStoragePlugin("kafka");
         Properties props = new Properties();
         props.setProperty("namesrvAddr", bootstrap);
         props.setProperty("eventMesh.server.kafka.namesrvAddr", bootstrap);

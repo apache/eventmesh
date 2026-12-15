@@ -155,6 +155,8 @@ final List<String> BROKER_FEATURE_IT_CLASSES = [
 test {
     jvmArgs('-XX:MaxDirectMemorySize=512m', '-Xmx1024m', '-Dio.netty.noPreferDirect=true')
     ['it.storage', 'it.topic', 'it.namesrv', 'it.nacos', 'it.storage5', 'it.namesrv5',
+     'eventmesh.admin.token', 'eventmesh.security.adminToken', 'eventmesh.security.mode',
+     'eventmesh.security.tokens', 'eventmesh.security.identities',
      'llm.base.url', 'llm.api.key', 'llm.model'].each { k ->
         def v = System.getProperty(k)
         if (v != null) {
@@ -185,7 +187,9 @@ task e2eTest5x(type: Test) {
     BROKER_IT_5X_CLASSES.each { cls -> filter { includeTestsMatching cls } }
     jvmArgs('-XX:MaxDirectMemorySize=512m', '-Xmx1024m', '-Dio.netty.noPreferDirect=true')
     ['it.storage', 'it.topic', 'it.namesrv', 'it.nacos', 'it.storage5', 'it.namesrv5',
-     'it.kafka.bootstrap', 'it.kafka.user', 'it.kafka.password',
+     'it.kafka.bootstrap', 'it.kafka.user', 'it.kafka.password', 'it.rocketmq5.lite',
+     'eventmesh.admin.token', 'eventmesh.security.adminToken', 'eventmesh.security.mode',
+     'eventmesh.security.tokens', 'eventmesh.security.identities',
      'llm.base.url', 'llm.api.key', 'llm.model'].each { k ->
         def v = System.getProperty(k)
         if (v != null) { systemProperty k, v }
@@ -199,7 +203,8 @@ task e2eTest4(type: Test) {
     useJUnitPlatform()
     BROKER_IT_4_CLASSES.each { cls -> filter { includeTestsMatching cls } }
     jvmArgs('-XX:MaxDirectMemorySize=512m', '-Xmx1024m', '-Dio.netty.noPreferDirect=true')
-    ['it.storage', 'it.topic', 'it.namesrv', 'it.nacos'].each { k ->
+    ['it.storage', 'it.topic', 'it.namesrv', 'it.nacos',
+     'eventmesh.admin.token', 'eventmesh.security.adminToken'].each { k ->
         def v = System.getProperty(k)
         if (v != null) { systemProperty k, v }
     }
@@ -233,7 +238,8 @@ task e2eFeature(type: Test) {
     }
     jvmArgs('-XX:MaxDirectMemorySize=512m', '-Xmx1024m', '-Dio.netty.noPreferDirect=true')
     // Forward both it.namesrv + it.namesrv5 — the harness reads whichever the active backend uses.
-    ['it.storage', 'it.topic', 'it.namesrv', 'it.storage5', 'it.namesrv5', 'it.feature.storage'].each { k ->
+    ['it.storage', 'it.topic', 'it.namesrv', 'it.storage5', 'it.namesrv5', 'it.feature.storage',
+     'eventmesh.admin.token', 'eventmesh.security.adminToken'].each { k ->
         def v = System.getProperty(k)
         if (v != null) { systemProperty k, v }
     }

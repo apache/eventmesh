@@ -25,7 +25,6 @@ import org.apache.eventmesh.client.cloudevents.CloudEventsClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.cluster.NacosMetaStore;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
-import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.net.URI;
 import java.util.HashSet;
@@ -36,6 +35,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -60,14 +60,34 @@ class MultiInstanceRocketMqIntegrationTest {
 
     private static final String TOPIC = "em-it-multi-" + System.nanoTime();
     private static final int MSG_COUNT = 5;
+    /** Fixed ports + advertised addresses so cross-instance /internal/forward is routable. */
+    private static final int PORT_A = 21105;
+    private static final int PORT_B = 21205;
 
     private EventMeshApplication appA;
     private EventMeshApplication appB;
     private CloudEventsClient subClient;
     private CloudEventsClient pubClient;
 
+    private static final String ADMIN_TOKEN = System.getProperty("eventmesh.admin.token", "e2e-admin-token");
+    private String previousAdminToken;
+
+    @BeforeEach
+    void setUpAdminToken() {
+        // Subscriber is pinned to instance A while the publisher targets B: delivery crosses the
+        // instances via POST /internal/forward, which is admin-gated. Without a token the remote
+        // subscriber silently loses events ("expected 5 but was 3").
+        previousAdminToken = System.getProperty("eventmesh.admin.token");
+        System.setProperty("eventmesh.admin.token", ADMIN_TOKEN);
+    }
+
     @AfterEach
     void tearDown() throws Exception {
+        if (previousAdminToken == null) {
+            System.clearProperty("eventmesh.admin.token");
+        } else {
+            System.setProperty("eventmesh.admin.token", previousAdminToken);
+        }
         if (subClient != null) {
             subClient.shutdown();
         }
@@ -136,14 +156,21 @@ class MultiInstanceRocketMqIntegrationTest {
 
     /** Boot one EventMeshApplication with its own RocketMQ storage (SPI) + own NacosMetaStore. */
     private EventMeshApplication bootApp(String storageType, Properties props, String nacos, String tag) throws Exception {
-        MeshStoragePlugin storage = EventMeshExtensionFactory.getExtension(MeshStoragePlugin.class, storageType);
-        if (storage == null) {
-            throw new IllegalStateException("no MeshStoragePlugin for '" + storageType + "'");
-        }
-        EventMeshApplication app = new EventMeshApplication(storage, new InMemoryOffsetStore(), 0, 0);
+        // Fresh instance per app: the SPI plugin is a singleton whose shutdown() leaves a dead
+        // remoting client (RocketMQ 4.x), so two apps sharing it would reuse a closed client.
+        MeshStoragePlugin storage = E2EConfig.newStoragePlugin(storageType);
+        int port = "A".equals(tag) ? PORT_A : PORT_B;
+        // A routable advertised address is mandatory: with port 0 / no advertisedAddr the peer
+        // registers its Docker/local IP, and HttpForwarder gets 502 delivering remote subscribers.
+        System.setProperty("eventmesh.http.advertisedAddr", "localhost:" + port);
+        EventMeshApplication app = new EventMeshApplication(storage, new InMemoryOffsetStore(), port, port + 1);
         app.runtime().withStorageConfig(props);
-        app.enableCluster(new NacosMetaStore(nacos), "it-multi-" + tag + "-" + System.nanoTime());
-        app.start();
+        try {
+            app.enableCluster(new NacosMetaStore(nacos), "it-multi-" + tag + "-" + System.nanoTime());
+            app.start();
+        } finally {
+            System.clearProperty("eventmesh.http.advertisedAddr");
+        }
         return app;
     }
 
