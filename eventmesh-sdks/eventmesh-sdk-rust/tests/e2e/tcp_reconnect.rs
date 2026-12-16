@@ -75,7 +75,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
                     recovered_tx
                         .send(message)
                         .expect("report recovered delivery");
-                    Ok(None)
+                    Ok(())
                 }
             }
         })

@@ -116,7 +116,7 @@ async fn missing_stream_headers_report_the_open_timeout() {
         channel,
         GrpcConsumerOptions::new("orders"),
         [Subscription::new("orders")],
-        |_: Message| async { Ok(None) },
+        |_: Message| async { Ok(()) },
     )
     .await;
     assert!(matches!(opened, Err(Error::Timeout(d)) if d == Duration::from_secs(15)));
@@ -299,7 +299,7 @@ async fn json_text_fallback_delivers_plain_text_then_valid_json_on_the_same_stre
         [Subscription::new("orders")],
         move |message: Message| {
             tx.send(message).unwrap();
-            async { Ok(None) }
+            async { Ok(()) }
         },
     )
     .await
@@ -329,7 +329,7 @@ async fn unique_id_is_sufficient_for_a_stream_delivery() {
         [Subscription::new("orders")],
         move |message: Message| {
             tx.send(message).unwrap();
-            async { Ok(None) }
+            async { Ok(()) }
         },
     )
     .await
@@ -342,6 +342,57 @@ async fn unique_id_is_sufficient_for_a_stream_delivery() {
     assert_eq!(request.content(), "order");
     assert!(request.unique_id().is_some());
     assert!(request.biz_seq_no().is_none());
+}
+
+#[tokio::test]
+async fn mixed_stream_classifies_only_business_messages_and_ignores_route_hints() {
+    let mut control = PbCloudEvent::default();
+    control
+        .attributes
+        .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
+    let notice = EventMeshMessage::new("orders", "notice").unwrap();
+    let mut notice = codec::from_event_mesh_message(&notice, &config(10205), "p").unwrap();
+    // A Java publisher can supply these keys on a notification. A request
+    // from a different storage backend may have neither.
+    notice
+        .attributes
+        .insert("correlation99id".into(), attr_str("id"));
+    notice
+        .attributes
+        .insert("reply99to99client".into(), attr_str("client"));
+    let frames = [frame(&control), frame(&notice), delivery("query", true)].concat();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open_mixed(
+        peer(frames, false).await,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders")],
+        move |message| {
+            let content = message.as_event_mesh().unwrap().content();
+            tx.send(content.to_owned()).unwrap();
+            if content == "query" {
+                DeliveryType::Sync
+            } else {
+                DeliveryType::Async
+            }
+        },
+        |message: Message| async move {
+            assert_eq!(message.into_event_mesh()?.content(), "notice");
+            Ok(())
+        },
+        |request: Message| async move {
+            assert_eq!(request.into_event_mesh()?.content(), "query");
+            Err(Error::InvalidMessage("query failed".into()))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(TEST_LIMIT, consumer.join()).await.unwrap(),
+        Err(Error::InvalidMessage(reason)) if reason == "query failed"
+    ));
+    assert_eq!(rx.try_recv().unwrap(), "notice");
+    assert_eq!(rx.try_recv().unwrap(), "query");
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -393,15 +444,11 @@ async fn serial_failure_stops_dispatch_even_if_another_delivery_is_buffered() {
 #[tokio::test]
 async fn blocked_reply_sender_does_not_prevent_shutdown() {
     let frames = (0..80).flat_map(|_| delivery("order", true)).collect();
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         peer(frames, false).await,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders").with_delivery_type(DeliveryType::Sync)],
-        |_: Message| async {
-            Ok(Some(
-                EventMeshMessage::new("orders", "x".repeat(65536))?.into(),
-            ))
-        },
+        |_: Message| async { Ok(EventMeshMessage::new("orders", "x".repeat(65536))?.into()) },
     )
     .await
     .unwrap();
@@ -436,7 +483,7 @@ async fn stream_rejects_unknown_and_partial_unsubscribe_before_rpc() {
         peer(Vec::new(), false).await,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders"), Subscription::new("payments")],
-        |_: Message| async { Ok(None) },
+        |_: Message| async { Ok(()) },
     )
     .await
     .unwrap();
@@ -578,7 +625,7 @@ async fn stream_with_early_eof(code: ControlReply) -> (GrpcStreamConsumer, Contr
         channel,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders")],
-        |_: Message| async { Ok(None) },
+        |_: Message| async { Ok(()) },
     )
     .await
     .unwrap();
@@ -851,6 +898,58 @@ async fn conflicting_subscriptions_leave_the_original_registration_intact() {
 }
 
 #[tokio::test]
+async fn dedicated_streams_reject_incompatible_subscriptions_before_sending() {
+    let notification = Subscription::new("events");
+    let request = Subscription::new("requests").with_delivery_type(DeliveryType::Sync);
+    let options = GrpcConsumerOptions::new("consumer");
+    let channel = GrpcChannel::connect_lazy(config(10205)).unwrap();
+    assert!(matches!(
+        GrpcStreamConsumer::open(
+            channel.clone(),
+            options.clone(),
+            [notification.clone(), request.clone()],
+            |_: Message| async { Ok(()) }
+        )
+        .await,
+        Err(Error::Unsupported(_))
+    ));
+    let echo = |message: Message| async move { Ok(message) };
+    assert!(matches!(
+        GrpcStreamConsumer::open_requests(channel, options.clone(), [notification.clone()], echo)
+            .await,
+        Err(Error::Unsupported(_))
+    ));
+    let requests = GrpcStreamConsumer::open_requests(
+        peer(Vec::new(), false).await,
+        options.clone(),
+        [request.clone()],
+        echo,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        requests.subscribe(notification.clone()).await,
+        Err(Error::Unsupported(_))
+    ));
+    requests.shutdown();
+    requests.join().await.unwrap();
+    let notifications = GrpcStreamConsumer::open(
+        peer(Vec::new(), false).await,
+        options,
+        [notification],
+        |_: Message| async { Ok(()) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        notifications.subscribe(request).await,
+        Err(Error::Unsupported(_))
+    ));
+    notifications.shutdown();
+    notifications.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn stream_rejects_conflicting_modes_before_sending() {
     let orders = Subscription::new("orders");
     let changed = orders.clone().with_delivery_mode(DeliveryMode::Broadcast);
@@ -860,7 +959,7 @@ async fn stream_rejects_conflicting_modes_before_sending() {
             channel,
             GrpcConsumerOptions::new("consumer"),
             [orders.clone(), changed.clone()],
-            |_: Message| async { Ok(None) }
+            |_: Message| async { Ok(()) }
         )
         .await,
         Err(Error::InvalidArgument(_))
@@ -869,7 +968,7 @@ async fn stream_rejects_conflicting_modes_before_sending() {
         peer(Vec::new(), false).await,
         GrpcConsumerOptions::new("consumer"),
         [orders],
-        |_: Message| async { Ok(None) },
+        |_: Message| async { Ok(()) },
     )
     .await
     .unwrap();
@@ -995,7 +1094,7 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
         channel,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders")],
-        |_: Message| async { Ok(None) },
+        |_: Message| async { Ok(()) },
     )
     .await
     .unwrap();

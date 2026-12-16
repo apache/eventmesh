@@ -27,16 +27,13 @@ const TOPIC: &str = "test-topic-rust-sdk";
 async fn main() -> eventmesh::Result<()> {
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         channel.clone(),
         GrpcConsumerOptions::new("test-consumerGroup"),
         [Subscription::new(TOPIC).with_delivery_type(eventmesh::DeliveryType::Sync)],
         |request: Message| async move {
             let request = request.into_event_mesh()?;
-            Ok(Some(Message::from(EventMeshMessage::new(
-                request.topic(),
-                "pong",
-            )?)))
+            Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
         },
     )
     .await?;

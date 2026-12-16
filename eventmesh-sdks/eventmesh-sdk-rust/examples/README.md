@@ -6,11 +6,11 @@ Each example is a small executable with one responsibility. The network examples
 | --- | --- | --- | --- |
 | Local | `migrate_v1` | Convert persisted 1.9 messages and quarantine invalid records without a Runtime | `cargo run --example migrate_v1` |
 | gRPC | `grpc_producer` | Publish a native EventMesh message | `cargo run --example grpc_producer --features grpc` |
-| gRPC | `grpc_consumer` | Stream consumption with `MessageHandler` | `cargo run --example grpc_consumer --features grpc` |
+| gRPC | `grpc_consumer` | Stream consumption with `NotificationHandler` | `cargo run --example grpc_consumer --features grpc` |
 | gRPC | `grpc_webhook_consumer` | Register an application-owned webhook and explicitly unregister it on exit | `cargo run --example grpc_webhook_consumer --features grpc` |
 | gRPC | `grpc_producer_cloud_events` | Publish a CloudEvent | `cargo run --example grpc_producer_cloud_events --features grpc,cloud_events` |
 | gRPC | `grpc_batch` | Submit a batch and check Runtime acceptance | `cargo run --example grpc_batch --features grpc` |
-| gRPC | `grpc_request_reply` | Run a synchronous subscriber and complete request/reply | `cargo run --example grpc_request_reply --features grpc` |
+| gRPC | `grpc_request_reply` | Use `open_requests` with a `RequestHandler` | `cargo run --example grpc_request_reply --features grpc` |
 | HTTP | `http_producer` | Publish over HTTP | `cargo run --example http_producer --features http-client` |
 | HTTP | `http_producer_cloud_events` | Publish a CloudEvent over HTTP | `cargo run --example http_producer_cloud_events --features http-client,cloud_events` |
 | HTTP | `http_consumer_server` | SDK-managed axum callback with a custom form size limit and a `Result<()>` notification handler | `cargo run --example http_consumer_server --features http-server` |
@@ -19,7 +19,7 @@ Each example is a small executable with one responsibility. The network examples
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |
 | TCP | `tcp_producer_cloud_events` | Publish a CloudEvent over TCP | `cargo run --example tcp_producer_cloud_events --features tcp,cloud_events` |
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
-| TCP | `tcp_request_reply` | Run a synchronous subscriber and complete request/reply | `cargo run --example tcp_request_reply --features tcp` |
+| TCP | `tcp_request_reply` | Use `request_consumer` with a `RequestHandler` | `cargo run --example tcp_request_reply --features tcp` |
 
 For a CloudEvent producer, start a matching consumer with CloudEvent decoding enabled.
 

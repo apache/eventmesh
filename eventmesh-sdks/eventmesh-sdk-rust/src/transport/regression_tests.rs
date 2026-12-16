@@ -24,7 +24,7 @@ use crate::transport::{
 };
 use crate::{
     config::{ConsumerOptions, Credentials, Endpoint, GrpcConfig, ReconnectPolicy, TcpConfig},
-    Message, MessageHandler, Result, Subscription, TcpClient,
+    DeliveryType, Message, NotificationHandler, RequestHandler, Result, Subscription, TcpClient,
 };
 use cloudevents::{EventBuilder, EventBuilderV10};
 use futures::{SinkExt, StreamExt};
@@ -617,13 +617,18 @@ struct SlowHandler {
     release: Arc<Semaphore>,
 }
 
-impl MessageHandler for SlowHandler {
-    async fn handle(&self, _: Message) -> Result<Option<Message>> {
+impl NotificationHandler for SlowHandler {
+    async fn notify(&self, _: Message) -> Result<()> {
         self.entered.notify_one();
         self.release.acquire().await.unwrap().forget();
-        Ok(Some(
-            crate::EventMeshMessage::new("orders", "reply")?.into(),
-        ))
+        Ok(())
+    }
+}
+
+impl RequestHandler for SlowHandler {
+    async fn handle_request(&self, request: Message) -> Result<Message> {
+        self.notify(request).await?;
+        Ok(crate::EventMeshMessage::new("orders", "reply")?.into())
     }
 }
 
@@ -731,12 +736,20 @@ async fn late_delivery_keeps_its_session(command: Command) {
                 .with_initial_backoff(Duration::from_millis(10)),
         );
     let client = TcpClient::new(config).unwrap();
-    let consumer = client
-        .consumer(ConsumerOptions::new("group"), handler)
-        .await
-        .unwrap();
+    let options = ConsumerOptions::new("group");
+    let (consumer, kind) = if command == Command::RequestToClient {
+        (
+            client.request_consumer(options, handler).await.unwrap(),
+            DeliveryType::Sync,
+        )
+    } else {
+        (
+            client.consumer(options, handler).await.unwrap(),
+            DeliveryType::Async,
+        )
+    };
     consumer
-        .subscribe(Subscription::new("orders"))
+        .subscribe(Subscription::new("orders").with_delivery_type(kind))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), replayed_rx)
@@ -817,12 +830,6 @@ async fn subscription_replay_control(shutdown_during_replay: bool) {
             assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
         }
     });
-    struct Noop;
-    impl MessageHandler for Noop {
-        async fn handle(&self, _: Message) -> Result<Option<Message>> {
-            Ok(None)
-        }
-    }
     let consumer = Arc::new(
         TcpClient::new(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -832,7 +839,7 @@ async fn subscription_replay_control(shutdown_during_replay: bool) {
                 ),
         )
         .unwrap()
-        .consumer(ConsumerOptions::new("group"), Noop)
+        .consumer(ConsumerOptions::new("group"), |_: Message| async { Ok(()) })
         .await
         .unwrap(),
     );
@@ -970,8 +977,8 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
 
 struct PanickingPublisherHandler;
 
-impl MessageHandler for PanickingPublisherHandler {
-    async fn handle(&self, _: Message) -> Result<Option<Message>> {
+impl NotificationHandler for PanickingPublisherHandler {
+    async fn notify(&self, _: Message) -> Result<()> {
         panic!("publisher handler failed");
     }
 }
@@ -1021,12 +1028,12 @@ async fn publisher_handler_panic_closes_its_failed_session() {
 
 struct FailOncePublisherHandler(std::sync::atomic::AtomicBool);
 
-impl MessageHandler for FailOncePublisherHandler {
-    async fn handle(&self, _: Message) -> Result<Option<Message>> {
+impl NotificationHandler for FailOncePublisherHandler {
+    async fn notify(&self, _: Message) -> Result<()> {
         if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
             panic!("first publisher delivery failed");
         }
-        Ok(None)
+        Ok(())
     }
 }
 

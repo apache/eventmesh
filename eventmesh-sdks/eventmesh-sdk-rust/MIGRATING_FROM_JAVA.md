@@ -14,7 +14,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该�
 | `EventMeshGrpcProducer.publish(message)` | `GrpcProducer::publish(Message).await` |
 | gRPC `publish(List<T>)` | `GrpcProducer::publish_batch(Vec<Message>).await`；批次不能为空，也不能混用原生消息和 CloudEvents |
 | gRPC `requestReply(message, timeout)` | `request_reply().await` 或 `request_reply_with_timeout(...).await` |
-| `EventMeshGrpcConsumer` 的流订阅 | `GrpcStreamConsumer::open(channel, options, subscriptions, handler).await` |
+| `EventMeshGrpcConsumer` 的流订阅 | 通知用 `GrpcStreamConsumer::open`，请求用 `open_requests`，混合流用 `open_mixed` |
 | gRPC `subscribe(items, url)` | `GrpcWebhookConsumer::subscribe(items, url).await`；回调仍通过 HTTP 到达应用 |
 | `EventMeshHttpProducer.publish(...)` | `HttpClient::producer(...)` 创建 `HttpProducer`，再调用 `publish().await` |
 | HTTP `request(...)` / `RRCallback` | 没有对应的公开请求/响应 API；同步业务改用 gRPC 或 TCP |
@@ -22,7 +22,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该�
 | Java HTTP 的显式 `heartBeat(items, url)` | Rust HTTP 注册管理器自动维护心跳，无需单独启动 |
 | `EventMeshTCPClientFactory`、`init()`、`listen()` | `TcpClient` 创建生产者/消费者时完成连接和握手；消费者还自动执行 LISTEN |
 | TCP `publish`、`broadcast`、`rr` / `asyncRR` | `TcpProducer::{publish, broadcast, request_reply}`；通过 future 取得结果，不暴露 Java `Package` |
-| TCP `registerBusiHandler(...)` | 消费者在 `consumer(options, handler)` 时传入。生产者在 `request_reply().await?` 后处理正常回复，`producer_with_handler(...)` 只接收未匹配的成功回复 |
+| TCP `registerBusiHandler(...)` | 通知用 `consumer`，请求用 `request_consumer`，两者并用时选 `consumer_with_requests`。生产者在 `request_reply().await?` 后处理正常回复，`producer_with_handler(...)` 只接收未匹配的成功回复 |
 | TCP `unsubscribe()` | `TcpConsumer::unsubscribe_all().await`；注销整个会话的订阅 |
 | HTTP/TCP 的 OpenMessaging `Message` | 不支持；先转换为原生 `EventMeshMessage` 或 CloudEvent |
 | `EventMeshCatalogClient`、`EventMeshWorkflowClient` | 没有对应客户端，需要另行实现或保留现有服务调用 |
@@ -241,12 +241,12 @@ Rust 在出站编码时对非法名称返回 `Error::InvalidMessage`，包含原
 
 ## 5. 迁移流式处理和通知回调
 
-Java gRPC `ReceiveMsgHook<T>` 的 `Optional<T> handle(T)` 与 TCP `ReceiveMsgHook` 统一对应：
+迁移 Java gRPC 的 `ReceiveMsgHook<T>` 或 TCP 的 `ReceiveMsgHook` 时，按业务是否需要回复拆分回调。
 
 | Java 回调结果 | Rust handler 结果 | 含义 |
 | --- | --- | --- |
-| `Optional.empty()` | `Ok(None)` | 异步业务处理成功，无业务回复 |
-| `Optional.of(reply)` | `Ok(Some(Message::from(reply)))` 或 `Ok(Some(Message::CloudEvent(reply)))` | 返回同步请求的业务回复 |
+| `Optional.empty()` | `NotificationHandler::notify` 返回 `Ok(())` | 通知处理成功，无业务回复 |
+| `Optional.of(reply)` | `RequestHandler::handle_request` 返回 `Ok(Message::from(reply))` | 返回同步请求的业务回复 |
 | 抛出异常 | `Err(eventmesh::Error::...)` | 将失败交给当前传输处理 |
 
 Java gRPC 的 `getProtocolType()` 不再有对应方法，由收到的 `Message` variant 表达消息类型。
@@ -261,16 +261,16 @@ SDK 托管的 HTTP webhook 实现 `webhook::NotificationHandler`，可使用 [`w
 ```rust,ignore
 use eventmesh::{
     config::{Endpoint, GrpcConfig, GrpcConsumerOptions, Identity},
-    GrpcChannel, GrpcStreamConsumer, Message, MessageHandler, Subscription,
+    GrpcChannel, GrpcStreamConsumer, Message, NotificationHandler, Subscription,
 };
 
 struct Orders;
 
-impl MessageHandler for Orders {
-    async fn handle(&self, message: Message) -> eventmesh::Result<Option<Message>> {
+impl NotificationHandler for Orders {
+    async fn notify(&self, message: Message) -> eventmesh::Result<()> {
         let message = message.into_event_mesh()?;
         println!("received topic={}", message.topic());
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -306,8 +306,8 @@ async fn main() -> eventmesh::Result<()> {
 | `SubscriptionMode.CLUSTERING` / `BROADCASTING` | `DeliveryMode::Cluster` / `Broadcast`，通过 `with_delivery_mode` 设置 |
 | `SubscriptionType.ASYNC` / `SYNC` | `DeliveryType::Async` / `Sync`，通过 `with_delivery_type` 设置 |
 
-同步业务同时需要 `DeliveryType::Sync` 与返回 `Ok(Some(reply))` 的 handler。
-`Ok(None)` 不会生成空回复，请求方仍可能等待到超时。下面的函数可作为 gRPC/TCP 原生请求处理器：
+仅处理请求时，使用集群订阅、`DeliveryType::Sync` 和返回 `Result<Message>` 的请求回调。
+下面的 `reply` 可以直接传给 `GrpcStreamConsumer::open_requests` 或 `TcpClient::request_consumer`。
 
 ```rust,ignore
 use eventmesh::{DeliveryType, EventMeshMessage, Message, Subscription};
@@ -316,10 +316,10 @@ fn subscription() -> Subscription {
     Subscription::new("orders.query").with_delivery_type(DeliveryType::Sync)
 }
 
-async fn reply(request: Message) -> eventmesh::Result<Option<Message>> {
+async fn reply(request: Message) -> eventmesh::Result<Message> {
     let request = request.into_event_mesh()?;
     let response = EventMeshMessage::new(request.topic(), r#"{"status":"ok"}"#)?;
-    Ok(Some(Message::from(response)))
+    Ok(Message::from(response))
 }
 ```
 
@@ -327,11 +327,24 @@ async fn reply(request: Message) -> eventmesh::Result<Option<Message>> {
 完整工作流见 [gRPC request/reply](examples/grpc/request_reply.rs) 与 [TCP request/reply](examples/tcp/request_reply.rs)。
 返回新业务消息即可，SDK 自动恢复当前请求的回复路由，不需要应用手工复制 correlation 属性。
 
+如果原 Java 回调有时返回空、有时返回业务消息，请按传输方式选择入口。
+
+- `TcpClient::consumer_with_requests(options, notify, reply)` 按实际帧命令分派。只有 `REQUEST_TO_CLIENT` 调用 `reply`。
+  Runtime 沿用同组先订阅者的主题设置。Java 和 Rust 使用同一个消费组时要协调订阅类型。收到没有对应回调的帧时，
+  Rust 停止消费且不发 ACK，`join()` 返回 `Error::Unsupported`。
+- `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, classify, notify, reply)` 对每条业务消息调用
+  `classify(&Message)`。按与 Java 发送方约定的主题或业务字段返回 `DeliveryType::Async` 或 `DeliveryType::Sync`。
+  Java 发布和请求使用相同的消息构造逻辑，Runtime 的流式投递没有可靠的逐条请求标志。
+  同一个异步订阅也可能收到请求，不能用订阅类型或 RocketMQ 的关联字段判定。
+
+在 Runtime 1.12.0 和 RocketMQ 上，新生产组首次发布后立即向同一主题发起 gRPC 请求时，Broker 可能尚未建立回复通道，
+请求会超时。此时可为发布和请求配置不同的生产组，两个生产者可以复用同一条 `GrpcChannel`。
+
 ### 并发和错误处理并不相同
 
 | 传输 | Rust 调度 / 成功结果 | handler 失败后的行为 |
 | --- | --- | --- |
-| gRPC 流 | 默认串行；`with_max_concurrent_handlers(n)` 可增加并发并改变回复顺序；`Ok(None)` 不发送独立业务 ACK 帧 | 返回错误或任务 panic 会结束当前消费流，由 `join()` 报告；不会自动重建流 |
+| gRPC 流 | 默认串行，`with_max_concurrent_handlers(n)` 可增加并发并改变回复顺序。通知处理成功后不发送独立业务 ACK 帧 | 返回错误或任务 panic 会结束当前消费流，由 `join()` 报告；不会自动重建流 |
 | TCP | 每个角色串行调用 handler；成功后发送对应 TCP ACK | 返回错误或 unwind panic 不发送回复/ACK，关闭该投递所属会话，按重连策略恢复 |
 | SDK 托管 HTTP | HTTP 请求可并发调用 handler；成功返回 `WebhookReply::ok()` | 返回错误时发送 `WebhookReply::retry(...)`；由 Runtime 决定重投 |
 
@@ -402,7 +415,7 @@ HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。HTTP 发布�
 
 ### TCP：由角色创建完成握手和接收准备
 
-Java 的 `init → registerBusiHandler → subscribe → listen` 改为
+消费通知时，Java 的 `init → registerBusiHandler → subscribe → listen` 改为
 `TcpClient::consumer(options, handler).await → consumer.subscribe(subscription).await`。
 创建消费者时已完成 HELLO 和 LISTEN；不再手工调用 `init`、`listen` 或维护心跳。
 生产者也在 `client.producer(options).await` 时连接并握手。
@@ -447,7 +460,7 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 | gRPC 回复纯文本或二进制 | `SubStreamHandler` 无条件标为 `application/json`，并未转换内容 | 保留声明的内容类型与 payload，按 Runtime 规则选择 protobuf oneof；Rust `Data` variant 可能归一化 |
 | gRPC 原生请求收到 CloudEvent 回复 | 原生 producer 按原生类型读取 | 按回复协议返回 `Message::CloudEvent`，需要 `cloud_events` feature |
 | TCP 请求的 CloudEvent 整数 TTL | 原样发送 JSON 数字，Runtime 上行路径要求字符串 | 仅在请求副本中改成十进制字符串，无法解析的 TTL 在本地报错 |
-| TCP 通知回调返回消息 | 异步、广播和生产者收到的未匹配响应也可能触发回复 | 仅请求帧能回复。其他帧返回 `Some` 时告警并只发 ACK。gRPC 仍需按应用协议区分请求与通知 |
+| TCP 通知回调返回消息 | 异步、广播和生产者收到的未匹配响应也可能触发回复 | 仅请求帧能回复。通知回调返回 `Result<()>`，不能返回业务消息 |
 | TCP handler 跨过一次重连后完成 | 回复使用回调 channel，ACK 使用客户端当前 channel，可能跨会话确认旧投递 | 投递绑定 socket generation，旧结果不会在新连接发送回复/ACK；旧 handler 失败也不关闭新的健康连接 |
 
 原生消息的 `DeliveryContext` 只读，生产者开启新操作时忽略它。不要把它复制到业务 properties；
@@ -639,7 +652,7 @@ cargo test --features interop_e2e --test e2e interop
 | 公开配置与角色 | [gRPC 配置](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/config/EventMeshGrpcClientConfig.java)、[HTTP 配置](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/http/conf/EventMeshHttpClientConfig.java) | [config](src/config/client.rs)、[gRPC](src/grpc.rs)、[HTTP](src/http.rs)、[TCP](src/tcp.rs) |
 | 发布与超时 | [gRPC 原生 producer](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/producer/EventMeshMessageProducer.java)、[CloudEvent producer](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/producer/CloudEventProducer.java)、[HTTP 原生 producer](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/http/producer/EventMeshMessageProducer.java) | [gRPC client](src/transport/grpc/client.rs)、[HTTP codec](src/transport/http/codec.rs) |
 | 消息字段与元数据 | [gRPC CloudEvent builder](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/util/EventMeshCloudEventBuilder.java) | [消息模型](src/model/message.rs)、[保留键](src/common/metadata.rs)、[元数据策略](src/transport/metadata.rs) |
-| 回调与回复 | [gRPC stream handler](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/consumer/SubStreamHandler.java)、[TCP handler](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/impl/AbstractEventMeshTCPSubHandler.java) | [MessageHandler](src/handler.rs)、[gRPC consumer](src/transport/grpc/consumer.rs)、[TCP delivery](src/transport/tcp/delivery.rs) |
+| 回调与回复 | [gRPC stream handler](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/consumer/SubStreamHandler.java)、[TCP handler](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/impl/AbstractEventMeshTCPSubHandler.java) | [NotificationHandler 和 RequestHandler](src/handler.rs)、[gRPC consumer](src/transport/grpc/consumer.rs)、[TCP delivery](src/transport/tcp/delivery.rs) |
 | HTTP 生命周期 | [HTTP consumer](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/http/consumer/EventMeshHttpConsumer.java) | [HTTP registration](src/transport/http/consumer.rs) |
 | TCP 连接与恢复 | [TcpClient](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/common/TcpClient.java) | [连接管理](src/transport/tcp/connection.rs)、[consumer](src/transport/tcp/consumer.rs) |
 | 互操作范围 | [Java peer 依赖](interop/java-peer/pom.xml) | [双向测试](tests/e2e/interop.rs)、[运行示例](examples/README.md) |

@@ -17,7 +17,7 @@
 
 //! TCP consumer.
 //!
-//! [`TcpConsumer`] is constructed via [`crate::tcp::TcpClient::consumer`], which opens a
+//! [`TcpConsumer`] is constructed via [`crate::tcp::TcpClient`], which opens a
 //! TCP connection, performs the HELLO handshake (role = sub), sends
 //! `LISTEN_REQUEST`, and spawns the receive loop + heartbeat as background
 //! tasks. Subscription changes use the same connection once LISTEN succeeds.
@@ -35,25 +35,26 @@ use tracing::{debug, info, warn};
 
 use crate::config::{ConsumerOptions, TcpConfig};
 use crate::error::{Error, Result, TcpReplayOperation};
+use crate::handler::{check_handler, Handlers};
 #[cfg(test)]
 use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
 use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
 use crate::transport::task::BackgroundTask;
-use crate::transport::tcp::connection::{InboundQueue, TcpConnection};
+use crate::transport::tcp::connection::{DeliveryFailure, InboundQueue, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
 #[cfg(test)]
 use crate::transport::tcp::delivery::{encode_reply, inherit_request_metadata};
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
-use crate::MessageHandler;
+use crate::{NotificationHandler, RequestHandler};
 
-/// A long-lived TCP consumer whose background task owns its message handler.
+/// A long-lived TCP consumer whose background task owns its handlers.
 ///
-/// Created via [`crate::tcp::TcpClient::consumer`], which opens a TCP connection, performs
-/// the HELLO handshake (role = sub), sends `LISTEN_REQUEST`, and spawns the
-/// receive loop + heartbeat as background tasks.
+/// Use [`crate::tcp::TcpClient::consumer`] for notifications,
+/// [`crate::tcp::TcpClient::request_consumer`] for requests, or
+/// [`crate::tcp::TcpClient::consumer_with_requests`] for both.
 ///
 /// After reconnect, subscription changes resume when replay and LISTEN succeed.
 /// The background tasks are stopped when the consumer is dropped or explicitly
@@ -63,8 +64,8 @@ use crate::MessageHandler;
 /// after three seconds, even when the message has a longer `ttl`. A handler
 /// that fails after this point cannot rely on redelivery after reconnect.
 ///
-/// Only `REQUEST_TO_CLIENT` accepts a handler reply. For asynchronous and
-/// broadcast deliveries, `Ok(Some(_))` logs a warning and sends only the ACK.
+/// The incoming command selects the handler. A missing handler stops the
+/// consumer without an ACK or reconnect. Only `REQUEST_TO_CLIENT` sends a business reply.
 /// A CloudEvent reply with no subject inherits the current request's topic.
 /// Replies require a nonblank subject, JSON data, and
 /// `datacontenttype = application/cloudevents+json`. Integer extensions,
@@ -75,6 +76,7 @@ pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
     shutdown: CancellationToken,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
+    only: Option<DeliveryType>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
 }
 
@@ -86,11 +88,12 @@ impl TcpConsumer {
     /// after I/O failures or failed deliveries (enabled by default). After a
     /// successful reconnect, the receive loop automatically replays all
     /// subscriptions and re-issues `LISTEN_REQUEST`.
-    pub(crate) async fn connect<L: MessageHandler>(
+    pub(crate) async fn connect(
         config: TcpConfig,
         options: &ConsumerOptions,
-        listener: L,
+        handlers: Handlers<impl NotificationHandler, impl RequestHandler>,
     ) -> Result<Self> {
+        options.validate()?;
         let user_agent = UserAgent::from_role(&config, options.group(), "sub")?;
         let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
 
@@ -114,11 +117,12 @@ impl TcpConsumer {
             .ok_or_else(|| Error::Tcp("reconnect receiver already taken".into()))?;
 
         // Spawn the receive-loop driver.
+        let only = handlers.only();
         let driver_handle = spawn_driver(
             Arc::clone(&conn),
             inbound_rx,
             reconnect_rx,
-            listener,
+            handlers,
             Arc::clone(&subscriptions),
             shutdown.clone(),
         );
@@ -127,6 +131,7 @@ impl TcpConsumer {
             conn,
             shutdown,
             subscriptions,
+            only,
             driver_handle: Mutex::new(BackgroundTask::new(driver_handle)),
         })
     }
@@ -137,7 +142,8 @@ impl TcpConsumer {
     /// topic's mode or delivery type requires [`Self::unsubscribe_all`] first.
     /// Coordinate with every other session in the group. Runtime keeps the
     /// original settings until the last session leaves that topic.
-    /// TCP broadcasts cannot be synchronous. If a queued change is rejected,
+    /// TCP broadcasts cannot be synchronous. A delivery type with no matching
+    /// handler is rejected before sending the request. If a queued change is rejected,
     /// times out or is cancelled, its session closes. Reconnection restores
     /// only confirmed subscriptions. A call during reconnect can return
     /// [`Error::ChannelClosed`] until replay and LISTEN succeed on the new socket.
@@ -152,6 +158,7 @@ impl TcpConsumer {
                 "TCP broadcasts do not support synchronous delivery".into(),
             ));
         }
+        check_handler(self.only, subscription.delivery_type)?;
         // Java's session and group both keep the first item for a topic.
         if let Some(existing) = subscriptions
             .iter()
@@ -214,7 +221,8 @@ impl TcpConsumer {
     /// A server redirect ends the session and reports the target in [`Error::Tcp`].
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
-    /// malformed push. Application errors wrapped with [`Error::handler`]
+    /// malformed push. A delivery with no matching handler returns
+    /// [`Error::Unsupported`]. Application errors wrapped with [`Error::handler`]
     /// retain their source. Only a successful LISTEN after subscription replay
     /// clears the failed socket's error and resets the retry budget.
     /// A rejected or timed-out subscription or LISTEN replay returns
@@ -247,21 +255,18 @@ impl Drop for TcpConsumer {
 
 /// Spawn the receive loop as a background task.
 ///
-/// Dispatches delivered messages to the listener and sends ACKs / replies.
+/// Dispatches deliveries to the matching handler and sends ACKs / replies.
 /// On reconnect, replays all subscriptions and re-issues `LISTEN_REQUEST`.
 /// Channel closure signals that the connection task has ended. Its result
 /// carries the reason, including redirects and exhausted reconnects.
-fn spawn_driver<L>(
+fn spawn_driver(
     conn: Arc<TcpConnection>,
     inbound_rx: Arc<InboundQueue>,
     mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
-    listener: L,
+    handlers: Handlers<impl NotificationHandler, impl RequestHandler>,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
     shutdown: CancellationToken,
-) -> JoinHandle<Result<()>>
-where
-    L: MessageHandler,
-{
+) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let mut recovering_generation = None;
         let result = loop {
@@ -329,7 +334,15 @@ where
                             continue;
                         }
                     };
-                    if let Err(error) = dispatch(&delivery, &conn, &listener, ack).await {
+                    if let Err(error) = dispatch(&delivery, &conn, &handlers, ack).await {
+                        // Runtime keeps the group's first topic settings. A replay
+                        // cannot add the callback missing from this consumer.
+                        if let DeliveryFailure::MissingHandler(error) = error {
+                            if conn.is_generation_active(delivery.generation).await {
+                                break Err(error);
+                            }
+                            continue;
+                        }
                         if shutdown.is_cancelled() {
                             break Err(error.into_error());
                         }
@@ -388,11 +401,10 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_util::codec::Framed;
 
-    /// A no-op listener used only to satisfy `TcpConsumer`'s type parameter.
     struct NoopListener;
-    impl MessageHandler for NoopListener {
-        async fn handle(&self, _: Message) -> Result<Option<Message>> {
-            Ok(None)
+    impl NotificationHandler for NoopListener {
+        async fn notify(&self, _: Message) -> Result<()> {
+            Ok(())
         }
     }
 
@@ -423,7 +435,7 @@ mod tests {
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
                 .with_reconnect(ReconnectPolicy::default().with_enabled(false)),
             &ConsumerOptions::new("consumer"),
-            NoopListener,
+            Handlers::notifications(NoopListener),
         )
         .await
         .unwrap();
@@ -455,8 +467,8 @@ mod tests {
     /// A listener failure must tear down the TCP session without ACKing the
     /// delivery so the server can redeliver it on a subsequent connection.
     struct FailingListener;
-    impl MessageHandler for FailingListener {
-        async fn handle(&self, _: Message) -> Result<Option<Message>> {
+    impl NotificationHandler for FailingListener {
+        async fn notify(&self, _: Message) -> Result<()> {
             Err(Error::handler(std::io::Error::other("listener failure")))
         }
     }
@@ -473,8 +485,8 @@ mod tests {
         failure: HandlerFailure,
     }
 
-    impl MessageHandler for FailsOnce {
-        fn handle(&self, _: Message) -> impl Future<Output = Result<Option<Message>>> + Send {
+    impl RequestHandler for FailsOnce {
+        fn handle_request(&self, request: Message) -> impl Future<Output = Result<Message>> + Send {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let failure = self.failure;
             if call == 0 && matches!(failure, HandlerFailure::PanicBeforeFuture) {
@@ -492,7 +504,7 @@ mod tests {
                         }
                     }
                 }
-                Ok(None)
+                Ok(request)
             }
         }
     }
@@ -557,7 +569,7 @@ mod tests {
                 let reply = EventMeshMessage::new("orders", &reply_body).unwrap();
                 async move {
                     release.notified().await;
-                    Ok(Some(reply.into()))
+                    Ok(reply.into())
                 }
             }
         };
@@ -565,7 +577,7 @@ mod tests {
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
                 .with_reconnect(ReconnectPolicy::default().with_enabled(false)),
             &ConsumerOptions::new("consumer"),
-            handler,
+            Handlers::requests(handler),
         )
         .await
         .unwrap();
@@ -673,6 +685,8 @@ mod tests {
 
             // Simulate Runtime redelivery only after the new session is ready.
             second.send(delivery).await.unwrap();
+            let reply = second.next().await.unwrap().unwrap();
+            assert_eq!(reply.header.cmd, Command::ResponseToServer);
             let ack = second.next().await.unwrap().unwrap();
             assert_eq!(ack.header.cmd, Command::RequestToClientAck);
             assert_eq!(ack.header.seq.as_deref(), Some("failed"));
@@ -702,10 +716,19 @@ mod tests {
                 .with_control_timeout(Duration::from_secs(3))
                 .with_heartbeat_interval(Duration::from_secs(60)),
             &ConsumerOptions::new("g"),
-            FailsOnce {
-                calls: Arc::clone(&calls),
-                failure,
-            },
+            Handlers::both(
+                {
+                    let calls = Arc::clone(&calls);
+                    move |_: Message| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(()) }
+                    }
+                },
+                FailsOnce {
+                    calls: Arc::clone(&calls),
+                    failure,
+                },
+            ),
         )
         .await
         .unwrap();
@@ -769,14 +792,14 @@ mod tests {
             release: Mutex<tokio::sync::oneshot::Receiver<()>>,
         }
 
-        impl MessageHandler for BlockedFailure {
-            async fn handle(&self, _: Message) -> Result<Option<Message>> {
+        impl NotificationHandler for BlockedFailure {
+            async fn notify(&self, _: Message) -> Result<()> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     self.started.lock().await.take().unwrap().send(()).unwrap();
                     (&mut *self.release.lock().await).await.unwrap();
                     return Err(Error::Tcp("failure after I/O reconnect".into()));
                 }
-                Ok(None)
+                Ok(())
             }
         }
 
@@ -855,11 +878,11 @@ mod tests {
                 .with_control_timeout(Duration::from_secs(3))
                 .with_heartbeat_interval(Duration::from_secs(60)),
             &ConsumerOptions::new("g"),
-            BlockedFailure {
+            Handlers::notifications(BlockedFailure {
                 calls: Arc::clone(&calls),
                 started: Mutex::new(Some(started_tx)),
                 release: Mutex::new(release_rx),
-            },
+            }),
         )
         .await
         .unwrap();
@@ -911,8 +934,8 @@ mod tests {
     struct ReplyEncodingFailingListener;
 
     #[cfg(feature = "cloud_events")]
-    impl MessageHandler for ReplyEncodingFailingListener {
-        async fn handle(&self, _: Message) -> Result<Option<Message>> {
+    impl RequestHandler for ReplyEncodingFailingListener {
+        async fn handle_request(&self, _: Message) -> Result<Message> {
             use cloudevents::{EventBuilder, EventBuilderV10};
 
             let reply = EventBuilderV10::new()
@@ -923,7 +946,7 @@ mod tests {
                 .data("text/plain", "reply")
                 .build()
                 .unwrap();
-            Ok(Some(Message::CloudEvent(reply)))
+            Ok(Message::CloudEvent(reply))
         }
     }
 
@@ -1019,9 +1042,13 @@ mod tests {
             .with_reconnect(reconnect)
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60));
-        let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), FailingListener)
-            .await
-            .expect("connect");
+        let consumer = TcpConsumer::connect(
+            config,
+            &ConsumerOptions::new("g"),
+            Handlers::notifications(FailingListener),
+        )
+        .await
+        .expect("connect");
 
         let listener = tokio::time::timeout(Duration::from_secs(5), server)
             .await
@@ -1102,7 +1129,7 @@ mod tests {
         let options = ConsumerOptions::new("g");
         let (consumer, socket) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(
-                TcpConsumer::connect(config, &options, NoopListener),
+                TcpConsumer::connect(config, &options, Handlers::notifications(NoopListener)),
                 async {
                     let mut socket =
                         Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
@@ -1448,7 +1475,7 @@ mod tests {
         let consumer = TcpConsumer::connect(
             config,
             &ConsumerOptions::new("g"),
-            ReplyEncodingFailingListener,
+            Handlers::requests(ReplyEncodingFailingListener),
         )
         .await
         .expect("connect");
@@ -1460,12 +1487,100 @@ mod tests {
         );
     }
 
+    async fn accept_consumer(listener: &TcpListener) -> Framed<TcpStream, TcpCodec> {
+        let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+        confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse).await;
+        confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse).await;
+        socket
+    }
+
     #[tokio::test]
-    async fn notifications_cannot_reply_using_an_unrelated_request_route() {
+    async fn single_handler_rejects_incompatible_subscriptions_and_never_acks_mismatched_pushes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let client = crate::tcp::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
-        let handler = |_: Message| async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (kind, incompatible, cmd) in [
+                (
+                    DeliveryType::Async,
+                    DeliveryType::Sync,
+                    Command::RequestToClient,
+                ),
+                (
+                    DeliveryType::Sync,
+                    DeliveryType::Async,
+                    Command::AsyncMessageToClient,
+                ),
+                (
+                    DeliveryType::Sync,
+                    DeliveryType::Async,
+                    Command::BroadcastMessageToClient,
+                ),
+            ] {
+                let connect = async {
+                    let options = ConsumerOptions::new("g");
+                    match kind {
+                        DeliveryType::Async => client.consumer(options, NoopListener).await,
+                        DeliveryType::Sync => {
+                            client
+                                .request_consumer(
+                                    options,
+                                    |request: Message| async move { Ok(request) },
+                                )
+                                .await
+                        }
+                    }
+                };
+                let (consumer, mut socket) = tokio::join!(connect, accept_consumer(&listener));
+                let consumer = consumer.unwrap();
+                let wrong = Subscription::new("wrong").with_delivery_type(incompatible);
+                assert!(matches!(
+                    consumer.subscribe(wrong).await,
+                    Err(Error::Unsupported(_))
+                ));
+                let valid = Subscription::new("orders").with_delivery_type(kind);
+                let (result, request) = tokio::join!(
+                    consumer.subscribe(valid.clone()),
+                    confirm_request(
+                        &mut socket,
+                        Command::SubscribeRequest,
+                        Command::SubscribeResponse
+                    )
+                );
+                result.unwrap();
+                let PackageBody::Subscription(batch) = request.body else {
+                    panic!("expected subscription")
+                };
+                assert_eq!(batch.topic_list, [valid]);
+                let push = message::build_message_package(
+                    &EventMeshMessage::new("orders", "unexpected").unwrap(),
+                    cmd,
+                )
+                .unwrap();
+                socket.send(push).await.unwrap();
+                while let Some(frame) = socket.next().await {
+                    assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+                }
+                let result = consumer.join().await;
+                assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::tcp::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
+        let (notified, mut notifications) = tokio::sync::mpsc::unbounded_channel();
+        let notify = move |message: Message| {
+            notified.send(message).unwrap();
+            async { Ok(()) }
+        };
+        let reply = |request: Message| async {
+            assert_eq!(request.into_event_mesh()?.content(), "request");
             let unrelated = message::parse_message(&PackageBody::Text(
                 serde_json::json!({
                     "topic": "other", "body": "unrelated",
@@ -1473,20 +1588,25 @@ mod tests {
                 })
                 .to_string(),
             ))?;
-            Ok(Some(unrelated.into()))
+            Ok(unrelated.into())
         };
         tokio::time::timeout(Duration::from_secs(3), async {
-            let (consumer, mut socket) =
-                tokio::join!(client.consumer(ConsumerOptions::new("g"), handler), async {
-                    let mut socket =
-                        Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
-                    confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse)
-                        .await;
-                    confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse)
-                        .await;
-                    socket
-                });
+            let (consumer, mut socket) = tokio::join!(
+                client.consumer_with_requests(ConsumerOptions::new("g"), notify, reply),
+                accept_consumer(&listener)
+            );
             let consumer = consumer.unwrap();
+            // A group's first subscription can determine delivery on other
+            // sessions. Use the actual command even for the same topic.
+            let (subscribed, _) = tokio::join!(
+                consumer.subscribe(Subscription::new("orders")),
+                confirm_request(
+                    &mut socket,
+                    Command::SubscribeRequest,
+                    Command::SubscribeResponse
+                )
+            );
+            subscribed.unwrap();
             for (cmd, ack) in [
                 (
                     Command::AsyncMessageToClient,
@@ -1506,7 +1626,38 @@ mod tests {
                 let frame = socket.next().await.unwrap().unwrap();
                 assert_eq!(frame.header.cmd, ack);
                 assert_eq!(frame.header.seq, push.header.seq);
+                assert_eq!(
+                    notifications
+                        .try_recv()
+                        .unwrap()
+                        .into_event_mesh()
+                        .unwrap()
+                        .content(),
+                    "notification"
+                );
             }
+            let mut header = Header::new(Command::RequestToClient, "request-seq");
+            header.set_property("protocoltype", "eventmeshmessage");
+            let request = Package::new(header).with_body(PackageBody::Text(
+                serde_json::json!({
+                    "topic":"orders", "body":"request", "properties":{"correlation99id":"current"}
+                })
+                .to_string(),
+            ));
+            socket.send(request).await.unwrap();
+            let response = socket.next().await.unwrap().unwrap();
+            assert_eq!(response.header.cmd, Command::ResponseToServer);
+            let reply = message::decode_message(&response)
+                .unwrap()
+                .into_event_mesh()
+                .unwrap();
+            let context = reply.delivery_context().unwrap();
+            assert_eq!(context.attribute("correlation99id"), Some("current"));
+            assert_eq!(context.attribute("cluster"), None);
+            let ack = socket.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::RequestToClientAck);
+            assert_eq!(ack.header.seq.as_deref(), Some("request-seq"));
+            assert!(notifications.try_recv().is_err());
             consumer.shutdown();
             consumer.join().await.unwrap();
         })
@@ -1526,10 +1677,10 @@ mod tests {
 
     async fn native_handler_reply(content: &'static str, ttl: i64) {
         struct Reply(&'static str);
-        impl MessageHandler for Reply {
-            async fn handle(&self, request: Message) -> Result<Option<Message>> {
+        impl RequestHandler for Reply {
+            async fn handle_request(&self, request: Message) -> Result<Message> {
                 let request = request.into_event_mesh()?;
-                Ok(Some(EventMeshMessage::new(request.topic(), self.0)?.into()))
+                Ok(EventMeshMessage::new(request.topic(), self.0)?.into())
             }
         }
 
@@ -1589,7 +1740,7 @@ mod tests {
                 .with_reconnect(ReconnectPolicy::default().with_enabled(false))
                 .with_heartbeat_interval(Duration::from_secs(60)),
             &ConsumerOptions::new("reply-test"),
-            Reply(content),
+            Handlers::requests(Reply(content)),
         )
         .await
         .unwrap();
@@ -1807,12 +1958,12 @@ mod tests {
                 .with_control_timeout(Duration::from_millis(500))
                 .with_reconnect(policy),
             &ConsumerOptions::new("g"),
-            move |message: Message| {
+            Handlers::notifications(move |message: Message| {
                 handled
                     .send(message.into_event_mesh().unwrap().content().to_owned())
                     .unwrap();
-                async { Ok(None) }
-            },
+                async { Ok(()) }
+            }),
         )
         .await
         .unwrap();
@@ -1918,9 +2069,13 @@ mod tests {
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60));
 
-        let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
-            .await
-            .expect("connect");
+        let consumer = TcpConsumer::connect(
+            config,
+            &ConsumerOptions::new("g"),
+            Handlers::both(NoopListener, |request: Message| async move { Ok(request) }),
+        )
+        .await
+        .expect("connect");
 
         // Subscribe to two topics. Each call records into `self.subscriptions`.
         let item_a = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
@@ -2030,9 +2185,13 @@ mod tests {
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60));
 
-        let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
-            .await
-            .expect("connect");
+        let consumer = TcpConsumer::connect(
+            config,
+            &ConsumerOptions::new("g"),
+            Handlers::requests(|request: Message| async move { Ok(request) }),
+        )
+        .await
+        .expect("connect");
 
         let item = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
         consumer.subscribe(item).await.expect("subscribe");
@@ -2109,9 +2268,13 @@ mod tests {
             let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
                 .with_control_timeout(Duration::from_secs(3))
                 .with_reconnect(short_reconnect_policy());
-            let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
-                .await
-                .unwrap();
+            let consumer = TcpConsumer::connect(
+                config,
+                &ConsumerOptions::new("g"),
+                Handlers::notifications(NoopListener),
+            )
+            .await
+            .unwrap();
             consumer
                 .subscribe(Subscription::new("orders"))
                 .await
@@ -2146,7 +2309,7 @@ mod tests {
                 let release = Arc::clone(&release);
                 async move {
                     release.notified().await;
-                    Ok(None)
+                    Ok(())
                 }
             }
         };
@@ -2190,7 +2353,7 @@ mod tests {
         let consumer = TcpConsumer::connect(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()),
             &ConsumerOptions::new("g"),
-            handler,
+            Handlers::notifications(handler),
         )
         .await
         .unwrap();
@@ -2248,9 +2411,13 @@ mod tests {
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60));
 
-        let consumer = TcpConsumer::connect(config, &ConsumerOptions::new("g"), NoopListener)
-            .await
-            .expect("connect");
+        let consumer = TcpConsumer::connect(
+            config,
+            &ConsumerOptions::new("g"),
+            Handlers::notifications(NoopListener),
+        )
+        .await
+        .expect("connect");
 
         // The redirect frame should make the driver exit on its own.
         // join must return promptly with the redirect reason.

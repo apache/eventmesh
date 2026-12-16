@@ -21,24 +21,75 @@ use std::time::{Duration, Instant};
 
 use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV10};
 use eventmesh::{
-    grpc::GrpcStreamConsumer,
+    grpc::{GrpcProducer, GrpcStreamConsumer},
     message::{EventMeshMessage, Message},
     subscription::{DeliveryType, Subscription},
-    Error, MessageHandler, Result,
+    Error, RequestHandler, Result,
 };
 
 use crate::harness::{
     ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer, let_stream_settle,
-    unique_topic, ReplyingListener,
+    producer_options, unique_topic, CollectingListener, ReplyingListener,
 };
 use crate::require_runtime;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
+    require_runtime!();
+    let topic = unique_topic("mixed-stream");
+    ensure_topic(&topic).await;
+    let (notifications, mut received) = CollectingListener::new();
+    let consumer = GrpcStreamConsumer::open_mixed(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic).with_delivery_type(DeliveryType::Async)],
+        |message: &Message| match message.as_event_mesh().unwrap().content() {
+            "notice" => DeliveryType::Async,
+            "ping" => DeliveryType::Sync,
+            other => panic!("unexpected application payload {other:?}"),
+        },
+        notifications,
+        |message: Message| async move {
+            let request = message.into_event_mesh()?;
+            assert_eq!(request.content(), "ping");
+            Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+        },
+    )
+    .await
+    .expect("open mixed gRPC stream");
+    let_stream_settle().await;
+
+    // Keep one channel and one subscription. A fresh RocketMQ producer that
+    // published first can have a cached topic route but no reply channel at
+    // the broker yet. A separate producer group initializes its own route.
+    let channel = grpc_channel().await;
+    let producer = GrpcProducer::new(channel.clone(), producer_options()).unwrap();
+    let requester = GrpcProducer::new(channel, producer_options()).unwrap();
+    producer
+        .publish(EventMeshMessage::new(&topic, "notice").unwrap().into())
+        .await
+        .expect("publish notification");
+    let notice = tokio::time::timeout(Duration::from_secs(10), received.recv())
+        .await
+        .expect("timed out waiting for notification")
+        .expect("notification handler stopped");
+    assert_eq!(notice.content(), "notice");
+    let reply = requester
+        .request_reply(EventMeshMessage::new(&topic, "ping").unwrap().into())
+        .await
+        .expect("request/reply on the same subscription");
+    assert_eq!(reply.into_event_mesh().unwrap().content(), "pong");
+    consumer.shutdown();
+    consumer.join().await.expect("join mixed gRPC consumer");
+    assert!(received.try_recv().is_err());
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn request_reply_roundtrip() {
     require_runtime!();
     let topic = unique_topic("req-reply");
     ensure_topic(&topic).await;
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
@@ -71,7 +122,7 @@ async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
     require_runtime!();
     let topic = unique_topic("mixed-reply");
     ensure_topic(&topic).await;
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
@@ -85,7 +136,7 @@ async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
                 .data("application/octet-stream", vec![0u8, 128, 255])
                 .build()
                 .unwrap();
-            Ok(Some(event.into()))
+            Ok(event.into())
         },
     )
     .await
@@ -109,7 +160,7 @@ async fn cloud_event_business_status_survives_request_reply() {
     require_runtime!();
     let topic = unique_topic("business-status");
     ensure_topic(&topic).await;
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
@@ -132,7 +183,7 @@ async fn cloud_event_business_status_survives_request_reply() {
                 .extension("seqnum", "reply-seq")
                 .build()
                 .unwrap();
-            Ok(Some(reply.into()))
+            Ok(reply.into())
         },
     )
     .await
@@ -172,7 +223,7 @@ async fn rejected_reply_is_reported_once_without_redispatch() {
     let topic = unique_topic("rejected-reply");
     ensure_topic(&topic).await;
     let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
@@ -182,7 +233,7 @@ async fn rejected_reply_is_reported_once_without_redispatch() {
                 let request = message.into_event_mesh()?;
                 tx.send(request.content().to_owned()).unwrap();
                 // Runtime rejects an empty text reply and echoes it with statuscode=7.
-                Ok(Some(EventMeshMessage::new(request.topic(), "")?.into()))
+                Ok(EventMeshMessage::new(request.topic(), "")?.into())
             }
         },
     )
@@ -214,13 +265,11 @@ struct SlowReplyingListener {
     delay: Duration,
 }
 
-impl MessageHandler for SlowReplyingListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl RequestHandler for SlowReplyingListener {
+    async fn handle_request(&self, message: Message) -> Result<Message> {
         let request = message.into_event_mesh()?;
         tokio::time::sleep(self.delay).await;
-        Ok(Some(
-            EventMeshMessage::new(request.topic(), "late-pong")?.into(),
-        ))
+        Ok(EventMeshMessage::new(request.topic(), "late-pong")?.into())
     }
 }
 
@@ -231,7 +280,7 @@ async fn request_reply_deadline_times_out() {
     ensure_topic(&topic).await;
     // Concurrent handlers so the follow-up request is not queued behind the
     // still-sleeping first one.
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options().with_max_concurrent_handlers(4),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],

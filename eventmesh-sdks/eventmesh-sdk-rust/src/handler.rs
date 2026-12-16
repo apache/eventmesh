@@ -15,40 +15,173 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Request and notification handlers for gRPC streams and TCP connections.
+//! Typed notification and request callbacks.
 
 use std::future::Future;
 
-use crate::error::Result;
-use crate::message::Message;
+use crate::{Message, Result};
 
-/// Handles a delivered EventMesh message.
+/// Process a notification without sending a business reply.
 ///
-/// Return `Ok(None)` after processing a notification or `Ok(Some(reply))`
-/// to answer a synchronous request. Use [`crate::Error::handler`] for application
-/// errors. HTTP webhooks use `webhook::NotificationHandler` instead.
-/// TCP sends an ACK after success. A gRPC stream sends no separate ACK and a handler
-/// error ends the stream. A failed handler does not guarantee redelivery.
+/// HTTP webhooks, asynchronous TCP deliveries, unmatched TCP producer
+/// responses, and notification streams use this contract. Return `Ok(())`
+/// after processing. HTTP requests redelivery on failure. TCP sends its ACK
+/// only on success. A gRPC stream has no per-message ACK and stops on error.
+/// Use [`crate::Error::handler`] for application errors.
 ///
-/// TCP only sends a reply for a request frame. It ignores an unexpected
-/// `Some` on other frames and logs a warning. gRPC has no equivalent frame
-/// flag. Only return `Some` for requests identified by your application.
-/// A subscription's delivery type alone cannot distinguish them.
+/// Async callbacks such as `|message: Message| async move { Ok(()) }` also
+/// implement this trait. HTTP and gRPC may dispatch concurrently.
 ///
-/// Native messages expose received metadata through
-/// [`crate::EventMeshMessage::delivery_context`]. Return a newly built business
-/// reply; the SDK restores the original request routing automatically.
-pub trait MessageHandler: Send + Sync + 'static {
-    /// Handle one delivery.
-    fn handle(&self, message: Message) -> impl Future<Output = Result<Option<Message>>> + Send;
+/// ```compile_fail
+/// use eventmesh::{Message, NotificationHandler};
+/// fn notifications(_: impl NotificationHandler) {}
+/// notifications(|message: Message| async move { Ok(message) });
+/// ```
+pub trait NotificationHandler: Send + Sync + 'static {
+    /// Handle one notification.
+    fn notify(&self, message: Message) -> impl Future<Output = Result<()>> + Send;
 }
 
-impl<F, Fut> MessageHandler for F
+impl<F, Fut> NotificationHandler for F
 where
     F: Fn(Message) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Option<Message>>> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send,
 {
-    fn handle(&self, message: Message) -> impl Future<Output = Result<Option<Message>>> + Send {
+    fn notify(&self, message: Message) -> impl Future<Output = Result<()>> + Send {
         (self)(message)
+    }
+}
+
+/// Infer the [`Message`] argument type of a notification callback.
+///
+/// ```
+/// use eventmesh::notification_handler;
+/// let handler = notification_handler(|message| async move {
+///     println!("received {:?}", message.kind());
+///     Ok(())
+/// });
+/// ```
+pub fn notification_handler<F, Fut>(callback: F) -> impl NotificationHandler
+where
+    F: Fn(Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send,
+{
+    callback
+}
+
+/// Answer one request with a business message.
+///
+/// The SDK restores routing from the current request. Return a fresh reply
+/// or echo the request. An error stops the gRPC stream or fails the TCP
+/// delivery without an ACK. Redelivery depends on Runtime and storage.
+///
+/// ```
+/// use eventmesh::{EventMeshMessage, Message, RequestHandler};
+/// struct Ping;
+/// impl RequestHandler for Ping {
+///     async fn handle_request(&self, message: Message) -> eventmesh::Result<Message> {
+///         let request = message.into_event_mesh()?;
+///         Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use eventmesh::{Message, RequestHandler};
+/// fn requests(_: impl RequestHandler) {}
+/// requests(|_: Message| async { Ok(()) });
+/// ```
+pub trait RequestHandler: Send + Sync + 'static {
+    /// Return the reply to send for this request.
+    fn handle_request(&self, request: Message) -> impl Future<Output = Result<Message>> + Send;
+}
+
+impl<F, Fut> RequestHandler for F
+where
+    F: Fn(Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Message>> + Send,
+{
+    fn handle_request(&self, request: Message) -> impl Future<Output = Result<Message>> + Send {
+        (self)(request)
+    }
+}
+
+#[cfg(any(feature = "grpc", feature = "tcp"))]
+pub(crate) use dispatch::{check_handler, Handlers};
+
+#[cfg(any(feature = "grpc", feature = "tcp"))]
+mod dispatch {
+    use super::{Message, NotificationHandler, RequestHandler, Result};
+    use crate::{DeliveryType, Error};
+
+    pub(crate) fn check_handler(only: Option<DeliveryType>, kind: DeliveryType) -> Result<()> {
+        if only.is_some_and(|supported| supported != kind) {
+            return Err(Error::Unsupported(format!(
+                "consumer has no handler for {kind} delivery"
+            )));
+        }
+        Ok(())
+    }
+
+    // The public constructors fix the available callbacks before starting
+    // the driver. The consumer handle itself stays non-generic.
+    pub(crate) struct Handlers<N, R> {
+        pub(crate) notifications: N,
+        pub(crate) requests: R,
+        only: Option<DeliveryType>,
+    }
+
+    impl<N> Handlers<N, NoHandler> {
+        pub(crate) fn notifications(notifications: N) -> Self {
+            Self {
+                notifications,
+                requests: NoHandler,
+                only: Some(DeliveryType::Async),
+            }
+        }
+    }
+
+    impl<R> Handlers<NoHandler, R> {
+        pub(crate) fn requests(requests: R) -> Self {
+            Self {
+                notifications: NoHandler,
+                requests,
+                only: Some(DeliveryType::Sync),
+            }
+        }
+    }
+
+    impl<N, R> Handlers<N, R> {
+        pub(crate) fn both(notifications: N, requests: R) -> Self {
+            Self {
+                notifications,
+                requests,
+                only: None,
+            }
+        }
+
+        pub(crate) fn only(&self) -> Option<DeliveryType> {
+            self.only
+        }
+    }
+
+    // A TCP peer can send a frame inconsistent with the subscription.
+    // Fail that delivery instead of acknowledging a missing handler.
+    pub(crate) struct NoHandler;
+
+    impl NotificationHandler for NoHandler {
+        async fn notify(&self, _: Message) -> Result<()> {
+            Err(Error::Unsupported(
+                "received a notification on a request-only consumer".into(),
+            ))
+        }
+    }
+
+    impl RequestHandler for NoHandler {
+        async fn handle_request(&self, _: Message) -> Result<Message> {
+            Err(Error::Unsupported(
+                "received a request on a notification-only consumer".into(),
+            ))
+        }
     }
 }

@@ -28,7 +28,7 @@ use eventmesh::{
     grpc::GrpcStreamConsumer,
     message::{EventMeshMessage, Message},
     subscription::Subscription,
-    MessageHandler, Result,
+    NotificationHandler, Result,
 };
 use tokio::sync::mpsc;
 
@@ -45,14 +45,14 @@ struct SlowHandler {
     completed: mpsc::UnboundedSender<()>,
 }
 
-impl MessageHandler for SlowHandler {
-    async fn handle(&self, _message: Message) -> Result<Option<Message>> {
+impl NotificationHandler for SlowHandler {
+    async fn notify(&self, _message: Message) -> Result<()> {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(active, Ordering::SeqCst);
         tokio::time::sleep(HANDLER_DELAY).await;
         self.active.fetch_sub(1, Ordering::SeqCst);
         let _ = self.completed.send(());
-        Ok(None)
+        Ok(())
     }
 }
 

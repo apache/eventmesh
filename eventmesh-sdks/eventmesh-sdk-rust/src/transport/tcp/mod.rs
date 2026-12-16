@@ -23,7 +23,8 @@
 //!
 //! Producers provide publishing, request/reply, and broadcast operations.
 //! Consumers decode deliveries into [`crate::Message`] and dispatch them to
-//! [`crate::MessageHandler`]. See [`crate::tcp`] for the public client API.
+//! [`crate::NotificationHandler`] or [`crate::RequestHandler`] according to
+//! the incoming command. See [`crate::tcp`] for the public client API.
 //!
 //! # CloudEvents over TCP
 //!

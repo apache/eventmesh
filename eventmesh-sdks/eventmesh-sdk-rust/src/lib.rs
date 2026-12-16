@@ -23,8 +23,8 @@
 //! `HttpClient` (`http-client` or `http`), or `TcpClient` (`tcp`). A gRPC channel is
 //! connected inside its owning Tokio runtime and passed explicitly to gRPC
 //! producer and consumer roles. Producers accept [`Message`], while consumers
-//! deliver it to [`MessageHandler`] on streams and TCP or
-//! `webhook::NotificationHandler` on managed webhooks. Use [`config`] for endpoints, identity,
+//! deliver it to [`NotificationHandler`] or [`RequestHandler`] depending on
+//! the role. Use [`config`] for endpoints, identity,
 //! credentials, timeouts, HTTP TLS, and reconnect settings; use
 //! [`Subscription`] to declare what a consumer receives.
 //!
@@ -42,10 +42,9 @@
 //!
 //! # Delivery and lifecycle
 //!
-//! A [`MessageHandler`] returns `Ok(None)` after processing a notification,
-//! `Ok(Some(reply))` to reply to a synchronous delivery, or `Err(_)`
-//! to report application failure. Managed HTTP webhooks accept callbacks
-//! returning `Result<()>` because they have no business reply channel.
+//! [`NotificationHandler`] returns `Result<()>`. [`RequestHandler`] returns
+//! `Result<Message>`. Both accept asynchronous closures. HTTP webhooks and
+//! unmatched TCP producer responses support notifications only.
 //! Long-lived consumers use a two-step
 //! lifecycle: `shutdown` only signals cancellation, while `join` waits for
 //! background work and reports failures. Managed HTTP consumers and both HTTP
@@ -85,7 +84,7 @@ pub mod tcp;
 #[cfg(feature = "tcp")]
 pub use error::TcpReplayOperation;
 pub use error::{Error, Result};
-pub use handler::MessageHandler;
+pub use handler::{notification_handler, NotificationHandler, RequestHandler};
 pub use message::{
     DeliveryContext, EventMeshMessage, EventMeshMessageBuilder, Message, MessageKind,
     PublishReceipt,

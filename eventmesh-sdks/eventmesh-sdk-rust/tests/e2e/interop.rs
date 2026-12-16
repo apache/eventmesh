@@ -19,7 +19,7 @@
 
 use std::{path::PathBuf, process::Command, sync::OnceLock, time::Duration};
 
-use eventmesh::message::{EventMeshMessage, Message};
+use eventmesh::{DeliveryType, EventMeshMessage, GrpcStreamConsumer, Message, Subscription};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader, Lines},
     process::Command as TokioCommand,
@@ -27,9 +27,10 @@ use tokio::{
 
 use crate::{
     harness::{
-        ensure_topic, grpc_producer, http_producer, http_warm_topic, let_stream_settle,
-        serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic, wait_for_client_group,
-        wait_for_tcp_topic_listener, warm_topic,
+        consumer_options, ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer,
+        http_producer, http_warm_topic, let_stream_settle, let_tcp_subscription_settle,
+        serialize_tcp_e2e, tcp_client, tcp_producer, tcp_warm_topic, unique_topic,
+        wait_for_client_group, wait_for_tcp_topic_listener, warm_topic,
     },
     require_runtime,
     runtime::webhook_host,
@@ -77,6 +78,9 @@ async fn peer(operation: &str, topic: &str, argument: Option<&str>) -> tokio::pr
         command.arg("-jar").arg(peer_jar());
     }
     command.args([operation, crate::runtime::host(), topic]);
+    if matches!(operation, "grpc-reply" | "tcp-reply") {
+        command.stdin(std::process::Stdio::piped());
+    }
     if let Some(argument) = argument {
         command.arg(argument);
     }
@@ -154,6 +158,74 @@ async fn grpc_java_publishes_to_rust_consumer() {
     assert_eq!(received.content(), "from-java-grpc");
 }
 
+async fn rust_reply(message: Message) -> eventmesh::Result<Message> {
+    let request = message.into_event_mesh()?;
+    let reply = EventMeshMessage::new(request.topic(), format!("rust-{}", request.content()))?;
+    Ok(Message::from(reply))
+}
+
+async fn assert_java_request(operation: &str, topic: &str) {
+    let mut child = peer(operation, topic, Some("ping-from-java")).await;
+    let mut lines = BufReader::new(child.stdout.take().expect("peer stdout")).lines();
+    wait_for_line(&mut lines, "INTEROP_REPLY=rust-ping-from-java").await;
+    assert_peer_success(&mut child).await;
+}
+
+async fn assert_java_reply<R: AsyncRead + Unpin>(
+    child: &mut tokio::process::Child,
+    lines: &mut Lines<BufReader<R>>,
+    topic: &str,
+    reply: Message,
+) {
+    let reply = reply.into_event_mesh().expect("native Java reply");
+    assert_eq!(reply.content(), "java-ping-from-rust");
+    // Keep the listener open until Java has sent the reply and Rust has received it.
+    drop(child.stdin.take());
+    wait_for_line(lines, &format!("INTEROP_RECEIVED={topic}\tping-from-rust")).await;
+    assert_peer_success(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_java_request_receives_rust_reply() {
+    require_runtime!();
+    let topic = unique_topic("interop-grpc-java-request");
+    ensure_topic(&topic).await;
+    let consumer = GrpcStreamConsumer::open_requests(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
+        rust_reply,
+    )
+    .await
+    .expect("open Rust gRPC request handler");
+    let_stream_settle().await;
+    assert_java_request("grpc-request", &topic).await;
+    consumer.shutdown();
+    consumer.join().await.expect("join Rust gRPC consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_rust_request_receives_java_reply() {
+    require_runtime!();
+    let topic = unique_topic("interop-grpc-rust-request");
+    ensure_topic(&topic).await;
+    let mut child = peer("grpc-reply", &topic, None).await;
+    let mut lines = BufReader::new(child.stdout.take().expect("peer stdout")).lines();
+    wait_for_line(&mut lines, "INTEROP_READY").await;
+    wait_for_client_group("grpc", &format!("java-interop-{topic}-consumer"), true).await;
+    let_stream_settle().await;
+    let reply = grpc_producer()
+        .await
+        .request_reply(
+            EventMeshMessage::new(&topic, "ping-from-rust")
+                .unwrap()
+                .into(),
+        )
+        .await
+        .expect("gRPC request to Java");
+    assert_java_reply(&mut child, &mut lines, &topic, reply).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn http_rust_publishes_to_java_consumer() {
     require_runtime!();
@@ -192,6 +264,52 @@ async fn http_java_publishes_to_rust_consumer() {
         .expect("Rust HTTP listener closed");
     assert_eq!(received.content(), "from-java-http");
     consumer.close().await.expect("close Rust HTTP consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_java_request_receives_rust_reply() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("interop-tcp-java-request");
+    ensure_topic(&topic).await;
+    let consumer = tcp_client()
+        .request_consumer(consumer_options(), rust_reply)
+        .await
+        .expect("open Rust TCP request handler");
+    consumer
+        .subscribe(Subscription::new(&topic).with_delivery_type(DeliveryType::Sync))
+        .await
+        .expect("subscribe TCP request handler");
+    wait_for_tcp_topic_listener(&topic, true).await;
+    let_tcp_subscription_settle().await;
+    assert_java_request("tcp-request", &topic).await;
+    consumer.shutdown();
+    consumer.join().await.expect("join Rust TCP consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_rust_request_receives_java_reply() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("interop-tcp-rust-request");
+    ensure_topic(&topic).await;
+    let mut child = peer("tcp-reply", &topic, None).await;
+    let mut lines = BufReader::new(child.stdout.take().expect("peer stdout")).lines();
+    wait_for_line(&mut lines, "INTEROP_READY").await;
+    wait_for_tcp_topic_listener(&topic, true).await;
+    let_tcp_subscription_settle().await;
+    let producer = tcp_producer().await;
+    let reply = producer
+        .request_reply(
+            EventMeshMessage::new(&topic, "ping-from-rust")
+                .unwrap()
+                .into(),
+        )
+        .await
+        .expect("TCP request to Java");
+    assert_java_reply(&mut child, &mut lines, &topic, reply).await;
+    producer.shutdown().await;
+    producer.join().await.expect("join TCP producer");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -26,6 +26,7 @@ use tracing::warn;
 
 use crate::config::{ProducerOptions, TcpConfig};
 use crate::error::{Error, Result};
+use crate::handler::Handlers;
 use crate::message::{Message, PublishReceipt};
 use crate::transport::task::BackgroundTask;
 use crate::transport::tcp::connection::TcpConnection;
@@ -33,7 +34,7 @@ use crate::transport::tcp::delivery::dispatch;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
 use crate::transport::validation::validate_tcp_publish;
-use crate::MessageHandler;
+use crate::NotificationHandler;
 
 /// TCP-based producer.
 ///
@@ -44,8 +45,8 @@ use crate::MessageHandler;
 /// before queueing. Exceeding the 4 MiB limit returns [`Error::InvalidArgument`]
 /// without interrupting other requests or closing the socket.
 ///
-/// A producer handler receives unmatched responses. Returning `Ok(Some(_))`
-/// logs a warning and acknowledges the response without sending another reply.
+/// A producer handler receives unmatched responses as notifications. A
+/// successful notification sends an ACK without sending another reply.
 #[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,
@@ -147,7 +148,10 @@ impl TcpProducer {
     }
 
     /// Register the publisher push handler inside the transport lifecycle.
-    pub(crate) async fn start_response_handler<H: MessageHandler>(&self, handler: H) -> Result<()> {
+    pub(crate) async fn start_response_handler(
+        &self,
+        handler: impl NotificationHandler,
+    ) -> Result<()> {
         let mut task = self.response_driver.lock().await;
         if task.is_some() {
             return Err(Error::InvalidArgument(
@@ -160,6 +164,7 @@ impl TcpProducer {
             .await
             .ok_or_else(|| Error::Tcp("publisher response receiver is already taken".into()))?;
         self.conn.enable_orphan_response_delivery();
+        let handlers = Handlers::notifications(handler);
         let connection = self.conn.clone();
         let shutdown = self.response_shutdown.clone();
         *task = Some(BackgroundTask::new(tokio::spawn(async move {
@@ -178,7 +183,7 @@ impl TcpProducer {
                 let handled = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
-                    result = dispatch(&delivery, &connection, &handler, Command::ResponseToClientAck) => result,
+                    result = dispatch(&delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
                 };
                 if let Err(error) = handled {
                     warn!(%error, "publisher push delivery failed, recovering without ACK");

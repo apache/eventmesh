@@ -19,7 +19,7 @@
 //!
 //! - [`GrpcProducer`] implements publishing, batch publishing, and request/reply.
 //! - [`GrpcStreamConsumer`] opens a bidirectional stream and dispatches
-//!   delivered messages to a [`crate::MessageHandler`].
+//!   delivered messages to a [`crate::NotificationHandler`] or [`crate::RequestHandler`].
 //! - [`GrpcWebhookConsumer`] is a lightweight RPC-only client for webhook
 //!   subscriptions.
 //!

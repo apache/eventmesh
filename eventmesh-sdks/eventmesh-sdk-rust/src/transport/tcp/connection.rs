@@ -97,6 +97,8 @@ impl InboundQueue {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DeliveryFailure {
     #[error(transparent)]
+    MissingHandler(Error),
+    #[error(transparent)]
     Decode(Error),
     #[error(transparent)]
     Processing(#[from] Error),
@@ -105,7 +107,7 @@ pub(super) enum DeliveryFailure {
 impl DeliveryFailure {
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::Decode(error) | Self::Processing(error) => error,
+            Self::MissingHandler(error) | Self::Decode(error) | Self::Processing(error) => error,
         }
     }
 }
@@ -1132,8 +1134,7 @@ mod tests {
             handled
                 .send(message.into_event_mesh().unwrap().content().to_owned())
                 .unwrap();
-            // A publisher push is a response, never a new request.
-            async { Ok(Some(EventMeshMessage::new("orders", "unrelated")?.into())) }
+            async { Ok(()) }
         })
         .await
         .unwrap();

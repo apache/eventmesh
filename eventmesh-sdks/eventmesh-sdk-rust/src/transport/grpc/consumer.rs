@@ -20,7 +20,7 @@
 //! Two consumer types are provided:
 //!
 //! - [`GrpcStreamConsumer`] — opens a bidirectional gRPC stream and
-//!   dispatches delivered messages to a user-supplied [`MessageHandler`].
+//!   dispatches delivered messages to a notification or request handler.
 //!   The stream, receive loop, and heartbeat all run as background tasks.
 //! - [`GrpcWebhookConsumer`] — a lightweight RPC-only client that registers
 //!   webhook URLs with the runtime (the runtime POSTs delivered messages to
@@ -37,6 +37,7 @@ use tracing::debug;
 use crate::config::{ConsumerOptions, GrpcConfig, GrpcConsumerOptions};
 use crate::error::{Error, Result};
 use crate::grpc::GrpcChannel;
+use crate::handler::{check_handler, Handlers};
 use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
@@ -48,7 +49,7 @@ use crate::transport::grpc::codec;
 use crate::transport::grpc::heartbeat;
 use crate::transport::grpc::subscription::Subscriptions;
 use crate::transport::task::{combine_cleanup_results, BackgroundTask};
-use crate::MessageHandler;
+use crate::{DeliveryType, NotificationHandler, RequestHandler};
 
 fn encode_message(
     message: &Message,
@@ -98,11 +99,11 @@ fn encode_message(
 /// ```no_run
 /// # use eventmesh::{
 /// #     config::{Endpoint, GrpcConfig, GrpcConsumerOptions},
-/// #     GrpcChannel, GrpcStreamConsumer, Message, MessageHandler, Subscription,
+/// #     GrpcChannel, GrpcStreamConsumer, Message, NotificationHandler, Subscription,
 /// # };
 /// # struct MyListener;
-/// # impl MessageHandler for MyListener {
-/// #     async fn handle(&self, _: Message) -> eventmesh::Result<Option<Message>> { Ok(None) }
+/// # impl NotificationHandler for MyListener {
+/// #     async fn notify(&self, _: Message) -> eventmesh::Result<()> { Ok(()) }
 /// # }
 /// # #[tokio::main]
 /// # async fn main() -> eventmesh::Result<()> {
@@ -122,12 +123,16 @@ fn encode_message(
 #[must_use = "dropping the consumer stops the stream and heartbeat"]
 pub struct GrpcStreamConsumer {
     subscriptions: Arc<Subscriptions>,
+    only: Option<DeliveryType>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
 }
 
 impl GrpcStreamConsumer {
-    /// Open a bidirectional subscription stream over `channel`.
+    /// Open a notification stream for [`DeliveryType::Async`] subscriptions.
+    /// The handler cannot send business replies.
+    /// Use [`Self::open_requests`] for a request-only stream or
+    /// [`Self::open_mixed`] when the application distinguishes both kinds.
     ///
     /// At least one initial subscription is required. Topics must be distinct.
     /// Use [`subscribe`](Self::subscribe) to add topics. Both current-thread and
@@ -139,29 +144,128 @@ impl GrpcStreamConsumer {
     /// Opening the stream does not await subscription acceptance. If the
     /// driver receives a rejection, [`join`](Self::join) reports
     /// [`Error::Server`](crate::Error::Server).
-    pub async fn open<H: MessageHandler>(
+    pub async fn open<H: NotificationHandler>(
         channel: GrpcChannel,
         options: GrpcConsumerOptions,
         subscriptions: impl IntoIterator<Item = Subscription>,
         handler: H,
     ) -> Result<Self> {
+        Self::start(
+            channel,
+            options,
+            subscriptions,
+            Handlers::notifications(handler),
+            |_| DeliveryType::Async,
+        )
+        .await
+    }
+
+    /// Open a stream for [`DeliveryType::Sync`] subscriptions where every
+    /// delivery is a request.
+    ///
+    /// The callback returns one business reply. The SDK restores the current
+    /// request's routing. The Java Runtime does not tag individual gRPC
+    /// requests, so use [`Self::open_mixed`] if publishers also send notifications.
+    /// Stream acceptance and shutdown follow [`Self::open`].
+    pub async fn open_requests<H: RequestHandler>(
+        channel: GrpcChannel,
+        options: GrpcConsumerOptions,
+        subscriptions: impl IntoIterator<Item = Subscription>,
+        handler: H,
+    ) -> Result<Self> {
+        Self::start(
+            channel,
+            options,
+            subscriptions,
+            Handlers::requests(handler),
+            |_| DeliveryType::Sync,
+        )
+        .await
+    }
+
+    /// Open a stream carrying both notifications and requests.
+    ///
+    /// `classify` runs once per business delivery. Return [`DeliveryType::Async`]
+    /// to call `notifications` or [`DeliveryType::Sync`] to call `requests`.
+    /// Use an application-level distinction such as a dedicated topic or
+    /// message type. The wire subscription type and broker correlation fields
+    /// cannot establish whether an individual gRPC delivery expects a reply.
+    /// Control frames bypass classification. Concurrency and shutdown follow
+    /// [`Self::open`].
+    ///
+    /// For example, a Java and Rust application can agree to tag requests
+    /// with the business property `operation=query` on a shared topic.
+    ///
+    /// ```no_run
+    /// # use eventmesh::{config::GrpcConsumerOptions, GrpcChannel, GrpcStreamConsumer};
+    /// # async fn run(channel: GrpcChannel) -> eventmesh::Result<()> {
+    /// use eventmesh::{DeliveryType, EventMeshMessage, Message, Subscription};
+    /// let consumer = GrpcStreamConsumer::open_mixed(
+    ///     channel,
+    ///     GrpcConsumerOptions::new("orders-consumer"),
+    ///     [Subscription::new("orders")],
+    ///     |message| match message.as_event_mesh().and_then(|m| m.get_prop("operation")) {
+    ///         Some("query") => DeliveryType::Sync,
+    ///         _ => DeliveryType::Async,
+    ///     },
+    ///     |notice: Message| async move {
+    ///         println!("received {:?}", notice.kind());
+    ///         Ok(())
+    ///     },
+    ///     |request: Message| async move {
+    ///         let request = request.into_event_mesh()?;
+    ///         Ok(EventMeshMessage::new(request.topic(), "accepted")?.into())
+    ///     },
+    /// ).await?;
+    /// consumer.join().await
+    /// # }
+    /// ```
+    pub async fn open_mixed(
+        channel: GrpcChannel,
+        options: GrpcConsumerOptions,
+        subscriptions: impl IntoIterator<Item = Subscription>,
+        classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
+        notifications: impl NotificationHandler,
+        requests: impl RequestHandler,
+    ) -> Result<Self> {
+        Self::start(
+            channel,
+            options,
+            subscriptions,
+            Handlers::both(notifications, requests),
+            classify,
+        )
+        .await
+    }
+
+    async fn start<N: NotificationHandler, R: RequestHandler>(
+        channel: GrpcChannel,
+        options: GrpcConsumerOptions,
+        subscriptions: impl IntoIterator<Item = Subscription>,
+        handlers: Handlers<N, R>,
+        classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
+    ) -> Result<Self> {
         options.validate()?;
+        let only = handlers.only();
+        let items = subscriptions.into_iter().collect::<Vec<_>>();
+        for item in &items {
+            check_handler(only, item.delivery_type)?;
+        }
         let mut control = Subscriptions::new(channel, options.consumer().clone());
-        let (reply_tx, stream) = control
-            .open_stream(subscriptions.into_iter().collect())
-            .await?;
+        let (reply_tx, stream) = control.open_stream(items).await?;
         let subscriptions = Arc::new(control);
         let heartbeat_handle = heartbeat::spawn(subscriptions.clone());
         let driver_handle = spawn_stream_driver(
             stream,
             reply_tx,
-            Arc::new(handler),
+            Arc::new(StreamHandler { handlers, classify }),
             Arc::clone(&subscriptions),
             options,
         );
 
         Ok(Self {
             subscriptions,
+            only,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
             driver_handle: Mutex::new(BackgroundTask::new(driver_handle)),
         })
@@ -173,7 +277,9 @@ impl GrpcStreamConsumer {
     /// As with [`open`](Self::open), [`join`](Self::join) reports Runtime
     /// rejections. A closed or backpressured stream returns an error here.
     /// Changing an active topic's mode or delivery type is unsupported.
+    /// A dedicated stream rejects subscriptions of the other type locally.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
+        check_handler(self.only, subscription.delivery_type)?;
         self.subscriptions.subscribe(vec![subscription], None).await
     }
 
@@ -428,10 +534,14 @@ fn task_result(task: &mut BackgroundTask<Result<()>>, name: &str) -> Result<()> 
 /// Stop reading when the set is full. A completed task still counts against
 /// the limit until its result has been checked, so a serial handler failure
 /// cannot release a slot for the next delivery.
-fn spawn_stream_driver<L: MessageHandler>(
+fn spawn_stream_driver<
+    N: NotificationHandler,
+    R: RequestHandler,
+    C: Fn(&Message) -> DeliveryType + Send + Sync + 'static,
+>(
     mut stream: tonic::Streaming<PbCloudEvent>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
-    listener: Arc<L>,
+    listener: Arc<StreamHandler<N, R, C>>,
     subscriptions: Arc<Subscriptions>,
     options: GrpcConsumerOptions,
 ) -> JoinHandle<Result<()>> {
@@ -497,29 +607,40 @@ fn handler_result(completed: std::result::Result<Result<()>, JoinError>) -> Resu
     })?
 }
 
+struct StreamHandler<N, R, C> {
+    handlers: Handlers<N, R>,
+    classify: C,
+}
+
 /// A graceful shutdown lets in-flight handlers finish and enqueue their replies.
 /// A stalled peer must not leave a handler waiting forever for queue capacity.
-async fn handle_one<L: MessageHandler>(
+async fn handle_one<
+    N: NotificationHandler,
+    R: RequestHandler,
+    C: Fn(&Message) -> DeliveryType + Send + Sync,
+>(
     request: PbCloudEvent,
     message: Message,
-    listener: Arc<L>,
+    listener: Arc<StreamHandler<N, R, C>>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
     config: Arc<GrpcConfig>,
     options: Arc<GrpcConsumerOptions>,
 ) -> Result<()> {
-    if let Some(reply) = listener.handle(message).await? {
-        let event = build_reply(&reply, &request, &config, options.reply_producer_group())?;
-        let timeout = config.request_timeout();
-        tokio::time::timeout(timeout, reply_tx.send(event))
-            .await
-            .map_err(|_| Error::Timeout(timeout))?
-            .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
+    match (listener.classify)(&message) {
+        DeliveryType::Async => listener.handlers.notifications.notify(message).await,
+        DeliveryType::Sync => {
+            let reply = listener.handlers.requests.handle_request(message).await?;
+            let event = build_reply(&reply, &request, &config, options.reply_producer_group())?;
+            let timeout = config.request_timeout();
+            tokio::time::timeout(timeout, reply_tx.send(event))
+                .await
+                .map_err(|_| Error::Timeout(timeout))?
+                .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))
+        }
     }
-    Ok(())
 }
 
-/// Build a reply CloudEvent (used by the stream receive loop when the listener
-/// returns `Some(message)`).
+/// Build the wire event from a request handler's reply.
 ///
 /// The current request owns internal delivery and routing attributes. The
 /// reply owns business attributes and content type; missing business
@@ -633,7 +754,10 @@ mod tests {
         let request = encode_message(&message, &config, "producer").unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(request.clone()).await.unwrap();
-        let listener = Arc::new(|message| async move { Ok(Some(message)) });
+        let listener = Arc::new(StreamHandler {
+            handlers: Handlers::requests(|message: Message| async move { Ok(message) }),
+            classify: |_: &Message| DeliveryType::Sync,
+        });
         let result = handle_one(
             request,
             message,
@@ -782,6 +906,7 @@ mod tests {
         heartbeat: JoinHandle<Result<()>>,
     ) -> GrpcStreamConsumer {
         GrpcStreamConsumer {
+            only: Some(DeliveryType::Async),
             subscriptions: Arc::new(Subscriptions::new(
                 GrpcChannel::connect_lazy(config()).unwrap(),
                 ConsumerOptions::new("consumer"),

@@ -27,14 +27,11 @@ const TOPIC: &str = "test-topic-rust-sdk";
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
     let consumer = client
-        .consumer(
+        .request_consumer(
             ConsumerOptions::new("test-consumerGroup"),
             |request: Message| async move {
                 let request = request.into_event_mesh()?;
-                Ok(Some(Message::from(EventMeshMessage::new(
-                    request.topic(),
-                    "pong",
-                )?)))
+                Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
             },
         )
         .await?;

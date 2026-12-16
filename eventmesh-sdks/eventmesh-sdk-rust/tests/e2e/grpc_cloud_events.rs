@@ -25,8 +25,8 @@ use eventmesh::{
     grpc::GrpcStreamConsumer,
     message::Message,
     subscription::Subscription,
-    webhook::{NotificationHandler, WebhookOptions},
-    DeliveryType, GrpcChannel, GrpcProducer, MessageHandler, Result,
+    webhook::WebhookOptions,
+    DeliveryType, GrpcChannel, GrpcProducer, NotificationHandler, RequestHandler, Result,
 };
 use tokio::sync::mpsc;
 
@@ -45,13 +45,6 @@ impl NotificationHandler for CloudEventListener {
             let _ = self.0.send(event);
         }
         Ok(())
-    }
-}
-
-impl MessageHandler for CloudEventListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
-        self.notify(message).await?;
-        Ok(None)
     }
 }
 
@@ -320,8 +313,8 @@ struct CloudEventReply {
     data: Data,
 }
 
-impl MessageHandler for CloudEventReply {
-    async fn handle(&self, request: Message) -> Result<Option<Message>> {
+impl RequestHandler for CloudEventReply {
+    async fn handle_request(&self, request: Message) -> Result<Message> {
         let Message::CloudEvent(request) = request else {
             panic!("expected CloudEvent request")
         };
@@ -336,14 +329,14 @@ impl MessageHandler for CloudEventReply {
             .extension("reply99to99client", "foreign-client")
             .build()
             .unwrap();
-        Ok(Some(reply.into()))
+        Ok(reply.into())
     }
 }
 
 async fn cloud_event_request_reply(content_type: &'static str, data: Data) {
     let topic = unique_topic("grpc-ce-reply");
     ensure_topic(&topic).await;
-    let consumer = GrpcStreamConsumer::open(
+    let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],

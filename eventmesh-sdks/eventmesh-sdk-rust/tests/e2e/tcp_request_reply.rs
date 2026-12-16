@@ -63,7 +63,7 @@ async fn tcp_request_reply_roundtrip() {
     }
 
     let consumer = tcp_client()
-        .consumer(
+        .request_consumer(
             group,
             ReplyingListener {
                 reply_content: "pong".into(),

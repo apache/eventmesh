@@ -18,59 +18,7 @@
 //! Semantic HTTP webhook acknowledgement helpers.
 
 #[cfg(feature = "http-server")]
-use std::future::Future;
-
-#[cfg(feature = "http-server")]
-use crate::{Message, Result};
-
-/// Handles deliveries to a webhook managed by the SDK (`http-server`).
-///
-/// Return `Ok(())` to acknowledge a delivery or an error to request redelivery.
-/// A webhook cannot send a business reply. Use a gRPC stream or TCP with
-/// [`crate::MessageHandler`] for request/reply.
-///
-/// The server may call the handler concurrently. Async callbacks of the form
-/// `|message: Message| async move { Ok(()) }` implement this trait directly.
-#[cfg(feature = "http-server")]
-pub trait NotificationHandler: Send + Sync + 'static {
-    /// Process one notification before the server acknowledges it.
-    fn notify(&self, message: Message) -> impl Future<Output = Result<()>> + Send;
-}
-
-#[cfg(feature = "http-server")]
-impl<F, Fut> NotificationHandler for F
-where
-    F: Fn(Message) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    fn notify(&self, message: Message) -> impl Future<Output = Result<()>> + Send {
-        (self)(message)
-    }
-}
-
-/// Infer the [`Message`] argument type of a webhook callback.
-///
-/// Requires `http-server`. Pass the result to [`crate::HttpClient::consumer`] or
-/// [`WebhookServer::bind`]. A successful callback acknowledges the message.
-/// Returning an error requests redelivery from the Runtime. Webhooks have no
-/// reply channel, so the callback returns [`crate::Result<()>`].
-///
-/// ```
-/// use eventmesh::webhook::notification_handler;
-///
-/// let handler = notification_handler(|message| async move {
-///     println!("received {:?}", message.kind());
-///     Ok(())
-/// });
-/// ```
-#[cfg(feature = "http-server")]
-pub fn notification_handler<F, Fut>(callback: F) -> impl NotificationHandler
-where
-    F: Fn(Message) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send + 'static,
-{
-    callback
-}
+pub use crate::{notification_handler, NotificationHandler};
 
 #[cfg(feature = "http-server")]
 pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;

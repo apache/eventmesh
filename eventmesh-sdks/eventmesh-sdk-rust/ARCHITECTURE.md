@@ -5,7 +5,7 @@ This document records implementation constraints and protocol boundaries. For pu
 ## Public API boundaries
 
 - `src/lib.rs` denies unsafe code.
-- gRPC streams and TCP use `MessageHandler` with `Result<Option<Message>>` for optional replies. Managed HTTP callbacks use `webhook::NotificationHandler` with `Result<()>`. Both accept closures and consume `Message`. This prevents a callback from returning a business reply on a notification-only transport.
+- `NotificationHandler::notify` returns `Result<()>` for notifications across gRPC, TCP and managed HTTP. `RequestHandler::handle_request` returns `Result<Message>` for gRPC and TCP requests. Both accept closures and consume `Message`. The public constructors select the callbacks. A single-purpose consumer checks initial and added subscriptions against its callback before sending a subscription frame.
 - Public protocol modules re-export the actual `GrpcProducer`, `HttpProducer`, `TcpProducer`, and stream consumer implementations. Each role selects the message dialect and owns its protocol operations; the codecs own wire encoding. There is one implementation per role, with no forwarding facade or internal trait for unsupported operations. Consumer handles and `WebhookServer` are non-generic; their constructors move the appropriate handler into the owned task.
 - Subscription is intentionally transport-specific. Each consumer owns its receive loop where applicable and exposes lifecycle methods suited to its protocol.
 - `src/common/` contains protocol keys, status codes, constants, and the HTTP `LoadBalanceSelector`. The selector reads the validated `EndpointSet` directly. Client clones share its weighted round-robin counters.
@@ -151,7 +151,10 @@ streams can consume the connection-level HTTP/2 receive window and delay
 publish responses on cloned channels. Independent calls to `GrpcChannel::connect`
 isolate producer and consumer flow control. The stream lacks TCP's per-frame
 request command. Runtime's streaming subscription path does not enforce the
-configured delivery type, so the handler decides whether a reply is appropriate.
+configured delivery type. Dedicated streams dispatch every delivery to the
+registered callback. On mixed streams the application classifies each decoded
+business message, including deliveries on the same topic. Stream control frames
+bypass classification. The classifier runs in the same bounded task as the callback.
 
 On the unary request/reply RPC, the responder marks its reply with `submessagetype=subscription_reply`. A marked reply with delivery IDs may carry its own business status. Runtime errors may echo the entire unmarked request, including the IDs. A status on that response is still checked. On the subscription stream the same marker with a status signals a rejected reply. Fresh replies do not implicitly inherit status, event time or schema. By default, the Java text fallback applies only to identified, marked `application/json` replies with invalid JSON in `text_data`. Streams can opt into `with_json_text_fallback(true)` for ordinary JSON text. Outgoing gRPC CloudEvents, including handler replies, validate JSON text during encoding. Forwarding removes the original reply marker. The responding stream supplies its own producer group.
 
@@ -217,7 +220,7 @@ Runtime retains the first subscription for a topic. The first subscription also 
 
 The socket driver handles framing errors such as invalid magic bytes or a malformed header as connection failures. For a correlated `RESPONSE_TO_CLIENT`, it sends the wire ACK before handing the frame to the requesting future. That future checks the server status and decodes the body. A body error fails only that request. A pushed message reaches the ACK step only after successful decoding and handling.
 
-Only `REQUEST_TO_CLIENT` captures reply metadata and permits a business response. A handler returning `Some` for an asynchronous push, a broadcast or an unmatched producer response triggers a warning and follows the normal ACK path.
+Only `REQUEST_TO_CLIENT` captures reply metadata and invokes the request handler. Asynchronous pushes, broadcasts and unmatched producer responses use the notification handler. A command with no matching callback on the active socket stops the consumer with `Error::Unsupported` and no ACK. Reconnecting would replay the same subscriptions with the same callbacks.
 
 `tcp/delivery.rs` owns request metadata inheritance, reply encoding and handler dispatch for both kinds of push. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler, reply encoding and socket write failures all trigger session recovery. The failed delivery is left unacknowledged. A handler panic follows the same path. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
 

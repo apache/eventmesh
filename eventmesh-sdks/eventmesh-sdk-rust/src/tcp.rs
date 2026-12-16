@@ -19,7 +19,8 @@
 
 use crate::config::{ConsumerOptions, ProducerOptions, TcpConfig};
 use crate::error::Result;
-use crate::MessageHandler;
+use crate::handler::Handlers;
+use crate::{NotificationHandler, RequestHandler};
 
 pub use crate::transport::tcp::{TcpConsumer, TcpProducer};
 
@@ -46,24 +47,57 @@ impl TcpClient {
     ///
     /// Normal request/reply responses remain owned by their originating futures.
     /// This corresponds to Java TCP's `registerPubBusiHandler`.
-    pub async fn producer_with_handler<H: MessageHandler>(
+    pub async fn producer_with_handler(
         &self,
         options: ProducerOptions,
-        handler: H,
+        notifications: impl NotificationHandler,
     ) -> Result<TcpProducer> {
         let producer = self.producer(options).await?;
-        producer.start_response_handler(handler).await?;
+        producer.start_response_handler(notifications).await?;
         Ok(producer)
     }
 
-    /// Connect a long-lived TCP consumer role.
-    pub async fn consumer<H: MessageHandler>(
+    /// Connect a consumer for asynchronous deliveries and broadcasts.
+    pub async fn consumer(
         &self,
         options: ConsumerOptions,
-        handler: H,
+        notifications: impl NotificationHandler,
     ) -> Result<TcpConsumer> {
-        options.validate()?;
-        TcpConsumer::connect(self.config.clone(), &options, handler).await
+        TcpConsumer::connect(
+            self.config.clone(),
+            &options,
+            Handlers::notifications(notifications),
+        )
+        .await
+    }
+
+    /// Connect a consumer for [`crate::DeliveryType::Sync`] subscriptions.
+    /// A successful handler must return a reply, which is sent before the ACK.
+    pub async fn request_consumer(
+        &self,
+        options: ConsumerOptions,
+        requests: impl RequestHandler,
+    ) -> Result<TcpConsumer> {
+        TcpConsumer::connect(self.config.clone(), &options, Handlers::requests(requests)).await
+    }
+
+    /// Connect a consumer for both notifications and synchronous requests.
+    ///
+    /// The incoming TCP command selects the handler. Only `REQUEST_TO_CLIENT`
+    /// calls the request handler, even if other consumers in the group
+    /// registered the topic with different settings.
+    pub async fn consumer_with_requests(
+        &self,
+        options: ConsumerOptions,
+        notifications: impl NotificationHandler,
+        requests: impl RequestHandler,
+    ) -> Result<TcpConsumer> {
+        TcpConsumer::connect(
+            self.config.clone(),
+            &options,
+            Handlers::both(notifications, requests),
+        )
+        .await
     }
 }
 
@@ -84,10 +118,10 @@ mod tests {
 
     struct ResponseHandler(mpsc::UnboundedSender<Message>);
 
-    impl MessageHandler for ResponseHandler {
-        async fn handle(&self, message: Message) -> Result<Option<Message>> {
+    impl NotificationHandler for ResponseHandler {
+        async fn notify(&self, message: Message) -> Result<()> {
             let _ = self.0.send(message);
-            Ok(None)
+            Ok(())
         }
     }
 

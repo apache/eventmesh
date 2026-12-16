@@ -22,7 +22,7 @@ use std::time::Duration;
 use cloudevents::{
     event::ExtensionValue, AttributesReader, Data, Event, EventBuilder, EventBuilderV10,
 };
-use eventmesh::{message::Message, DeliveryType, Error, MessageHandler, Result, Subscription};
+use eventmesh::{message::Message, DeliveryType, Error, NotificationHandler, Result, Subscription};
 use tokio::sync::mpsc;
 
 use crate::harness::{
@@ -35,12 +35,12 @@ struct CloudEventListener {
     tx: mpsc::UnboundedSender<Event>,
 }
 
-impl MessageHandler for CloudEventListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl NotificationHandler for CloudEventListener {
+    async fn notify(&self, message: Message) -> Result<()> {
         if let Message::CloudEvent(event) = message {
             let _ = self.tx.send(event);
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -120,7 +120,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
     let topic = unique_topic("tcp-ce-request-ttl");
     ensure_topic(&topic).await;
     let consumer = tcp_client()
-        .consumer(consumer_options(), |message: Message| async move {
+        .request_consumer(consumer_options(), |message: Message| async move {
             if let Message::CloudEvent(event) = &message {
                 if event.id() == "fresh-reply" {
                     // A fresh reply has no subject. The encoder must recover
@@ -136,10 +136,10 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
                         )
                         .build()
                         .unwrap();
-                    return Ok(Some(reply.into()));
+                    return Ok(reply.into());
                 }
             }
-            Ok(Some(message))
+            Ok(message)
         })
         .await
         .expect("open TCP CloudEvent echo consumer");

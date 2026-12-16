@@ -25,9 +25,10 @@ use super::connection::{DeliveryFailure, InboundPackage, TcpConnection};
 use super::frame::{Command, Package};
 use super::message;
 use crate::error::{Error, Result};
+use crate::handler::{check_handler, Handlers};
 use crate::message::Message;
 use crate::transport::metadata::SEQNUM_FIRST;
-use crate::MessageHandler;
+use crate::{DeliveryType, NotificationHandler, RequestHandler};
 
 pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
     match message {
@@ -192,21 +193,33 @@ fn native_reply_attributes(
 
 /// Dispatch one delivery without acknowledging or replying on another socket.
 /// Both future construction and polling are covered by the unwind boundary.
-pub(super) async fn dispatch<H: MessageHandler>(
+pub(super) async fn dispatch(
     delivery: &InboundPackage,
     connection: &TcpConnection,
-    handler: &H,
+    handlers: &Handlers<impl NotificationHandler, impl RequestHandler>,
     ack: Command,
 ) -> std::result::Result<(), DeliveryFailure> {
     if !connection.is_generation_active(delivery.generation).await {
         return Ok(());
     }
     let message = message::decode_message(&delivery.package).map_err(DeliveryFailure::Decode)?;
-    let request = (delivery.package.header.cmd == Command::RequestToClient)
-        .then(|| RequestMetadata::from(&message));
-    let handled = AssertUnwindSafe(async { handler.handle(message).await })
-        .catch_unwind()
-        .await;
+    let kind = if delivery.package.header.cmd == Command::RequestToClient {
+        DeliveryType::Sync
+    } else {
+        DeliveryType::Async
+    };
+    check_handler(handlers.only(), kind).map_err(DeliveryFailure::MissingHandler)?;
+    let handled = AssertUnwindSafe(async {
+        if kind == DeliveryType::Sync {
+            let request = RequestMetadata::from(&message);
+            let reply = handlers.requests.handle_request(message).await?;
+            Ok(Some((reply, request)))
+        } else {
+            handlers.notifications.notify(message).await.map(|()| None)
+        }
+    })
+    .catch_unwind()
+    .await;
     let reply = match handled {
         Ok(result) => result?,
         Err(panic) => {
@@ -226,19 +239,12 @@ pub(super) async fn dispatch<H: MessageHandler>(
         )
         .into());
     }
-    let reply = match (request, reply) {
-        (Some(request), Some(mut reply)) => {
+    let reply = match reply {
+        Some((mut reply, request)) => {
             inherit_request_metadata(&mut reply, request)?;
             Some(encode_reply(&reply)?)
         }
-        (None, Some(_)) => {
-            tracing::warn!(
-                command = ?delivery.package.header.cmd,
-                "ignoring handler reply to a non-request TCP delivery"
-            );
-            None
-        }
-        (_, None) => None,
+        None => None,
     };
     connection
         .finish_delivery(

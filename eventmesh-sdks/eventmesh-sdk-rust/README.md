@@ -58,20 +58,29 @@ async fn main() -> eventmesh::Result<()> {
 }
 ```
 
-For a gRPC stream or TCP consumer, implement `MessageHandler`. Return `Ok(None)` after processing a notification, `Ok(Some(reply))` for request/reply, and `Err(_)` to report application failure. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
+Choose the callback by the kind of work your consumer handles. Async functions and closures implement the corresponding trait automatically.
 
-Only return `Some` for a request. TCP checks the frame command. For asynchronous messages, broadcasts and unmatched publisher responses, the SDK logs a warning, ignores an unexpected reply and sends the normal ACK. gRPC lacks an equivalent per-frame signal. Use the application's request contract to decide when to reply.
+| Subscriptions | Callback | `GrpcStreamConsumer` | `TcpClient` |
+| --- | --- | --- | --- |
+| Notifications (`Async`, the default) | `NotificationHandler` returns `Result<()>` | `open` | `consumer` |
+| Requests (`Sync`) | `RequestHandler` returns `Result<Message>` | `open_requests` | `request_consumer` |
+| Both | Register both callbacks | `open_mixed` with an application classifier | `consumer_with_requests` |
 
 ```rust,ignore
-struct Log;
+use eventmesh::{EventMeshMessage, Message, Result};
 
-impl eventmesh::MessageHandler for Log {
-    async fn handle(&self, message: eventmesh::Message) -> eventmesh::Result<Option<eventmesh::Message>> {
-        println!("received {:?}", message.kind());
-        Ok(None)
-    }
+async fn log(message: Message) -> Result<()> {
+    println!("received {:?}", message.kind());
+    Ok(())
+}
+
+async fn answer(message: Message) -> Result<Message> {
+    let request = message.into_event_mesh()?;
+    Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
 }
 ```
+
+Single-purpose consumers reject incompatible subscriptions locally with `Error::Unsupported`, including later calls to `subscribe`. A request handler can return a fresh message. The SDK restores routing from the current request. Return `Err(_)` to report application failure.
 
 See the runnable transport-specific consumer programs in [examples/README.md](examples/README.md).
 
@@ -79,9 +88,9 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 
 | Transport | Client | Consumer model | Notable operations |
 | --- | --- | --- | --- |
-| gRPC | `GrpcChannel` | `GrpcStreamConsumer` invokes a `MessageHandler` | batch publish, request/reply, stream subscriptions with the limitations below |
+| gRPC | `GrpcChannel` | `GrpcStreamConsumer` dispatches stream deliveries to the selected callbacks | batch publish, request/reply, stream subscriptions with the limitations below |
 | HTTP | `HttpClient` | `consumer` binds and runs an axum callback server; `webhook_registration` supports application-owned endpoints | publish, weighted endpoint selection |
-| TCP | `TcpClient` | connected `consumer` invokes a `MessageHandler` | broadcast, request/reply, automatic reconnect |
+| TCP | `TcpClient` | `TcpConsumer` dispatches by frame command | broadcast, request/reply, automatic reconnect |
 
 ### HTTP callbacks and registration
 
@@ -127,7 +136,9 @@ A matched reply is acknowledged before body decoding. For consumer and publisher
 
 The SDK checks a pushed frame's status before decoding its body. A rejected push follows the same recovery path and preserves the server code and description in `Error::Server`, even for an empty frame.
 
-`producer_with_handler` receives unmatched successful replies. Matched replies go to the requesting future. Late error responses are discarded. TCP CloudEvents require data and a nonblank subject. A fresh reply may omit the subject to inherit it from the current request.
+Only `REQUEST_TO_CLIENT` invokes a request handler. Async pushes, broadcasts and unmatched successful responses received by `producer_with_handler` use a `NotificationHandler`. Matched replies go to the requesting future. Late error responses are discarded. TCP CloudEvents require data and a nonblank subject. A fresh reply may omit the subject to inherit it from the current request.
+
+Coordinate delivery types across Java and Rust consumers in the same group. Runtime keeps the first subscription's settings for a topic. If the peer sends a command the consumer has no callback for, the consumer stops without an ACK or reconnect. `join()` reports `Error::Unsupported`.
 
 A TCP consumer finishing an in-flight handler during shutdown waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
 
@@ -142,6 +153,10 @@ Keep the returned handle alive for as long as the role should run. The compiler 
 All consumers use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. Managed HTTP consumers and both HTTP and gRPC webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, attempts remote cleanup, and joins local work. Retry failed unregisters with another `close()`. After shutdown, only explicit removal of an unconfirmed gRPC webhook remains available.
 
 ### gRPC streams and webhooks
+
+Java publishers and the Runtime provide no reliable per-delivery request flag on a gRPC stream. Use `open_requests` only on topics dedicated to requests. For mixed traffic, pass `open_mixed` a function that returns `DeliveryType::Async` for notifications and `DeliveryType::Sync` for requests. Base the decision on a topic or business field agreed with publishers. A subscription's delivery type and broker routing fields cannot reliably identify a request. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
+
+On Runtime 1.12.0 with RocketMQ, a new producer group that publishes and immediately requests on the same topic can time out while the broker is still missing its reply channel. For this startup pattern use separate producer groups for publishing and requesting. They can share a `GrpcChannel`.
 
 Create each `GrpcChannel` inside the Tokio runtime that will drive it. Clone that
 channel to share one multiplexed HTTP/2 connection among producers and consumers
@@ -235,7 +250,7 @@ assert!(message.set_prop("protocoldesc", "tcp").is_err());
 # Ok::<(), eventmesh::Error>(())
 ```
 
-For upgrades from 1.9, migrate gRPC consumers to asynchronous `MessageHandler` before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
+For upgrades from 1.9, migrate gRPC consumers to `NotificationHandler` or `RequestHandler` before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
 
 ## Configuration and errors
 

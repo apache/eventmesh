@@ -36,7 +36,10 @@ import org.apache.eventmesh.common.enums.EventMeshProtocolType;
 import org.apache.eventmesh.common.protocol.SubscriptionItem;
 import org.apache.eventmesh.common.protocol.SubscriptionMode;
 import org.apache.eventmesh.common.protocol.SubscriptionType;
+import org.apache.eventmesh.common.protocol.tcp.Command;
+import org.apache.eventmesh.common.protocol.tcp.Package;
 import org.apache.eventmesh.common.protocol.tcp.UserAgent;
+import org.apache.eventmesh.common.utils.JsonUtils;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -63,23 +66,31 @@ public final class JavaInteropPeer {
     public static void main(String[] args) throws Exception {
         if (args.length < 3) {
             throw new IllegalArgumentException(
-                "usage: <grpc|http|tcp>-<publish|consume> host topic [content|callback-host]");
+                "usage: <operation> host topic [content|callback-host]");
         }
         String operation = args[0];
         String host = args[1];
         String topic = args[2];
         if ("grpc-publish".equals(operation)) {
             grpcPublish(host, topic, args[3]);
+        } else if ("grpc-request".equals(operation)) {
+            grpcRequest(host, topic, args[3]);
         } else if ("grpc-consume".equals(operation)) {
-            grpcConsume(host, topic);
+            grpcConsume(host, topic, SubscriptionType.ASYNC);
+        } else if ("grpc-reply".equals(operation)) {
+            grpcConsume(host, topic, SubscriptionType.SYNC);
         } else if ("http-publish".equals(operation)) {
             httpPublish(host, topic, args[3]);
         } else if ("http-consume".equals(operation)) {
             httpConsume(host, topic, args[3]);
         } else if ("tcp-publish".equals(operation)) {
             tcpPublish(host, topic, args[3]);
+        } else if ("tcp-request".equals(operation)) {
+            tcpRequest(host, topic, args[3]);
         } else if ("tcp-consume".equals(operation)) {
-            tcpConsume(host, topic);
+            tcpConsume(host, topic, SubscriptionType.ASYNC);
+        } else if ("tcp-reply".equals(operation)) {
+            tcpConsume(host, topic, SubscriptionType.SYNC);
         } else {
             throw new IllegalArgumentException("unknown operation: " + operation);
         }
@@ -100,26 +111,37 @@ public final class JavaInteropPeer {
         System.out.println("INTEROP_PUBLISHED");
     }
 
-    private static void grpcConsume(String host, String topic) throws Exception {
-        CountDownLatch delivered = new CountDownLatch(1);
-        EventMeshGrpcConsumer consumer = new EventMeshGrpcConsumer(grpcConfig(host, topic));
-        consumer.registerListener(new ReceiveMsgHook<EventMeshMessage>() {
-            @Override
-            public Optional<EventMeshMessage> handle(EventMeshMessage message) {
-                received(message.getTopic(), message.getContent(), delivered);
-                return Optional.empty();
-            }
+    private static void grpcRequest(String host, String topic, String content) {
+        try (EventMeshGrpcProducer producer = new EventMeshGrpcProducer(grpcConfig(host, topic))) {
+            EventMeshMessage request = EventMeshMessage.builder().topic(topic).content(content).build();
+            EventMeshMessage reply = producer.requestReply(request, 20_000L);
+            System.out.println("INTEROP_REPLY=" + reply.getContent());
+        }
+    }
 
-            @Override
-            public EventMeshProtocolType getProtocolType() {
-                return EventMeshProtocolType.EVENT_MESH_MESSAGE;
-            }
-        });
-        consumer.init();
-        consumer.subscribe(Collections.singletonList(subscription(topic)));
-        System.out.println("INTEROP_READY");
-        awaitDelivery(delivered);
-        consumer.close();
+    private static void grpcConsume(String host, String topic, SubscriptionType type) throws Exception {
+        CountDownLatch delivered = new CountDownLatch(1);
+        try (EventMeshGrpcConsumer consumer = new EventMeshGrpcConsumer(grpcConfig(host, topic))) {
+            consumer.registerListener(new ReceiveMsgHook<EventMeshMessage>() {
+                @Override
+                public Optional<EventMeshMessage> handle(EventMeshMessage message) {
+                    received(message.getTopic(), message.getContent(), delivered);
+                    if (type == SubscriptionType.SYNC) {
+                        return Optional.of(EventMeshMessage.builder()
+                            .topic(message.getTopic()).content("java-" + message.getContent()).build());
+                    }
+                    return Optional.empty();
+                }
+
+                @Override
+                public EventMeshProtocolType getProtocolType() {
+                    return EventMeshProtocolType.EVENT_MESH_MESSAGE;
+                }
+            });
+            consumer.init();
+            consumer.subscribe(Collections.singletonList(new SubscriptionItem(topic, SubscriptionMode.CLUSTERING, type)));
+            awaitDelivery(delivered, type);
+        }
     }
 
     private static EventMeshHttpClientConfig httpConfig(String host, String topic) {
@@ -149,8 +171,7 @@ public final class JavaInteropPeer {
             + "/eventmesh/callback";
         try (EventMeshHttpConsumer consumer = new EventMeshHttpConsumer(httpConfig(host, topic))) {
             consumer.subscribe(Collections.singletonList(subscription(topic)), callbackUrl);
-            System.out.println("INTEROP_READY");
-            awaitDelivery(delivered);
+            awaitDelivery(delivered, SubscriptionType.ASYNC);
             consumer.unsubscribe(Collections.singletonList(topic), callbackUrl);
         } finally {
             server.stop(0);
@@ -202,19 +223,37 @@ public final class JavaInteropPeer {
         System.out.println("INTEROP_PUBLISHED");
     }
 
-    private static void tcpConsume(String host, String topic) throws Exception {
+    private static void tcpRequest(String host, String topic, String content) throws Exception {
+        try (EventMeshTCPClient<org.apache.eventmesh.common.protocol.tcp.EventMeshMessage> client =
+                 tcpClient(host, topic, false)) {
+            client.init();
+            Package response = client.rr(tcpMessage(topic, content), 20_000L);
+            if (response.getHeader().getCmd() != Command.RESPONSE_TO_CLIENT || response.getHeader().getCode() != 0) {
+                throw new IllegalStateException("TCP request failed: " + response.getHeader().getDesc());
+            }
+            org.apache.eventmesh.common.protocol.tcp.EventMeshMessage reply = JsonUtils.parseObject(
+                response.getBody().toString(), org.apache.eventmesh.common.protocol.tcp.EventMeshMessage.class);
+            System.out.println("INTEROP_REPLY=" + reply.getBody());
+        }
+    }
+
+    private static void tcpConsume(String host, String topic, SubscriptionType type) throws Exception {
         CountDownLatch delivered = new CountDownLatch(1);
         try (EventMeshTCPClient<org.apache.eventmesh.common.protocol.tcp.EventMeshMessage> client =
                  tcpClient(host, topic, true)) {
             client.init();
             client.registerSubBusiHandler(message -> {
                 received(message.getTopic(), message.getBody(), delivered);
+                if (type == SubscriptionType.SYNC) {
+                    // Reuse the TCP request to preserve its reply routing properties.
+                    message.setBody("java-" + message.getBody());
+                    return Optional.of(message);
+                }
                 return Optional.empty();
             });
-            client.subscribe(topic, SubscriptionMode.CLUSTERING, SubscriptionType.ASYNC);
+            client.subscribe(topic, SubscriptionMode.CLUSTERING, type);
             client.listen();
-            System.out.println("INTEROP_READY");
-            awaitDelivery(delivered);
+            awaitDelivery(delivered, type);
         }
     }
 
@@ -227,7 +266,13 @@ public final class JavaInteropPeer {
         delivered.countDown();
     }
 
-    private static void awaitDelivery(CountDownLatch delivered) throws InterruptedException {
+    private static void awaitDelivery(CountDownLatch delivered, SubscriptionType type) throws InterruptedException, IOException {
+        System.out.println("INTEROP_READY");
+        if (type == SubscriptionType.SYNC) {
+            // Rust waits for subscription readiness and closes the pipe only
+            // after receiving the reply that the SDK writes after handle returns.
+            System.in.read();
+        }
         if (!delivered.await(30, TimeUnit.SECONDS)) {
             throw new IllegalStateException("timed out waiting for message");
         }

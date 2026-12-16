@@ -65,7 +65,7 @@ gRPC 依赖由 tonic 0.10 / prost 0.12 升到 tonic 0.14 / prost 0.14。应用�
 | `grpc::GrpcEventMeshProducer<M>` | `GrpcChannel` + 无消息类型参数的 `GrpcProducer` |
 | `grpc::grpc_producer::EventMeshGrpcProducer` trait | 直接调用 `GrpcProducer` 的固有方法，无需导入生产者 trait |
 | `grpc::grpc_consumer::EventMeshGrpcConsumer` | 流消费使用 `GrpcStreamConsumer`；webhook 注册使用 `GrpcWebhookConsumer` |
-| `common::ReceiveMessageListener` | crate 根的异步 `MessageHandler`，或满足约束的异步闭包 |
+| `common::ReceiveMessageListener` | crate 根的 `NotificationHandler`、`RequestHandler`，或满足约束的异步闭包 |
 | `model::message::EventMeshMessage` | crate 根的 `EventMeshMessage` 或 `message::EventMeshMessage` |
 | `model::subscription::SubscriptionItem` | crate 根的 `Subscription` 或 `subscription::Subscription` |
 | `SubscriptionMode::{CLUSTERING, BROADCASTING}` | `DeliveryMode::{Cluster, Broadcast}` |
@@ -256,25 +256,35 @@ RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute
 ## 5. 迁移消费回调和订阅
 
 旧 `ReceiveMessageListener` 是同步 trait，使用关联消息类型和 `Box<dyn ...>`。
-新版 `MessageHandler` 接收统一的 `Message`，返回异步结果，要求 handler 为 `Send + Sync + 'static`，
-返回的 future 也必须是 `Send`。用具体 handler 类型或异步闭包替代旧 boxed listener；
+新版按是否需要回复拆分回调。两个 trait 都接收 `Message`，要求 handler 为 `Send + Sync + 'static`，
+返回的 future 也必须是 `Send`。可用具体类型或异步闭包替代旧 boxed listener。
 包含阻塞 I/O 的旧处理逻辑应迁移到异步 API，或在适当位置使用 `spawn_blocking`。
+
+| 用途 | 回调和返回类型 | `GrpcStreamConsumer` 入口 | `TcpClient` 入口 |
+| --- | --- | --- | --- |
+| 通知，订阅类型为 `Async` | `NotificationHandler::notify` 返回 `Result<()>` | `open` | `consumer` |
+| 请求，订阅类型为 `Sync` | `RequestHandler::handle_request` 返回 `Result<Message>` | `open_requests` | `request_consumer` |
+| 同时处理两种投递 | 分别提供两个回调 | `open_mixed`，另需传入判定函数 | `consumer_with_requests` |
+
+如果已使用 2.0 开发版的 `MessageHandler::handle`，请把原来的 `Ok(None)` 分支迁移到通知回调并返回 `Ok(())`，
+把 `Ok(Some(reply))` 分支迁移到请求回调并返回 `Ok(reply)`。仅注册一种回调时，初始订阅或后续
+`subscribe` 指定了另一种投递类型都会在本地返回 `Error::Unsupported`。
 
 下面是完整的异步原生消费示例，收到 Ctrl-C 时停止并等待后台任务：
 
 ```rust,ignore
 use eventmesh::{
     config::{Credentials, Endpoint, GrpcConfig, GrpcConsumerOptions, Identity},
-    GrpcChannel, GrpcStreamConsumer, Message, MessageHandler, Subscription,
+    GrpcChannel, GrpcStreamConsumer, Message, NotificationHandler, Subscription,
 };
 
 struct OrdersHandler;
 
-impl MessageHandler for OrdersHandler {
-    async fn handle(&self, message: Message) -> eventmesh::Result<Option<Message>> {
+impl NotificationHandler for OrdersHandler {
+    async fn notify(&self, message: Message) -> eventmesh::Result<()> {
         let message = message.into_event_mesh()?;
         println!("topic={}, content={}", message.topic(), message.content());
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -312,14 +322,19 @@ async fn main() -> eventmesh::Result<()> {
 
 | handler 结果 | 旧 gRPC consumer 实际行为 | 新版约定 / gRPC 行为 |
 | --- | --- | --- |
-| `Ok(None)` | 不回发消息 | 异步处理成功，gRPC 不额外发送业务 reply，TCP 发送 ACK |
-| `Ok(Some(message))` | 只给原帧设置回复标记并清空 data，返回消息内容未使用 | 实际编码并发送返回的回复内容，用于同步 request/reply |
+| `Ok(None)` | 不回发消息 | 通知回调返回 `Ok(())`，gRPC 不发业务回复，TCP 发送 ACK |
+| `Ok(Some(message))` | 只给原帧设置回复标记并清空 data，返回消息内容未使用 | 请求回调返回 `Ok(message)`，SDK 实际编码并发送回复正文 |
 | `Err(error)` | 记录日志后继续接收 | gRPC 终止流并经 `join()` 报错；其他传输见第 9 节 |
 
-如果旧 handler 返回 `Some(msg)` 只是为了表示“处理成功”，迁移到 gRPC 流或 TCP 时改成 `Ok(None)`。托管 HTTP 通知回调返回 `Ok(())`。
-同步订阅则返回 `Ok(Some(reply))`，SDK 自动恢复当前请求的关联和路由信息。
-TCP 仅对请求帧发送业务回复。异步、广播和生产者收到的未匹配响应若返回 `Some`，SDK 会告警并只发 ACK。
-gRPC 没有等价的逐帧命令，订阅类型也无法保证消息一定是请求。混合场景应按应用协议识别请求。
+如果旧 handler 返回 `Some(msg)` 只是为了表示“处理成功”，请改用通知回调。HTTP 托管回调也使用同一个 trait。
+请求回调可返回新消息，SDK 自动恢复当前请求的关联和路由信息。
+TCP 只把 `REQUEST_TO_CLIENT` 交给请求回调。异步、广播和生产者收到的未匹配成功响应都交给通知回调。
+同组的 Java 和 Rust 消费者要约定相同的投递类型。收到缺少相应处理器的帧时，TCP 消费者停止且不发 ACK，
+`join()` 返回 `Error::Unsupported`。
+
+Java Runtime 的 gRPC 流没有可靠的逐条请求标志。仅在约定所有消息都是请求时使用 `open_requests`。
+混合流用 `open_mixed`，根据与发送方约定的主题或业务字段为每条消息返回 `DeliveryType::Async`（通知）
+或 `DeliveryType::Sync`（请求）。同一个异步订阅也可能收到请求，不应靠订阅类型或存储路由字段推断。
 gRPC 按回复自身声明的协议解码，即使请求是原生消息，回复也可以是 `Message::CloudEvent`。
 需要接收这类回复时启用 `cloud_events`，否则会得到 `Error::Unsupported`。
 原生消息和 CloudEvent 的回复都保留各自声明的内容类型。
@@ -377,13 +392,13 @@ async fn request_order(producer: &GrpcProducer) -> eventmesh::Result<EventMeshMe
 }
 ```
 
-先启动 `DeliveryType::Sync` 的订阅者，handler 返回 `Ok(Some(reply))`；订阅路由就绪后再请求。
+先用 `open_requests` 或 `request_consumer` 启动 `DeliveryType::Sync` 的集群订阅者，handler 返回 `Ok(reply)`。订阅路由就绪后再请求。
 上述辅助函数限定原生消息，CloudEvents 应直接处理 `Message::CloudEvent`。
 gRPC 发布、批量和 request/reply 的 deadline 覆盖完整响应，包括正文和 trailers。超时返回 `Error::Timeout`，
 不会给长连接订阅统一套上业务请求超时。gRPC 连接建立另有 10 秒连接超时。
 
 SDK 的 `Result` 不再自动接收任意 `anyhow` 或第三方错误。应用顶层可以继续使用自己的 `anyhow::Result`；
-实现 `MessageHandler` 时，可用 `process(message).await.map_err(eventmesh::Error::handler)?` 将业务错误包装为 `Error::Handler`，通过 `std::error::Error::source()` 取回原始错误。已有 `From` 实现的错误仍可使用 `?`。
+在回调中可用 `process(message).await.map_err(eventmesh::Error::handler)?` 将业务错误包装为 `Error::Handler`，通过 `std::error::Error::source()` 取回原始错误。已有 `From` 实现的错误仍可使用 `?`。
 
 ```rust
 use eventmesh::Error;
@@ -565,7 +580,7 @@ HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
 注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
 同一句柄再次注册受影响主题会返回 `Error::Unsupported`。请调用 `close().await` 尝试清理，避免重复注册。
 HTTP 托管回调实现 `webhook::NotificationHandler`，也可用 `webhook::notification_handler` 包装返回 `Result<()>` 的异步闭包。
-有业务回复的 `MessageHandler` 请用于 gRPC 流或 TCP。HTTP 和 gRPC 注册地址必须包含明确主机，显式端口范围为 1–65535。
+`RequestHandler` 只用于 gRPC 流或 TCP。HTTP 和 gRPC 注册地址必须包含明确主机，显式端口范围为 1–65535。
 内置回调服务按表单编码后的请求体计算大小，默认上限 2 MiB。可用 `WebhookOptions::with_max_body_bytes`
 或独立服务器的 `WebhookServer::with_max_body_bytes` 调整。超限返回 HTTP 413，不调用 handler。
 确认节点重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
@@ -616,7 +631,7 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
 2. 替换旧模块导入；拆分 endpoint、身份、认证和角色配置，显式核对旧默认值。
 3. 把消息改成 builder / `new(topic, content)?`；TTL、内容类型与路由属性按归属迁移。
 4. 用 `GrpcChannel` 和具体 producer 替换泛型生产者；修改 receipt、单次超时及错误处理。
-5. 把同步 listener 改成异步 handler；确认流式 ASYNC 返回 None、SYNC 返回实际回复，托管 HTTP 回调返回 `Result<()>`；迁移订阅枚举。
+5. 把同步 listener 拆成返回 `Result<()>` 的通知回调和返回 `Result<Message>` 的请求回调。迁移订阅枚举，确认混合流的请求判定规则。
 6. 持有 consumer，接入停止信号并等待 `join()`；webhook 保存并显式取消远端注册。
 7. 在现有 Runtime 上验证发布/接收、业务属性、认证、超时、request/reply、停机及重启订阅。
    CloudEvents 应同时核对 topic、标准属性、业务扩展、内容类型和实际数据。

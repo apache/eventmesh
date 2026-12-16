@@ -31,8 +31,8 @@ use eventmesh::{
     message::{EventMeshMessage, Message},
     subscription::Subscription,
     tcp::{TcpClient, TcpConsumer, TcpProducer},
-    webhook::{NotificationHandler, WebhookOptions, WebhookServer},
-    MessageHandler, Result,
+    webhook::{WebhookOptions, WebhookServer},
+    NotificationHandler, RequestHandler, Result,
 };
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -489,22 +489,13 @@ impl NotificationHandler for CollectingListener {
     }
 }
 
-impl MessageHandler for CollectingListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
-        self.notify(message).await?;
-        Ok(None)
-    }
-}
-
 pub(crate) struct ReplyingListener {
     pub(crate) reply_content: String,
 }
 
-impl MessageHandler for ReplyingListener {
-    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+impl RequestHandler for ReplyingListener {
+    async fn handle_request(&self, message: Message) -> Result<Message> {
         let request = message.into_event_mesh()?;
-        Ok(Some(
-            EventMeshMessage::new(request.topic(), self.reply_content.clone())?.into(),
-        ))
+        Ok(EventMeshMessage::new(request.topic(), self.reply_content.clone())?.into())
     }
 }

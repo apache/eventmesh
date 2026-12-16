@@ -19,15 +19,15 @@ use eventmesh::{
     config::{Endpoint, GrpcConfig, GrpcConsumerOptions},
     message::Message,
     subscription::Subscription,
-    GrpcChannel, GrpcStreamConsumer, MessageHandler,
+    GrpcChannel, GrpcStreamConsumer, NotificationHandler,
 };
 
 struct PrintHandler;
 
-impl MessageHandler for PrintHandler {
-    async fn handle(&self, message: Message) -> eventmesh::Result<Option<Message>> {
+impl NotificationHandler for PrintHandler {
+    async fn notify(&self, message: Message) -> eventmesh::Result<()> {
         println!("received {:?}", message.kind());
-        Ok(None)
+        Ok(())
     }
 }
 
