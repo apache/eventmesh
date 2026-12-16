@@ -78,17 +78,16 @@ http-server = ["http-client", "dep:axum", "dep:bytes"]
 # a side effect of the `grpc` feature).
 tcp = [
     "dep:tokio",
-    "dep:tokio-stream",
     "dep:tokio-util",
     "tokio-util/codec",
-    "dep:futures",
+    "dep:futures-util",
     "dep:tracing",
     "dep:uuid",
     "dep:bytes",
 ]
 # Message models.
 # JSON documents forwarded via Data::Json can contain integers wider than u64.
-cloud_events = ["dep:cloudevents", "dep:chrono", "serde_json/arbitrary_precision"]
+cloud_events = ["dep:cloudevents", "dep:chrono", "dep:fluent-uri", "serde_json/arbitrary_precision"]
 # Convenience aggregate.
 full = ["grpc", "http", "tcp", "cloud_events"]
 # End-to-end tests (tests/e2e/*). Gated off by default so plain `cargo test`
@@ -104,14 +103,12 @@ interop_e2e = ["e2e"]
 tokio = { version = "1.54.2", optional = true, features = [
     "macros",
     "net",
-    "rt-multi-thread",
-    "signal",
+    "rt",
     "sync",
     "time",
 ] }
-tokio-stream = { version = "0.1.19", optional = true, features = ["net"] }
 tokio-util = { version = "0.7.20", optional = true }
-futures = { version = "0.3.34", optional = true }
+futures-util = { version = "0.3.34", optional = true, default-features = false, features = ["std", "sink", "async-await"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
@@ -127,6 +124,7 @@ prost = { version = "0.14.6", optional = true }
 prost-types = { version = "0.14.6", optional = true }
 # CloudEvents interop.
 cloudevents = { package = "cloudevents-sdk", version = "0.9.0", optional = true }
+fluent-uri = { version = "0.4.1", default-features = false, optional = true }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std", "clock"] }
 # HTTP transport.
 # Keep the native TLS backend used by reqwest 0.12.

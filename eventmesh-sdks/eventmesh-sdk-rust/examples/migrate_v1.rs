@@ -87,6 +87,11 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         builder = builder.ttl_millis(i64::from(millis));
     }
     if let Some(media_type) = prop.remove("datacontenttype") {
+        // 1.9 wrapped the content in Any.value. Even if those bytes also
+        // parse as a complete Any, decoding them would change the payload.
+        if media_type == "application/protobuf" {
+            return Err("legacy Any.value needs an explicit protobuf conversion".into());
+        }
         builder = builder.data_content_type(media_type);
     }
 
@@ -134,6 +139,10 @@ fn main() {
         r#"{"topic":"orders","content":"x","prop":{"delay":"2"},"createTime":8}"#,
         r#"{"topic":"orders","content":"x","prop":{"tran99msg":"true"},"createTime":9}"#,
         r#"{"topic":"orders","content":"x","prop":{"wait":"500"},"createTime":10}"#,
+        // These bytes parse as an Any with value "A". In 1.9 all three bytes
+        // were the value, so successful decoding would silently change the data.
+        r#"{"topic":"orders","content":"\u0012\u0001A","prop":{"datacontenttype":"application/protobuf"},"createTime":11}"#,
+        r#"{"topic":"orders","content":"hello","prop":{"datacontenttype":"application/protobuf"},"createTime":12}"#,
     ];
     let mut migrated = Vec::new();
     let mut quarantine = Vec::new();
@@ -149,7 +158,8 @@ fn main() {
         migrated.len(),
         quarantine.len()
     );
-    assert_eq!(quarantine.len(), 9);
+    assert_eq!(quarantine.len(), 11);
+    assert_eq!(migrated.len(), 1);
     let row = &migrated[0];
     assert_eq!(row.original_create_time_ms, 1_700_000_000_123);
     assert_eq!(row.delivery_metadata["queueoffset"], "8");

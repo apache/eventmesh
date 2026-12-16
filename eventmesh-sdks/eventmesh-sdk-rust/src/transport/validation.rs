@@ -22,6 +22,19 @@
 
 use crate::{Error, EventMeshMessage, Result};
 
+/// Java parses the source as a URI reference. Relative paths and Unicode
+/// references are valid, but raw spaces and broken percent escapes are not.
+#[cfg(feature = "cloud_events")]
+pub(super) fn validate_cloud_event_source(event: &cloudevents::Event) -> Result<()> {
+    use cloudevents::AttributesReader;
+
+    fluent_uri::IriRef::parse(event.source().as_str())
+        .map(|_| ())
+        .map_err(|_| {
+            Error::InvalidMessage("CloudEvent source must be a valid URI reference".into())
+        })
+}
+
 /// Java's structured CloudEvents reader and the protobuf binding both require
 /// signed 32-bit integer extensions. Never truncate or change a business ID.
 #[cfg(feature = "cloud_events")]
@@ -63,6 +76,7 @@ pub(super) fn json_document(bytes: &[u8], content_type: &str) -> Result<serde_js
 pub(super) fn prepare_structured_event(event: &mut cloudevents::Event) -> Result<()> {
     use cloudevents::{event::ExtensionValue, AttributesReader, Data};
 
+    validate_cloud_event_source(event)?;
     for (key, value) in event.iter_extensions() {
         if let ExtensionValue::Integer(value) = value {
             integer_extension(key, *value)?;
@@ -156,6 +170,25 @@ pub(crate) fn validate_tcp_publish(message: &EventMeshMessage) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn source_accepts_relative_references_and_rejects_malformed_uris() {
+        use cloudevents::{AttributesWriter, Event};
+
+        let mut event = Event::default();
+        for source in ["/", "/orders/配送", "urn:example:orders", "../a%20b"] {
+            event.set_source(source);
+            validate_cloud_event_source(&event).unwrap();
+        }
+        for source in ["bad uri", "/orders/%Q0", "http://[::1"] {
+            event.set_source(source);
+            assert!(matches!(
+                validate_cloud_event_source(&event),
+                Err(Error::InvalidMessage(_))
+            ));
+        }
+    }
 
     #[test]
     fn extension_validation_never_normalizes_a_business_key() {

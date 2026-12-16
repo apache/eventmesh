@@ -20,6 +20,7 @@ cargo fmt --check
 cargo clippy --no-default-features --lib -- -D warnings
 cargo clippy --features full --all-targets -- -D warnings
 cargo test --features full
+cargo run --example migrate_v1
 cargo doc --features full --no-deps
 ```
 
@@ -35,7 +36,7 @@ cargo check --no-default-features --features tcp --all-targets
 
 Repeat transport checks with `cloud_events` when changing dialect handling. Run
 these with Rust 1.89.0 to verify the MSRV. Neither `grpc` nor `http-client` should
-pull axum into its normal dependency tree. The `http` aggregate includes the managed server.
+pull axum into its normal dependency tree. The `http` aggregate includes the managed server. Tokio signal handling and the multithreaded runtime are enabled for tests and examples through the dev dependency. The TCP codec uses `futures-util` for streams and sinks without pulling in a separate executor.
 
 Use `cargo test --features full --test codec_test` for the codec test binary. Examples are feature-gated in `Cargo.toml`; compile the one you changed with its documented `cargo run --example ... --features ...` command, or compile all supported paths with `cargo check --examples --features full`.
 
@@ -59,6 +60,8 @@ Use Cargo's default resolver settings for this check.
     cargo +1.89.0 check
 )
 ```
+
+The [Rust SDK workflow](../../.github/workflows/rust-sdk.yml) runs formatting, Clippy, MSRV library checks, the full local suite, the migration example and rustdoc for SDK pull requests. Run it manually to include the Docker, Java and mixed Rust version tests.
 
 ## End-to-end tests
 
@@ -88,6 +91,14 @@ cargo test --features interop_e2e --test e2e
 
 The init script builds only the peer and its SDK dependencies. It does not launch or replace the Runtime. The classpath override bypasses Maven entirely, so a missing class fails the test. The `interop` cases cover native publish and consume in both directions across all transports, plus gRPC and TCP request/reply with the Java peer. Other cases exercise the Rust client against the Runtime, including a mixed gRPC stream that receives notifications and requests on a single asynchronous subscription.
 
+### Rust 1.9 upgrade and rollback
+
+Run `bash interop/rust-1.9/verify.sh` from this directory with Bash, Git, tar, Cargo and protoc available. The checkout must contain the pre-rewrite commit `da665d1d386f30e03e9138f0128e815b339f5f32`. The script extracts only the old Rust SDK into a temporary directory and adds it as a test dependency there. Normal cargo builds do not resolve the legacy dependency graph.
+
+The tests exchange native gRPC text with the working tree SDK in both directions and verify Unicode payloads, topics, business sequences and unique IDs. They use the usual dedicated Docker stack or `EVENTMESH_E2E_EXTERNAL=1`. Run the Docker suites one at a time because they bind the same host ports. The migration example separately exercises persisted records, including legacy Protobuf quarantine.
+
+### Coverage
+
 The native gRPC and HTTP delivery cases also check that decoded credentials stay out of both business properties and delivery context. The HTTP CloudEvent regression checks that 0.3 and 1.0 callbacks carry the matching `protocolversion` extension. The gRPC CloudEvent regressions check 0.3 version and schema preservation, the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials. The Rust-to-Java native gRPC test checks both default text and bare `application/json`. The forwarding regression receives via gRPC, republishes via HTTP, and checks the actual JSON value, subject, sequence, unique ID and TTL on the HTTP webhook. A binary delivery also checks absence of a media type. Both Runtime 1.12.0 and upstream `da665d1d3` fail to deliver an HTTP CloudEvent directly to a gRPC stream. The Runtime attempts to cast `HttpCommand` to `EventMeshCloudEventWrapper`. Native HTTP messages also failed to reach a gRPC stream on 1.12.0. An HTTP publish receipt alone cannot verify this route.
 
 The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream and HTTP tests exercise partial unsubscribe rejection, continued delivery of both topics and whole-group cleanup.
@@ -108,7 +119,7 @@ TCP handler failure tests verify redelivery to another session after a prompt fa
 EVENTMESH_E2E_EXTERNAL=1 cargo test --features e2e --test e2e tcp_explicit_ttl -- --ignored
 ```
 
-Each test uses a unique topic and consumer group. gRPC and HTTP cases may run in parallel; TCP cases are serialized because Runtime route refresh and RocketMQ rebalance state are shared. The harness creates and warms topics through the admin API before publishing.
+Each test uses a unique topic and consumer group. The manual CI job uses `--test-threads 4` to limit simultaneous RocketMQ consumer creation. If a stream closes before delivery, check its join error and Runtime's broker connection logs. TCP cases are serialized because Runtime route refresh and RocketMQ rebalance state are shared. The harness creates and warms topics through the admin API before publishing.
 
 The standalone in-memory broker requires a topic and subscription before the first publish and does not implement request/reply. Use a runtime profile with request/reply support for complete release verification. Topic creation uses form URL encoding at `POST /topic`.
 

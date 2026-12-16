@@ -125,7 +125,7 @@ pub(crate) fn build_subscription_event(
 /// Convert an [`EventMeshMessage`] into a wire CloudEvent for native operations
 /// and replies. Producer-only validation belongs at the publishing operation.
 pub(crate) fn from_event_mesh_message(
-    message: &EventMeshMessage,
+    message: EventMeshMessage,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
@@ -140,37 +140,32 @@ pub(crate) fn from_event_mesh_message(
     let unique_id = id_or_generate(message.unique_id());
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
-    attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(&seq_num));
-    attrs.insert(ProtocolKey::UNIQUE_ID.into(), attr_str(&unique_id));
+    attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(seq_num));
+    attrs.insert(ProtocolKey::UNIQUE_ID.into(), attr_str(unique_id));
     attrs.insert(ProtocolKey::PRODUCERGROUP.into(), attr_str(producer_group));
     attrs.insert(
         ProtocolKey::PROTOCOL_DESC.into(),
         attr_str(ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT),
     );
 
-    attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(&message.topic));
+    attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(message.topic));
 
     // Resolve the dedicated payload content type (default text/plain).
     let data_content_type = message
-        .data_content_type()
-        .unwrap_or(DataContentType::TEXT_PLAIN)
-        .to_string();
-    attrs.insert(
-        ProtocolKey::DATA_CONTENT_TYPE.into(),
-        attr_str(data_content_type.as_str()),
-    );
+        .data_content_type
+        .unwrap_or_else(|| DataContentType::TEXT_PLAIN.to_owned());
 
     // Rebuild transport metadata from this client. Never inherit a previous
     // sender's credentials when forwarding a received message.
-    for (k, v) in &message.props {
-        if !crate::common::metadata::is_reserved_property(k) {
-            crate::transport::validate_extension_name(k)?;
-            attrs.entry(k.clone()).or_insert_with(|| attr_str(v));
+    for (k, v) in message.props {
+        if !crate::common::metadata::is_reserved_property(&k) {
+            crate::transport::validate_extension_name(&k)?;
+            attrs.entry(k).or_insert_with(|| attr_str(v));
         }
     }
 
-    let data = match &message.content {
-        content if is_text_content(&data_content_type) => Some(PbData::TextData(content.clone())),
+    let data = match message.content {
+        content if is_text_content(&data_content_type) => Some(PbData::TextData(content)),
         content if is_proto_content(&data_content_type) => {
             // The Java producer also parses the complete serialized Any.
             // Java SDK 1.12's native consumer reads only text_data.
@@ -182,8 +177,12 @@ pub(crate) fn from_event_mesh_message(
             })?;
             Some(PbData::ProtoData(any))
         }
-        content => Some(PbData::BinaryData(content.as_bytes().to_vec())),
+        content => Some(PbData::BinaryData(content.into_bytes())),
     };
+    attrs.insert(
+        ProtocolKey::DATA_CONTENT_TYPE.into(),
+        attr_str(data_content_type),
+    );
 
     Ok(base_event(attrs, data))
 }
@@ -402,12 +401,13 @@ pub(super) fn schema_key(version: &str) -> &'static str {
 /// to the wire CloudEvent.
 #[cfg(feature = "cloud_events")]
 pub(crate) fn from_cloudevent(
-    event: &cloudevents::Event,
+    mut event: cloudevents::Event,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
     use cloudevents::AttributesReader;
 
+    crate::transport::validation::validate_cloud_event_source(&event)?;
     let protocol_type = EventMeshProtocolType::CloudEvents;
     let version = event.specversion();
     let mut attrs = common_attributes(config, protocol_type, version.as_str());
@@ -417,7 +417,7 @@ pub(crate) fn from_cloudevent(
         .map(|v| v.to_string())
         .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
     let seq_num = id_or_generate(crate::transport::metadata::cloud_event_sequence(
-        event,
+        &event,
         SEQNUM_FIRST,
     ));
     // UNIQUE_ID: preserve an existing extension, otherwise generate one.
@@ -426,8 +426,8 @@ pub(crate) fn from_cloudevent(
     let unique_id = id_or_generate(event.extension(ProtocolKey::UNIQUE_ID));
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
-    attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(&seq_num));
-    attrs.insert(ProtocolKey::UNIQUE_ID.into(), attr_str(&unique_id));
+    attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(seq_num));
+    attrs.insert(ProtocolKey::UNIQUE_ID.into(), attr_str(unique_id));
     attrs.insert(ProtocolKey::PRODUCERGROUP.into(), attr_str(producer_group));
     attrs.insert(
         ProtocolKey::PROTOCOL_DESC.into(),
@@ -437,7 +437,8 @@ pub(crate) fn from_cloudevent(
         attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(subject));
     }
     // Java ProtoSupport selects binary_data when no media type is declared.
-    let content_type = event.datacontenttype().or_else(|| match event.data() {
+    let (declared_type, schema, data) = event.take_data();
+    let content_type = declared_type.as_deref().or(match &data {
         Some(cloudevents::Data::Binary(_)) => None,
         Some(cloudevents::Data::Json(_)) => Some(DataContentType::JSON),
         _ => Some(DataContentType::TEXT_PLAIN),
@@ -457,7 +458,7 @@ pub(crate) fn from_cloudevent(
             },
         );
     }
-    if let Some(ds) = event.dataschema() {
+    if let Some(ds) = schema {
         attrs.insert(
             schema_key(version.as_str()).into(),
             PbCloudEventAttributeValue {
@@ -469,7 +470,7 @@ pub(crate) fn from_cloudevent(
     // stringifying everything.
     use crate::common::metadata::{classify, WireAttribute};
     for (k, v) in event.iter_extensions() {
-        crate::transport::validation::validate_cloud_event_extension(event, k)?;
+        crate::transport::validation::validate_cloud_event_extension(&event, k)?;
         if attrs.contains_key(k)
             || classify(k) != WireAttribute::Other
             || crate::transport::metadata::is_blank_sequence(k, v)
@@ -492,8 +493,7 @@ pub(crate) fn from_cloudevent(
     // declared content type, independently of the Rust CloudEvents data enum.
     // In particular, UTF-8 bytes may contain text/JSON, and application/protobuf
     // carries a complete serialized Any rather than its value bytes alone.
-    let data = event
-        .data()
+    let data = data
         .map(|data| encode_cloud_event_data(data, content_type.unwrap_or_default()))
         .transpose()?;
 
@@ -508,16 +508,17 @@ pub(crate) fn from_cloudevent(
 }
 
 #[cfg(feature = "cloud_events")]
-fn encode_cloud_event_data(data: &cloudevents::Data, content_type: &str) -> Result<PbData> {
+fn encode_cloud_event_data(data: cloudevents::Data, content_type: &str) -> Result<PbData> {
+    let is_json = matches!(data, cloudevents::Data::Json(_));
     let bytes = match data {
-        cloudevents::Data::String(text) => text.as_bytes().to_vec(),
-        cloudevents::Data::Binary(bytes) => bytes.clone(),
-        cloudevents::Data::Json(value) => serde_json::to_vec(value)?,
+        cloudevents::Data::String(text) => text.into_bytes(),
+        cloudevents::Data::Binary(bytes) => bytes,
+        cloudevents::Data::Json(value) => serde_json::to_vec(&value)?,
     };
     // Java routes parameterized JSON through binary_data. Validate the
     // declared document independently of its protobuf field and any inbound
     // fallback for mislabeled Java replies.
-    if !matches!(data, cloudevents::Data::Json(_)) && is_json_content_type(content_type) {
+    if !is_json && is_json_content_type(content_type) {
         json_document(&bytes, content_type)?;
     }
     if is_text_content(content_type) {
@@ -737,6 +738,47 @@ mod tests {
     }
 
     #[test]
+    fn native_publish_reuses_payload_allocation() {
+        for content_type in ["text/plain", "application/octet-stream"] {
+            let message = EventMeshMessage::builder()
+                .topic("orders")
+                .content("x".repeat(4096))
+                .data_content_type(content_type)
+                .build()
+                .unwrap();
+            let payload = message.content().as_ptr();
+            let wire = from_event_mesh_message(message, &cfg(), PRODUCER_GROUP).unwrap();
+            match wire.data.unwrap() {
+                PbData::TextData(text) => assert_eq!(payload, text.as_ptr()),
+                PbData::BinaryData(bytes) => assert_eq!(payload, bytes.as_ptr()),
+                _ => panic!("unexpected data variant"),
+            }
+        }
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloud_event_publish_reuses_binary_payload_allocation() {
+        use cloudevents::{EventBuilder, EventBuilderV10};
+
+        let bytes = vec![0xff; 4096];
+        let payload = bytes.as_ptr();
+        let event = EventBuilderV10::new()
+            .id("id")
+            .ty("binary")
+            .source("/orders")
+            .subject("orders")
+            .data("application/octet-stream", bytes)
+            .build()
+            .unwrap();
+        let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
+        let Some(PbData::BinaryData(bytes)) = wire.data else {
+            panic!("expected binary data");
+        };
+        assert_eq!(payload, bytes.as_ptr());
+    }
+
+    #[test]
     fn native_text_preserves_the_rust_1_9_grpc_wire_contract() {
         // Rust 1.9.0 at da665d1d3 used string attributes for both IDs, TTL
         // and subject. Its consumer required both IDs before dispatch.
@@ -772,7 +814,7 @@ mod tests {
         assert_eq!(message.unique_id(), Some("dedup-42"));
         assert_eq!(message.ttl_millis(), Some(7000));
         assert_eq!(message.get_prop("region"), Some("east"));
-        let wire = from_event_mesh_message(&message, &cfg(), PRODUCER_GROUP).unwrap();
+        let wire = from_event_mesh_message(message, &cfg(), PRODUCER_GROUP).unwrap();
         for (key, value) in fields {
             assert_eq!(
                 wire.attributes[key].attr,
@@ -804,7 +846,7 @@ mod tests {
     #[test]
     fn stream_rejections_are_not_deliveries_even_when_reply_ids_are_echoed() {
         let mut reply = from_event_mesh_message(
-            &EventMeshMessage::new("orders", "").unwrap(),
+            EventMeshMessage::new("orders", "").unwrap(),
             &cfg(),
             PRODUCER_GROUP,
         )
@@ -842,7 +884,7 @@ mod tests {
     #[test]
     fn unary_status_requires_a_marked_delivery_to_be_a_business_extension() {
         let mut event = from_event_mesh_message(
-            &EventMeshMessage::new("orders", "reply").unwrap(),
+            EventMeshMessage::new("orders", "reply").unwrap(),
             &cfg(),
             PRODUCER_GROUP,
         )
@@ -873,7 +915,7 @@ mod tests {
     #[test]
     fn stream_delivery_accepts_either_id_and_a_status_extension() {
         let mut delivery = from_event_mesh_message(
-            &EventMeshMessage::new("orders", "created").unwrap(),
+            EventMeshMessage::new("orders", "created").unwrap(),
             &cfg(),
             PRODUCER_GROUP,
         )
@@ -890,7 +932,7 @@ mod tests {
     #[test]
     fn native_payload_requires_valid_utf8_even_in_binary_and_any_fields() {
         let mut event = from_event_mesh_message(
-            &EventMeshMessage::new("orders", "created").unwrap(),
+            EventMeshMessage::new("orders", "created").unwrap(),
             &cfg(),
             PRODUCER_GROUP,
         )
@@ -956,7 +998,7 @@ mod tests {
                     .with_token("token"),
             );
         let publish = from_event_mesh_message(
-            &EventMeshMessage::new("orders", "created").unwrap(),
+            EventMeshMessage::new("orders", "created").unwrap(),
             &config,
             PRODUCER_GROUP,
         )
@@ -1012,7 +1054,7 @@ mod tests {
             (-1, "1969-12-31T23:59:59.000000001Z"),
         ] {
             let mut wire = from_event_mesh_message(
-                &EventMeshMessage::new("orders", "order").unwrap(),
+                EventMeshMessage::new("orders", "order").unwrap(),
                 &cfg(),
                 PRODUCER_GROUP,
             )
@@ -1048,7 +1090,7 @@ mod tests {
             .prop("custom", "val")
             .build()
             .unwrap();
-        let ce = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
+        let ce = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         assert_eq!(get_subject(&ce), "test-topic");
         assert_eq!(get_seq_num(&ce), "seq-1");
         assert_eq!(ce.data, Some(PbData::TextData("hello".into())));
@@ -1067,7 +1109,7 @@ mod tests {
             .content(" \t")
             .build()
             .unwrap();
-        let mut wire = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
+        let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         // A Java peer can send TTL values that Rust must preserve on receive
         // even though they are rejected for a new outbound operation.
         wire.attributes
@@ -1083,7 +1125,7 @@ mod tests {
             .ttl_millis(4000)
             .build()
             .unwrap();
-        let mut wire = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
+        let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         wire.attributes
             .insert(ProtocolKey::TTL.into(), attr_str("java-specific"));
         assert!(to_event_mesh_message(wire).is_err());
@@ -1158,7 +1200,7 @@ mod tests {
             .with_property("order-id", "42")
             .unwrap();
         assert!(matches!(
-            from_event_mesh_message(&message, &cfg(), PRODUCER_GROUP),
+            from_event_mesh_message(message, &cfg(), PRODUCER_GROUP),
             Err(Error::InvalidMessage(reason)) if reason.contains("order-id")
         ));
         #[cfg(feature = "cloud_events")]
@@ -1174,7 +1216,7 @@ mod tests {
                 .build()
                 .unwrap();
             assert!(matches!(
-                from_cloudevent(&event, &cfg(), PRODUCER_GROUP),
+                from_cloudevent(event, &cfg(), PRODUCER_GROUP),
                 Err(Error::InvalidMessage(reason)) if reason.contains("orderId")
             ));
         }
@@ -1216,7 +1258,7 @@ mod tests {
             .extension("priority", 1_i64)
             .build()
             .unwrap();
-        let wire = from_cloudevent(&original, &cfg(), PRODUCER_GROUP).unwrap();
+        let wire = from_cloudevent(original.clone(), &cfg(), PRODUCER_GROUP).unwrap();
         assert_eq!(wire.spec_version, "0.3");
         assert_eq!(
             attr_as_str(&wire.attributes[ProtocolKey::PROTOCOL_VERSION]),
@@ -1271,7 +1313,7 @@ mod tests {
             .unwrap();
 
         let cfg = cfg();
-        let pb = from_cloudevent(&original, &cfg, PRODUCER_GROUP).unwrap();
+        let pb = from_cloudevent(original, &cfg, PRODUCER_GROUP).unwrap();
 
         // id is preserved, not replaced with a random UUID.
         assert_eq!(pb.id, "my-ce-id");
@@ -1363,7 +1405,7 @@ mod tests {
                 .data(content_type, data)
                 .build()
                 .unwrap();
-            let wire = from_cloudevent(&event, &cfg(), PRODUCER_GROUP).unwrap();
+            let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
             assert_eq!(wire.data, Some(expected), "{content_type}");
             assert_eq!(
                 attr_as_str(&wire.attributes[ProtocolKey::DATA_CONTENT_TYPE]),
@@ -1389,10 +1431,10 @@ mod tests {
             .data(DataContentType::PROTOBUF, Data::Binary(any.encode_to_vec()))
             .build()
             .unwrap();
-        let wire = from_cloudevent(&event, &cfg(), PRODUCER_GROUP).unwrap();
+        let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
         assert_eq!(wire.data, Some(PbData::ProtoData(any.clone())));
         let received = to_cloudevent(wire, false).unwrap();
-        let forwarded = from_cloudevent(&received, &cfg(), PRODUCER_GROUP).unwrap();
+        let forwarded = from_cloudevent(received, &cfg(), PRODUCER_GROUP).unwrap();
         assert_eq!(forwarded.data, Some(PbData::ProtoData(any)));
     }
 
@@ -1414,7 +1456,7 @@ mod tests {
                 .data(content_type, Data::Binary(vec![0xff]))
                 .build()
                 .unwrap();
-            let error = from_cloudevent(&event, &cfg(), PRODUCER_GROUP).unwrap_err();
+            let error = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap_err();
             assert!(
                 matches!(error, Error::InvalidMessage(message) if message.contains(expected_error))
             );
@@ -1434,7 +1476,7 @@ mod tests {
             .data("application/json", serde_json::json!({"value": 1}))
             .build()
             .unwrap();
-        let wire = from_cloudevent(&original, &cfg(), PRODUCER_GROUP).unwrap();
+        let wire = from_cloudevent(original.clone(), &cfg(), PRODUCER_GROUP).unwrap();
         let mut received = to_cloudevent(wire, false).unwrap();
         assert_eq!(received.extension("subject"), None);
         received.set_subject(Some("forwarded-topic"));
@@ -1463,7 +1505,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            from_cloudevent(&event, &cfg(), PRODUCER_GROUP),
+            from_cloudevent(event, &cfg(), PRODUCER_GROUP),
             Err(Error::InvalidMessage(message))
                 if message.contains("toolarge") && message.contains("int32")
         ));

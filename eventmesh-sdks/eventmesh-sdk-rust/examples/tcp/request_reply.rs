@@ -21,7 +21,7 @@ use eventmesh::{
 };
 use std::time::Duration;
 
-const TOPIC: &str = "test-topic-rust-sdk";
+const TOPIC: &str = "rust-sdk-tcp-requests";
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
@@ -30,7 +30,7 @@ async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(config)?;
     let consumer = client
         .request_consumer(
-            ConsumerOptions::new("test-consumerGroup"),
+            ConsumerOptions::new("rust-sdk-tcp-responders"),
             request_handler(|request| async move {
                 let request = request.into_event_mesh()?;
                 Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
@@ -41,20 +41,19 @@ async fn main() -> eventmesh::Result<()> {
         .subscribe(Subscription::new(TOPIC).with_delivery_type(DeliveryType::Sync))
         .await?;
     let producer = client
-        .producer(ProducerOptions::new("test-producerGroup"))
+        .producer(ProducerOptions::new("rust-sdk-tcp-requesters"))
         .await?;
 
     // The stock EventMesh runtime refreshes TCP subscription routes
     // periodically, so wait for the first refresh before sending a request.
     tokio::time::sleep(Duration::from_secs(45)).await;
-    println!(
-        "reply: {:?}",
-        producer
-            .request_reply(Message::from(EventMeshMessage::new(TOPIC, "ping")?))
-            .await?
-    );
+    let reply = producer
+        .request_reply(Message::from(EventMeshMessage::new(TOPIC, "ping")?))
+        .await?;
+    println!("reply: {}", reply.into_event_mesh()?.content());
 
     producer.shutdown().await;
+    producer.join().await?;
     consumer.shutdown();
     consumer.join().await
 }

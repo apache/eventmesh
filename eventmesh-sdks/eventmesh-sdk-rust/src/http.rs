@@ -69,7 +69,9 @@ impl HttpClient {
     ///
     /// Register all topics for this group together. Runtime can stop delivering
     /// to the group if it receives a second registration on the same node.
-    /// Use a dedicated consumer group per handle.
+    /// Use a dedicated consumer group per handle. The managed server accepts
+    /// deliveries for those topics while registration is in progress, and
+    /// requests redelivery for other topics without invoking the handler.
     ///
     /// If registration fails after a possible remote change, startup attempts
     /// to unregister before returning. A second failure is reported through
@@ -90,11 +92,15 @@ impl HttpClient {
         webhook.validate()?;
         let subscriptions: Vec<_> = subscriptions.into_iter().collect();
         let lifecycle = CancellationToken::new();
-        let registration =
-            WebhookRegistration::new(self.clone(), options, lifecycle.child_token())?;
+        let mut registration = WebhookRegistration::new(self.clone(), options, lifecycle.clone())?;
         let abort_handlers = CancellationToken::new();
-        let server =
-            WebhookServer::bind_with_abort(webhook, handler, abort_handlers.clone()).await?;
+        let server = WebhookServer::bind_with_abort(
+            webhook,
+            handler,
+            abort_handlers.clone(),
+            Some(registration.watch_topics()),
+        )
+        .await?;
         let webhook_url = server.url();
         let server = server.with_graceful_shutdown(lifecycle.clone().cancelled_owned());
 
@@ -193,6 +199,8 @@ impl HttpConsumer {
     /// If the same Runtime endpoint owns multiple topics for this handle,
     /// returns [`Error::Unsupported`] without contacting Runtime. Use
     /// [`close`](Self::close) to unregister the entire group.
+    /// After successful removal, late callbacks for this topic request a
+    /// retry without entering the handler. Already running handlers may finish.
     pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
         self.registration
             .unsubscribe(subscription, self.webhook_url.clone())
@@ -212,6 +220,9 @@ impl HttpConsumer {
 
     /// Wait until the callback server exits and report background task failure.
     ///
+    /// A permanent heartbeat rejection stops the server and reports the
+    /// original error here. Call [`Self::close`] to unregister remotely.
+    ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
     pub async fn join(&self) -> Result<()> {
@@ -223,10 +234,11 @@ impl HttpConsumer {
         self.registration.shutdown();
         let heartbeat_result = self.registration.join().await;
         let server_result = match server.take_result() {
-            Some(result) => result.map_err(server_join_error)?,
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(server_join_error(error)),
             None => Ok(()),
         };
-        server_result.and(heartbeat_result)
+        combine_cleanup_results(server_result, heartbeat_result)
     }
 
     /// Drain a submitted heartbeat, stop scheduling, unregister, and join.
@@ -490,15 +502,8 @@ mod tests {
             .replace("/eventmesh/callback", "/orders?source=mesh");
         let server = server.with_advertise_url(&public);
         let task = tokio::spawn(async move { server.await });
-        assert_eq!(
-            http.post(&public)
-                .body("topic=t&content=x")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            200
-        );
+        // Standalone servers accept notifications without any registration.
+        assert_eq!(push_ack(&public, "t").await, 1);
         task.abort();
 
         let server = WebhookServer::bind(address, |_| async { Ok(()) })
@@ -718,6 +723,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_callback_refuses_late_retries_after_unsubscribe_and_topic_change() {
+        let (client, _, runtime) = mock_runtime(0, 0).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let consumer = client
+            .consumer(
+                ConsumerOptions::new("group"),
+                WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+                [Subscription::new("orders")],
+                crate::webhook::notification_handler(move |msg| {
+                    tx.send(msg).unwrap();
+                    std::future::ready(Ok(()))
+                }),
+            )
+            .await
+            .unwrap();
+        let url = consumer.webhook_url();
+        assert_eq!(push_ack(url, "orders").await, 1);
+        rx.try_recv().unwrap();
+        consumer
+            .unsubscribe(Subscription::new("orders"))
+            .await
+            .unwrap();
+        assert_eq!(push_ack(url, "orders").await, 2);
+        consumer
+            .subscribe(Subscription::new("payments"))
+            .await
+            .unwrap();
+        assert_eq!(push_ack(url, "orders").await, 2);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(push_ack(url, "payments").await, 1);
+        assert_eq!(
+            rx.try_recv().unwrap().as_event_mesh().unwrap().topic(),
+            "payments"
+        );
+        #[cfg(feature = "cloud_events")]
+        {
+            let event = r#"{"specversion":"1.0","id":"1","type":"created","source":"urn:test","subject":"payments"}"#;
+            for (topic, expected) in [("orders", 2), ("payments", 1)] {
+                let form = [
+                    ("content", event),
+                    ("topic", topic),
+                    ("extFields", r#"{"protocoltype":"cloudevents"}"#),
+                ];
+                assert_eq!(push_form(url, &form).await, expected);
+            }
+            assert!(matches!(rx.try_recv(), Ok(crate::Message::CloudEvent(_))));
+            assert!(rx.try_recv().is_err());
+        }
+        consumer.close().await.unwrap();
+        runtime.abort();
+    }
+
+    async fn push_ack(url: &str, topic: &str) -> i64 {
+        push_form(url, &[("content", "created"), ("topic", topic)]).await
+    }
+
+    async fn push_form(url: &str, fields: &[(&str, &str)]) -> i64 {
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url)
+            .form(fields)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        response["retCode"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
     async fn managed_close_keeps_callback_running_until_unregister_finishes() {
         let unregister_entered = Arc::new(tokio::sync::Notify::new());
         let unregister_release = Arc::new(tokio::sync::Notify::new());
@@ -765,16 +845,7 @@ mod tests {
         .await
         .unwrap();
 
-        let response = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
-            .post(consumer.webhook_url())
-            .form(&[("content", "in-flight"), ("topic", "orders")])
-            .send()
-            .await
-            .expect("callback must remain available while unregister is pending");
-        assert!(response.status().is_success());
+        assert_eq!(push_ack(consumer.webhook_url(), "orders").await, 1);
         assert!(!close.is_finished());
 
         unregister_release.notify_one();
@@ -1017,6 +1088,15 @@ mod tests {
             .unwrap()
             .expect("registration must start before cancellation");
         assert!(std::net::TcpListener::bind(address).is_err());
+        // Runtime can deliver before returning its subscription response.
+        let url = format!("http://{address}/eventmesh/callback");
+        assert_eq!(
+            tokio::time::timeout(timeout, push_ack(&url, "orders"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(push_ack(&url, "payments").await, 2);
 
         startup.abort();
         assert!(matches!(startup.await, Err(error) if error.is_cancelled()));

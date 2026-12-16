@@ -69,11 +69,13 @@ use crate::{NotificationHandler, RequestHandler};
 ///
 /// The incoming command selects the handler. A missing handler stops the
 /// consumer without an ACK or reconnect. Only `REQUEST_TO_CLIENT` sends a business reply.
+/// Native replies require nonempty content. Whitespace is preserved.
 /// A CloudEvent reply with no subject inherits the current request's topic.
-/// Replies require a nonblank subject, JSON data, and
-/// `datacontenttype = application/cloudevents+json`. Integer extensions,
-/// including those inherited from a request, must fit in `i32`. Use decimal
-/// strings for wider values. Invalid replies fail delivery before the ACK.
+/// CloudEvent replies require a valid URI reference as the source, a nonblank
+/// subject, JSON data, and `datacontenttype = application/cloudevents+json`.
+/// Integer extensions, including those inherited from a request, must fit in
+/// `i32`. Use decimal strings for wider values. An unencodable reply stops the
+/// consumer without sending a reply or ACK and without reconnecting.
 #[must_use = "dropping the consumer stops TCP delivery"]
 pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
@@ -232,12 +234,15 @@ impl TcpConsumer {
 
     /// Wait for shutdown and report terminal task or transport failures.
     ///
-    /// A server redirect ends the session and reports the target in [`Error::Tcp`].
+    /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
+    /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
+    /// preserves the last error unless a delivery or heartbeat failure takes precedence.
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
     /// malformed push. A delivery with no matching handler returns
-    /// [`Error::Unsupported`]. A reply exceeding the configured event size
-    /// limit returns [`Error::InvalidArgument`]. Application errors wrapped with [`Error::handler`]
+    /// [`Error::Unsupported`]. Local encoding failures return the original error.
+    /// A reply exceeding the configured event size or the 4 MiB frame limit
+    /// returns [`Error::InvalidArgument`]. Application errors wrapped with [`Error::handler`]
     /// retain their source. Only a successful LISTEN and complete subscription replay
     /// clear the failed socket's error and reset the retry budget.
     /// A rejected or timed-out subscription or LISTEN replay returns
@@ -359,9 +364,7 @@ fn spawn_driver(
                         }
                     };
                     if let Err(error) = dispatch(&delivery, &conn, &handlers, ack).await {
-                        // Replaying cannot add a missing callback or change the
-                        // configured size limit for an oversized reply.
-                        if let DeliveryFailure::MissingHandler(error) | DeliveryFailure::InvalidReply(error) = error {
+                        if let DeliveryFailure::Permanent(error) = error {
                             if conn.is_generation_active(delivery.generation).await {
                                 break Err(error);
                             }
@@ -532,9 +535,8 @@ mod tests {
     use crate::transport::tcp::codec::TcpCodec;
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody, RedirectInfo};
 
-    use futures::SinkExt;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_stream::StreamExt;
     use tokio_util::codec::Framed;
 
     struct NoopListener;
@@ -1546,6 +1548,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redirect_during_reconnect_hello_stops_before_another_retry() {
+        let (consumer, listener, socket) = heartbeat_session(short_reconnect_policy()).await;
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            assert_eq!(
+                socket.next().await.unwrap().unwrap().header.cmd,
+                Command::HelloRequest
+            );
+            let mut header = Header::new(Command::RedirectToClient, "redirect");
+            header.seq = None;
+            let target = RedirectInfo {
+                ip: "10.0.0.8".into(),
+                port: 10001,
+            };
+            socket
+                .send(Package::new(header).with_body(PackageBody::RedirectInfo(target)))
+                .await
+                .unwrap();
+            tokio::select! {
+                result = consumer.join() => assert!(matches!(result,
+                    Err(Error::TcpRedirect { ip, port: 10001 }) if ip == "10.0.0.8"
+                )),
+                _ = listener.accept() => panic!("a redirect must terminate recovery"),
+            }
+        })
+        .await
+        .expect("a redirect during HELLO must end the session");
+    }
+
+    #[tokio::test]
+    async fn reconnect_exhaustion_retains_the_last_hello_rejection() {
+        let (consumer, listener, socket) = heartbeat_session(short_reconnect_policy()).await;
+        drop(socket);
+        let error = tokio::time::timeout(Duration::from_secs(3), async {
+            for code in [1, 2] {
+                let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+                let hello = socket.next().await.unwrap().unwrap();
+                assert_eq!(hello.header.cmd, Command::HelloRequest);
+                let mut rejection = Header::new(Command::HelloResponse, hello.header.seq.unwrap());
+                rejection.code = code;
+                rejection.desc = Some(format!("rejection {code}"));
+                socket.send(Package::new(rejection)).await.unwrap();
+            }
+            consumer.join().await.unwrap_err()
+        })
+        .await
+        .expect("two rejected handshakes must exhaust the retry budget");
+        let Error::TcpReconnect {
+            attempts: 2,
+            source,
+        } = &error
+        else {
+            panic!("unexpected reconnect error: {error}");
+        };
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            source.to_string()
+        );
+        assert!(
+            matches!(source.as_ref(), Error::Server { code: 2, message } if message == "rejection 2")
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_exhaustion_retains_the_connection_error_chain() {
+        let (consumer, listener, socket) = heartbeat_session(short_reconnect_policy()).await;
+        drop(listener);
+        drop(socket);
+        let error = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::TcpReconnect { attempts: 2, source } if matches!(source.as_ref(), Error::Io(_)))
+        );
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.source().unwrap().is::<std::io::Error>());
+    }
+
+    #[tokio::test]
     async fn listener_error_stops_when_reconnect_attempts_are_exhausted() {
         let (consumer, listener) = failing_handler_consumer(short_reconnect_policy()).await;
         drop(listener);
@@ -1649,6 +1732,10 @@ mod tests {
             !consumer.conn.is_active(),
             "reply encoding failure must stop the connection I/O task without requiring join"
         );
+        assert!(matches!(
+            consumer.join().await,
+            Err(Error::InvalidMessage(_))
+        ));
     }
 
     async fn accept_consumer(listener: &TcpListener) -> Framed<TcpStream, TcpCodec> {
@@ -2706,7 +2793,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(2), consumer.join())
             .await
             .unwrap();
-        assert!(matches!(result, Err(Error::Tcp(message)) if message.contains("10.0.0.11:10000")));
+        assert!(matches!(result, Err(Error::TcpRedirect { ip, port: 10000 }) if ip == "10.0.0.11"));
     }
 
     /// The server sends `REDIRECT_TO_CLIENT` with an `ip`/`port` body.
@@ -2763,15 +2850,9 @@ mod tests {
             "REDIRECT_TO_CLIENT should stop the receive loop promptly"
         );
 
-        match reason.unwrap() {
-            Err(Error::Tcp(message)) => {
-                assert!(
-                    message.contains("10.0.0.9:10000"),
-                    "redirect address must match"
-                );
-            }
-            other => panic!("expected TCP redirect error, got {other:?}"),
-        }
+        assert!(
+            matches!(reason.unwrap(), Err(Error::TcpRedirect { ip, port: 10000 }) if ip == "10.0.0.9")
+        );
 
         server.await.unwrap();
     }

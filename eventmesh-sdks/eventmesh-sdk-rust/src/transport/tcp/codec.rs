@@ -62,7 +62,7 @@ impl TcpCodec {
 }
 
 /// Only fully encoded frames may enter the socket queue for a caller's
-/// request or write. A local encoding failure never invalidates a session.
+/// request or write. A local encoding failure cannot leave a partial frame.
 pub(super) struct EncodedFrame(BytesMut);
 
 impl EncodedFrame {

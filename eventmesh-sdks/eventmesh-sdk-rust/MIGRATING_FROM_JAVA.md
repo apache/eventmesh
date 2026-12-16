@@ -237,7 +237,7 @@ Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_ev
 - **构造成功不代表可发布。** 原生消息接收时保留能放入 `i64` 的数值 TTL，畸形值会解码失败；
   新发布、广播和发起请求要求 TTL 为 `1..=i32::MAX` 毫秒，零或负数不表示永不过期。
   gRPC/HTTP 未设置时发送 4000 ms；TCP 未设置时交给 Runtime。gRPC 拒绝空内容，TCP 还拒绝全空白内容。
-  handler 回复不重新应用这些仅针对生产者的检查；TCP 原生回复保留空白内容，TTL 未设置时继承请求值。
+  回复有独立的校验规则。TCP 原生回复拒绝零长度正文，允许非空的纯空白正文，TTL 未设置时继承请求值。
 - **HTTP 原生属性发送范围不同。** Java HTTP 原生 producer 只组装固定字段，不发送完整业务 `prop` map；
   Rust 会将业务属性和显式内容类型编码进 `extFields`，并在缺少业务 ID 时补齐。
   原先在 Java HTTP 中未发出的业务属性，迁移后可能开始到达消费者。
@@ -550,6 +550,8 @@ Java TCP 示例中的 `msgtype=persistent` 可用 Rust 原生 builder 的 `.prop
 HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字段本身不保证消息持久化。
 
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
+CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。Java 对 JSON 高精度小数的转换可能舍入，请用十进制字符串传递精确值。
+对于 0.3 和 1.0 结构化 HTTP 回调，缺少媒体类型的显式 Base64 在 SDK 中按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
 RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
@@ -573,6 +575,12 @@ TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求
 
 gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
+同一个 `GrpcChannel` 及其克隆会拒绝第二条流占用同组同主题，改变模式也会返回 `Error::Unsupported`。
+不同连接请显式区分 IP 和 PID 的组合，否则 Runtime 可能覆盖原有流。流和 webhook 也应分组。
+更换 webhook 实例前应注销旧地址。Runtime 1.12 可能保留该地址关联的旧 IP 和 PID。
+第一次心跳返回 30 会重放注册，重放成功后若下一次心跳仍返回 30，
+`delivery_needs_verification()` 会置位，`join()` 将返回 `Error::Server { code: 30, .. }`。
+请检查消费组归属，调用 `close()` 清理残留注册，重建角色并验证实际投递。
 gRPC 心跳或重订阅遇到拒绝、无效响应或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
 调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
 gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。
@@ -606,10 +614,16 @@ gRPC 流会等待已开始的 handler，回复入队受请求超时限制。TCP 
 上述写操作失败时应检查 `join()`。TCP producer 的显式 shutdown 会取消进行中的推送 handler。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 
+HTTP 托管消费者在退订成功后会对旧主题的新投递返回 RETRY。独立服务器由应用控制主题筛选。
+心跳被永久拒绝时，`join()` 返回原始错误，托管回调服务器停止，应用仍应调用 `close()` 注销。
 HTTP 托管消费者正常关闭会等待回调结束。直接 drop 会通知 SDK 取消回调 future，已提交的操作和应用自行创建的任务不受影响。
 
 TCP 发布、广播和请求编码后的完整帧（含两个长度字段）若超过 4 MiB，Rust 会在入队前返回 `Error::InvalidArgument`。
-其他请求和连接继续工作。收到服务端重定向时，`join()` 以 `Error::Tcp` 报告目标地址，应用自行决定是否连接。
+其他请求和连接继续工作。TCP 省略缺失或空白的原生业务流水号和去重键，协议序号由 SDK 单独生成。
+SDK 发送前会编码完整回复和 ACK。任一帧无效时消费者停止，不发回复或 ACK，`join()` 返回原始错误。
+服务端重定向会产生 `Error::TcpRedirect { ip, port }`，由应用决定是否连接。
+如果重连最后一次连接或 HELLO 失败且没有更早保留的投递或心跳错误，
+`join()` 通过 `Error::TcpReconnect { attempts, source }` 报告次数和具体原因。
 
 Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`、`InvalidMessage`、`Timeout`、
 `Server { code, message }`、`ChannelClosed` 和传输错误。发布成功返回 `PublishReceipt`，不表示消费者业务已完成。

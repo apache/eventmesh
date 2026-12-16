@@ -22,10 +22,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
-use futures::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
-use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -105,6 +104,10 @@ impl ConnectionSupervisor {
             Err(_) => Err(Error::Timeout(control_timeout)),
             Ok(None) => Err(Error::Tcp("connection closed during HELLO".into())),
             Ok(Some(Err(error))) => Err(error),
+            Ok(Some(Ok(response))) if response.header.cmd == Command::RedirectToClient => {
+                Err(message::redirect_error(response.body)
+                    .unwrap_or_else(|| Error::Tcp("invalid TCP redirect during HELLO".into())))
+            }
             Ok(Some(Ok(response))) if response.header.cmd == Command::HelloResponse => {
                 if response.header.code != 0 {
                     return Err(Error::Server {
@@ -177,12 +180,7 @@ impl ConnectionSupervisor {
             }
 
             let heartbeat_failure = match reason {
-                IoExitReason::Redirect(info) => {
-                    return Err(Error::Tcp(format!(
-                        "server redirected TCP session to {}:{}",
-                        info.ip, info.port
-                    )));
-                }
+                IoExitReason::Terminal(error) => return Err(error),
                 IoExitReason::Cancelled if !self.cancel.is_cancelled() => {
                     debug!("socket closed for consumer recovery");
                     None
@@ -216,17 +214,15 @@ impl ConnectionSupervisor {
                 }));
             }
 
-            loop {
-                if attempt >= reconnect.max_retries() {
-                    warn!(
-                        attempts = attempt,
-                        "max reconnect attempts ({}) exceeded, giving up",
-                        reconnect.max_retries()
-                    );
-                    return Err(failure
-                        .unwrap_or_else(|| Error::Tcp("TCP reconnect attempts exhausted".into())));
-                }
+            // No new handshake is possible when retries are set to zero or
+            // the last socket was lost before replay could finish.
+            if attempt >= reconnect.max_retries() {
+                warn!(attempts = attempt, "TCP reconnect attempts exhausted");
+                return Err(failure
+                    .unwrap_or_else(|| Error::Tcp("TCP reconnect attempts exhausted".into())));
+            }
 
+            loop {
                 attempt += 1;
                 debug!(attempt, ?backoff, "reconnect backoff");
                 tokio::select! {
@@ -265,7 +261,16 @@ impl ConnectionSupervisor {
                         framed = new_framed;
                         break;
                     }
-                    Err(error) => warn!(attempt, %error, "reconnect attempt failed"),
+                    Err(error @ Error::TcpRedirect { .. }) => return Err(error),
+                    Err(error) => {
+                        warn!(attempt, %error, "reconnect attempt failed");
+                        if attempt == reconnect.max_retries() {
+                            return Err(failure.unwrap_or_else(|| Error::TcpReconnect {
+                                attempts: attempt,
+                                source: Box::new(error),
+                            }));
+                        }
+                    }
                 }
             }
         }

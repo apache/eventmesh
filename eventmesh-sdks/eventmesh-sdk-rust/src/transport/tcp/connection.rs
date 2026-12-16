@@ -92,14 +92,12 @@ impl InboundQueue {
     }
 }
 
-/// A handler may itself return a codec error. Only failures decoding the
-/// inbound frame should surface as such if session recovery cannot complete.
+/// Classify by where an error occurred. A codec error returned by a handler
+/// follows handler recovery, but a reply that cannot be encoded is terminal.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DeliveryFailure {
     #[error(transparent)]
-    MissingHandler(Error),
-    #[error(transparent)]
-    InvalidReply(Error),
+    Permanent(Error),
     #[error(transparent)]
     Decode(Error),
     #[error(transparent)]
@@ -109,10 +107,7 @@ pub(super) enum DeliveryFailure {
 impl DeliveryFailure {
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::MissingHandler(error)
-            | Self::InvalidReply(error)
-            | Self::Decode(error)
-            | Self::Processing(error) => error,
+            Self::Permanent(error) | Self::Decode(error) | Self::Processing(error) => error,
         }
     }
 }
@@ -401,8 +396,8 @@ impl TcpConnection {
     pub(super) async fn finish_delivery(
         &self,
         generation: u64,
-        reply: Option<Package>,
-        ack: Package,
+        reply: Option<EncodedFrame>,
+        ack: EncodedFrame,
     ) -> Result<()> {
         let deadline = deadline_after(self.control_timeout)?;
         if let Some(reply) = reply {
@@ -423,12 +418,13 @@ impl TcpConnection {
     /// timeout budget. A timeout during a write leaves delivery uncertain.
     pub async fn send_and_flush(&self, pkg: Package) -> Result<()> {
         let deadline = deadline_after(self.control_timeout)?;
-        self.send_and_flush_until(pkg, None, deadline).await
+        self.send_and_flush_until(EncodedFrame::new(pkg)?, None, deadline)
+            .await
     }
 
     async fn send_and_flush_until(
         &self,
-        pkg: Package,
+        frame: EncodedFrame,
         generation: Option<u64>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
@@ -436,7 +432,7 @@ impl TcpConnection {
         let (completion_tx, completion_rx) = oneshot::channel();
         self.enqueue_send(
             OutboundCommand::SendAndFlush {
-                frame: EncodedFrame::new(pkg)?,
+                frame,
                 completion_tx,
             },
             deadline,
@@ -609,9 +605,8 @@ mod tests {
     use crate::transport::tcp::codec::TcpCodec;
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody};
 
-    use futures::SinkExt;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
-    use tokio_stream::StreamExt;
     use tokio_util::codec::Framed;
 
     fn queued_broadcast() -> (OutboundCommand, oneshot::Receiver<Result<()>>) {
@@ -875,8 +870,8 @@ mod tests {
         let sender = tokio::spawn(async move {
             conn.finish_delivery(
                 0,
-                Some(message::package(Command::ResponseToServer)),
-                message::package(Command::RequestToClientAck),
+                Some(EncodedFrame::new(message::package(Command::ResponseToServer)).unwrap()),
+                EncodedFrame::new(message::package(Command::RequestToClientAck)).unwrap(),
             )
             .await
         });
@@ -1410,11 +1405,11 @@ mod tests {
 
         let publish = conn.io(message::package(Command::AsyncMessageToServer), timeout);
         tokio::pin!(publish);
-        assert!(futures::poll!(&mut publish).is_pending());
+        assert!(futures_util::poll!(&mut publish).is_pending());
         assert!(outbound.is_empty());
         tokio::time::advance(Duration::from_millis(60)).await;
         drop(lock);
-        assert!(futures::poll!(&mut publish).is_pending());
+        assert!(futures_util::poll!(&mut publish).is_pending());
         let _waiting_for_ack = outbound.try_recv().unwrap();
         let result = tokio::time::timeout(Duration::from_millis(45), publish)
             .await

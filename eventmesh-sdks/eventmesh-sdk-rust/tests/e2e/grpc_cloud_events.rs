@@ -48,6 +48,25 @@ impl NotificationHandler for CloudEventListener {
     }
 }
 
+async fn receive_cloud_event(
+    consumer: &GrpcStreamConsumer,
+    receiver: &mut mpsc::UnboundedReceiver<Event>,
+) -> Event {
+    // Stream subscription is asynchronous. If Runtime rejected registration,
+    // report that status instead of a secondary channel-closed error.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        match receiver.recv().await {
+            Some(event) => event,
+            None => panic!(
+                "gRPC stream ended before delivery: {:?}",
+                consumer.join().await
+            ),
+        }
+    })
+    .await
+    .expect("timed out waiting for gRPC CloudEvent delivery")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn grpc_publish_cloud_event() {
     require_runtime!();
@@ -86,10 +105,7 @@ async fn grpc_publish_cloud_event() {
         .expect("publish gRPC CloudEvent");
     assert_eq!(receipt.code, 0);
 
-    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
-        .await
-        .expect("timed out waiting for gRPC CloudEvent delivery")
-        .expect("CloudEvent handler channel closed");
+    let received = receive_cloud_event(&consumer, &mut receiver).await;
     assert_eq!(received.subject(), Some(topic.as_str()));
     assert_eq!(
         received.extension("seqnum").unwrap().to_string(),
@@ -117,10 +133,7 @@ async fn grpc_publish_cloud_event() {
         .publish(binary.clone().into())
         .await
         .unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
-        .await
-        .expect("untyped binary delivery timed out")
-        .unwrap();
+    let received = receive_cloud_event(&consumer, &mut receiver).await;
     assert_eq!(received.data(), binary.data());
     assert_eq!(received.datacontenttype(), None);
     consumer.shutdown();
@@ -158,10 +171,7 @@ async fn grpc_cloud_event_v03_preserves_version_and_schema() {
         .publish(event.clone().into())
         .await
         .unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
-        .await
-        .expect("gRPC CloudEvent 0.3 delivery timed out")
-        .expect("CloudEvent handler channel closed");
+    let received = receive_cloud_event(&consumer, &mut receiver).await;
     consumer.shutdown();
     consumer.join().await.unwrap();
     assert_eq!(received.specversion(), SpecVersion::V03);
@@ -267,10 +277,7 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
         .publish(event.into())
         .await
         .expect("publish original CloudEvent");
-    let mut received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
-        .await
-        .expect("original CloudEvent delivery timed out")
-        .expect("CloudEvent handler channel closed");
+    let mut received = receive_cloud_event(&consumer, &mut receiver).await;
     assert_eq!(received.subject(), Some(source_topic.as_str()));
     received.set_subject(Some(destination_topic.clone()));
     received.set_id("after-forwarding");

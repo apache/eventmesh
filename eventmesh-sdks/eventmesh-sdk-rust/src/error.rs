@@ -32,7 +32,7 @@ pub enum TcpReplayOperation {
         /// Topic of the subscription that failed.
         topic: String,
     },
-    /// Resume deliveries after restoring all subscriptions.
+    /// Start listening before restoring subscriptions.
     Listen,
 }
 
@@ -104,6 +104,28 @@ pub enum Error {
     /// A TCP transport error.
     #[error("tcp error: {0}")]
     Tcp(String),
+
+    /// The server redirected this TCP session. The SDK does not follow redirects.
+    #[cfg(feature = "tcp")]
+    #[error("server redirected TCP session to {ip}:{port}")]
+    TcpRedirect {
+        /// Server-advertised target address.
+        ip: String,
+        /// Server-advertised target port.
+        port: u16,
+    },
+
+    /// TCP recovery exhausted its retries while connecting or exchanging HELLO.
+    /// An earlier delivery or heartbeat failure takes precedence when available.
+    #[cfg(feature = "tcp")]
+    #[error("TCP reconnect failed after {attempts} attempts: {source}")]
+    TcpReconnect {
+        /// Reconnect attempts since the last fully restored session.
+        attempts: usize,
+        /// Error from the last connection or HELLO attempt.
+        #[source]
+        source: Box<Error>,
+    },
 
     /// A TCP consumer could not restore its subscriptions after reconnect.
     #[cfg(feature = "tcp")]

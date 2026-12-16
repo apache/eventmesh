@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::handler::Handlers;
 use crate::message::{Message, PublishReceipt};
 use crate::transport::task::BackgroundTask;
-use crate::transport::tcp::connection::TcpConnection;
+use crate::transport::tcp::connection::{DeliveryFailure, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
@@ -44,6 +44,8 @@ use crate::NotificationHandler;
 /// [`TcpConfig::with_max_event_size`] content limit and the 4 MiB frame limit
 /// before queueing. Exceeding either returns [`Error::InvalidArgument`]
 /// without interrupting other requests or closing the socket.
+/// Native messages omit blank sequence numbers and unique IDs from the
+/// wire header and body.
 ///
 /// A producer handler receives unmatched responses as notifications. A
 /// successful notification sends an ACK without sending another reply.
@@ -84,9 +86,9 @@ impl TcpProducer {
     /// native property or CloudEvent extension. A forwarded CloudEvent keeps
     /// this extension. A forwarded native message requires an explicit value.
     ///
-    /// CloudEvents require a nonblank subject, JSON data and
-    /// `datacontenttype = application/cloudevents+json`. Text and byte
-    /// payloads must contain a complete JSON document. Use
+    /// CloudEvents require a valid URI reference as the source, a nonblank
+    /// subject, JSON data and `datacontenttype = application/cloudevents+json`.
+    /// Text and byte payloads must contain a complete JSON document. Use
     /// `serde_json::json!("created")` for a JSON string value. Integer
     /// extensions must fit in `i32`. Use decimal strings for wider values.
     /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
@@ -180,13 +182,13 @@ impl TcpProducer {
         let connection = self.conn.clone();
         let shutdown = self.response_shutdown.clone();
         *task = Some(BackgroundTask::new(tokio::spawn(async move {
-            loop {
+            let result = loop {
                 let delivery = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => break,
+                    _ = shutdown.cancelled() => break Ok(()),
                     delivery = inbound.recv() => match delivery {
                         Some(delivery) => delivery,
-                        None => break,
+                        None => break Ok(()),
                     },
                 };
                 if delivery.package.header.cmd != Command::ResponseToClient {
@@ -194,18 +196,24 @@ impl TcpProducer {
                 }
                 let handled = tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => break,
+                    _ = shutdown.cancelled() => break Ok(()),
                     result = dispatch(&delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
                 };
                 if let Err(error) = handled {
+                    if let DeliveryFailure::Permanent(error) = error {
+                        if connection.is_generation_active(delivery.generation).await {
+                            break Err(error);
+                        }
+                        continue;
+                    }
                     warn!(%error, "publisher push delivery failed, recovering without ACK");
                     connection
                         .request_reconnect(delivery.generation, error)
                         .await;
                 }
-            }
+            };
             connection.shutdown().await;
-            Ok(())
+            result
         })));
         Ok(())
     }
@@ -223,7 +231,9 @@ impl TcpProducer {
     }
 
     /// Await terminal transport/handler errors without losing them on cancellation.
-    /// A server redirect ends the session and reports the target in [`Error::Tcp`].
+    /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
+    /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
+    /// preserves the last error unless a delivery or heartbeat failure takes precedence.
     /// If a pushed response cannot be decoded and reconnect is disabled or
     /// exhausted, this returns the original decoding error. Application
     /// failures wrapped with [`Error::handler`] also retain their source.

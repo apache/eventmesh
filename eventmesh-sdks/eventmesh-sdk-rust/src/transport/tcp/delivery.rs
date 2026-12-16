@@ -19,8 +19,9 @@
 
 use std::panic::AssertUnwindSafe;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
+use super::codec::EncodedFrame;
 use super::connection::{DeliveryFailure, InboundPackage, TcpConnection};
 use super::frame::Command;
 use super::message;
@@ -196,7 +197,7 @@ pub(super) async fn dispatch(
     } else {
         DeliveryType::Async
     };
-    check_handler(handlers.only(), kind).map_err(DeliveryFailure::MissingHandler)?;
+    check_handler(handlers.only(), kind).map_err(DeliveryFailure::Permanent)?;
     let handled = AssertUnwindSafe(async {
         if kind == DeliveryType::Sync {
             let request = RequestMetadata::from(&message);
@@ -227,30 +228,26 @@ pub(super) async fn dispatch(
         )
         .into());
     }
+    // Validate and encode both frames before queueing either. A new socket
+    // cannot fix an invalid reply or a frame exceeding the protocol limit.
     let reply = match reply {
         Some((mut reply, request)) => {
-            inherit_request_metadata(&mut reply, request)?;
-            // A new socket cannot make an oversized reply acceptable. Report
-            // this through join() before writing either the reply or its ACK.
-            let package = message::encode_outbound(
+            inherit_request_metadata(&mut reply, request).map_err(DeliveryFailure::Permanent)?;
+            let frame = message::encode_outbound(
                 &reply,
                 Command::ResponseToServer,
                 connection.max_event_size(),
             )
-            .map_err(|error| match error {
-                Error::InvalidArgument(_) => DeliveryFailure::InvalidReply(error),
-                _ => DeliveryFailure::Processing(error),
-            })?;
-            Some(package)
+            .and_then(EncodedFrame::new)
+            .map_err(DeliveryFailure::Permanent)?;
+            Some(frame)
         }
         None => None,
     };
+    let ack = EncodedFrame::new(message::ack(ack, &delivery.package))
+        .map_err(DeliveryFailure::Permanent)?;
     connection
-        .finish_delivery(
-            delivery.generation,
-            reply,
-            message::ack(ack, &delivery.package),
-        )
+        .finish_delivery(delivery.generation, reply, ack)
         .await
         .map_err(DeliveryFailure::Processing)
 }

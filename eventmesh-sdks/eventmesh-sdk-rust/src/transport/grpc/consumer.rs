@@ -52,7 +52,7 @@ use crate::transport::task::{combine_cleanup_results, BackgroundTask};
 use crate::{DeliveryType, NotificationHandler, RequestHandler};
 
 fn encode_message(
-    message: &Message,
+    message: Message,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
@@ -85,6 +85,9 @@ fn encode_message(
 ///
 /// Subscribe requests use the open stream. Unsubscribing ends the stream.
 /// Use separate consumers for topics that need independent lifecycles.
+/// Opening or extending a stream fails with [`Error::Unsupported`] if another
+/// stream on the same [`GrpcChannel`] or one of its clones owns the group
+/// and topic. Changing the delivery mode does not avoid this conflict.
 ///
 /// With `cloud_events` enabled, deliveries preserve CloudEvents 0.3 and 1.0
 /// versions. Unknown versions stop the stream with [`Error::Unsupported`].
@@ -307,6 +310,9 @@ impl GrpcStreamConsumer {
     }
 
     /// Signal the stream driver and heartbeat task to stop.
+    /// Wait for [`join`](Self::join) before opening a replacement stream.
+    /// Any concurrent unsubscribe must also finish or be dropped. A timed-out
+    /// or cancelled request may still reach Runtime after local shutdown.
     pub fn shutdown(&self) {
         self.subscriptions.shutdown.cancel();
     }
@@ -331,7 +337,7 @@ impl GrpcStreamConsumer {
     pub async fn join(&self) -> Result<()> {
         let mut driver = self.driver_handle.lock().await;
         driver.wait().await;
-        self.subscriptions.shutdown.cancel();
+        self.subscriptions.stop_stream();
         let mut heartbeat = self.heartbeat_handle.lock().await;
         heartbeat.wait().await;
         // No awaits after consuming either result: cancellation while waiting
@@ -345,7 +351,7 @@ impl GrpcStreamConsumer {
 
 impl Drop for GrpcStreamConsumer {
     fn drop(&mut self) {
-        self.subscriptions.shutdown.cancel();
+        self.subscriptions.stop_stream();
     }
 }
 
@@ -424,6 +430,9 @@ impl GrpcWebhookConsumer {
     /// change leaves the restart outcome uncertain. This includes registration
     /// replay and cleanup. Validation errors (6 and 7) and subscription ACL
     /// failures (20) precede registry changes and do not set this flag.
+    /// The flag is also set when Runtime still requests registration (status 30)
+    /// after accepting a webhook replay. Check for an old registration with
+    /// the same URL and a different client identity.
     ///
     /// If true, verify actual delivery for each expected topic and callback.
     /// This flag stays set for the handle's lifetime because successful retries
@@ -505,6 +514,9 @@ impl GrpcWebhookConsumer {
     ///
     /// A Runtime refusal, permanent gRPC status (such as permission denied)
     /// or invalid response during heartbeat or replay ends the task.
+    /// Status 30 triggers a replay. If Runtime accepts that replay but the
+    /// very next heartbeat gets status 30 again, this returns [`Error::Server`]
+    /// with code 30. Verify group ownership before cleaning up with [`Self::close`].
     /// Transient transport failures and timeouts retry on the next tick.
     ///
     /// Cancelling this wait preserves task ownership and pending results. Call
@@ -604,8 +616,9 @@ fn spawn_stream_driver<
         }
         // Preserve a specific handler failure over a generic disconnect.
         if remote_eof && result.is_ok() {
-            return subscriptions.check_stream_eof().await;
+            result = subscriptions.check_stream_eof().await;
         }
+        subscriptions.stop_stream();
         result
     })
 }
@@ -642,7 +655,7 @@ async fn handle_one<
         }
         DeliveryType::Sync => {
             let reply = listener.handlers.requests.handle_request(message).await?;
-            let event = build_reply(&reply, metadata, &config, options.reply_producer_group())?;
+            let event = build_reply(reply, metadata, &config, options.reply_producer_group())?;
             let timeout = config.request_timeout();
             tokio::time::timeout(timeout, reply_tx.send(event))
                 .await
@@ -700,24 +713,27 @@ impl From<&PbCloudEvent> for ReplyMetadata {
 /// attributes can be inherited from the request. Client identity and
 /// authentication always come from this consumer's configuration.
 pub(crate) fn build_reply(
-    reply: &Message,
+    reply: Message,
     metadata: ReplyMetadata,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
+    #[cfg(feature = "cloud_events")]
+    let metadata = {
+        let mut metadata = metadata;
+        if let Message::CloudEvent(event) = &reply {
+            // A fresh reply can inherit the topic, but a native request's
+            // business properties must never replace CloudEvent fields.
+            metadata.properties.retain(|(key, _)| {
+                key == crate::common::ProtocolKey::SUBJECT
+                    || !crate::transport::validation::is_cloud_event_field(event, key)
+            });
+        }
+        metadata
+    };
     let mut event = encode_message(reply, config, producer_group)?;
     event.attributes.extend(metadata.route);
     for (key, value) in metadata.properties {
-        #[cfg(feature = "cloud_events")]
-        if let Message::CloudEvent(reply) = reply {
-            // A fresh reply can inherit the topic, but a native request's
-            // business properties must never replace CloudEvent fields.
-            if key != crate::common::ProtocolKey::SUBJECT
-                && crate::transport::validation::is_cloud_event_field(reply, &key)
-            {
-                continue;
-            }
-        }
         if let std::collections::hash_map::Entry::Vacant(entry) = event.attributes.entry(key) {
             crate::transport::validate_extension_name(entry.key())?;
             entry.insert(value);
@@ -750,7 +766,7 @@ mod tests {
             .data("text/plain", "pong")
             .build()
             .unwrap();
-        let mut request = codec::from_cloudevent(&event, &config(), "requester").unwrap();
+        let mut request = codec::from_cloudevent(event, &config(), "requester").unwrap();
         request.attributes.insert(
             ProtocolKey::DATA_CONTENT_TYPE.into(),
             crate::proto_gen::attr_str("application/order+json"),
@@ -759,17 +775,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            build_reply(&reply, (&request).into(), &config(), "replies"),
+            build_reply(reply.clone(), (&request).into(), &config(), "replies"),
             Err(Error::InvalidMessage(_))
         ));
         let Message::CloudEvent(event) = &mut reply else {
             panic!("expected a CloudEvent");
         };
         event.set_datacontenttype(Some("text/plain"));
-        let wire = build_reply(&reply, (&request).into(), &config(), "replies").unwrap();
+        let kind = reply.kind();
+        let wire = build_reply(reply, (&request).into(), &config(), "replies").unwrap();
         assert_eq!(
             codec::decode_request_reply(wire.clone()).unwrap().kind(),
-            reply.kind()
+            kind
         );
         assert_eq!(codec::get_text_data(wire.data).unwrap(), "pong");
     }
@@ -779,7 +796,7 @@ mod tests {
         let config = Arc::new(config());
         let timeout = config.request_timeout();
         let message = Message::from(EventMeshMessage::new("orders", "request").unwrap());
-        let request = encode_message(&message, &config, "producer").unwrap();
+        let request = encode_message(message.clone(), &config, "producer").unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(request.clone()).await.unwrap();
         let listener = Arc::new(StreamHandler {
@@ -803,7 +820,7 @@ mod tests {
     #[test]
     fn public_message_rejects_unknown_protocol() {
         let mut wire = codec::from_event_mesh_message(
-            &EventMeshMessage::new("orders", "created").unwrap(),
+            EventMeshMessage::new("orders", "created").unwrap(),
             &config(),
             "producer",
         )
@@ -826,7 +843,7 @@ mod tests {
     #[test]
     fn native_reply_sequence_belongs_to_the_reply_even_with_an_http_request_alias() {
         let mut request = codec::from_event_mesh_message(
-            &EventMeshMessage::new("orders", "request").unwrap(),
+            EventMeshMessage::new("orders", "request").unwrap(),
             &config(),
             "producer",
         )
@@ -842,7 +859,7 @@ mod tests {
             .build()
             .unwrap();
         let mut wire =
-            build_reply(&reply.into(), (&request).into(), &config(), "responder").unwrap();
+            build_reply(reply.into(), (&request).into(), &config(), "responder").unwrap();
         assert!(!wire.attributes.contains_key("bizseqno"));
         // Older or foreign responders may still echo the request alias.
         wire.attributes
@@ -864,7 +881,7 @@ mod tests {
     #[test]
     fn native_reply_restores_routing_without_inheriting_sender_credentials() {
         let mut request = codec::from_event_mesh_message(
-            &EventMeshMessage::new("orders", "request").unwrap(),
+            EventMeshMessage::new("orders", "request").unwrap(),
             &config(),
             "producer",
         )
@@ -898,7 +915,7 @@ mod tests {
         );
 
         let reply = build_reply(
-            &Message::from(EventMeshMessage::new("orders", "reply").unwrap()),
+            Message::from(EventMeshMessage::new("orders", "reply").unwrap()),
             (&request).into(),
             &config(),
             "reply-group",
@@ -921,7 +938,7 @@ mod tests {
     #[test]
     fn native_reply_preserves_ttl_outside_publish_range() {
         let request = codec::from_event_mesh_message(
-            &EventMeshMessage::new("orders", "request").unwrap(),
+            EventMeshMessage::new("orders", "request").unwrap(),
             &config(),
             "producer",
         )
@@ -933,7 +950,7 @@ mod tests {
             .build()
             .unwrap();
         let reply =
-            build_reply(&message.into(), (&request).into(), &config(), "reply-group").unwrap();
+            build_reply(message.into(), (&request).into(), &config(), "reply-group").unwrap();
         let decoded = codec::to_event_mesh_message(reply).unwrap();
         assert_eq!(decoded.ttl_millis(), Some(i64::from(i32::MAX) + 1));
         assert_eq!(decoded.content(), "reply");
@@ -1094,7 +1111,7 @@ mod tests {
             .extension("tenant", "store")
             .build()
             .unwrap();
-        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
+        let wire = codec::from_cloudevent(request.clone(), &config(), "producer").unwrap();
         let Some(Message::CloudEvent(delivered)) =
             codec::decode_stream_frame(wire.clone(), false).unwrap()
         else {
@@ -1117,7 +1134,7 @@ mod tests {
             .build()
             .unwrap();
         let fresh = build_reply(
-            &reply.clone().into(),
+            reply.clone().into(),
             (&wire).into(),
             &config(),
             "reply-group",
@@ -1134,7 +1151,7 @@ mod tests {
         reply.set_extension("statuscode", "approved");
         reply.set_extension("responsemessage", "done");
         let marked = build_reply(
-            &reply.clone().into(),
+            reply.clone().into(),
             (&wire).into(),
             &config(),
             "reply-group",
@@ -1171,7 +1188,7 @@ mod tests {
             .data_with_schema("text/plain", "https://example.org/request", "ping")
             .build()
             .unwrap();
-        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
+        let wire = codec::from_cloudevent(request, &config(), "producer").unwrap();
         let reply = EventBuilderV10::new()
             .id("reply")
             .source("urn:orders")
@@ -1180,7 +1197,7 @@ mod tests {
             .build()
             .unwrap();
         let result = build_reply(
-            &reply.clone().into(),
+            reply.clone().into(),
             (&wire).into(),
             &config(),
             "reply-group",
@@ -1191,8 +1208,8 @@ mod tests {
 
         let mut request = reply.clone();
         request.set_extension("schemaurl", "business");
-        let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
-        let result = build_reply(&reply.into(), (&wire).into(), &config(), "reply-group").unwrap();
+        let wire = codec::from_cloudevent(request, &config(), "producer").unwrap();
+        let result = build_reply(reply.into(), (&wire).into(), &config(), "reply-group").unwrap();
         assert_eq!(
             crate::proto_gen::attr_as_str(&result.attributes["schemaurl"]),
             "business"
@@ -1214,7 +1231,7 @@ mod tests {
             .expect("build event");
         let original = Message::CloudEvent(event);
         let mut request =
-            encode_message(&original, &config(), "producer").expect("encode CloudEvent request");
+            encode_message(original, &config(), "producer").expect("encode CloudEvent request");
         request.attributes.insert(
             "correlation99id".into(),
             crate::proto_gen::attr_str("request-7"),
@@ -1233,7 +1250,7 @@ mod tests {
         for key in ["token", "passwd"] {
             assert!(delivery.extension(key).is_none());
         }
-        let reply = build_reply(&decoded, (&request).into(), &config(), "reply-group")
+        let reply = build_reply(decoded, (&request).into(), &config(), "reply-group")
             .expect("encode reply");
         assert!(!reply.attributes.contains_key("token"));
         assert_eq!(

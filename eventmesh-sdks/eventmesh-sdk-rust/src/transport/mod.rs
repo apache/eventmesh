@@ -57,7 +57,7 @@ mod forwarding_tests {
             .build()
             .unwrap();
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
-        let grpc = grpc::codec::from_event_mesh_message(&message, &config, "group").unwrap();
+        let grpc = grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
         let http: HashMap<_, _> = http::codec::encode_publish(&message, "group")
             .into_iter()
             .collect();
@@ -119,7 +119,8 @@ mod forwarding_tests {
             .into_event_mesh()
             .unwrap();
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
-        let forwarded = grpc::codec::from_event_mesh_message(&message, &config, "group").unwrap();
+        let forwarded =
+            grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
         let tcp =
             tcp::message::build_message_package(&message, tcp::frame::Command::ResponseToServer)
                 .unwrap();
@@ -166,7 +167,7 @@ mod forwarding_tests {
             .build()
             .unwrap();
         let mut wire =
-            grpc::codec::from_event_mesh_message(&original, &source_config, "source-group")
+            grpc::codec::from_event_mesh_message(original.clone(), &source_config, "source-group")
                 .unwrap();
         wire.attributes
             .insert("token".into(), crate::proto_gen::attr_str("source-token"));
@@ -244,7 +245,7 @@ mod forwarding_tests {
             .with_identity(identity)
             .with_credentials(credentials);
         let forwarded = grpc::codec::from_event_mesh_message(
-            &received,
+            received.clone(),
             &destination_config,
             "destination-group",
         )
@@ -370,7 +371,7 @@ mod ttl_tests {
             }
             "grpc" => {
                 let message = EventMeshMessage::new("orders", "payload")?;
-                let mut wire = grpc::codec::from_event_mesh_message(&message, &config(), "group")?;
+                let mut wire = grpc::codec::from_event_mesh_message(message, &config(), "group")?;
                 wire.attributes.remove("ttl");
                 for (key, value) in properties {
                     wire.attributes.insert(key, attr_str(value));
@@ -396,7 +397,8 @@ mod ttl_tests {
         let extensions: HashMap<String, String> =
             serde_json::from_str(http_fields.get("extFields").unwrap()).unwrap();
         assert!(!extensions.contains_key("ttl"));
-        let grpc_wire = grpc::codec::from_event_mesh_message(message, &config(), "group").unwrap();
+        let grpc_wire =
+            grpc::codec::from_event_mesh_message(message.clone(), &config(), "group").unwrap();
         assert_eq!(attr_as_str(&grpc_wire.attributes["ttl"]), expected);
 
         let tcp_wire =

@@ -1,6 +1,6 @@
 # Rust SDK examples
 
-Each example is a small executable with one responsibility. The network examples use the default EventMesh ports and the topic `test-topic-rust-sdk`; start a compatible runtime before running them.
+Start a compatible Runtime on the default EventMesh ports before running the network examples. Notification examples use `test-topic-rust-sdk`.
 
 | Transport | Example | What it demonstrates | Command |
 | --- | --- | --- | --- |
@@ -27,7 +27,13 @@ For a CloudEvent producer, start a matching consumer with CloudEvent decoding en
 - TCP uses `cargo run --example tcp_consumer --features tcp,cloud_events`.
 - Managed HTTP uses `cargo run --example http_consumer_server --features http-server,cloud_events`.
 
-Run a consumer first, then run its corresponding producer. The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint); they advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime.
+For notifications, run a consumer first, then its corresponding producer.
+
+Run `grpc_request_reply` or `tcp_request_reply` on its own with RocketMQ. Each starts its own responder and prints `reply: pong`. Create `rust-sdk-grpc-requests` or `rust-sdk-tcp-requests` first if your broker requires explicit topic creation. These examples use separate request topics and groups so a notification consumer cannot take a request. TCP waits 45 seconds for route refresh.
+
+The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime.
+
+The offline `migrate_v1` example prints `1 migrated, 11 quarantined`. It keeps both valid-looking and malformed legacy `application/protobuf` records for manual conversion. See the [migration guide](../MIGRATION.md) before replaying any stored data.
 
 The built-in server listens on the advertised URL path unless `with_local_path` sets a different proxy target.
 

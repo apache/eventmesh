@@ -79,10 +79,17 @@ async fn tcp_request_reply_roundtrip() {
     let_tcp_subscription_settle().await;
 
     let producer = tcp_producer().await;
+    // A migrated record can carry blank IDs. Sending them to RocketMQ as
+    // user properties would reject this request before it reaches the handler.
+    let request = EventMeshMessage::builder()
+        .topic(&topic)
+        .content("ping")
+        .biz_seq_no(" ")
+        .unique_id("")
+        .build()
+        .unwrap();
     let reply = producer
-        .request_reply(Message::from(
-            EventMeshMessage::new(&topic, "ping").unwrap(),
-        ))
+        .request_reply(request.into())
         .await
         .expect("TCP request/reply");
     producer.shutdown().await;

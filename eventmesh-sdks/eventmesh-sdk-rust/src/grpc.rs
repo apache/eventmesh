@@ -34,6 +34,11 @@ pub use crate::transport::grpc::{GrpcProducer, GrpcStreamConsumer, GrpcWebhookCo
 /// can stall responses to unrelated publish and heartbeat requests.
 /// Call [`GrpcChannel::connect`] separately for producers and busy stream
 /// consumers when they need independent progress.
+///
+/// A channel and its clones share a client identity. Only one stream may
+/// own a given consumer group and topic on that channel, across all delivery
+/// modes. Separate connections do not share this check. Use distinct client
+/// identities (IP and PID) for peers consuming the same group and topic.
 #[derive(Clone)]
 pub struct GrpcChannel {
     config: GrpcConfig,
@@ -42,6 +47,7 @@ pub struct GrpcChannel {
 
 impl GrpcChannel {
     /// Validate `config` and open an independent connection on the current Tokio runtime.
+    /// The ten-second connection timeout includes name resolution.
     pub async fn connect(config: GrpcConfig) -> Result<Self> {
         let inner = ChannelClient::connect(&config).await?;
         Ok(Self { config, inner })

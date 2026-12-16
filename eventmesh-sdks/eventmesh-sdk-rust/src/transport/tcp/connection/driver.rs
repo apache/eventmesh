@@ -20,10 +20,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
-use tokio_stream::StreamExt;
 use tokio_util::codec::{Encoder, Framed};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -32,7 +31,7 @@ use crate::config::TcpConfig;
 use crate::error::Error;
 
 use super::super::codec::TcpCodec;
-use super::super::frame::{Command, Package, PackageBody, RedirectInfo};
+use super::super::frame::{Command, Package};
 use super::super::message;
 use super::dispatcher::{OutboundCommand, PendingKey, RpcDispatcher};
 use super::supervisor::{ConnectionState, SocketPhase};
@@ -46,7 +45,7 @@ pub(super) enum IoExitReason {
     ServerClosed,
     SlowConsumer,
     HeartbeatFailed(Error),
-    Redirect(RedirectInfo),
+    Terminal(Error),
 }
 
 /// The supervisor retains these channels across socket generations.
@@ -202,11 +201,9 @@ impl SocketDriver<'_> {
         // particular, EOF may immediately follow a redirect.
         match package.header.cmd {
             Command::RedirectToClient => {
-                return Some(match package.body {
-                    PackageBody::RedirectInfo(info) if !info.ip.is_empty() && info.port != 0 => {
-                        IoExitReason::Redirect(info)
-                    }
-                    _ => {
+                return Some(match message::redirect_error(package.body) {
+                    Some(error) => IoExitReason::Terminal(error),
+                    None => {
                         warn!("invalid TCP redirect");
                         IoExitReason::IoError
                     }

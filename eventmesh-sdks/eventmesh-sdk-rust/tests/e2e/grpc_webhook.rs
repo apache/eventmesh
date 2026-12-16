@@ -45,12 +45,20 @@ async fn register_webhook(topic: &str, url: &str) -> GrpcWebhookConsumer {
     loop {
         match webhook.subscribe([Subscription::new(topic)], url).await {
             Ok(()) => break,
-            Err(error) if Instant::now() < deadline => {
+            Err(error @ Error::Server { code: 17, .. }) => {
+                // This test owns a unique group and topic. Runtime may have
+                // recorded the subscription before the broker restart failed.
+                webhook
+                    .unsubscribe([Subscription::new(topic)], url)
+                    .await
+                    .expect("remove failed webhook registration before retry");
+                assert!(Instant::now() < deadline, "register gRPC webhook: {error}");
                 tracing::debug!(%error, "gRPC webhook registration is waiting for runtime routes");
-                tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            Err(Error::Timeout(_)) if Instant::now() < deadline => {}
             Err(error) => panic!("register gRPC webhook: {error}"),
         }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let_stream_settle().await;
     webhook

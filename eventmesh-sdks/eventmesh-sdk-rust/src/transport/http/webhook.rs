@@ -38,21 +38,47 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::transport::http::codec::{parse_push_body, WebhookReply};
+use crate::transport::http::consumer::CallbackTopics;
 use crate::webhook::NotificationHandler;
+use crate::Message;
 
 /// Shared state for the webhook handler, holding the message listener.
 pub(crate) struct WebhookState<L: NotificationHandler> {
     listener: L,
     abort_handlers: CancellationToken,
+    topics: Option<CallbackTopics>,
 }
 
 impl<L: NotificationHandler> WebhookState<L> {
     /// Create state wrapping the given listener.
-    pub(crate) fn new(listener: L, abort_handlers: CancellationToken) -> Self {
+    pub(crate) fn new(
+        listener: L,
+        abort_handlers: CancellationToken,
+        topics: Option<CallbackTopics>,
+    ) -> Self {
         Self {
             listener,
             abort_handlers,
+            topics,
         }
+    }
+
+    fn accepts(&self, form_topic: Option<&str>, message: &Message) -> bool {
+        let Some(topics) = &self.topics else {
+            // Standalone servers have no registration to check.
+            return true;
+        };
+        let topic = match message {
+            Message::EventMesh(message) => Some(message.topic()),
+            #[cfg(feature = "cloud_events")]
+            Message::CloudEvent(event) => {
+                use cloudevents::AttributesReader;
+                event.subject()
+            }
+        };
+        topic.is_some_and(|topic| {
+            form_topic.is_none_or(|field| field == topic) && topics.borrow().contains_key(topic)
+        })
     }
 }
 
@@ -95,6 +121,10 @@ impl WebhookHandler {
                 return Json(WebhookReply::retry("message decode error")).into_response();
             }
         };
+
+        if !state.accepts(push_body.topic.as_deref(), &msg) {
+            return Json(WebhookReply::retry("topic is not subscribed")).into_response();
+        }
 
         debug!("webhook received a message");
 

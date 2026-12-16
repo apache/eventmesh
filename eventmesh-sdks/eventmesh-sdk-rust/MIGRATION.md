@@ -198,17 +198,22 @@ async fn main() -> eventmesh::Result<()> {
 | `get_prop(...) -> Option<&String>` | `get_prop(...) -> Option<&str>` |
 | `remove_prop_if_present` | `message.remove_prop(key) -> Option<String>` 返回原值，其他属性、创建时间、业务 ID、TTL 和投递上下文不变 |
 | 直接 serde 序列化/反序列化 `EventMeshMessage` | 不再实现 serde；持久化或接口交换使用应用自己的 DTO，协议序列化交给 SDK |
-| 未填业务 ID | 仍可省略，由传输编码补齐；需要稳定幂等键时继续显式传入 ID |
+| 未填或全空白的业务 ID | gRPC 和 HTTP 生成新值，TCP 从帧头和正文中省略。需要稳定幂等键时请显式设置 |
 
 在 SDK 根目录运行 `cargo run --example migrate_v1`，无需启用传输 feature 或启动 Runtime。
 [迁移示例](examples/migrate_v1.rs) 用应用 DTO 读取 1.9 原生消息 JSON，核对顶层和 `prop` 中的 ID，
 提取 TTL 和内容类型，单独保存旧 `createTime` 和投递信息。示例将 `order_id` 映射为 `orderid`，
 请按业务约定调整。空白主题、缺失正文、字段冲突和未映射属性等异常记录会连同原文及原因隔离。
 
+示例应输出 `1 migrated, 11 quarantined`。旧版 `application/protobuf` 正文属于 `Any.value`。
+即使这些字节恰好能解码成完整的 `Any`，也会改变接收端读到的值。示例将此类记录全部隔离。
+如需重放，按原约定构造 `Any`，把旧正文的完整 UTF-8 字节写入 `value`，再序列化整个 `Any`。
+序列化结果无法表示为 UTF-8 时，请用支持二进制的 CloudEvent 并先验证接收端。核对时逐字节比较原值。
+
 topic 不能为空白，builder 必须提供 content，但构造阶段允许空字符串。
 新原生发布、广播和请求在发送阶段进一步验证。gRPC 拒绝空内容，TCP 拒绝空白内容。
 HTTP 表单可以编码空字符串，但 RocketMQ 会拒绝零长度正文。应用应处理 `Error::Server`。
-这些发布限制不重新施加在 handler 回复上。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
+回复有独立的校验规则。TCP 原生回复拒绝零字节正文，允许非零长度的纯空白正文。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
 `datacontenttype`，此时 `data_content_type()` 返回 `None`。需要传递媒体类型时可选用 gRPC，或与消费方明确约定业务字段。
 
 Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的小写 ASCII 字母和数字组合。
@@ -361,6 +366,12 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
 - `open()` 建立流、`subscribe()` 入队请求，都不等待 Runtime 接受订阅。
   驱动收到的订阅或回复拒绝通过 `join()` 返回 `Error::Server`。仅有 `uniqueid` 的业务消息也会投递。
   若心跳和流驱动同时失败，`Error::Cleanup` 的 `operation` 和 `shutdown` 分别保留两项错误。
+- 默认身份使用本机 IP 和进程 PID。同一个 `GrpcChannel` 及其克隆上，同组同主题只能有一条流。
+  即使模式不同，重复开流或追加冲突主题也会得到 `Error::Unsupported`。替换旧流前应等待退订和 `join()` 完成。
+  正在执行的退订会保留本地主题，直到操作结束或 future 被丢弃。被取消或超时的退订仍有可能在远端迟到生效。
+  独立连接无法互相检查。用相同身份建第二条流可能覆盖第一条流，旧流却仍然存活。
+  需要同时接收广播时，给独立连接配置不同的 `Identity::with_process_id` 或 `with_ip`。
+  同一主题上的流和 webhook 应使用不同的消费组。
 - Runtime 1.12.0 可能因同组、同主题、同模式的其他实例退订而关闭本流。
   意外 EOF 会让 `join()` 返回 `Error::ChannelClosed`。主动关闭或成功退订仍正常结束。
   由应用协调同组实例，显式重建流、订阅并验证实际收件。
@@ -514,7 +525,10 @@ gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文
 原生消息的保留属性禁写规则与 CloudEvent 标准属性/扩展是两个层次，不要把整个 CloudEvent 拆进原生 `props`。
 
 三个协议中，标为 JSON 的字符串或字节必须是完整 JSON 文档。用 `serde_json::json!("hello")` 表达字符串值。
-转发时空白、键顺序和重复键可能变化。gRPC 能保留无媒体类型的二进制数据。
+转发时空白、键顺序和重复键可能变化。Java Runtime 往返 JSON 时还可能舍入高精度小数，精确金额请使用十进制字符串。
+CloudEvent 的 `source` 需要合法的 URI 引用，可使用 `/orders`，空格应写为 `%20`。
+gRPC 能保留无媒体类型的二进制数据。HTTP 回调解码器收到显式 Base64 且未声明媒体类型的 0.3 或 1.0 事件时，
+保留 `Data::Binary` 和缺省媒体类型。Runtime 可能在生成回调前改写正文，请通过 gRPC 传输需要逐字节保真的数据。
 TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents+json` 以及合法 JSON 数据。
 任意字节请约定 JSON 包装方式，或改用支持二进制的 gRPC CloudEvents。
 参见 [TCP CloudEvents 示例](examples/tcp/producer_cloud_events.rs)。
@@ -547,6 +561,11 @@ Runtime 重启的是整个消费组。修改 B 失败时，即使 A 仍处于已
 Runtime 1.12 退订可能影响同组同主题同模式的其他回调心跳。确认可以清理后，用原始参数显式 `unsubscribe`，关闭后仍允许此操作。
 退订结果不确定时，暂停心跳、重放和重新注册。未确认主题请显式重试退订，已确认主题也可用 `close()` 重试。
 gRPC 心跳或重新注册收到明确拒绝、无效业务码或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
+滚动升级时先对旧实例调用 `close().await` 并核对注销结果。进程崩溃后若新实例换了 IP 或 PID，
+复用原 URL 可能只会刷新旧注册的时间戳。首个心跳状态 30 会触发重放。重放成功后，若相同注册的下一次心跳
+仍为 30，SDK 将设置 `delivery_needs_verification()` 并通过 `join()` 返回 `Error::Server { code: 30, .. }`。
+确认消费组归属后，通过 `close()` 清理注册，重建消费者，再向组内所有预期主题发送探测消息。
+
 该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
 HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `DeliveryType::Sync`，整批都会在本地返回 `Error::Unsupported`。
@@ -561,6 +580,11 @@ HTTP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递
 托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。直接 drop 会通知 SDK 取消回调 future，
 无法撤回已产生的副作用，也无法停止应用自行启动的任务。
 HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
+HTTP 托管消费者从提交订阅开始接收对应主题。成功退订后，旧主题的新回调会返回 RETRY，
+已经进入 handler 的请求可以继续完成。独立 `WebhookServer` 由应用自行筛选主题。
+HTTP 心跳遇到 ACL 拒绝等永久错误时，托管服务器也会停止。`join()` 返回原始错误，随后还需调用 `close()` 清理远端。
+网络故障、超时或过载会等下一次心跳再尝试。
+
 HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但不会撤销 Runtime 已接受的订阅。
 
 ## 9. HTTP、TCP 是新增选择，先确认能力差异
@@ -613,7 +637,9 @@ TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 M
 超限的 handler 回复不会发出，原请求不发 ACK，消费者停止，`join()` 返回该错误。JSON 数字格式差异可能影响临界长度。
 新请求使用 UUID 作为协议序号。匹配的回复交给等待请求的 future，`producer_with_handler` 只处理未匹配的成功回复。
 迟到的错误响应会被忽略，不影响同一连接上的其他请求。
-若服务器发送重定向，`join()` 会通过 `Error::Tcp` 报告目标地址，应用决定如何建立新连接。
+若服务器发送重定向，SDK 通过 `Error::TcpRedirect { ip, port }` 报告目标，应用决定如何建立新连接。
+重连次数耗尽时，若最后一次连接或 HELLO 失败，`Error::TcpReconnect { attempts, source }` 保存具体原因。
+若已保留更早的投递或心跳错误，`join()` 优先返回该错误。
 TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知时返回 `Error::Protocol`，
 未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
 JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
@@ -633,7 +659,7 @@ TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个�
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
-无法编码的回复会触发投递失败，不发送 ACK。
+SDK 在发送前编码完整回复和 ACK。任一帧编码失败或超过 4 MiB 时，两帧都不会发出，消费者停止且 `join()` 返回原始错误。
 Runtime 计算下行未确认消息的到期时间时查找大写 `TTL`，无法识别小写 `ttl`。即使消息 TTL 更长，
 清理任务仍可能在默认的 3 秒期限后提前确认消息。慢处理失败后的重投没有保证。
 跨重连完成的旧 handler 不会向新 session 写入 ACK/reply；实际重投由 Runtime/存储及 TTL 决定，业务仍需幂等处理。
@@ -670,9 +696,11 @@ cargo test --features full
 cargo doc --features full --no-deps
 ```
 
-现场集成与 Java 互通测试是独立的验收步骤：
+用下列命令分别运行新旧 Rust 客户端双向测试、现场集成和 Java 互通测试。
+首条命令从本地 Git 历史读取重写前的 1.9 版本，检查两个方向的 UTF-8 正文、主题、业务流水号和去重键。
 
 ```bash
+bash interop/rust-1.9/verify.sh
 cargo test --features e2e
 cargo test --features interop_e2e --test e2e interop
 ```

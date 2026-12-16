@@ -17,9 +17,10 @@
 
 //! gRPC subscription control shared by explicit operations and heartbeat replay.
 
-use std::collections::{btree_map::Entry, BTreeMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex};
 
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,56 @@ use crate::grpc::GrpcChannel;
 use crate::model::EventMeshProtocolType;
 use crate::proto_gen::PbCloudEvent;
 use crate::subscription::Subscription;
+
+// Runtime indexes stream emitters by IP and PID within a group and topic.
+// All clones of a channel advertise the same identity, even across modes.
+type TopicOwners = HashMap<String, Arc<()>>;
+
+pub(super) type StreamRegistry = Arc<SyncMutex<HashMap<String, TopicOwners>>>;
+
+struct StreamLease {
+    registry: StreamRegistry,
+    group: String,
+    id: Arc<()>,
+}
+
+impl StreamLease {
+    fn claim(&self, items: &[Subscription]) -> Result<()> {
+        let mut streams = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let topics = streams.entry(self.group.clone()).or_default();
+        // Check the whole batch before reserving anything. The same owner
+        // can replay its subscriptions without copying the topic names.
+        for item in items {
+            if topics
+                .get(&item.topic)
+                .is_some_and(|other| !Arc::ptr_eq(&self.id, other))
+            {
+                return Err(Error::Unsupported(format!(
+                    "another stream on this gRPC channel already owns group {:?}, topic {:?}",
+                    self.group, item.topic
+                )));
+            }
+        }
+        for item in items {
+            if !topics.contains_key(&item.topic) {
+                topics.insert(item.topic.clone(), self.id.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        let mut streams = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(topics) = streams.get_mut(&self.group) {
+            topics.retain(|_, current| !Arc::ptr_eq(&self.id, current));
+            if topics.is_empty() {
+                streams.remove(&self.group);
+            }
+        }
+    }
+}
 
 enum Target {
     // The stream driver owns the sender. Keeping a subscription record after
@@ -80,6 +131,9 @@ struct Registration {
 struct Batch {
     target: Target,
     topics: BTreeMap<String, Registration>,
+    // A webhook replay was acknowledged, but no heartbeat has confirmed
+    // that Runtime recognizes this identity for the same registrations.
+    webhook_replayed: bool,
 }
 
 impl Batch {
@@ -87,10 +141,12 @@ impl Batch {
         Self {
             target,
             topics: BTreeMap::new(),
+            webhook_replayed: false,
         }
     }
 
     fn activate(&mut self, items: Vec<Subscription>) {
+        self.webhook_replayed = false;
         for item in items {
             self.topics.insert(
                 item.topic.clone(),
@@ -130,6 +186,9 @@ impl Batch {
 
 pub(super) struct Subscriptions {
     client: ChannelClient,
+    // A synchronous lock lets Drop detach the lease without waiting for an
+    // in-flight control operation. Only the Arc is cloned under this lock.
+    stream_lease: SyncMutex<Option<Arc<StreamLease>>>,
     pub(super) config: GrpcConfig,
     options: ConsumerOptions,
     pub(super) shutdown: CancellationToken,
@@ -206,6 +265,7 @@ impl Subscriptions {
         let (client, config) = channel.into_parts();
         Self {
             client,
+            stream_lease: SyncMutex::new(None),
             config,
             options,
             shutdown: CancellationToken::new(),
@@ -218,13 +278,40 @@ impl Subscriptions {
         self.delivery_needs_verification.load(Ordering::Relaxed)
     }
 
+    fn stream_lease(&self) -> Result<Arc<StreamLease>> {
+        self.stream_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Error::ChannelClosed("gRPC stream is not active".into()))
+    }
+
+    pub(super) fn stop_stream(&self) {
+        self.shutdown.cancel();
+        let _lease = self
+            .stream_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
     pub(super) async fn open_stream(
         &mut self,
         items: Vec<Subscription>,
     ) -> Result<(mpsc::Sender<PbCloudEvent>, tonic::Streaming<PbCloudEvent>)> {
         validate_batch(&items)?;
         let event = self.event(None, &items)?;
+        let lease = StreamLease {
+            registry: self.client.streams.clone(),
+            group: self.options.group().to_owned(),
+            id: Arc::new(()),
+        };
+        lease.claim(&items)?;
         let (sender, stream) = self.client.subscribe_stream(event).await?;
+        *self
+            .stream_lease
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(lease));
         let mut batch = Batch::new(Target::Stream(sender.downgrade()));
         batch.activate(items);
         self.batches.get_mut().push(batch);
@@ -279,7 +366,12 @@ impl Subscriptions {
                     biased;
                     _ = self.shutdown.cancelled() => Err(closed()),
                     permit = self.timed(async { tx.reserve().await.map_err(|_| closed()) }) => {
-                        permit?.send(event);
+                        let permit = permit?;
+                        // No await between claiming a new topic and enqueueing
+                        // it. A cancelled or timed-out enqueue takes no keys.
+                        let lease = self.stream_lease()?;
+                        lease.claim(items)?;
+                        permit.send(event);
                         Ok(())
                     }
                 }
@@ -403,9 +495,12 @@ impl Subscriptions {
             }
         }
         let items: Vec<_> = stream.active().cloned().collect();
+        // A concurrent shutdown may finish the driver before this RPC
+        // returns. Keep a replacement out of reach of the old removal.
+        let _lease = self.stream_lease()?;
         self.unregister(None, &items).await?;
         batches.clear();
-        self.shutdown.cancel();
+        self.stop_stream();
         Ok(())
     }
 
@@ -485,6 +580,7 @@ impl Subscriptions {
         for item in items {
             batch.topics.remove(&item.topic);
         }
+        batch.webhook_replayed = false;
         batches.retain(|batch| !batch.topics.is_empty());
         Ok(())
     }
@@ -532,7 +628,7 @@ impl Subscriptions {
     }
 
     pub(super) async fn heartbeat(&self) -> Result<()> {
-        let batches = self.batches.lock().await;
+        let mut batches = self.batches.lock().await;
         if batches.is_empty() || self.shutdown.is_cancelled() {
             return Ok(());
         }
@@ -553,15 +649,35 @@ impl Subscriptions {
             return Ok(());
         }
         let event = codec::build_heartbeat(&self.config, self.options.group(), &items)?;
+        let replayed = batches
+            .iter()
+            .all(|batch| batch.webhook_replayed || batch.active().next().is_none());
+        // Only consecutive status 30 responses count. A transport failure
+        // between them can indicate another Runtime restart.
+        for batch in &mut *batches {
+            batch.webhook_replayed = false;
+        }
         let response = self.timed(self.client.heartbeat(event)).await?;
         let response = codec::to_response(&response);
         if response.code != Some(i64::from(StatusCode::CLIENT_RESUBSCRIBE)) {
             return response.ensure_success("heartbeat failed");
         }
-        for batch in &*batches {
+        // Runtime may refresh the old entry for a URL after a client restart
+        // without updating its identity. Another replay would keep that entry
+        // alive indefinitely while the current client fails every heartbeat.
+        if replayed {
+            self.delivery_needs_verification
+                .store(true, Ordering::Relaxed);
+            let message = "Runtime requested webhook replay again after a successful replay. \
+                           Verify the group, callback URL, and client identity";
+            tracing::warn!(group = self.options.group(), "{message}");
+            return response.ensure_success(message);
+        }
+        for batch in &mut *batches {
             let active: Vec<_> = batch.active().cloned().collect();
             if !active.is_empty() {
                 self.submit(&batch.target, &active).await?;
+                batch.webhook_replayed = matches!(batch.target, Target::Webhook(_));
             }
         }
         Ok(())

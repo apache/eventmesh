@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::error::{Error, Result};
+use crate::transport::http::consumer::CallbackTopics;
 use crate::transport::http::webhook::{WebhookHandler, WebhookState};
 use crate::webhook::{NotificationHandler, WebhookOptions};
 
@@ -78,21 +79,31 @@ impl WebhookServer {
     where
         H: NotificationHandler,
     {
-        Self::bind_with_abort(WebhookOptions::new(addr), handler, CancellationToken::new()).await
+        Self::bind_with_abort(
+            WebhookOptions::new(addr),
+            handler,
+            CancellationToken::new(),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn bind_with_abort<H>(
         options: WebhookOptions,
         handler: H,
         abort_handlers: CancellationToken,
+        topics: Option<CallbackTopics>,
     ) -> Result<Self>
     where
         H: NotificationHandler,
     {
         let listener = tokio::net::TcpListener::bind(options.bind_addr()).await?;
         let addr = listener.local_addr()?;
-        let callback = post(WebhookHandler::handle)
-            .with_state(Arc::new(WebhookState::new(handler, abort_handlers)));
+        let callback = post(WebhookHandler::handle).with_state(Arc::new(WebhookState::new(
+            handler,
+            abort_handlers,
+            topics,
+        )));
         Ok(Self {
             callback,
             addr,

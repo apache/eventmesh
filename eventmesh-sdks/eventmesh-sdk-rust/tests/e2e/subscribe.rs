@@ -194,8 +194,9 @@ async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
     ensure_topic(&second).await;
     let (listener, mut rx) = CollectingListener::new();
     let group = unique_topic("grpc-multi-group");
+    let channel = grpc_channel().await;
     let consumer = GrpcStreamConsumer::open(
-        grpc_channel().await,
+        channel.clone(),
         GrpcConsumerOptions::new(&group),
         [Subscription::new(&first), Subscription::new(&second)],
         listener,
@@ -203,6 +204,15 @@ async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
     .await
     .unwrap();
     let_stream_settle().await;
+    // A second stream would replace the first topic's emitter in Runtime.
+    let duplicate = GrpcStreamConsumer::open(
+        channel,
+        GrpcConsumerOptions::new(&group),
+        [Subscription::new(&first)],
+        CollectingListener::new().0,
+    )
+    .await;
+    assert!(matches!(duplicate, Err(Error::Unsupported(_))));
     let producer = grpc_producer().await;
     for topic in [&first, &second] {
         producer

@@ -196,6 +196,8 @@ impl PushMessageRequestBody {
     /// with the same names in `extFields` remain business data.
     ///
     /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
+    /// Explicit Base64 data without a media type stays binary, including when
+    /// the bytes happen to form a valid JSON document.
     /// CloudEvents sent to a gRPC webhook return [`crate::Error::Unsupported`]
     /// even with that feature enabled. The Runtime sends only the event data
     /// and omits the original event ID, source, type and spec version.
@@ -344,10 +346,23 @@ fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
     use cloudevents::AttributesWriter;
     use serde_json::Value;
 
-    // cloudevents-sdk 0.9 checks the literal +json suffix, missing media
-    // parameters and mixed case. Give its version-specific data decoder a
-    // canonical type, then restore the exact label supplied by the producer.
     let mut envelope: Value = serde_json::from_str(content)?;
+    // cloudevents-sdk 0.9 defaults missing media types to JSON even for
+    // explicit Base64. That rejects arbitrary bytes in 0.3 and reinterprets
+    // JSON-looking bytes in 1.0. Override only for decoding binary envelopes.
+    let untyped_binary = envelope.get("datacontenttype").is_none_or(Value::is_null)
+        && match envelope.get("specversion").and_then(Value::as_str) {
+            Some("1.0") => envelope.get("data_base64").is_some(),
+            Some("0.3") => envelope
+                .get("datacontentencoding")
+                .and_then(Value::as_str)
+                .is_some_and(|encoding| encoding.eq_ignore_ascii_case("base64")),
+            _ => false,
+        };
+    if untyped_binary {
+        envelope["datacontenttype"] = "application/octet-stream".into();
+    }
+    // Normalize parameterized or mixed-case JSON types for the same decoder.
     let original = match envelope.get_mut("datacontenttype") {
         Some(Value::String(media)) if crate::transport::validation::is_json_content_type(media) => {
             Some(std::mem::replace(media, "application/json".into()))
@@ -355,7 +370,9 @@ fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
         _ => None,
     };
     let mut event: cloudevents::Event = serde_json::from_value(envelope)?;
-    if let Some(media) = original {
+    if untyped_binary {
+        event.set_datacontenttype(None::<String>);
+    } else if let Some(media) = original {
         event.set_datacontenttype(Some(media));
     }
     Ok(crate::transport::metadata::sanitize_cloud_event(event))
@@ -1047,6 +1064,46 @@ mod tests {
         }
         let push = parse_push_body("topic=t&content=%E4%B8%AD+%EF%BF%BD%2B\u{fffd}").unwrap();
         assert_eq!(push.content, "中 \u{fffd}+\u{fffd}");
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn structured_webhook_keeps_untyped_base64_binary_for_both_versions() {
+        use cloudevents::{AttributesReader, Data};
+
+        for version in ["0.3", "1.0"] {
+            for (encoded, bytes) in [
+                ("AP8=", &[0, 255][..]),
+                ("IHsiYSI6MX0g", &br#" {"a":1} "#[..]),
+            ] {
+                let mut content = serde_json::json!({
+                    "specversion": version, "id": "1", "type": "created", "source": "urn:orders",
+                    "subject": "orders",
+                });
+                if version == "0.3" {
+                    content["datacontentencoding"] = "base64".into();
+                    content["data"] = encoded.into();
+                } else {
+                    content["data_base64"] = encoded.into();
+                }
+                let form = form_encode(&[
+                    ("content".into(), content.to_string()),
+                    (
+                        "extFields".into(),
+                        r#"{"protocoltype":"cloudevents"}"#.into(),
+                    ),
+                ]);
+                let message = parse_push_body(&form)
+                    .unwrap()
+                    .to_message(&HeaderMap::new())
+                    .unwrap();
+                let Message::CloudEvent(event) = message else {
+                    panic!("expected a structured CloudEvent");
+                };
+                assert_eq!(event.datacontenttype(), None);
+                assert_eq!(event.data(), Some(&Data::Binary(bytes.to_vec())));
+            }
+        }
     }
 
     #[cfg(feature = "cloud_events")]

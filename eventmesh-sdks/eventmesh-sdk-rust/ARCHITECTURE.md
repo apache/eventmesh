@@ -101,6 +101,10 @@ Consumer lifecycle waits keep task ownership in `transport::task::BackgroundTask
 
 ## gRPC subscription control
 
+gRPC encoders consume each message, including replies and batch entries. Native text and binary data move into the protobuf oneof. `Event::take_data` yields the content type, schema and payload together. The encoder validates the envelope and preserves the schema under the version-specific key.
+
+Clones of a channel share a registry of (group, topic) pairs. They all advertise the same IP and PID. The registry protects an initial open and claims added topics only once the outbound queue has capacity. An in-flight unsubscribe holds the same lease until the RPC returns or its future is dropped. Only the last reference releases the matching topics, so late cleanup cannot remove a replacement stream. The registry has no visibility across independent connections or processes.
+
 `grpc/subscription.rs` owns the control lock, webhook batches grouped by URL,
 and the topic list for an open stream. Each batch has a typed target.
 Only the wire codec introduces the stream URL placeholder. Runtime matches
@@ -113,6 +117,7 @@ A weak sender lets the controller reserve capacity without keeping the stream al
 The lock spans the remote operation, local commit, heartbeat and replay.
 `grpc/heartbeat.rs` schedules ticks and handles shutdown. On
 `CLIENT_RESUBSCRIBE`, replay uses the same submit path as an explicit registration.
+If the next webhook heartbeat after a successful replay returns status 30 again for unchanged registrations, the SDK stops the task and marks the group for delivery verification. A successful heartbeat or a transport failure breaks that sequence. Runtime can refresh an existing URL without replacing its former client's identity. A stream replay only queues a request, so this rule applies to webhook RPCs.
 An invalid or rejected control response stops the consumer and reaches `join()`.
 Permanent gRPC status failures stop the task. Transport failures, timeouts and retryable gRPC statuses allow another tick. Enqueueing a stream request
 does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control
@@ -172,7 +177,7 @@ The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/
 The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
 can replace invalid bytes. For structured HTTP CloudEvents it temporarily
 normalizes JSON media types for the CloudEvents deserializer, then restores
-the exact label, including parameters. Native callbacks record four Runtime
+the exact label, including parameters. For explicit Base64 without a media type the decoder supplies `application/octet-stream` temporarily to prevent JSON inference, then restores the absent type. Native callbacks record four Runtime
 headers (`eventmeshcluster`, `eventmeship`, `eventmeshenv`, `eventmeshidc`)
 in the delivery context. The same names in the body remain business data.
 
@@ -185,6 +190,10 @@ The consumer owns the spawned server and heartbeat before awaiting registration,
 CloudEvent publishing serializes directly into a form with `producerGroup` and `content`, without constructing a native message or generating unused IDs. HTTP publish and subscription operations use code-header routing at `/`. The bodies are `application/x-www-form-urlencoded`, so sending them to a Runtime path-based handler can select an incompatible JSON model. Heartbeat retains `/eventmesh/heartbeat` and runs every 30 seconds in a background Tokio task tied to a `CancellationToken`.
 
 Each HTTP registration handle tracks one batch per Runtime endpoint. Explicit unsubscribe checks the original URL, topic, mode and delivery type before building the Runtime's topic-only request. The batch retains its callback URL and topic modes. Repeated identical confirmed subscriptions are local no-ops. Runtime can return success while stopping delivery when a second SUBSCRIBE refreshes a RocketMQ consumer. It can also remove a whole group on a single-topic unsubscribe. A second node in the same group must subscribe to the same complete topic and mode set, including when the earlier registration is unconfirmed. Otherwise the broker can assign queues to a node that never registered the topic. Unregisters operate on whole batches. Heartbeats and close retries retain the accepting node. The SDK cannot detect other handles sharing a group or address aliases for a single node. HTTP redirects are returned to the caller because replaying a POST at a different address breaks that node association.
+
+A managed listener reads a snapshot of the registration topics without waiting for the control lock. The snapshot becomes visible before SUBSCRIBE and is cleared on a definitive pre-registration failure or successful removal. An uncertain registration may still receive traffic. A standalone listener has no registration snapshot.
+
+The heartbeat drains all submitted POSTs. A permanent failure cancels the managed server and reaches `join()`. A regular close stops only the heartbeat first so the server remains available during unregister.
 
 Managed HTTP handlers also observe a separate cancellation token for owner drop. Axum may already have dispatched them on connection tasks. Graceful shutdown leaves these handlers running until they finish.
 
@@ -222,7 +231,7 @@ The socket driver handles framing errors such as invalid magic bytes or a malfor
 
 Only `REQUEST_TO_CLIENT` captures reply metadata and invokes the request handler. Asynchronous pushes, broadcasts and unmatched producer responses use the notification handler. A command with no matching callback on the active socket stops the consumer with `Error::Unsupported` and no ACK. Reconnecting would replay the same subscriptions with the same callbacks.
 
-`tcp/delivery.rs` owns request metadata inheritance and handler dispatch. `tcp/message.rs` encodes outgoing messages and replies. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler and socket write failures trigger session recovery. A reply exceeding the configured content limit terminates the consumer. Other encoding failures follow normal recovery. The failed delivery is left unacknowledged. A handler panic follows the same path. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
+`tcp/delivery.rs` owns request metadata inheritance and handler dispatch. `tcp/message.rs` encodes outgoing messages and replies. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler and socket write failures trigger session recovery. Handler panics follow the handler failure path. Validation and frame encoding errors after a successful handler terminate the consumer with the original error. Neither frame is sent if preparation of the reply or ACK fails. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
 
 `DeliveryFailure` distinguishes inbound decoding from later processing. If recovery is disabled or exhausted, `join()` retains the original decoding error or an explicit `Error::Handler` and its source. A handler returning its own `Error::Codec` follows the ordinary handler failure path. The previous failure and backoff reset when the role is ready. Producers need HELLO. Consumers need a successful LISTEN and every confirmed subscription restored. The socket driver records the last successful control response before reading another frame, so an immediate EOF counts against the correct reconnect budget.
 
@@ -241,7 +250,7 @@ blocked handler cannot retain an entire queue of stale frames across reconnect.
 No drain runs after the replacement socket starts, preserving early pushes
 during replay. The socket driver answers SERVER_GOODBYE and
 handles REDIRECT before passing business frames to the role. A redirect terminates
-the supervisor with the destination even if EOF follows immediately. The consumer
+the supervisor with `Error::TcpRedirect { ip, port }` even if EOF follows immediately. The consumer
 and producer retain the supervisor outcome until `join()` has completed all waits.
 Failure details from an old socket cannot replace a later terminal reason.
 
@@ -261,5 +270,7 @@ Downstream, Runtime `DownStreamMsgContext` looks up uppercase `TTL`, while Event
 Broadcasts use a driver completion channel to await `Framed::send`, including its socket flush, without waiting for a server ACK. Queue reservation and completion share one control-timeout deadline. A cancelled broadcast still waiting in the outbound queue is skipped; a write already in progress may have reached the server.
 
 Each socket tracks one heartbeat by sequence number. Its control timeout starts after the write. A matched success clears the missed count. A matched rejection or two consecutive timeouts retire the socket. Late or unrelated responses are ignored. If reconnect is disabled or exhausted, `join()` reports the original heartbeat failure.
+
+If connect or HELLO fails on the last retry, `Error::TcpReconnect` retains that error as its source unless an earlier delivery or heartbeat failure takes precedence. The SDK uses `Error::TcpReplay` for a rejected or timed-out LISTEN or SUBSCRIBE after HELLO.
 
 The driver checks socket cancellation before each iteration. It polls the outbound queue, incoming frames, pending cancellations and heartbeat fairly so a continuous stream of writes cannot monopolize the loop.

@@ -27,7 +27,7 @@ use crate::{
     DeliveryType, Message, NotificationHandler, RequestHandler, Result, Subscription, TcpClient,
 };
 use cloudevents::{EventBuilder, EventBuilderV10};
-use futures::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -86,7 +86,7 @@ fn cloud_event_sequence_uses_destination_then_alias_without_regenerating_ids() {
         event.set_extension("seqnum", seq);
         event.set_extension("bizseqno", biz);
         event.set_extension("uniqueid", "stable");
-        let grpc = codec::from_cloudevent(&event, &config(), "group").unwrap();
+        let grpc = codec::from_cloudevent(event.clone(), &config(), "group").unwrap();
         let http = http_event(&event).unwrap();
         assert_eq!(codec::get_seq_num(&grpc), grpc_expected);
         assert_eq!(
@@ -130,7 +130,7 @@ fn tcp_msgtype_survives_new_sends_only_on_tcp() {
         assert!(sent.extension("cluster").is_none());
     }
     assert!(http_event(&event).unwrap().extension("msgtype").is_none());
-    let grpc = codec::from_cloudevent(&event, &config(), "group").unwrap();
+    let grpc = codec::from_cloudevent(event.clone(), &config(), "group").unwrap();
     assert!(!grpc.attributes.contains_key("msgtype"));
     assert_eq!(
         event.extension("cluster").unwrap().to_string(),
@@ -189,7 +189,7 @@ fn json_documents_keep_their_shape_across_all_transports() {
     ] {
         let event = structured_event(input);
         let grpc = codec::to_cloudevent(
-            codec::from_cloudevent(&event, &config(), "group").unwrap(),
+            codec::from_cloudevent(event.clone(), &config(), "group").unwrap(),
             false,
         )
         .unwrap();
@@ -205,7 +205,7 @@ fn json_numbers_survive_forwarding_beyond_u64() {
     let document = r#"{"id":18446744073709551617}"#;
     let event = structured_event(document);
     let grpc = codec::to_cloudevent(
-        codec::from_cloudevent(&event, &config(), "group").unwrap(),
+        codec::from_cloudevent(event.clone(), &config(), "group").unwrap(),
         false,
     )
     .unwrap();
@@ -243,11 +243,11 @@ fn grpc_untyped_binary_roundtrips_including_as_a_reply() {
     use cloudevents::{AttributesReader, AttributesWriter};
     let mut event = structured_event(vec![255, 0]);
     event.set_datacontenttype(None::<String>);
-    let wire = codec::from_cloudevent(&event, &config(), "group").unwrap();
+    let wire = codec::from_cloudevent(event.clone(), &config(), "group").unwrap();
     assert!(!wire.attributes.contains_key("datacontenttype"));
-    let request = codec::from_cloudevent(&text_event("request"), &config(), "group").unwrap();
+    let request = codec::from_cloudevent(text_event("request"), &config(), "group").unwrap();
     let reply = build_reply(
-        &Message::CloudEvent(event.clone()),
+        Message::CloudEvent(event.clone()),
         (&request).into(),
         &config(),
         "group",
@@ -275,9 +275,9 @@ fn debug_omits_delivery_secrets_and_payloads() {
 #[test]
 fn text_cloud_event_reply_preserves_decodable_content_type() {
     let event = text_event("reply");
-    let request = codec::from_cloudevent(&event, &config(), "group").unwrap();
+    let request = codec::from_cloudevent(event.clone(), &config(), "group").unwrap();
     let wire = build_reply(
-        &Message::CloudEvent(event),
+        Message::CloudEvent(event),
         (&request).into(),
         &config(),
         "reply-group",
@@ -310,7 +310,7 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
             .unwrap();
         reply.set_extension("tenant", "reply-tenant");
         let mut request =
-            codec::from_cloudevent(&text_event("request"), &config(), "group").unwrap();
+            codec::from_cloudevent(text_event("request"), &config(), "group").unwrap();
         request.attributes.insert(
             "tenant".into(),
             crate::proto_gen::attr_str("request-tenant"),
@@ -324,7 +324,7 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
             crate::proto_gen::attr_str("request property"),
         );
         let wire = build_reply(
-            &Message::CloudEvent(reply),
+            Message::CloudEvent(reply),
             (&request).into(),
             &config(),
             "reply-group",
@@ -434,7 +434,7 @@ fn cloud_event_extensions_cannot_shadow_envelope_fields() {
         for err in [
             http::codec::encode_cloud_event(&event, "group").unwrap_err(),
             tcp::message::build_cloud_event_package(&event, Command::RequestToServer).unwrap_err(),
-            codec::from_cloudevent(&event, &config(), "group").unwrap_err(),
+            codec::from_cloudevent(event.clone(), &config(), "group").unwrap_err(),
         ] {
             assert!(
                 matches!(err, crate::Error::InvalidMessage(ref reason) if reason.contains(key)),
@@ -494,7 +494,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .build()
         .unwrap();
     let grpc = codec::to_cloudevent(
-        codec::from_cloudevent(&event, &config(), "group").unwrap(),
+        codec::from_cloudevent(event.clone(), &config(), "group").unwrap(),
         false,
     )
     .unwrap();
@@ -569,7 +569,7 @@ fn received_cloud_events_hide_sender_credentials_before_forwarding() {
     event.set_extension("passwd", "source-password");
     let body = PackageBody::Text(serde_json::to_string(&event).unwrap());
     let tcp = super::tcp::message::parse_cloud_event(&body).unwrap();
-    let mut wire = codec::from_cloudevent(&event, &config(), "source").unwrap();
+    let mut wire = codec::from_cloudevent(event, &config(), "source").unwrap();
     assert!(!wire.attributes.contains_key("token"));
     wire.attributes
         .insert("token".into(), crate::proto_gen::attr_str("source-token"));
@@ -578,7 +578,7 @@ fn received_cloud_events_hide_sender_credentials_before_forwarding() {
         assert!(received.extension(key).is_none());
         assert!(tcp.extension(key).is_none());
     }
-    let forwarded = codec::from_cloudevent(&received, &config(), "destination").unwrap();
+    let forwarded = codec::from_cloudevent(received, &config(), "destination").unwrap();
     assert!(
         !forwarded.attributes.contains_key("token"),
         "source token leaked into destination request"
@@ -587,7 +587,7 @@ fn received_cloud_events_hide_sender_credentials_before_forwarding() {
 
 #[test]
 fn cloud_event_reply_uses_current_request_routing() {
-    let mut request = codec::from_cloudevent(&text_event("request"), &config(), "group").unwrap();
+    let mut request = codec::from_cloudevent(text_event("request"), &config(), "group").unwrap();
     request.attributes.insert(
         "correlation99id".into(),
         crate::proto_gen::attr_str("current-request"),
@@ -608,7 +608,7 @@ fn cloud_event_reply_uses_current_request_routing() {
     );
     reply.set_extension("correlation99id", "foreign-request");
     let result = build_reply(
-        &Message::CloudEvent(reply),
+        Message::CloudEvent(reply),
         (&request).into(),
         &config(),
         "reply-group",

@@ -72,11 +72,12 @@ impl From<&EventMeshMessage> for TcpWireMessage {
         if let Some(ttl) = msg.ttl {
             properties.insert("ttl".into(), ttl.to_string());
         }
-        if let Some(sequence) = &msg.biz_seq_no {
-            properties.insert("seqnum".into(), sequence.clone());
-        }
-        if let Some(unique_id) = &msg.unique_id {
-            properties.insert("uniqueid".into(), unique_id.clone());
+        // RocketMQ rejects blank user properties. Omit absent IDs in both
+        // wire locations without trimming a caller's nonblank identifier.
+        for (key, id) in [("seqnum", msg.biz_seq_no()), ("uniqueid", msg.unique_id())] {
+            if let Some(id) = id.filter(|value| !value.trim().is_empty()) {
+                properties.insert(key.into(), id.to_owned());
+            }
         }
         let mut headers = HashMap::new();
         if let Some(content_type) = &msg.data_content_type {
@@ -149,6 +150,19 @@ pub fn hello(user_agent: &UserAgent) -> Package {
     package(Command::HelloRequest).with_body(PackageBody::UserAgent(Box::new(user_agent.clone())))
 }
 
+/// The server can redirect a registered session before HELLO_RESPONSE arrives.
+pub(super) fn redirect_error(body: PackageBody) -> Option<Error> {
+    match body {
+        PackageBody::RedirectInfo(info) if !info.ip.trim().is_empty() && info.port != 0 => {
+            Some(Error::TcpRedirect {
+                ip: info.ip,
+                port: info.port,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// HEARTBEAT_REQUEST (no body).
 pub fn heartbeat() -> Package {
     package(Command::HeartbeatRequest)
@@ -196,7 +210,15 @@ pub(super) fn encode_outbound(
 ) -> Result<Package> {
     match message {
         Message::EventMesh(native) => {
-            if cmd != Command::ResponseToServer {
+            if cmd == Command::ResponseToServer {
+                // RocketMQ rejects a zero-byte body. Preserve whitespace and
+                // inherited request TTLs, which are valid for replies.
+                if native.content().is_empty() {
+                    return Err(Error::InvalidMessage(
+                        "TCP reply content must not be empty".into(),
+                    ));
+                }
+            } else {
                 crate::transport::validation::validate_tcp_publish(native)?;
             }
             if let Some(limit) = max_event_size {
@@ -259,14 +281,10 @@ pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Pac
     pkg.body = PackageBody::Text(json);
 
     // Copy seqnum/uniqueid/ttl into header properties for routing.
-    if let Some(ref seq) = msg.biz_seq_no {
-        pkg.header.set_property("seqnum", seq);
-    }
-    if let Some(ref uid) = msg.unique_id {
-        pkg.header.set_property("uniqueid", uid);
-    }
-    if let Some(ttl) = msg.ttl {
-        pkg.header.set_property("ttl", ttl.to_string());
+    for key in ["seqnum", "uniqueid", "ttl"] {
+        if let Some(value) = wire.properties.get(key) {
+            pkg.header.set_property(key, value);
+        }
     }
     Ok(pkg)
 }
@@ -531,6 +549,37 @@ pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_blank_ids_are_absent_from_body_and_header() {
+        for (sequence, unique_id) in [("", " \t"), (" order-1 ", ""), (" ", "u1")] {
+            let message = EventMeshMessage::builder()
+                .topic("orders")
+                .content("payload")
+                .biz_seq_no(sequence)
+                .unique_id(unique_id)
+                .ttl_millis(500)
+                .build()
+                .unwrap()
+                .into();
+            for cmd in [Command::AsyncMessageToServer, Command::ResponseToServer] {
+                let frame = encode_outbound(&message, cmd, None).unwrap();
+                let PackageBody::Text(json) = frame.body else {
+                    panic!("expected native TCP body");
+                };
+                let body: TcpWireMessage = serde_json::from_str(&json).unwrap();
+                for (key, value) in [
+                    ("seqnum", sequence),
+                    ("uniqueid", unique_id),
+                    ("ttl", "500"),
+                ] {
+                    let expected = (!value.trim().is_empty()).then_some(value);
+                    assert_eq!(frame.header.get_string_property(key), expected);
+                    assert_eq!(body.properties.get(key).map(String::as_str), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn native_content_limit_counts_utf16_units_only() {

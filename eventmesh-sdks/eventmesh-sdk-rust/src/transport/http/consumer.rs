@@ -56,9 +56,14 @@ struct Registrations {
     batches: HashMap<RuntimeEndpoint, RegistrationBatch>,
 }
 
+type Topics = Arc<HashMap<String, DeliveryMode>>;
+
+#[cfg(feature = "http-server")]
+pub(crate) type CallbackTopics = tokio::sync::watch::Receiver<Topics>;
+
 struct RegistrationBatch {
     url: String,
-    topics: HashMap<String, DeliveryMode>,
+    topics: Topics,
     state: BatchState,
 }
 
@@ -110,7 +115,9 @@ pub struct WebhookRegistration {
     options: ConsumerOptions,
     registrations: Arc<Mutex<Registrations>>,
     shutdown: CancellationToken,
-    heartbeat_handle: Mutex<BackgroundTask<()>>,
+    heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
+    #[cfg(feature = "http-server")]
+    callback_topics: Option<tokio::sync::watch::Sender<Topics>>,
 }
 
 impl WebhookRegistration {
@@ -118,19 +125,22 @@ impl WebhookRegistration {
     pub(crate) fn new(
         client: HttpClient,
         options: ConsumerOptions,
-        shutdown: CancellationToken,
+        lifecycle: CancellationToken,
     ) -> Result<Self> {
         options.validate()?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Error::Config("HTTP consumer construction requires an active Tokio runtime".into())
         })?;
         let registrations = Arc::new(Mutex::new(Registrations::default()));
+        // Graceful close must stop heartbeats before it stops serving callbacks.
+        let shutdown = lifecycle.child_token();
         let heartbeat_handle = spawn_heartbeat(
             &runtime,
             client.clone(),
             options.clone(),
             registrations.clone(),
             shutdown.clone(),
+            lifecycle,
         );
         Ok(Self {
             client,
@@ -138,7 +148,18 @@ impl WebhookRegistration {
             registrations,
             shutdown,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
+            #[cfg(feature = "http-server")]
+            callback_topics: None,
         })
+    }
+
+    // A managed consumer owns one callback URL. Its handler must be able to
+    // check the topic while the control lock is held across a Runtime POST.
+    #[cfg(feature = "http-server")]
+    pub(crate) fn watch_topics(&mut self) -> CallbackTopics {
+        let (sender, receiver) = tokio::sync::watch::channel(Topics::default());
+        self.callback_topics = Some(sender);
+        receiver
     }
 
     /// Register a subscription to an application-owned callback URL.
@@ -228,7 +249,7 @@ impl WebhookRegistration {
         if registrations
             .batches
             .values()
-            .any(|batch| batch.topics != topics)
+            .any(|batch| *batch.topics != topics)
         {
             return Err(Error::Unsupported(
                 "all Runtime nodes in one HTTP consumer group must subscribe to the same topics and modes".into(),
@@ -249,9 +270,15 @@ impl WebhookRegistration {
             .entry(endpoint)
             .insert_entry(RegistrationBatch {
                 url,
-                topics,
+                topics: Arc::new(topics),
                 state: BatchState::Unconfirmed,
             });
+        // Runtime may deliver before the SUBSCRIBE response. An uncertain
+        // registration stays eligible until its removal is confirmed.
+        #[cfg(feature = "http-server")]
+        if let Some(callback) = &self.callback_topics {
+            callback.send_replace(entry.get().topics.clone());
+        }
         match control_request(&self.client, entry.key(), RequestCode::SUBSCRIBE, &body).await {
             Ok(()) => {
                 entry.get_mut().state = BatchState::Confirmed;
@@ -259,6 +286,7 @@ impl WebhookRegistration {
             }
             Err(RequestFailure::Unchanged(error)) => {
                 entry.remove();
+                self.clear_callback_topics();
                 Err(error)
             }
             Err(RequestFailure::Unconfirmed(error)) => Err(error),
@@ -312,15 +340,23 @@ impl WebhookRegistration {
 
     /// Wait for the heartbeat task to stop and report task failure.
     ///
+    /// Transient transport errors and overload are retried on the next tick.
+    /// A permanent rejection, such as an ACL failure, ends the task and returns
+    /// the underlying error. Call [`Self::close`] to unregister tracked batches.
+    ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the registration to abort its task.
     pub async fn join(&self) -> Result<()> {
         let mut task = self.heartbeat_handle.lock().await;
         task.wait().await;
         self.shutdown.cancel();
-        task.take_result()
-            .unwrap_or(Ok(()))
-            .map_err(|error| Error::ChannelClosed(format!("HTTP heartbeat task panicked: {error}")))
+        match task.take_result() {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(Error::ChannelClosed(format!(
+                "HTTP heartbeat task failed: {error}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Remove a registration using the same URL supplied to [`subscribe`](Self::subscribe).
@@ -365,6 +401,7 @@ impl WebhookRegistration {
         match control_request(&self.client, &endpoint, RequestCode::UNSUBSCRIBE, &body).await {
             Ok(()) => {
                 registrations.batches.remove(&endpoint);
+                self.clear_callback_topics();
                 Ok(())
             }
             Err(RequestFailure::Unchanged(error)) => {
@@ -403,6 +440,7 @@ impl WebhookRegistration {
             match control_request(&self.client, &endpoint, RequestCode::UNSUBSCRIBE, &body).await {
                 Ok(_) => {
                     registrations.batches.remove(&endpoint);
+                    self.clear_callback_topics();
                 }
                 Err(error) if first_error.is_none() => first_error = Some(error.into_error()),
                 Err(_) => {}
@@ -410,6 +448,13 @@ impl WebhookRegistration {
         }
         registrations.phase = Phase::Closed;
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn clear_callback_topics(&self) {
+        #[cfg(feature = "http-server")]
+        if let Some(callback) = &self.callback_topics {
+            callback.send_replace(Topics::default());
+        }
     }
 }
 
@@ -456,26 +501,46 @@ async fn control_request(
         })
 }
 
+fn retryable_heartbeat(error: &Error) -> bool {
+    match error {
+        Error::Timeout(_) | Error::HttpTransport(_) | Error::Io(_) => true,
+        Error::Http { status, source, .. } => {
+            matches!(status, 408 | 425 | 429 | 500..=599) || (*status < 300 && source.is_some())
+        }
+        // Runtime overload, stopping, executor rejection, internal failure,
+        // heartbeat failure and rate limiting. Invalid requests and ACL
+        // rejections require intervention.
+        Error::Server { code, .. } => matches!(code, 1 | 9 | 10 | 18 | 21 | 23),
+        _ => false,
+    }
+}
+
 fn spawn_heartbeat(
     runtime: &tokio::runtime::Handle,
     client: HttpClient,
     options: ConsumerOptions,
     registrations: Arc<Mutex<Registrations>>,
     shutdown: CancellationToken,
-) -> JoinHandle<()> {
+    lifecycle: CancellationToken,
+) -> JoinHandle<Result<()>> {
     runtime.spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(HEARTBEAT_INITIAL_DELAY) => {}
-            _ = shutdown.cancelled() => return,
-        }
+        // A fatal error or panic must wake a managed consumer waiting for
+        // axum to exit. Normal close keeps serving until unregister finishes.
+        let stop_on_failure = lifecycle.drop_guard();
+        let mut delay = HEARTBEAT_INITIAL_DELAY;
         loop {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.cancelled() => break,
+            }
+            delay = HEARTBEAT_INTERVAL;
             let state = tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => return,
+                _ = shutdown.cancelled() => break,
                 state = registrations.lock() => state,
             };
             if state.ensure_running(&shutdown).is_err() {
-                return;
+                break;
             }
             // A slow node must not delay heartbeats to other nodes. Keep the
             // registration lock until all submitted requests have completed.
@@ -494,21 +559,27 @@ fn spawn_heartbeat(
                 let endpoint = endpoint.clone();
                 let count = items.len();
                 requests.spawn(async move {
-                    match control_request(&client, &endpoint, RequestCode::HEARTBEAT, &body).await {
-                        Ok(_) => debug!(?endpoint, count, "HTTP heartbeat ok"),
-                        Err(error) => {
-                            warn!(?endpoint, error = %error.into_error(), "HTTP heartbeat failed")
+                    let result = control_request(&client, &endpoint, RequestCode::HEARTBEAT, &body)
+                        .await
+                        .map_err(RequestFailure::into_error);
+                    match result {
+                        Ok(()) => debug!(?endpoint, count, "HTTP heartbeat ok"),
+                        Err(error) if retryable_heartbeat(&error) => {
+                            warn!(?endpoint, %error, "HTTP heartbeat failed, retrying on next tick")
                         }
+                        Err(error) => return Err(error),
                     }
+                    Ok(())
                 });
             }
-            requests.join_all().await;
-            drop(state);
-            tokio::select! {
-                _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
-                _ = shutdown.cancelled() => return,
+            // Drain every submitted POST before reporting a failed node.
+            if let Some(error) = requests.join_all().await.into_iter().find_map(Result::err) {
+                drop(stop_on_failure);
+                return Err(error);
             }
         }
+        stop_on_failure.disarm();
+        Ok(())
     })
 }
 
@@ -567,16 +638,98 @@ mod tests {
             (endpoint, rx)
         }
 
-        fn registration(endpoints: impl IntoIterator<Item = Endpoint>) -> WebhookRegistration {
+        fn client(endpoints: impl IntoIterator<Item = Endpoint>) -> HttpClient {
             let config = HttpConfig::new(EndpointSet::new(endpoints).unwrap())
                 .with_options(
                     ClientOptions::default().with_request_timeout(Duration::from_millis(500)),
                 )
                 .with_load_balance(LoadBalance::WeightedRoundRobin);
-            HttpClient::new(config)
-                .unwrap()
+            HttpClient::new(config).unwrap()
+        }
+
+        fn registration(endpoints: impl IntoIterator<Item = Endpoint>) -> WebhookRegistration {
+            client(endpoints)
                 .webhook_registration(ConsumerOptions::new("group"))
                 .unwrap()
+        }
+
+        async fn advance_heartbeat(delay: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(delay).await;
+            tokio::time::resume();
+        }
+
+        #[tokio::test]
+        async fn managed_heartbeat_rejection_stops_serving_and_preserves_remote_cleanup() {
+            let (node, mut requests) = peer([
+                Some(SUCCESS.into_response()),
+                Some(r#"{"retCode":22,"retMsg":"forbidden"}"#.into_response()),
+            ])
+            .await;
+            let consumer = client([node])
+                .consumer(
+                    ConsumerOptions::new("group"),
+                    crate::webhook::WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+                    [Subscription::new("orders")],
+                    |_| async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            advance_heartbeat(HEARTBEAT_INITIAL_DELAY).await;
+            let result = tokio::time::timeout(Duration::from_secs(2), consumer.join())
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(Error::Server { code: 22, message }) if message == "forbidden")
+            );
+            assert!(matches!(
+                consumer.subscribe(Subscription::new("orders")).await,
+                Err(Error::ChannelClosed(_))
+            ));
+            consumer.close().await.unwrap();
+            for code in [
+                RequestCode::SUBSCRIBE,
+                RequestCode::HEARTBEAT,
+                RequestCode::UNSUBSCRIBE,
+            ] {
+                assert_eq!(requests.try_recv().unwrap().0, code);
+            }
+            assert!(requests.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn transient_heartbeat_errors_retry_until_a_permanent_failure() {
+            let (node, mut requests) = peer([
+                Some(SUCCESS.into_response()),
+                Some(axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()),
+                Some(r#"{"retCode":1}"#.into_response()),
+                Some(r#"{"retCode":7}"#.into_response()),
+            ])
+            .await;
+            let handle = registration([node]);
+            handle.subscribe(Subscription::new("a"), URL).await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
+            for delay in [
+                HEARTBEAT_INITIAL_DELAY,
+                HEARTBEAT_INTERVAL,
+                HEARTBEAT_INTERVAL,
+            ] {
+                advance_heartbeat(delay).await;
+                let (code, _) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(code, RequestCode::HEARTBEAT);
+                // The control lock is released after the heartbeat response.
+                drop(handle.registrations.lock().await);
+            }
+            assert!(matches!(
+                handle.close().await,
+                Err(Error::Server { code: 7, .. })
+            ));
+            assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
+            handle.close().await.unwrap();
+            assert!(requests.try_recv().is_err());
         }
 
         #[tokio::test]
@@ -784,9 +937,7 @@ mod tests {
                     Err(Error::Unsupported(_))
                 ));
             }
-            tokio::time::pause();
-            tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
-            tokio::time::resume();
+            advance_heartbeat(HEARTBEAT_INITIAL_DELAY).await;
             let heartbeat = tokio::time::timeout(Duration::from_secs(2), active.recv())
                 .await
                 .unwrap()
@@ -946,9 +1097,7 @@ mod tests {
                 );
             }
 
-            tokio::time::pause();
-            tokio::time::advance(HEARTBEAT_INITIAL_DELAY).await;
-            tokio::time::resume();
+            advance_heartbeat(HEARTBEAT_INITIAL_DELAY).await;
             for (url, requests) in [(URL, &mut a), (other_url, &mut b)] {
                 let (code, form) = tokio::time::timeout(Duration::from_secs(2), requests.recv())
                     .await

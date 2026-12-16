@@ -23,12 +23,15 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Streaming};
 
+use super::subscription::StreamRegistry;
 use crate::config::GrpcConfig;
 use crate::error::{Error, Result};
 use crate::proto_gen::{
     ConsumerServiceClient, HeartbeatServiceClient, PbCloudEvent, PbCloudEventBatch,
     PublisherServiceClient,
 };
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // grpc-timeout has at most eight digits and hours are its largest unit.
 // tonic panics in Request::set_timeout when no such representation exists.
@@ -52,14 +55,33 @@ fn unary_request<T>(payload: T, timeout: Duration) -> Result<Request<T>> {
 #[derive(Clone)]
 pub(crate) struct ChannelClient {
     channel: Channel,
+    pub(super) streams: StreamRegistry,
 }
 
 impl ChannelClient {
+    fn new(channel: Channel) -> Self {
+        Self {
+            channel,
+            streams: StreamRegistry::default(),
+        }
+    }
+
     /// Connect a channel on the current Tokio runtime.
     pub(crate) async fn connect(config: &GrpcConfig) -> Result<Self> {
         config.validate()?;
-        let channel = Self::endpoint(config)?.connect().await?;
-        Ok(Self { channel })
+        Self::finish_connect(Self::endpoint(config)?.connect()).await
+    }
+
+    async fn finish_connect(
+        connect: impl std::future::Future<
+            Output = std::result::Result<Channel, tonic::transport::Error>,
+        >,
+    ) -> Result<Self> {
+        // The connector's socket timeout alone does not bound DNS resolution.
+        let channel = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| Error::Timeout(CONNECT_TIMEOUT))??;
+        Ok(Self::new(channel))
     }
 
     fn endpoint(config: &GrpcConfig) -> Result<Endpoint> {
@@ -67,7 +89,7 @@ impl ChannelClient {
         let uri = format!("http://{}", config.endpoint().authority());
         let endpoint = Endpoint::from_shared(uri.clone())
             .map_err(|e| Error::Config(format!("bad endpoint {uri:?}: {e}")))?
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(CONNECT_TIMEOUT)
             // No channel-wide request timeout: it would wrongly cap the
             // long-lived subscribe_stream RPC. Publish, batch, and
             // request_reply calls apply per-request gRPC deadlines instead
@@ -85,9 +107,7 @@ impl ChannelClient {
     #[cfg(test)]
     pub(crate) fn connect_lazy(config: &GrpcConfig) -> Result<Self> {
         config.validate()?;
-        Ok(Self {
-            channel: Self::endpoint(config)?.connect_lazy(),
-        })
+        Ok(Self::new(Self::endpoint(config)?.connect_lazy()))
     }
 
     /// Publish one event with a gRPC deadline and a local timeout.
@@ -315,5 +335,11 @@ mod tests {
         assert!(std::error::Error::source(&error)
             .unwrap()
             .is::<tonic::transport::Error>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_deadline_includes_a_stalled_connector() {
+        let result = ChannelClient::finish_connect(std::future::pending()).await;
+        assert!(matches!(result, Err(Error::Timeout(d)) if d == CONNECT_TIMEOUT));
     }
 }

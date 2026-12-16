@@ -46,7 +46,7 @@ fn config(port: u16) -> GrpcConfig {
 
 fn delivery(content: &str, with_sequence: bool) -> Vec<u8> {
     let message = EventMeshMessage::new("orders", content).unwrap();
-    let mut event = codec::from_event_mesh_message(&message, &config(10205), "producer").unwrap();
+    let mut event = codec::from_event_mesh_message(message, &config(10205), "producer").unwrap();
     if !with_sequence {
         event.attributes.remove(ProtocolKey::SEQ_NUM);
     }
@@ -112,14 +112,29 @@ async fn missing_stream_headers_report_the_open_timeout() {
     });
     let channel = GrpcChannel::connect(config(port)).await.unwrap();
     tokio::time::pause();
-    let opened = GrpcStreamConsumer::open(
-        channel,
-        GrpcConsumerOptions::new("orders"),
-        [Subscription::new("orders")],
-        |_: Message| async { Ok(()) },
-    )
-    .await;
-    assert!(matches!(opened, Err(Error::Timeout(d)) if d == Duration::from_secs(15)));
+    let open = || {
+        GrpcStreamConsumer::open(
+            channel.clone(),
+            GrpcConsumerOptions::new("orders"),
+            [Subscription::new("orders")],
+            |_: Message| async { Ok(()) },
+        )
+    };
+    {
+        // A pending open excludes duplicates, then releases its reservation
+        // when its caller abandons the future.
+        let pending = open();
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("stream opened without headers"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(matches!(open().await, Err(Error::Unsupported(_))));
+    }
+    for _ in 0..2 {
+        assert!(matches!(open().await, Err(Error::Timeout(d)) if d == Duration::from_secs(15)));
+    }
     server.abort();
 }
 
@@ -179,7 +194,7 @@ async fn only_cloud_event_requests_require_a_positive_int32_ttl() {
     ] {
         let request = event(ttl);
         // Publish and handler reply encoders can still forward the original extension.
-        codec::from_cloudevent(&request, &config(10205), "producer").unwrap();
+        codec::from_cloudevent(request.clone(), &config(10205), "producer").unwrap();
         assert!(matches!(
             producer.request_reply(request.into()).await,
             Err(Error::InvalidMessage(reason)) if reason.contains("ttl")
@@ -194,7 +209,7 @@ async fn request_reply_distinguishes_missing_invalid_and_rejected_status() {
     let message = EventMeshMessage::new("orders", "payload").unwrap();
     let config = config(10205);
     for status in [None, Some("0"), Some("17"), Some("bad"), Some("4294967296")] {
-        let mut reply = codec::from_event_mesh_message(&message, &config, "group").unwrap();
+        let mut reply = codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
         if let Some(value) = status {
             reply.attributes.insert(
                 ProtocolKey::GRPC_RESPONSE_CODE.into(),
@@ -233,7 +248,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
         .extension("responsemessage", "created")
         .build()
         .unwrap();
-    let mut wire = codec::from_cloudevent(&event, &config(10205), "producer").unwrap();
+    let mut wire = codec::from_cloudevent(event, &config(10205), "producer").unwrap();
     // Java SubStreamHandler overrides the label without changing textData.
     codec::mark_as_reply(&mut wire);
     wire.attributes
@@ -285,7 +300,7 @@ async fn json_text_fallback_delivers_plain_text_then_valid_json_on_the_same_stre
             .data("text/plain", body)
             .build()
             .unwrap();
-        let mut wire = codec::from_cloudevent(&event, &config(10205), "producer").unwrap();
+        let mut wire = codec::from_cloudevent(event, &config(10205), "producer").unwrap();
         wire.attributes.insert(
             ProtocolKey::DATA_CONTENT_TYPE.into(),
             attr_str("application/json"),
@@ -351,7 +366,7 @@ async fn mixed_stream_classifies_only_business_messages_and_ignores_route_hints(
         .attributes
         .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
     let notice = EventMeshMessage::new("orders", "notice").unwrap();
-    let mut notice = codec::from_event_mesh_message(&notice, &config(10205), "p").unwrap();
+    let mut notice = codec::from_event_mesh_message(notice, &config(10205), "p").unwrap();
     // A Java publisher can supply these keys on a notification. A request
     // from a different storage backend may have neither.
     notice
@@ -510,6 +525,7 @@ enum ControlReply {
     Grpc(tonic::Code),
     Missing,
     Pending,
+    PendingWithoutEof,
     Reset,
 }
 
@@ -527,7 +543,7 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
         let (socket, _) = listener.accept().await.unwrap();
         let mut connection = h2::server::handshake(socket).await.unwrap();
         let mut codes = codes.into_iter();
-        let mut subscription_stream = None;
+        let mut subscription_streams = Vec::new();
         while let Some(Ok((request, mut respond))) = connection.accept().await {
             let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
             let tx = tx.clone();
@@ -537,7 +553,7 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
                 .unwrap();
             let mut body = request.into_body();
             if method == "subscribeStream" {
-                subscription_stream = Some(respond.send_response(headers, false).unwrap());
+                subscription_streams.push(respond.send_response(headers, false).unwrap());
                 tokio::spawn(async move {
                     // A DATA chunk may contain any number of gRPC messages.
                     let mut data = Vec::new();
@@ -559,8 +575,8 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
             }
             let code = codes.next().expect("unexpected control RPC");
             // Runtime closes the shared emitter before the unsubscribe RPC completes.
-            if method == "unsubscribe" {
-                if let Some(mut stream) = subscription_stream.take() {
+            if method == "unsubscribe" && code != ControlReply::PendingWithoutEof {
+                if let Some(mut stream) = subscription_streams.pop() {
                     let mut trailers = http::HeaderMap::new();
                     trailers.insert("grpc-status", "0".parse().unwrap());
                     stream.send_trailers(trailers).unwrap();
@@ -587,7 +603,7 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
                     return;
                 }
                 let mut response = PbCloudEvent::default();
-                if code == Pending {
+                if matches!(code, Pending | ControlReply::PendingWithoutEof) {
                     let _ = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
                     return;
                 }
@@ -627,6 +643,58 @@ async fn advance_heartbeat(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;
     tokio::time::resume();
+}
+
+#[tokio::test]
+async fn channel_clones_exclude_overlapping_streams_and_release_their_topics() {
+    let (channel, mut requests) = control_peer([Code("0")]).await;
+    let open = |group: &str, items: Vec<Subscription>| {
+        GrpcStreamConsumer::open(
+            channel.clone(),
+            GrpcConsumerOptions::new(group),
+            items,
+            |_: Message| async { Ok(()) },
+        )
+    };
+    let orders = Subscription::new("orders");
+    let bills = Subscription::new("bills");
+    let refunds = Subscription::new("refunds");
+    let first = open("group", vec![orders.clone()]).await.unwrap();
+    let _peer = open("peer", vec![orders.clone()]).await.unwrap();
+    for mode in [DeliveryMode::Cluster, DeliveryMode::Broadcast] {
+        let conflict = orders.clone().with_delivery_mode(mode);
+        assert!(matches!(
+            open("group", vec![bills.clone(), conflict]).await,
+            Err(Error::Unsupported(_))
+        ));
+    }
+    // The rejected batch did not retain its non-conflicting topic.
+    let second = open("group", vec![bills.clone()]).await.unwrap();
+    assert!(matches!(
+        second.subscribe(orders).await,
+        Err(Error::Unsupported(_))
+    ));
+    second.subscribe(refunds.clone()).await.unwrap();
+    assert!(matches!(
+        first.subscribe(refunds.clone()).await,
+        Err(Error::Unsupported(_))
+    ));
+    for _ in 0..4 {
+        let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(method, "subscribeStream");
+    }
+
+    second.unsubscribe_all().await.unwrap();
+    let reopen = || open("group", vec![bills.clone(), refunds.clone()]);
+    let replacement = reopen().await.unwrap();
+    second.join().await.unwrap();
+    drop(second);
+    assert!(matches!(reopen().await, Err(Error::Unsupported(_))));
+    drop(replacement);
+    let current = reopen().await.unwrap();
+    current.shutdown();
+    current.join().await.unwrap();
+    let _next = reopen().await.unwrap();
 }
 
 async fn stream_with_early_eof(code: ControlReply) -> (GrpcStreamConsumer, ControlRequests) {
@@ -687,6 +755,34 @@ async fn abandoned_unsubscribe_cannot_hide_eof_or_block_join() {
             Err(Error::ChannelClosed(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn shutdown_during_unsubscribe_keeps_the_topic_reserved_until_the_rpc_finishes() {
+    let (channel, mut requests) = control_peer([ControlReply::PendingWithoutEof]).await;
+    let open = || {
+        GrpcStreamConsumer::open(
+            channel.clone(),
+            GrpcConsumerOptions::new("consumer"),
+            [Subscription::new("orders")],
+            |_: Message| async { Ok(()) },
+        )
+    };
+    let consumer = open().await.unwrap();
+    let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(method, "subscribeStream");
+    let mut removal = Box::pin(consumer.unsubscribe_all());
+    tokio::select! {
+        result = &mut removal => panic!("unsubscribe completed: {result:?}"),
+        request = timeout(TEST_LIMIT, requests.recv()) => {
+            assert_eq!(request.unwrap().unwrap().0, "unsubscribe");
+        }
+    }
+    consumer.shutdown();
+    timeout(TEST_LIMIT, consumer.join()).await.unwrap().unwrap();
+    assert!(matches!(open().await, Err(Error::Unsupported(_))));
+    assert!(matches!(removal.await, Err(Error::Timeout(_))));
+    let _replacement = open().await.unwrap();
 }
 
 #[tokio::test]
@@ -1099,7 +1195,7 @@ async fn webhook_close_reports_both_heartbeat_and_cleanup_failures() {
 
 #[tokio::test]
 async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection() {
-    let (channel, mut requests) = control_peer([Code("30"), Code("17")]).await;
+    let (channel, mut requests) = control_peer([Code("30"), Code("30"), Code("17")]).await;
     let consumer = GrpcStreamConsumer::open(
         channel,
         GrpcConsumerOptions::new("consumer"),
@@ -1123,9 +1219,86 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
         codec::get_text_data(replay.data).unwrap()
     );
     assert!(!replay.attributes.contains_key(ProtocolKey::URL));
+    // Stream enqueue is not a confirmed webhook replay.
+    advance_heartbeat(30).await;
+    for expected in ["heartbeat", "subscribeStream"] {
+        let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(method, expected);
+    }
     advance_heartbeat(30).await;
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Server { code: 17, .. })));
+}
+
+#[tokio::test]
+async fn webhook_repeated_replay_request_flags_delivery_and_stops_heartbeat() {
+    let (consumer, mut requests) =
+        registered_webhook([Code("0"), Code("30"), Code("0"), Code("30"), Code("0")]).await;
+    advance_heartbeat(10).await;
+    for method in ["heartbeat", "subscribe"] {
+        expect_webhook_request(&mut requests, method, &[Subscription::new("orders")]).await;
+    }
+    assert!(!consumer.delivery_needs_verification());
+    advance_heartbeat(30).await;
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(matches!(result, Err(Error::Server { code: 30, .. })));
+    assert!(consumer.delivery_needs_verification());
+    consumer.close().await.unwrap();
+    for method in ["heartbeat", "unsubscribe"] {
+        assert_eq!(requests.try_recv().unwrap().0, method);
+    }
+}
+
+#[tokio::test]
+async fn intervening_heartbeat_success_or_transport_failure_allows_another_replay() {
+    for intervening in [
+        Code("0"),
+        ControlReply::Grpc(tonic::Code::Unavailable),
+        Pending,
+    ] {
+        let (consumer, mut requests) = registered_webhook([
+            Code("0"),
+            Code("30"),
+            Code("0"),
+            intervening,
+            Code("30"),
+            Code("0"),
+            Code("0"),
+        ])
+        .await;
+        for (seconds, replay) in [(10, true), (30, false), (30, true)] {
+            advance_heartbeat(seconds).await;
+            let items = [Subscription::new("orders")];
+            expect_webhook_request(&mut requests, "heartbeat", &items).await;
+            if replay {
+                expect_webhook_request(&mut requests, "subscribe", &items).await;
+            }
+        }
+        consumer.close().await.unwrap();
+        assert!(!consumer.delivery_needs_verification());
+        assert_eq!(requests.try_recv().unwrap().0, "unsubscribe");
+    }
+}
+
+#[tokio::test]
+async fn transient_webhook_replay_failure_can_retry_on_the_next_request() {
+    let (consumer, mut requests) = registered_webhook([
+        Code("0"),
+        Code("30"),
+        ControlReply::Grpc(tonic::Code::Unavailable),
+        Code("30"),
+        Code("0"),
+        Code("0"),
+    ])
+    .await;
+    for seconds in [10, 30] {
+        advance_heartbeat(seconds).await;
+        for method in ["heartbeat", "subscribe"] {
+            expect_webhook_request(&mut requests, method, &[Subscription::new("orders")]).await;
+        }
+    }
+    consumer.close().await.unwrap();
+    assert_eq!(requests.try_recv().unwrap().0, "unsubscribe");
 }
 
 #[tokio::test]

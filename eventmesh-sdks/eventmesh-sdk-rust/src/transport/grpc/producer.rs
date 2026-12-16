@@ -60,14 +60,15 @@ impl GrpcProducer {
 
     /// Publish one event and wait for the EventMesh acknowledgement.
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
-        let event = self.encode_publish(&message)?;
+        let kind = message.kind();
+        let event = self.encode_publish(message)?;
         let response = self
             .client
             .publish(event, self.config.request_timeout())
             .await?;
         let receipt =
             PublishReceipt::from_response(codec::to_response(&response), "publish failed")?;
-        debug!(kind = ?message.kind(), "published event");
+        debug!(?kind, "published event");
         Ok(receipt)
     }
 
@@ -91,7 +92,7 @@ impl GrpcProducer {
             ));
         }
         let events = messages
-            .iter()
+            .into_iter()
             .map(|message| self.encode_publish(message))
             .collect::<Result<Vec<_>>>()?;
         let response = self
@@ -135,15 +136,15 @@ impl GrpcProducer {
         if let Message::CloudEvent(event) = &message {
             validate_request_ttl(event)?;
         }
-        let event = self.encode_publish(&message)?;
+        let event = self.encode_publish(message)?;
         let response = self.client.request_reply(event, timeout).await?;
         codec::decode_request_reply(response)
     }
 
-    fn encode_publish(&self, message: &Message) -> Result<PbCloudEvent> {
+    fn encode_publish(&self, message: Message) -> Result<PbCloudEvent> {
         match message {
             Message::EventMesh(message) => {
-                validate_grpc_publish(message)?;
+                validate_grpc_publish(&message)?;
                 codec::from_event_mesh_message(message, &self.config, self.options.group())
             }
             #[cfg(feature = "cloud_events")]

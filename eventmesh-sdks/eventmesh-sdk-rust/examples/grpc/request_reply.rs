@@ -21,7 +21,7 @@ use eventmesh::{
 };
 use std::time::Duration;
 
-const TOPIC: &str = "test-topic-rust-sdk";
+const TOPIC: &str = "rust-sdk-grpc-requests";
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
@@ -29,7 +29,7 @@ async fn main() -> eventmesh::Result<()> {
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let consumer = GrpcStreamConsumer::open_requests(
         channel.clone(),
-        GrpcConsumerOptions::new("test-consumerGroup"),
+        GrpcConsumerOptions::new("rust-sdk-grpc-responders"),
         [Subscription::new(TOPIC).with_delivery_type(eventmesh::DeliveryType::Sync)],
         |request: Message| async move {
             let request = request.into_event_mesh()?;
@@ -37,7 +37,7 @@ async fn main() -> eventmesh::Result<()> {
         },
     )
     .await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("test-producerGroup"))?;
+    let producer = GrpcProducer::new(channel, ProducerOptions::new("rust-sdk-grpc-requesters"))?;
 
     // Give EventMesh time to make the new subscription routable before the
     // first synchronous request.
@@ -45,7 +45,7 @@ async fn main() -> eventmesh::Result<()> {
     let reply = producer
         .request_reply(Message::from(EventMeshMessage::new(TOPIC, "ping")?))
         .await?;
-    println!("reply: {reply:?}");
+    println!("reply: {}", reply.into_event_mesh()?.content());
 
     consumer.shutdown();
     consumer.join().await

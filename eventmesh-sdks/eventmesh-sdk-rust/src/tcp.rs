@@ -25,6 +25,10 @@ use crate::{NotificationHandler, RequestHandler};
 pub use crate::transport::tcp::{TcpConsumer, TcpProducer};
 
 /// A configured EventMesh TCP client.
+///
+/// A redirect during the initial HELLO returns [`crate::Error::TcpRedirect`]
+/// from the role factory. Later redirects end the session and surface through
+/// the role's `join()`. The SDK does not follow the advertised target.
 #[derive(Clone)]
 pub struct TcpClient {
     config: TcpConfig,
@@ -73,9 +77,11 @@ impl TcpClient {
 
     /// Connect a consumer for [`crate::DeliveryType::Sync`] subscriptions.
     /// A successful handler must return a reply, which is sent before the ACK.
-    /// A reply exceeding [`TcpConfig::with_max_event_size`] stops the consumer
-    /// without sending either frame. [`TcpConsumer::join`] returns
-    /// [`crate::Error::InvalidArgument`].
+    /// A reply that cannot be encoded stops the consumer without sending either
+    /// frame. [`TcpConsumer::join`] returns the original error, including
+    /// [`crate::Error::InvalidMessage`] for an empty native reply and
+    /// [`crate::Error::InvalidArgument`] for a reply exceeding
+    /// [`TcpConfig::with_max_event_size`] or the 4 MiB frame limit.
     pub async fn request_consumer(
         &self,
         options: ConsumerOptions,
@@ -115,7 +121,7 @@ mod tests {
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody};
     use crate::transport::tcp::message::decode_message;
     use crate::{Error, Message};
-    use futures::{SinkExt, StreamExt};
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::codec::Framed;
@@ -222,6 +228,59 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_handler_reply_stops_the_consumer_without_reply_or_ack() {
+        let reply = crate::EventMeshMessage::new("orders", "a".repeat(1001)).unwrap();
+        let error = rejected_reply(reply.into(), Some(1000)).await;
+        assert!(matches!(error, Error::InvalidArgument(reason) if reason.contains("maxEventSize")));
+    }
+
+    #[tokio::test]
+    async fn reply_failing_the_frame_limit_stops_the_consumer_without_reply_or_ack() {
+        // The body fits in 4 MiB, but the complete frame does not.
+        let reply =
+            crate::EventMeshMessage::new("orders", "x".repeat(4 * 1024 * 1024 - 1)).unwrap();
+        let error = rejected_reply(reply.into(), None).await;
+        assert!(matches!(error, Error::InvalidArgument(reason) if reason.contains("4194304")));
+    }
+
+    #[tokio::test]
+    async fn empty_native_reply_stops_the_consumer_without_reply_or_ack() {
+        let reply = crate::EventMeshMessage::new("orders", "").unwrap();
+        let error = rejected_reply(reply.into(), None).await;
+        assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("empty")));
+    }
+
+    #[tokio::test]
+    async fn invalid_native_property_stops_the_consumer_without_reply_or_ack() {
+        let reply = crate::EventMeshMessage::builder()
+            .topic("orders")
+            .content("reply")
+            .prop("Bad-Key", "value")
+            .build()
+            .unwrap();
+        let error = rejected_reply(reply.into(), None).await;
+        assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("Bad-Key")));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[tokio::test]
+    async fn invalid_cloud_event_source_stops_the_consumer_without_reply_or_ack() {
+        use cloudevents::{EventBuilder, EventBuilderV10};
+
+        let reply = EventBuilderV10::new()
+            .id("reply")
+            .source("bad uri")
+            .ty("response")
+            .subject("orders")
+            .data("application/cloudevents+json", serde_json::json!("ok"))
+            .build()
+            .unwrap();
+        let error = rejected_reply(Message::CloudEvent(reply), None).await;
+        assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("source")));
+    }
+
+    // Keep default (unlimited) reconnect enabled. A permanent error must
+    // reach join() without waiting for another connection.
+    async fn rejected_reply(reply: Message, limit: Option<usize>) -> Error {
         use crate::transport::tcp::message;
         use crate::{DeliveryType, EventMeshMessage, Subscription};
 
@@ -255,25 +314,27 @@ mod tests {
                 assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
             }
         });
-        let consumer = TcpClient::new(
-            TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()).with_max_event_size(1000),
-        )
-        .unwrap()
-        .request_consumer(ConsumerOptions::new("reply-limit"), |_: Message| async {
-            Ok(EventMeshMessage::new("orders", "a".repeat(1001))?.into())
-        })
-        .await
-        .unwrap();
+        let mut config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap());
+        if let Some(limit) = limit {
+            config = config.with_max_event_size(limit);
+        }
+        let consumer = TcpClient::new(config)
+            .unwrap()
+            .request_consumer(ConsumerOptions::new("invalid-reply"), move |_: Message| {
+                std::future::ready(Ok(reply.clone()))
+            })
+            .await
+            .unwrap();
         consumer
             .subscribe(Subscription::new("orders").with_delivery_type(DeliveryType::Sync))
             .await
             .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+        let error = tokio::time::timeout(Duration::from_secs(3), consumer.join())
             .await
-            .unwrap();
-        assert!(matches!(result, Err(Error::InvalidArgument(reason))
-            if reason.contains("maxEventSize")));
+            .expect("a permanent reply error must not trigger reconnect")
+            .unwrap_err();
         server.await.unwrap();
+        error
     }
 
     async fn broadcast_before_shutdown(message: Message) -> Package {
@@ -477,10 +538,66 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert!(
-                matches!(&error, Error::Tcp(message) if message.contains("10.0.0.10:10000")),
+                matches!(&error, Error::TcpRedirect { ip, port: 10000 } if ip == "10.0.0.10"),
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn publisher_push_ack_over_the_frame_limit_is_terminal() {
+        use tokio_util::codec::Encoder;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = Framed::new(stream, TcpCodec::new());
+            let hello = socket.next().await.unwrap().unwrap();
+            socket
+                .send(Package::new(Header::new(
+                    Command::HelloResponse,
+                    hello.header.seq.unwrap(),
+                )))
+                .await
+                .unwrap();
+            // A 4 MiB delivery fits, but echoing it with the longer
+            // RESPONSE_TO_CLIENT_ACK command would exceed the limit.
+            let mut header = Header::new(Command::ResponseToClient, "push");
+            header.set_property("protocoltype", "eventmeshmessage");
+            let mut bytes = bytes::BytesMut::new();
+            TcpCodec
+                .encode(Package::new(header.clone()), &mut bytes)
+                .unwrap();
+            let mut body = r#"{"topic":"orders","body":"reply"}"#.to_owned();
+            body.extend(std::iter::repeat_n(
+                ' ',
+                4 * 1024 * 1024 - bytes.len() - body.len(),
+            ));
+            socket
+                .send(Package::new(header).with_body(PackageBody::Text(body)))
+                .await
+                .unwrap();
+            while let Some(frame) = socket.next().await {
+                assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+            }
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let producer = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
+            .unwrap()
+            .producer_with_handler(ProducerOptions::new("publisher"), ResponseHandler(tx))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), producer.join())
+            .await
+            .expect("an unencodable ACK must not trigger reconnect")
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)));
+        assert!(
+            rx.try_recv().is_ok(),
+            "the push must have reached the handler"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
