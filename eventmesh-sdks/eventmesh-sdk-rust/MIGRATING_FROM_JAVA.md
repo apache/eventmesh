@@ -66,6 +66,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
 - 在驱动连接的 runtime 内调用 `GrpcChannel::connect`；同一 runtime 内可克隆 channel 供多个角色共享。
   使用另一个 Tokio runtime 时，应在其中重新连接。
+  同一 HTTP/2 连接上的慢消费流可能拖慢发布响应。对发布时限敏感的服务应分别调用 `connect` 建立生产和消费连接。
 - 一个 `HttpClient` 的克隆、生产者和注册管理器共享连接池及端点选择状态。
   加权轮询会随所有角色的操作共同推进；需要独立选择状态时创建独立客户端。
 - `TcpClient` 是配置与工厂句柄，每次创建生产者或消费者都会建立独立 TCP 会话。
@@ -446,6 +447,7 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 | gRPC 回复纯文本或二进制 | `SubStreamHandler` 无条件标为 `application/json`，并未转换内容 | 保留声明的内容类型与 payload，按 Runtime 规则选择 protobuf oneof；Rust `Data` variant 可能归一化 |
 | gRPC 原生请求收到 CloudEvent 回复 | 原生 producer 按原生类型读取 | 按回复协议返回 `Message::CloudEvent`，需要 `cloud_events` feature |
 | TCP 请求的 CloudEvent 整数 TTL | 原样发送 JSON 数字，Runtime 上行路径要求字符串 | 仅在请求副本中改成十进制字符串，无法解析的 TTL 在本地报错 |
+| TCP 通知回调返回消息 | 异步、广播和生产者收到的未匹配响应也可能触发回复 | 仅请求帧能回复。其他帧返回 `Some` 时告警并只发 ACK。gRPC 仍需按应用协议区分请求与通知 |
 | TCP handler 跨过一次重连后完成 | 回复使用回调 channel，ACK 使用客户端当前 channel，可能跨会话确认旧投递 | 投递绑定 socket generation，旧结果不会在新连接发送回复/ACK；旧 handler 失败也不关闭新的健康连接 |
 
 原生消息的 `DeliveryContext` 只读，生产者开启新操作时忽略它。不要把它复制到业务 properties；
@@ -454,7 +456,32 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检查原始投递，转发和回复会去掉它。
 如有同名自定义字段，请在发送前改名。其他键如 `keys`、`tag`、`tags`、`uniq99key2` 仍作为业务属性保留。
 
+**迁移前检查 RocketMQ 控制字段。** Java 原生 gRPC、TCP 及三种协议的 CloudEvent 构包均可带出
+`delay` 和 `tran99msg`。Java 原生 HTTP 的固定表单不透传这些自定义属性。RocketMQ 分别将它们还原为
+`DELAY` 和 `TRAN_MSG`，可能延迟或阻止普通消费。Rust 原生消息在接收时将值放入 `DeliveryContext`，
+拒绝把这两个键设为业务属性。CloudEvent 接收时保留，出站时移除。业务同名字段请按真实含义改名，
+例如 `orderdelayms`。依赖存储插件延时或事务功能的应用需要单独验证发布路径。
+
+下列名称仍按普通扩展透传，RocketMQ 也为它们定义了系统属性。升级时请按业务用途和实际后端核对，
+避免把它们分配给无关的新字段。Java SDK 能把值写进上行消息，不能保证存储和下游读取时仍保留原值。
+
+| 兼容性检查 | 线上扩展名 |
+| --- | --- |
+| 应用常用的消息键和标签 | `keys`、`tags` |
+| 实例、分组、地域和追踪 | `instance99id`、`pgroup`、`msg99region`、`trace99on` |
+| 其他 RocketMQ 系统属性 | `buyer99id`、`correction99flag`、`inner99multi99queue99offset`、`mq299flag`、`transfer99flag`、`wait` |
+
+Java HTTP 消费者注册应用自己的回调地址，接收端自行决定保留哪些头。Rust 原生 HTTP 回调会在
+`DeliveryContext::attribute` 中保留 `eventmeshcluster`、`eventmeship`、`eventmeshenv`、`eventmeshidc`。
+同名正文属性仍可用 `get_prop` 读取。路由属性 `cluster` 和实例头 `eventmeshcluster` 含义不同。
+百分号解码后含非法 UTF-8 的表单会在进入 handler 前被拒绝。带参数的 `+json` 回调保留原媒体类型与 JSON 值。
+Java 1.12 的 HTTP CloudEvent 生产者根据 `datacontenttype` 查找整个事件的序列化器。
+在默认配置下直接发送 `application/problem+json` 可能在构包时失败，请分别验证生产和回调两端。
+
 CloudEvents 接收时保留标准属性、数据和业务扩展；发送过滤不修改原始事件。
+新发送会去掉空白的流水号别名，避免有效 ID 旁边的空 `seqnum` 或 `bizseqno` 导致 Runtime 拒绝整条消息。
+Java HTTP CloudEvent 生产者会重新生成 `bizseqno` 和 `uniqueid`，Java gRPC CloudEvent 生产者只补缺失的
+`seqnum` 和 `uniqueid`。混部时请在收件端核对实际 ID。发送方已经覆盖的值无法在下游还原。
 CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 EventMesh 业务 ID 和 TTL 保留，
 传输层补齐缺少的必要字段。回复的显式业务扩展优先，缺少的可从请求继承；
 新回复不会自动继承请求的全部标准 CloudEvent 属性。直接返回当前请求作为 echo reply 仍可使用。
@@ -464,6 +491,7 @@ gRPC 支持 0.3 和 1.0。请求的 `ttl` 扩展只接受 `1..=i32::MAX` 毫秒�
 **向现有 Java gRPC 原生消费者发送 JSON 时，请使用 `application/json`。** Java SDK 1.12 的原生解码器只读取
 `text_data`。`application/json; charset=utf-8` 和 `application/octet-stream` 会选用 `binary_data`，
 这两种消息均可能在发布成功后被 Java 读成空字符串。传递任意字节时，请让收发双方使用支持二进制的 CloudEvent。
+Rust 原生 gRPC 会校验二进制字段及序列化后的 `Any`。无法无损解码为 UTF-8 时返回 `Error::InvalidMessage`。
 
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
 Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。有投递 ID 且带
@@ -521,6 +549,8 @@ gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回
 gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。
 若返回状态 17，Runtime 可能已登记但未完成 broker 消费者重启。对未确认主题，Rust 要求先核实消费组归属，
 用原参数显式退订并等待成功，再重新注册。Java 也受这一 Runtime 行为影响，请用真实投递验证恢复。
+Java SDK 没有对应的整组告警。Rust 的 `delivery_needs_verification()` 会记录本句柄上可能影响整组的变更失败，
+包括状态 17、18、响应丢失和在途取消。心跳和重试成功不会清除该标志。请给同组其他已确认主题也发送探测消息。
 在途退订的结果不确定时，只能继续清理，无法直接重订。`close()` 会重试已确认注册的退订，清理成功后通过
 `Error::UnconfirmedSubscriptions` 报告其余主题。对这些未确认主题，关闭后仍可按原参数显式退订。
 Runtime 1.12 的退订可能移除同组同主题同模式其他地址的心跳记录。先确认消费组归属，并考虑迟到的注册仍可能生效。

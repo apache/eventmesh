@@ -43,6 +43,10 @@ use crate::MessageHandler;
 /// Publishing, broadcasting, and sending a request validate the encoded frame
 /// before queueing. Exceeding the 4 MiB limit returns [`Error::InvalidArgument`]
 /// without interrupting other requests or closing the socket.
+///
+/// A producer handler receives unmatched responses. Returning `Ok(Some(_))`
+/// logs a warning and acknowledges the response without sending another reply.
+#[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,
     request_timeout: std::time::Duration,
@@ -150,7 +154,7 @@ impl TcpProducer {
                 "publisher handler is already registered".into(),
             ));
         }
-        let mut inbound = self
+        let inbound = self
             .conn
             .take_inbound_rx()
             .await

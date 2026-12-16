@@ -41,7 +41,7 @@ use crate::message::Message;
 use crate::model::EventMeshMessage;
 use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
 use crate::transport::task::BackgroundTask;
-use crate::transport::tcp::connection::{InboundPackage, TcpConnection};
+use crate::transport::tcp::connection::{InboundQueue, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
 #[cfg(test)]
 use crate::transport::tcp::delivery::{encode_reply, inherit_request_metadata};
@@ -63,11 +63,14 @@ use crate::MessageHandler;
 /// after three seconds, even when the message has a longer `ttl`. A handler
 /// that fails after this point cannot rely on redelivery after reconnect.
 ///
+/// Only `REQUEST_TO_CLIENT` accepts a handler reply. For asynchronous and
+/// broadcast deliveries, `Ok(Some(_))` logs a warning and sends only the ACK.
 /// A CloudEvent reply with no subject inherits the current request's topic.
 /// Replies require a nonblank subject, JSON data, and
 /// `datacontenttype = application/cloudevents+json`. Integer extensions,
 /// including those inherited from a request, must fit in `i32`. Use decimal
 /// strings for wider values. Invalid replies fail delivery before the ACK.
+#[must_use = "dropping the consumer stops TCP delivery"]
 pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
     shutdown: CancellationToken,
@@ -250,7 +253,7 @@ impl Drop for TcpConsumer {
 /// carries the reason, including redirects and exhausted reconnects.
 fn spawn_driver<L>(
     conn: Arc<TcpConnection>,
-    mut inbound_rx: tokio::sync::mpsc::Receiver<InboundPackage>,
+    inbound_rx: Arc<InboundQueue>,
     mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
     listener: L,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
@@ -751,6 +754,15 @@ mod tests {
 
     #[tokio::test]
     async fn late_handler_failure_keeps_replacement_session() {
+        reconnect_during_handler(false).await;
+    }
+
+    #[tokio::test]
+    async fn full_old_inbox_does_not_disconnect_new_generation() {
+        reconnect_during_handler(true).await;
+    }
+
+    async fn reconnect_during_handler(fill_inbox: bool) {
         struct BlockedFailure {
             calls: Arc<AtomicUsize>,
             started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -791,7 +803,17 @@ mod tests {
             .unwrap();
             first.send(delivery.clone()).await.unwrap();
             started_rx.await.unwrap();
-            drop(first);
+            if fill_inbox {
+                // The blocked handler leaves the queue full. One additional
+                // push must retire only this socket, with no ACK.
+                for _ in 0..=crate::transport::tcp::connection::CHANNEL_CAPACITY {
+                    first.feed(delivery.clone()).await.unwrap();
+                }
+                SinkExt::<Package>::flush(&mut first).await.unwrap();
+                assert!(first.next().await.is_none());
+            } else {
+                drop(first);
+            }
 
             // An I/O reconnect completes while the original handler is blocked.
             let (stream, _) = listener.accept().await.unwrap();
@@ -806,11 +828,20 @@ mod tests {
                 Command::SubscribeResponse,
             )
             .await;
-            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
-            second.send(delivery.clone()).await.unwrap();
+            let listen = second.next().await.unwrap().unwrap();
+            assert_eq!(listen.header.cmd, Command::ListenRequest);
+            // Runtime may push on the replacement before confirming LISTEN.
+            // The new delivery must survive replay, even after an overflow.
+            let mut fresh = delivery;
+            fresh.header.seq = Some("fresh".into());
+            second.feed(fresh.clone()).await.unwrap();
+            second
+                .send(message::ack(Command::ListenResponse, &listen))
+                .await
+                .unwrap();
             let ack = second.next().await.unwrap().unwrap();
             assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
-            assert_eq!(ack.header.seq, delivery.header.seq);
+            assert_eq!(ack.header.seq, fresh.header.seq);
             second
         });
         let calls = Arc::new(AtomicUsize::new(0));
@@ -868,7 +899,10 @@ mod tests {
             .expect("duplicate subscribe must succeed after replay and LISTEN");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         consumer.shutdown();
-        let _ = consumer.join().await;
+        tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .expect("recovered consumer must finish shutdown")
+            .expect("failure on the retired socket must not fail shutdown");
     }
 
     /// A reply that fails the TCP CloudEvents compatibility check must not ACK
@@ -1424,6 +1458,60 @@ mod tests {
             !consumer.conn.is_active(),
             "reply encoding failure must stop the connection I/O task without requiring join"
         );
+    }
+
+    #[tokio::test]
+    async fn notifications_cannot_reply_using_an_unrelated_request_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::tcp::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
+        let handler = |_: Message| async {
+            let unrelated = message::parse_message(&PackageBody::Text(
+                serde_json::json!({
+                    "topic": "other", "body": "unrelated",
+                    "properties": {"correlation99id":"old-request","cluster":"old-cluster"}
+                })
+                .to_string(),
+            ))?;
+            Ok(Some(unrelated.into()))
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, mut socket) =
+                tokio::join!(client.consumer(ConsumerOptions::new("g"), handler), async {
+                    let mut socket =
+                        Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+                    confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse)
+                        .await;
+                    confirm_request(&mut socket, Command::ListenRequest, Command::ListenResponse)
+                        .await;
+                    socket
+                });
+            let consumer = consumer.unwrap();
+            for (cmd, ack) in [
+                (
+                    Command::AsyncMessageToClient,
+                    Command::AsyncMessageToClientAck,
+                ),
+                (
+                    Command::BroadcastMessageToClient,
+                    Command::BroadcastMessageToClientAck,
+                ),
+            ] {
+                let push = message::build_message_package(
+                    &EventMeshMessage::new("orders", "notification").unwrap(),
+                    cmd,
+                )
+                .unwrap();
+                socket.send(push.clone()).await.unwrap();
+                let frame = socket.next().await.unwrap().unwrap();
+                assert_eq!(frame.header.cmd, ack);
+                assert_eq!(frame.header.seq, push.header.seq);
+            }
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

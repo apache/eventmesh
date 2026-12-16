@@ -133,7 +133,8 @@ impl EventMeshMessage {
 
     /// Insert or overwrite a business extension property.
     ///
-    /// Reserved names such as `ttl`, `protocoldesc`, and `cluster` return
+    /// Reserved names such as `ttl`, `cluster`, and the RocketMQ controls
+    /// `delay` and `tran99msg` return
     /// [`crate::Error::InvalidArgument`]. Use dedicated builder fields for
     /// business metadata and client configuration for transport settings.
     /// The Java TCP property `msgtype` may be set explicitly for a new TCP
@@ -155,6 +156,23 @@ impl EventMeshMessage {
     /// Get a property by key.
     pub fn get_prop(&self, key: &str) -> Option<&str> {
         self.props.get(key).map(|s| s.as_str())
+    }
+
+    /// Remove a business property, returning its previous value if present.
+    ///
+    /// Dedicated fields such as TTL and the received delivery context are unchanged.
+    ///
+    /// ```
+    /// use eventmesh::EventMeshMessage;
+    ///
+    /// let mut message = EventMeshMessage::new("orders", "created")?
+    ///     .with_property("tenant", "west")?;
+    /// assert_eq!(message.remove_prop("tenant").as_deref(), Some("west"));
+    /// assert_eq!(message.remove_prop("tenant"), None);
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn remove_prop(&mut self, key: &str) -> Option<String> {
+        self.props.remove(key)
     }
 
     /// Return a copy with an additional business extension property.

@@ -30,6 +30,11 @@ use crate::message::Message;
 /// TCP sends an ACK after success. A gRPC stream sends no separate ACK and a handler
 /// error ends the stream. A failed handler does not guarantee redelivery.
 ///
+/// TCP only sends a reply for a request frame. It ignores an unexpected
+/// `Some` on other frames and logs a warning. gRPC has no equivalent frame
+/// flag. Only return `Some` for requests identified by your application.
+/// A subscription's delivery type alone cannot distinguish them.
+///
 /// Native messages expose received metadata through
 /// [`crate::EventMeshMessage::delivery_context`]. Return a newly built business
 /// reply; the SDK restores the original request routing automatically.

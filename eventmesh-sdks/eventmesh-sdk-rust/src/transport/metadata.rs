@@ -61,6 +61,18 @@ impl DeliveryContext {
         context
     }
 
+    // These names describe the Runtime only in HTTP headers. Same-named
+    // extensions in the event body remain application properties.
+    #[cfg(feature = "http-client")]
+    pub(crate) fn insert_http_header(&mut self, key: &str, value: String) {
+        match key {
+            "eventmeshcluster" | "eventmeship" | "eventmeshenv" | "eventmeshidc" => {
+                self.attributes.entry(key.to_string()).or_insert(value);
+            }
+            _ => self.insert_missing(key, value),
+        }
+    }
+
     #[cfg(any(feature = "http-client", feature = "tcp"))]
     pub(crate) fn insert_missing(&mut self, key: &str, value: String) {
         match key {
@@ -146,12 +158,22 @@ pub(super) fn cloud_event_sequence<'a>(
     event: &'a cloudevents::Event,
     sequence_keys: [&str; 2],
 ) -> Option<&'a cloudevents::event::ExtensionValue> {
-    use cloudevents::event::ExtensionValue;
-
     sequence_keys
         .into_iter()
         .filter_map(|key| event.extension(key))
-        .find(|id| !matches!(id, ExtensionValue::String(s) if s.trim().is_empty()))
+        .find(|id| !is_blank(id))
+}
+
+#[cfg(feature = "cloud_events")]
+fn is_blank(value: &cloudevents::event::ExtensionValue) -> bool {
+    matches!(value, cloudevents::event::ExtensionValue::String(s) if s.trim().is_empty())
+}
+
+// Runtime also validates the unused alias. Selecting the nonblank ID alone
+// still leaves a blank extension that can cause the entire publish to fail.
+#[cfg(feature = "cloud_events")]
+pub(super) fn is_blank_sequence(key: &str, value: &cloudevents::event::ExtensionValue) -> bool {
+    matches!(key, "seqnum" | "bizseqno") && is_blank(value)
 }
 
 /// Copy a CloudEvent for a new operation without carrying an earlier client's
@@ -165,11 +187,11 @@ pub(crate) fn outbound_cloud_event(
     keep_route: impl Fn(&str) -> bool,
 ) -> crate::Result<cloudevents::Event> {
     let mut outbound = event.clone();
-    for (key, _) in event.iter_extensions() {
+    for (key, value) in event.iter_extensions() {
         let remove = match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => true,
             WireAttribute::ReplyRoute => !keep_route(key),
-            WireAttribute::Other => false,
+            WireAttribute::Other => is_blank_sequence(key, value),
         };
         if remove {
             outbound.remove_extension(key);

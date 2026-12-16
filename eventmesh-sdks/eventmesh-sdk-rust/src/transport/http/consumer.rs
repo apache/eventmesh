@@ -104,6 +104,7 @@ impl Registrations {
 }
 
 /// Registration and heartbeat manager for an application-owned webhook URL.
+#[must_use = "dropping the registration stops heartbeats without unregistering"]
 pub struct WebhookRegistration {
     client: HttpClient,
     options: ConsumerOptions,

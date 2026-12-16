@@ -20,7 +20,7 @@
 use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::SinkExt;
 use tokio::net::TcpStream;
@@ -38,7 +38,7 @@ use super::super::frame::{Command, UserAgent};
 use super::super::message;
 use super::dispatcher::RpcDispatcher;
 use super::driver::{DriverChannels, IoExitReason, SocketDriver};
-use super::{deadline_after, DeliveryFailure};
+use super::{deadline_after, DeliveryFailure, InboundQueue};
 
 /// A successful HELLO permits replay. Only the following LISTEN confirms
 /// that a consumer's subscriptions are ready on this particular socket.
@@ -73,6 +73,7 @@ pub(super) struct ConnectionSupervisor {
     pub(super) config: TcpConfig,
     pub(super) user_agent: UserAgent,
     pub(super) channels: DriverChannels,
+    pub(super) inbound_rx: Weak<InboundQueue>,
     pub(super) reconnect_tx: watch::Sender<u64>,
     pub(super) state: Arc<Mutex<ConnectionState>>,
     pub(super) deliver_orphan_responses: Arc<AtomicBool>,
@@ -168,6 +169,11 @@ impl ConnectionSupervisor {
                 while self.channels.outbound_rx.try_recv().is_ok() {}
                 state.delivery_failure.take()
             };
+            // The sole sender is idle between socket drivers. Release the
+            // entire bounded queue before any replacement can push to it.
+            if let Some(inbound) = self.inbound_rx.upgrade() {
+                inbound.discard_pending();
+            }
 
             let heartbeat_failure = match reason {
                 IoExitReason::Redirect(info) => {

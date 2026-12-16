@@ -76,6 +76,10 @@ async fn grpc_publish_cloud_event() {
         .source("https://eventmesh.apache.org/rust-sdk")
         .ty("com.example.rust.grpc")
         .subject(&topic)
+        .extension("seqnum", "grpc-order-1")
+        .extension("bizseqno", " ")
+        .extension("tran99msg", "true")
+        .extension("tenant", "west")
         .data(
             "application/json",
             r#"{"msg":"hello from gRPC CloudEvents"}"#,
@@ -94,6 +98,12 @@ async fn grpc_publish_cloud_event() {
         .expect("timed out waiting for gRPC CloudEvent delivery")
         .expect("CloudEvent handler channel closed");
     assert_eq!(received.subject(), Some(topic.as_str()));
+    assert_eq!(
+        received.extension("seqnum").unwrap().to_string(),
+        "grpc-order-1"
+    );
+    assert_eq!(received.extension("tenant").unwrap().to_string(), "west");
+    assert!(received.extension("tran99msg").is_none());
     assert_eq!(
         received.data(),
         Some(&Data::Json(

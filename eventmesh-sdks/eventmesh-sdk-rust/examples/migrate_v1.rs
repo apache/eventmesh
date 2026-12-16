@@ -91,7 +91,8 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
     }
 
     // Adapt this mapping to your schema. Quarantine unknown names until
-    // their owner confirms how to handle them, including ambiguous "timeout".
+    // their owner confirms how to handle them. RocketMQ interprets "delay"
+    // as a level and "tran99msg" as a transaction flag.
     let mut message = builder.build()?;
     let mut delivery_metadata = HashMap::new();
     for (key, value) in prop {
@@ -130,6 +131,8 @@ fn main() {
         r#"{"topic":"orders","content":"x","prop":{"timeout":"5"},"createTime":4}"#,
         r#"{"topic":"orders","content":"x","uniqueId":"a","prop":{"uniqueid":"b"},"createTime":5}"#,
         r#"{"topic":"orders","content":"x","prop":{"order_id":"1","orderid":"2"},"createTime":6}"#,
+        r#"{"topic":"orders","content":"x","prop":{"delay":"2"},"createTime":8}"#,
+        r#"{"topic":"orders","content":"x","prop":{"tran99msg":"true"},"createTime":9}"#,
     ];
     let mut migrated = Vec::new();
     let mut quarantine = Vec::new();
@@ -145,7 +148,7 @@ fn main() {
         migrated.len(),
         quarantine.len()
     );
-    assert_eq!(quarantine.len(), 6);
+    assert_eq!(quarantine.len(), 8);
     let row = &migrated[0];
     assert_eq!(row.original_create_time_ms, 1_700_000_000_123);
     assert_eq!(row.delivery_metadata["queueoffset"], "8");

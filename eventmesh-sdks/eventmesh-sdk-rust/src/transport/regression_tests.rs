@@ -89,12 +89,25 @@ fn cloud_event_sequence_uses_destination_then_alias_without_regenerating_ids() {
         let grpc = codec::from_cloudevent(&event, &config(), "group").unwrap();
         let http = http_event(&event).unwrap();
         assert_eq!(codec::get_seq_num(&grpc), grpc_expected);
+        assert_eq!(
+            grpc.attributes
+                .get("bizseqno")
+                .map(crate::proto_gen::attr_as_str)
+                .as_deref(),
+            (!biz.trim().is_empty()).then_some(biz)
+        );
         assert_eq!(codec::get_unique_id(&grpc), "stable");
         assert_eq!(
             http.extension("bizseqno").unwrap().to_string(),
             http_expected
         );
         assert_eq!(http.extension("uniqueid").unwrap().to_string(), "stable");
+        assert_eq!(
+            http.extension("seqnum").map(ToString::to_string).as_deref(),
+            (!seq.trim().is_empty()).then_some(seq)
+        );
+        assert_eq!(event.extension("seqnum").unwrap().to_string(), seq);
+        assert_eq!(event.extension("bizseqno").unwrap().to_string(), biz);
     }
 }
 
@@ -344,6 +357,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     current.set_extension("reply99to99client", "current-client");
     current.set_extension("queueoffset", "42");
     current.set_extension("uniq99key", "request-id");
+    current.set_extension("delay", "2");
     current.set_extension("tenant", "request-tenant");
     let reply = EventBuilderV10::new()
         .id("reply")
@@ -358,6 +372,7 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         .extension("reply99to99client", "foreign-client")
         .extension("queueid", "old")
         .extension("uniq99key", "foreign-id")
+        .extension("tran99msg", "true")
         .extension("username", "foreign-user")
         .extension("tenant", "reply-tenant")
         .build()
@@ -386,6 +401,8 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     assert!(decoded.extension("queueid").is_none());
     assert!(decoded.extension("queueoffset").is_none());
     assert!(decoded.extension("uniq99key").is_none());
+    assert!(decoded.extension("delay").is_none());
+    assert!(decoded.extension("tran99msg").is_none());
 }
 
 #[test]
@@ -459,6 +476,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("messageid", "broker-id")
         .extension("timeout", "2147483648")
         .extension("uniq99key", "rocketmq-client-id")
+        .extension("delay", "2")
+        .extension("tran99msg", "true")
         .extension("retry99topic", "old-topic")
         .extension("reconsume99time", "3")
         .extension("store99time", "100")
@@ -499,6 +518,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         assert!(outbound.extension("timeout").is_none());
         assert!(outbound.extension("uniq99key").is_none());
         for key in [
+            "delay",
+            "tran99msg",
             "retry99topic",
             "reconsume99time",
             "store99time",
@@ -563,6 +584,10 @@ fn cloud_event_reply_uses_current_request_routing() {
         .insert("queueid".into(), crate::proto_gen::attr_str("3"));
     reply.set_extension("queueoffset", "old");
     reply.set_extension("origin99message99id", "old-id");
+    reply.set_extension("delay", "2");
+    request
+        .attributes
+        .insert("tran99msg".into(), crate::proto_gen::attr_str("true"));
     request.attributes.insert(
         "retry99topic".into(),
         crate::proto_gen::attr_str("old-topic"),
@@ -579,6 +604,8 @@ fn cloud_event_reply_uses_current_request_routing() {
     assert!(!result.attributes.contains_key("queueoffset"));
     assert!(!result.attributes.contains_key("origin99message99id"));
     assert!(!result.attributes.contains_key("retry99topic"));
+    assert!(!result.attributes.contains_key("tran99msg"));
+    assert!(!result.attributes.contains_key("delay"));
     assert_eq!(
         crate::proto_gen::attr_as_str(&result.attributes["correlation99id"]),
         "current-request"

@@ -462,6 +462,7 @@ enum ControlReply {
     Code(&'static str),
     Missing,
     Pending,
+    Reset,
 }
 
 use ControlReply::{Code, Missing, Pending};
@@ -524,6 +525,10 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
                 }
                 let event = PbCloudEvent::decode(&data[5..]).unwrap();
                 tx.send((method, event)).unwrap();
+                if code == ControlReply::Reset {
+                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                    return;
+                }
                 let mut response = PbCloudEvent::default();
                 if code == Pending {
                     let _ = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
@@ -628,6 +633,79 @@ async fn abandoned_unsubscribe_cannot_hide_eof_or_block_join() {
 }
 
 #[tokio::test]
+async fn webhook_group_delivery_is_uncertain_across_urls_after_a_failed_change() {
+    let other = "http://127.0.0.1:8080/other";
+    let returns = [Subscription::new("returns")];
+    let orders = [Subscription::new("orders")];
+    for failure in [Code("17"), Code("18"), Pending, ControlReply::Reset] {
+        let (consumer, mut requests) = if failure == Code("18") {
+            let (consumer, mut requests) = registered_webhook([
+                Code("0"),
+                Code("0"),
+                failure,
+                Code("0"),
+                Code("0"),
+                Code("0"),
+            ])
+            .await;
+            consumer.subscribe(returns.clone(), other).await.unwrap();
+            assert_eq!(requests.try_recv().unwrap().0, "subscribe");
+            (consumer, requests)
+        } else {
+            registered_webhook([Code("0"), failure, Code("0"), Code("0"), Code("0")]).await
+        };
+        assert!(!consumer.delivery_needs_verification());
+        if failure == Code("18") {
+            assert!(matches!(
+                consumer.unsubscribe(returns.clone(), other).await,
+                Err(Error::Server { code: 18, .. })
+            ));
+        } else {
+            let result = consumer.subscribe(returns.clone(), other).await;
+            assert!(matches!(
+                (failure, result),
+                (Code("17"), Err(Error::Server { code: 17, .. }))
+                    | (Pending, Err(Error::Timeout(_)))
+                    | (ControlReply::Reset, Err(Error::Grpc { .. }))
+            ));
+        }
+        assert!(consumer.delivery_needs_verification());
+        let (_, event) = requests.try_recv().unwrap();
+        assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), other);
+
+        // The other callback still needs heartbeats and cleanup. Neither a
+        // successful heartbeat nor a successful retry proves delivery resumed.
+        advance_heartbeat(10).await;
+        expect_webhook_request(&mut requests, "heartbeat", &orders).await;
+        consumer.unsubscribe(returns.clone(), other).await.unwrap();
+        assert_eq!(requests.try_recv().unwrap().0, "unsubscribe");
+        assert!(consumer.delivery_needs_verification());
+        consumer.close().await.unwrap();
+        expect_webhook_request(&mut requests, "unsubscribe", &orders).await;
+    }
+}
+
+#[tokio::test]
+async fn webhook_rejections_before_registry_changes_do_not_flag_the_group() {
+    let (consumer, _requests) =
+        registered_webhook([Code("0"), Code("20"), Code("6"), Code("7"), Code("0")]).await;
+    assert!(matches!(
+        consumer
+            .subscribe([Subscription::new("returns")], CALLBACK)
+            .await,
+        Err(Error::Server { code: 20, .. })
+    ));
+    for expected in [6, 7] {
+        assert!(matches!(
+            consumer.unsubscribe([Subscription::new("orders")], CALLBACK).await,
+            Err(Error::Server { code, .. }) if code == expected
+        ));
+    }
+    consumer.close().await.unwrap();
+    assert!(!consumer.delivery_needs_verification());
+}
+
+#[tokio::test]
 async fn webhook_restart_failure_requires_explicit_removal_before_retry() {
     let (channel, mut requests) = control_peer([
         Code("17"),
@@ -715,6 +793,7 @@ async fn webhook_heartbeat_rejects_invalid_or_nonzero_status() {
                 assert!(matches!(result, Err(Error::Protocol { .. })));
             }
             assert_eq!(requests.try_recv().unwrap().0, "heartbeat");
+            assert_eq!(consumer.delivery_needs_verification(), replay);
             if replay {
                 assert_eq!(requests.try_recv().unwrap().0, "subscribe");
             }
@@ -846,7 +925,7 @@ async fn webhook_close_retries_only_failed_urls_and_reuses_the_original_modes() 
         assert_eq!(method, "unsubscribe");
         let url = attr_as_str(&event.attributes[ProtocolKey::URL]);
         let mut items: Vec<Subscription> =
-            serde_json::from_str(&codec::get_text_data(&event)).unwrap();
+            serde_json::from_str(&codec::get_text_data(&event).unwrap()).unwrap();
         items.sort_by(|a, b| a.topic.cmp(&b.topic));
         match url.as_str() {
             CALLBACK => assert_eq!(items, [orders.clone(), returns.clone()]),
@@ -883,7 +962,8 @@ async fn webhook_close_drains_replay_before_unregistering() {
         assert_eq!(method, expected);
         assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), CALLBACK);
         assert_eq!(
-            serde_json::from_str::<Vec<Subscription>>(&codec::get_text_data(&event)).unwrap(),
+            serde_json::from_str::<Vec<Subscription>>(&codec::get_text_data(&event).unwrap())
+                .unwrap(),
             std::slice::from_ref(&orders)
         );
     }
@@ -924,13 +1004,14 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
     advance_heartbeat(10).await;
     let (method, heartbeat) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(method, "heartbeat");
-    let items: serde_json::Value = serde_json::from_str(&codec::get_text_data(&heartbeat)).unwrap();
+    let items: serde_json::Value =
+        serde_json::from_str(&codec::get_text_data(&heartbeat).unwrap()).unwrap();
     assert_eq!(items[0]["url"], crate::common::constants::SDK_STREAM_URL);
     let (method, replay) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(method, "subscribeStream");
     assert_eq!(
-        codec::get_text_data(&initial),
-        codec::get_text_data(&replay)
+        codec::get_text_data(&initial).unwrap(),
+        codec::get_text_data(&replay).unwrap()
     );
     assert!(!replay.attributes.contains_key(ProtocolKey::URL));
     advance_heartbeat(30).await;
@@ -960,6 +1041,7 @@ async fn cancelled_webhook_close_preserves_in_flight_unregister_for_retry() {
             assert_eq!(request.unwrap().unwrap().0, "unsubscribe");
         }
     }
+    assert!(consumer.delivery_needs_verification());
     consumer.close().await.unwrap();
     assert_eq!(requests.try_recv().unwrap().0, "unsubscribe");
 }
@@ -1005,6 +1087,7 @@ async fn cancelled_webhook_registration_blocks_conflicting_url() {
             assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), CALLBACK);
         }
     }
+    assert!(consumer.delivery_needs_verification());
     let other = "http://127.0.0.1:8080/other";
     let second = consumer.subscribe([item.clone()], other).await;
     assert!(
@@ -1027,7 +1110,7 @@ async fn expect_webhook_request(
 ) {
     let (actual, event) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(actual, method);
-    let body = codec::get_text_data(&event);
+    let body = codec::get_text_data(&event).unwrap();
     if method == "heartbeat" {
         let items: Vec<crate::model::HeartbeatItem> = serde_json::from_str(&body).unwrap();
         assert_eq!(items.len(), expected.len());

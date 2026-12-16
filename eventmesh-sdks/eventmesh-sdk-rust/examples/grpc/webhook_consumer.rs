@@ -21,11 +21,14 @@ use eventmesh::{
 };
 
 const TOPIC: &str = "test-topic-rust-sdk";
-const WEBHOOK_URL: &str = "http://127.0.0.1:8080/eventmesh/callback";
+const DEFAULT_WEBHOOK_URL: &str = "http://host.docker.internal:8080/eventmesh/callback";
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // Start an HTTP endpoint at WEBHOOK_URL before running this example.
+    // Start an HTTP endpoint first. The bundled Docker Runtime reaches the
+    // host via host.docker.internal. Override the URL for other deployments.
+    let webhook_url =
+        std::env::var("EVENTMESH_WEBHOOK_URL").unwrap_or_else(|_| DEFAULT_WEBHOOK_URL.to_owned());
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let consumer =
@@ -33,7 +36,7 @@ async fn main() -> eventmesh::Result<()> {
 
     let result: eventmesh::Result<()> = async {
         consumer
-            .subscribe([Subscription::new(TOPIC)], WEBHOOK_URL)
+            .subscribe([Subscription::new(TOPIC)], webhook_url)
             .await?;
         println!("registered {TOPIC}, press Ctrl-C to unregister and exit");
         tokio::select! {
@@ -43,7 +46,11 @@ async fn main() -> eventmesh::Result<()> {
     }
     .await;
     // An unconfirmed registration requires an explicit decision before removal.
-    match (result, consumer.close().await) {
+    let shutdown = consumer.close().await;
+    if consumer.delivery_needs_verification() {
+        eprintln!("Verify delivery for every topic still expected in this consumer group.");
+    }
+    match (result, shutdown) {
         (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
             operation: Box::new(operation),
             shutdown: Box::new(shutdown),

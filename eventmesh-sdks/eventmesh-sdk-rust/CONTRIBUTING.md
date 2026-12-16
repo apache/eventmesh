@@ -92,6 +92,8 @@ The HTTP CloudEvent regression checks that 0.3 and 1.0 callbacks carry the match
 
 The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream and HTTP tests exercise partial unsubscribe rejection, continued delivery of both topics and whole-group cleanup.
 
+The CloudEvent publish tests also exercise blank sequence aliases on HTTP and gRPC, a parameterized `+json` HTTP callback and a stripped RocketMQ transaction flag. The native HTTP subscription test checks the four Runtime instance headers. Local gRPC control peers simulate status 17 and 18 and uncertain webhook changes across URLs. Confirm recovery on a live deployment by sending a probe to each expected topic, including topics registered before the failed change.
+
 The RocketMQ forwarding regression checks that two publishes retain the business ID and receive distinct `uniq99key` values. Use the bundled RocketMQ profile for this test. The request/reply cases check business status extensions independently of Runtime rejections, and a fresh TCP CloudEvent reply exercises subject inheritance. The HTTP tests in the normal unit suite also use two local endpoints to check that an incremental registration never reaches another node.
 
 The same-group gRPC regression requires a peer to receive another delivery or report unexpected EOF after unsubscribe. The serialized TCP publish test checks all eight caller receipts and the distinct payloads on the consumer. Run it on an otherwise idle Runtime. Concurrent publishers on other connections can interfere with ACKs on 1.12.0.

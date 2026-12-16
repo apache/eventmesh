@@ -54,8 +54,11 @@ impl DeliveryContext {
     ///
     /// Values are an inbound snapshot, not configuration for a future publish.
     /// Broker attributes such as `queueid`, `queueoffset`, `messageid`,
-    /// `uniq99key` and `destination` are available here when supplied by Runtime. Business
-    /// IDs, TTL and content type have dedicated message accessors.
+    /// `uniq99key`, `delay` and `tran99msg` are available when supplied by Runtime.
+    /// Native HTTP callbacks also expose the Runtime headers `eventmeshcluster`,
+    /// `eventmeship`, `eventmeshenv` and `eventmeshidc`. Same-named properties
+    /// in the body stay in [`crate::EventMeshMessage::properties`].
+    /// Business IDs, TTL and content type have dedicated message accessors.
     pub fn attribute(&self, key: &str) -> Option<&str> {
         match key {
             "protocoltype" => self.protocol_type(),

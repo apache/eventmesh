@@ -56,7 +56,7 @@ use driver::DriverChannels;
 use supervisor::{ConnectionState, ConnectionSupervisor, SocketPhase};
 
 /// Default channel capacity for outbound and inbound message queues.
-const CHANNEL_CAPACITY: usize = 256;
+pub(super) const CHANNEL_CAPACITY: usize = 256;
 
 fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
     tokio::time::Instant::now()
@@ -68,6 +68,28 @@ fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
 pub(crate) struct InboundPackage {
     pub(crate) generation: u64,
     pub(crate) package: Package,
+}
+
+/// The role is the only waiter. The supervisor can discard queued deliveries
+/// between sockets even while that role is suspended in a handler or replay.
+pub(super) struct InboundQueue(std::sync::Mutex<mpsc::Receiver<InboundPackage>>);
+
+impl InboundQueue {
+    fn channel(capacity: usize) -> (mpsc::Sender<InboundPackage>, Arc<Self>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (tx, Arc::new(Self(std::sync::Mutex::new(rx))))
+    }
+
+    pub(super) async fn recv(&self) -> Option<InboundPackage> {
+        // Lock only for the poll. Holding a guard while waiting for a message
+        // would block teardown of an idle socket.
+        std::future::poll_fn(|cx| self.0.lock().expect("TCP inbox poisoned").poll_recv(cx)).await
+    }
+
+    fn discard_pending(&self) {
+        let mut queue = self.0.lock().expect("TCP inbox poisoned");
+        while queue.try_recv().is_ok() {}
+    }
 }
 
 /// A handler may itself return a codec error. Only failures decoding the
@@ -103,7 +125,7 @@ pub struct TcpConnection {
     outbound_tx: mpsc::Sender<OutboundCommand>,
     /// Inbound server-pushed messages (taken by the consumer via
     /// [`take_inbound_rx`]).
-    inbound_rx: Mutex<Option<mpsc::Receiver<InboundPackage>>>,
+    inbound_rx: Mutex<Option<Arc<InboundQueue>>>,
     /// Reconnect-event receiver (taken by the consumer via
     /// [`take_reconnect_rx`]).
     reconnect_rx: Mutex<Option<watch::Receiver<u64>>>,
@@ -147,7 +169,7 @@ impl TcpConnection {
         let publish_lock = config.serialized_publish().then(|| Mutex::new(()));
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
-        let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (inbound_tx, inbound_rx) = InboundQueue::channel(CHANNEL_CAPACITY);
         let (reconnect_tx, reconnect_rx) = watch::channel(0);
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(ConnectionState {
@@ -168,6 +190,7 @@ impl TcpConnection {
                 pending_cancel_rx,
                 inbound_tx,
             },
+            inbound_rx: Arc::downgrade(&inbound_rx),
             reconnect_tx,
             state: Arc::clone(&state),
             deliver_orphan_responses: Arc::clone(&deliver_orphan_responses),
@@ -452,7 +475,7 @@ impl TcpConnection {
 
     /// Take ownership of the inbound receiver. Called once by the consumer to
     /// start receiving server-pushed messages.
-    pub(crate) async fn take_inbound_rx(&self) -> Option<mpsc::Receiver<InboundPackage>> {
+    pub(super) async fn take_inbound_rx(&self) -> Option<Arc<InboundQueue>> {
         self.inbound_rx.lock().await.take()
     }
 
@@ -579,7 +602,7 @@ mod tests {
     ) -> (Arc<TcpConnection>, mpsc::Receiver<OutboundCommand>) {
         let (outbound_tx, outbound_rx) = mpsc::channel(1);
         outbound_tx.try_send(queued_broadcast().0).unwrap();
-        let (_inbound_tx, inbound_rx) = mpsc::channel(1);
+        let (_inbound_tx, inbound_rx) = InboundQueue::channel(1);
         let (_reconnect_tx, reconnect_rx) = watch::channel(0);
         let (pending_cancel_tx, _pending_cancel_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -1064,7 +1087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_server_rejection_is_not_delivered_as_a_publisher_push() {
+    async fn publisher_ignores_late_rejection_and_only_acks_orphan_response() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let server = tokio::spawn(async move {
@@ -1109,7 +1132,8 @@ mod tests {
             handled
                 .send(message.into_event_mesh().unwrap().content().to_owned())
                 .unwrap();
-            async { Ok(None) }
+            // A publisher push is a response, never a new request.
+            async { Ok(Some(EventMeshMessage::new("orders", "unrelated")?.into())) }
         })
         .await
         .unwrap();

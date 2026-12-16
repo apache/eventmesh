@@ -173,7 +173,9 @@ async fn main() -> eventmesh::Result<()> {
 ```
 
 `GrpcChannel::connect(...).await?` 在连接阶段报告错误，替代旧构造函数内部的 lazy connect 和 `unwrap()`。
-在使用它的 Tokio runtime 中创建 channel；同一 runtime 内用 `channel.clone()` 给多个角色共享连接。
+在使用它的 Tokio runtime 中创建 channel。同一 runtime 内的 `channel.clone()` 共享 HTTP/2 连接。
+慢 handler 可能使消费流停止读取，进而拖慢同一连接上的发布响应。突发流量大或发布时限紧时，
+分别调用两次 `GrpcChannel::connect` 创建生产和消费连接，用峰值消息大小和处理时延做压测。
 另一个 Tokio runtime 应重新连接。生产者方法使用 `&self`，不再要求 `mut producer`。
 
 ### 原生消息模型变化
@@ -186,7 +188,7 @@ async fn main() -> eventmesh::Result<()> {
 | `with_create_time` | 无对应公开 setter；创建时间由 SDK 自动填入，单位为 epoch 毫秒 |
 | `add_prop(key, value)` | builder 的 `prop`，或 `message.with_property(key, value)?` / `message.set_prop(key, value)?` |
 | `get_prop(...) -> Option<&String>` | `get_prop(...) -> Option<&str>` |
-| `remove_prop_if_present` | 无对应方法；需要删除属性时复制并修改 `properties()`，再用 builder 重建业务消息 |
+| `remove_prop_if_present` | `message.remove_prop(key) -> Option<String>` 返回原值，其他属性、创建时间、业务 ID、TTL 和投递上下文不变 |
 | 直接 serde 序列化/反序列化 `EventMeshMessage` | 不再实现 serde；持久化或接口交换使用应用自己的 DTO，协议序列化交给 SDK |
 | 未填业务 ID | 仍可省略，由传输编码补齐；需要稳定幂等键时继续显式传入 ID |
 
@@ -207,6 +209,12 @@ Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的
 
 旧业务字段 `timeout` 请改成 `ordertimeout` 等明确的名称。Runtime 将 `timeout` 用作推送时限。
 新版原生消息将收到的值放入 `delivery_context()`，禁止把它设为业务属性。CloudEvent 发送时也会移除该扩展。
+
+升级前扫描历史 `prop` 和 CloudEvent 扩展中的 `delay` 与 `tran99msg`。RocketMQ 插件会把它们解释为
+延时级别和事务标志，发布回执成功也可能无法立即收到消息。新版原生消息在接收时将它们存入
+`DeliveryContext`，用作业务属性时会报错。CloudEvent 在接收时保留这两个扩展，在发送副本和回复中移除。
+如果 `delay` 表示订单等待毫秒数，确认单位后改名为 `orderdelayms`。真实依赖 RocketMQ 延时或事务语义的
+生产者应先保留原发布路径，验证替代方案后再切换。迁移示例会隔离这两类记录。
 
 ### TTL、内容类型和投递上下文分开处理
 
@@ -310,6 +318,8 @@ async fn main() -> eventmesh::Result<()> {
 
 如果旧 handler 返回 `Some(msg)` 只是为了表示“处理成功”，迁移到 gRPC 流或 TCP 时改成 `Ok(None)`。托管 HTTP 通知回调返回 `Ok(())`。
 同步订阅则返回 `Ok(Some(reply))`，SDK 自动恢复当前请求的关联和路由信息。
+TCP 仅对请求帧发送业务回复。异步、广播和生产者收到的未匹配响应若返回 `Some`，SDK 会告警并只发 ACK。
+gRPC 没有等价的逐帧命令，订阅类型也无法保证消息一定是请求。混合场景应按应用协议识别请求。
 gRPC 按回复自身声明的协议解码，即使请求是原生消息，回复也可以是 `Message::CloudEvent`。
 需要接收这类回复时启用 `cloud_events`，否则会得到 `Error::Unsupported`。
 原生消息和 CloudEvent 的回复都保留各自声明的内容类型。
@@ -487,7 +497,8 @@ TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents
 ## 8. 持有角色并显式关闭
 
 旧 consumer 的接收与心跳任务在创建/订阅时启动，调用者没有公开的 shutdown/join 接口。
-新版角色拥有后台任务，需要在整个消费期间保留角色对象；丢弃对象会终止其未完成的任务。
+新版角色拥有后台任务，需要在整个消费期间保留角色对象。丢弃对象会终止其未完成的任务。
+消费句柄、webhook 注册和服务、TCP 生产者均有 `#[must_use]` 提示。请将 `open(...).await?` 的结果绑定到变量。
 
 | 角色 | 关闭方式 | 迁移注意事项 |
 | --- | --- | --- |
@@ -504,6 +515,9 @@ TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents
 若 gRPC webhook 注册返回状态 17，Runtime 可能已登记主题但未成功重启 broker 消费者。
 受影响的未确认主题再次注册会返回 `Error::Unsupported`。确认消费组归属后，用原参数显式退订，
 成功后重新注册并发送测试消息验证。
+注册或退订遇到状态 17、18 或结果不明时，检查 `consumer.delivery_needs_verification()`。
+Runtime 重启的是整个消费组。修改 B 失败时，即使 A 仍处于已确认状态，A 也可能停止收件。
+该标志在本句柄上保持为真。重试或心跳成功后，仍需逐个验证组内所有预期主题和回调的实际收件。
 `close()` 成功清理已确认项后，仍有未确认主题时返回 `Error::UnconfirmedSubscriptions`。
 Runtime 1.12 退订可能影响同组同主题同模式的其他回调心跳。确认可以清理后，用原始参数显式 `unsubscribe`，关闭后仍允许此操作。
 退订结果不确定时，暂停心跳、重放和重新注册。未确认主题请显式重试退订，已确认主题也可用 `close()` 重试。
@@ -606,6 +620,9 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
 6. 持有 consumer，接入停止信号并等待 `join()`；webhook 保存并显式取消远端注册。
 7. 在现有 Runtime 上验证发布/接收、业务属性、认证、超时、request/reply、停机及重启订阅。
    CloudEvents 应同时核对 topic、标准属性、业务扩展、内容类型和实际数据。
+   同时包含 `seqnum` 和 `bizseqno` 时，发送副本会移除空白别名，非空的两个值均保留。
+   HTTP 的 `application/problem+json; charset=utf-8` 回调应保留原媒体类型和 JSON 值。
+   HTTP 表单百分号解码或原生 gRPC 数据遇到非法 UTF-8 时，SDK 会在分派前报错。请单独处理这类样本。
 
 **上线与回滚顺序**
 

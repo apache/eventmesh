@@ -57,7 +57,20 @@ async fn http_subscribe_and_receive() {
         ))
         .await
         .expect("HTTP publish");
-    assert_eq!(receive(&mut receiver).await.content(), "delivered-via-http");
+    let message = receive(&mut receiver).await;
+    assert_eq!(message.content(), "delivered-via-http");
+    let context = message.delivery_context().unwrap();
+    for key in [
+        "eventmeshcluster",
+        "eventmeship",
+        "eventmeshenv",
+        "eventmeshidc",
+    ] {
+        assert!(
+            context.attribute(key).is_some(),
+            "missing Runtime header {key}"
+        );
+    }
     consumer
         .subscribe(Subscription::new(&topic))
         .await

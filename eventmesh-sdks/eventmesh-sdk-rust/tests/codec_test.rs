@@ -114,6 +114,34 @@ mod webhook_messages {
     }
 
     #[test]
+    fn remove_prop_edits_only_business_properties() {
+        let form = serde_urlencoded::to_string([
+            ("topic", "orders"),
+            ("content", "created"),
+            ("bizseqno", "s"),
+            ("uniqueId", "u"),
+            ("extFields", r#"{"ttl":"7000","queueid":"3"}"#),
+        ])
+        .unwrap();
+        let body = parse_push_body(&form).unwrap();
+        let original = body
+            .to_message(&HeaderMap::new())
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        assert_eq!(
+            original.delivery_context().unwrap().attribute("queueid"),
+            Some("3")
+        );
+        let mut message = original.clone().with_property("tenant", "west").unwrap();
+        assert_eq!(message.remove_prop("tenant").as_deref(), Some("west"));
+        assert_eq!(message.remove_prop("tenant"), None);
+        assert_eq!(message.remove_prop("ttl"), None);
+        assert_eq!(message.remove_prop("queueid"), None);
+        assert_eq!(message, original);
+    }
+
+    #[test]
     fn rejects_unknown_protocol_in_headers_or_extensions() {
         let mut headers = HeaderMap::new();
         headers.insert("protocoltype", "openmessage".parse().unwrap());

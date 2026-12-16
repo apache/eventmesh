@@ -157,6 +157,7 @@ impl HttpClient {
 /// pending handler futures and requests redelivery where the connection
 /// remains available. It cannot undo side effects or stop detached work.
 #[cfg(feature = "http-server")]
+#[must_use = "dropping the consumer stops the callback server and heartbeats without unregistering"]
 pub struct HttpConsumer {
     registration: WebhookRegistration,
     webhook_url: String,
@@ -637,10 +638,11 @@ mod tests {
             .await
             .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (content, ack) in [("retry", 2), ("created", 1)] {
+        for (encoded_content, ack) in [("invalid%FF", 2), ("retry", 2), ("created", 1)] {
             let receipt: serde_json::Value = http
                 .post(consumer.webhook_url())
-                .form(&[("content", content), ("topic", "orders")])
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("topic=orders&content={encoded_content}"))
                 .send()
                 .await
                 .unwrap()

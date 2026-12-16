@@ -275,7 +275,7 @@ pub(crate) fn to_event_mesh_message(cloud_event: &PbCloudEvent) -> Result<EventM
         props.insert(key.clone(), attr_as_str(value));
     }
     let topic = get_subject(cloud_event);
-    let content = get_text_data(cloud_event);
+    let content = get_text_data(cloud_event)?;
     crate::transport::decode_native_message(
         EventMeshMessage::new(topic, content)?,
         props,
@@ -342,18 +342,18 @@ pub(crate) fn get_subject(cloud_event: &PbCloudEvent) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn get_text_data(cloud_event: &PbCloudEvent) -> String {
-    match &cloud_event.data {
-        Some(PbData::TextData(s)) => s.clone(),
-        Some(PbData::BinaryData(b)) => String::from_utf8_lossy(b).into_owned(),
-        Some(PbData::ProtoData(any)) => {
-            // Native content is a string. Use CloudEvents to preserve arbitrary bytes.
-            let mut buf = Vec::with_capacity(any.encoded_len());
-            let _ = any.encode(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-        None => String::new(),
-    }
+pub(crate) fn get_text_data(cloud_event: &PbCloudEvent) -> Result<String> {
+    let bytes = match &cloud_event.data {
+        Some(PbData::TextData(s)) => return Ok(s.clone()),
+        Some(PbData::BinaryData(b)) => b.clone(),
+        Some(PbData::ProtoData(any)) => any.encode_to_vec(),
+        None => return Ok(String::new()),
+    };
+    String::from_utf8(bytes).map_err(|_| {
+        Error::InvalidMessage(
+            "native gRPC payload must be UTF-8; use CloudEvents for binary data".into(),
+        )
+    })
 }
 
 /// Assemble a base CloudEvent with a fresh id and the common envelope
@@ -469,7 +469,10 @@ pub(crate) fn from_cloudevent(
     use crate::common::metadata::{classify, WireAttribute};
     for (k, v) in event.iter_extensions() {
         crate::transport::validation::validate_cloud_event_extension(event, k)?;
-        if attrs.contains_key(k) || classify(k) != WireAttribute::Other {
+        if attrs.contains_key(k)
+            || classify(k) != WireAttribute::Other
+            || crate::transport::metadata::is_blank_sequence(k, v)
+        {
             continue;
         }
         let attr = match v {
@@ -883,6 +886,35 @@ mod tests {
     }
 
     #[test]
+    fn native_payload_requires_valid_utf8_even_in_binary_and_any_fields() {
+        let mut event = from_event_mesh_message(
+            &EventMeshMessage::new("orders", "created").unwrap(),
+            &cfg(),
+            PRODUCER_GROUP,
+        )
+        .unwrap();
+        event.data = Some(PbData::BinaryData("订单".as_bytes().to_vec()));
+        let message = decode_message(&event, false)
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        assert_eq!(message.content(), "订单");
+        for data in [
+            PbData::BinaryData(vec![0xff]),
+            PbData::ProtoData(PbAny {
+                type_url: "urn:test".into(),
+                value: vec![0xff],
+            }),
+        ] {
+            event.data = Some(data);
+            assert!(matches!(
+                decode_message(&event, false),
+                Err(Error::InvalidMessage(_))
+            ));
+        }
+    }
+
+    #[test]
     fn binary_cloud_event_never_decodes_as_native_text() {
         let mut event = base_event(HashMap::new(), Some(PbData::BinaryData(vec![0, 128, 255])));
         for (key, value) in [
@@ -984,7 +1016,7 @@ mod tests {
         let ce = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
         assert_eq!(get_subject(&ce), "test-topic");
         assert_eq!(get_seq_num(&ce), "seq-1");
-        assert_eq!(get_text_data(&ce), "hello");
+        assert_eq!(get_text_data(&ce).unwrap(), "hello");
         assert_eq!(ce.attributes.get("custom").map(attr_as_str).unwrap(), "val");
 
         let back = to_event_mesh_message(&ce).unwrap();
@@ -1043,7 +1075,7 @@ mod tests {
             "cg"
         );
         // The topic list is carried as JSON in text_data.
-        assert!(get_text_data(&ce).contains("\"topic\":\"t\""));
+        assert!(get_text_data(&ce).unwrap().contains("\"topic\":\"t\""));
     }
 
     #[test]

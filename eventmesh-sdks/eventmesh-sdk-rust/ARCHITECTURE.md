@@ -46,6 +46,8 @@ Native messages separate business data from delivery context:
 - `DeliveryContext` in `src/model/delivery.rs` owns received protocol descriptors and known identity/routing attributes. Its public API is read-only; only SDK decoders can attach it. Credentials are redacted in Debug output.
 - `common::metadata::classify` assigns exact wire keys to transport settings, storage, reply routing or other fields. Storage attributes include the broker's `messageid`, `destination`, queue positions, broker hosts and timestamps. RocketMQ maps `UNIQ_KEY` to `uniq99key` and restores it on send. Reusing that value would give a new publish the old message ID. Decoders keep it in native delivery context or received CloudEvent extensions. ACKs use the original frame. Other broker properties such as `keys` and `tags` can be set by applications.
 - `decode_native_message` in `src/transport/metadata.rs` separates wire attributes for every native decoder. The same module owns private extraction and reply-context methods. HTTP form fields take precedence over duplicated IDs in `extFields`. Protocol-specific wire representations remain private.
+- The RocketMQ plugin restores `delay` and `tran99msg` as `DELAY` and `TRAN_MSG`. They have the same inbound and outbound ownership as other storage attributes. Only exact names are reserved. Application-defined names such as `orderdelayms` remain available.
+- CloudEvent encoders remove blank `seqnum` and `bizseqno` aliases from the wire copy. Runtime validates every supplied property, even if the destination already has a valid sequence. Both nonblank values survive a new publish. Native gRPC decoding rejects invalid UTF-8 in `binary_data` or a serialized `proto_data` before invoking a handler. CloudEvents preserve the bytes.
 - Property builders and setters reject reserved names using `src/common/metadata.rs`, with one exception for the Java TCP property `msgtype`. Native decoders put an incoming value in the delivery context. Only an explicit property enters a new TCP send. TCP also preserves this extension on forwarded CloudEvents. HTTP and gRPC filter it on new sends. Replies take it from the current request. The broker key `msg99type` stays reserved.
 - Java CloudEvent extension names are checked during outbound encoding. Decoding keeps unknown business fields readable. A key that cannot be sent causes a local error with its original name, avoiding lossy renaming or merging.
 - CloudEvent encoders check the version's attribute names and the structured data fields before serialization. Conflicting user extensions are errors. Reply inheritance skips these keys so a native property named `data` cannot replace a CloudEvent payload. The exact key `timeout` belongs to Runtime push metadata and stays separate from message TTL.
@@ -116,8 +118,8 @@ A transport failure or timeout allows another tick. Enqueueing a stream request
 does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control
 lock before stopping heartbeats and unregistering by URL. Only successfully
 removed batches leave the retry set. Local shutdown alone sends no unregister.
-Webhook state is tracked per topic so adding one topic cannot suspend an already
-confirmed sibling. Before awaiting an RPC, new registrations enter `Unconfirmed`.
+Webhook state is tracked per topic. Changing one topic preserves local heartbeat
+and cleanup records for its confirmed siblings. Before awaiting an RPC, new registrations enter `Unconfirmed`.
 A success activates them. A pre-registration rejection (6, 7 or 20) releases
 only newly reserved items. Status 17 may follow a registry change and broker
 restart failure. Affected unconfirmed topics enter `NeedsUnsubscribe`. A retry
@@ -127,6 +129,14 @@ Explicit removal enters `Removing` before I/O. It retains the prior confirmation
 status and blocks resubscription after an uncertain outcome. Only active topics
 participate in heartbeats and replay.
 
+Runtime can update its registry and then fail to restart the entire group.
+`PendingWebhookChange` records that risk on the handle when a webhook RPC
+returns an ambiguous failure (including 17 and 18) or is dropped in flight.
+This covers explicit changes, replay and cleanup. Validation rejections and
+subscribe ACL failures precede registration. A successful retry may skip
+the failed restart, so the flag stays set and the application must verify
+delivery for all expected topics and URLs.
+
 `close` retries removal only for previously confirmed topics. Once these succeed it reports
 remaining unconfirmed topics through `Error::UnconfirmedSubscriptions`. These
 require explicit removal with their original parameters, even after shutdown.
@@ -135,6 +145,13 @@ An active handle can retry an uncertain registration with its original parameter
 group, topic and mode. A late subscribe can still arrive after its removal.
 
 ## gRPC stream subscription limitations
+
+The driver bounds concurrent handlers by pausing stream reads. Several busy
+streams can consume the connection-level HTTP/2 receive window and delay
+publish responses on cloned channels. Independent calls to `GrpcChannel::connect`
+isolate producer and consumer flow control. The stream lacks TCP's per-frame
+request command. Runtime's streaming subscription path does not enforce the
+configured delivery type, so the handler decides whether a reply is appropriate.
 
 On the unary request/reply RPC, the responder marks its reply with `submessagetype=subscription_reply`. A marked reply with delivery IDs may carry its own business status. Runtime errors may echo the entire unmarked request, including the IDs. A status on that response is still checked. On the subscription stream the same marker with a status signals a rejected reply. Fresh replies do not implicitly inherit status, event time or schema. By default, the Java text fallback applies only to identified, marked `application/json` replies with invalid JSON in `text_data`. Streams can opt into `with_json_text_fallback(true)` for ordinary JSON text. Outgoing gRPC CloudEvents, including handler replies, validate JSON text during encoding. Forwarding removes the original reply marker. The responding stream supplies its own producer group.
 
@@ -148,6 +165,13 @@ On the unary request/reply RPC, the responder marks its reply with `submessagety
 The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/` and `eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/core/protocol/grpc/` in this repository. Public usage constraints are documented in the README and `GrpcStreamConsumer` rustdoc.
 
 ## HTTP lifecycle and routing
+
+The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
+can replace invalid bytes. For structured HTTP CloudEvents it temporarily
+normalizes JSON media types for the CloudEvents deserializer, then restores
+the exact label, including parameters. Native callbacks record four Runtime
+headers (`eventmeshcluster`, `eventmeship`, `eventmeshenv`, `eventmeshidc`)
+in the delivery context. The same names in the body remain business data.
 
 The managed `HttpConsumer` binds its axum callback server before registration, then owns registration, heartbeat, and shutdown. Applications that host their own endpoint use `WebhookRegistration` and the public codec helpers `parse_push_body`, `PushMessageRequestBody::to_message`, and `WebhookReply`. `to_message` resolves the dialect from the HTTP headers and `extFields`; the built-in handler calls the same decoder. `WebhookHandler` and `WebhookState` in `src/transport/http/webhook.rs` are internal implementation details.
 
@@ -193,6 +217,8 @@ Runtime retains the first subscription for a topic. The first subscription also 
 
 The socket driver handles framing errors such as invalid magic bytes or a malformed header as connection failures. For a correlated `RESPONSE_TO_CLIENT`, it sends the wire ACK before handing the frame to the requesting future. That future checks the server status and decodes the body. A body error fails only that request. A pushed message reaches the ACK step only after successful decoding and handling.
 
+Only `REQUEST_TO_CLIENT` captures reply metadata and permits a business response. A handler returning `Some` for an asynchronous push, a broadcast or an unmatched producer response triggers a warning and follows the normal ACK path.
+
 `tcp/delivery.rs` owns request metadata inheritance, reply encoding and handler dispatch for both kinds of push. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler, reply encoding and socket write failures all trigger session recovery. The failed delivery is left unacknowledged. A handler panic follows the same path. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
 
 `DeliveryFailure` distinguishes inbound decoding from later processing. If recovery is disabled or exhausted, `join()` retains the original decoding error or an explicit `Error::Handler` and its source. A handler returning its own `Error::Codec` follows the ordinary handler failure path. The previous failure and backoff reset when the role is ready. Producers need HELLO and consumers need a matching successful LISTEN response.
@@ -206,8 +232,11 @@ the handler and again after completion; reply/ACK enqueue rechecks it under the
 same lifecycle lock used by supervisor teardown and outbound draining. Replay
 RPCs also require their original generation. This prevents queued work or a
 handler suspended across reconnect from writing into a replacement socket.
-Old business frames are ignored individually, without draining fresh-generation
-frames from the inbound queue. The socket driver answers SERVER_GOODBYE and
+Between socket drivers the supervisor drains the bounded inbound queue while
+the sole sender is idle. The role locks the receiver only during polling, so a
+blocked handler cannot retain an entire queue of stale frames across reconnect.
+No drain runs after the replacement socket starts, preserving early pushes
+during replay. The socket driver answers SERVER_GOODBYE and
 handles REDIRECT before passing business frames to the role. A redirect terminates
 the supervisor with the destination even if EOF follows immediately. The consumer
 and producer retain the supervisor outcome until `join()` has completed all waits.

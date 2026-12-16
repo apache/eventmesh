@@ -226,13 +226,19 @@ pub(super) async fn dispatch<H: MessageHandler>(
         )
         .into());
     }
-    let reply = if let Some(mut reply) = reply {
-        if let Some(request) = request {
+    let reply = match (request, reply) {
+        (Some(request), Some(mut reply)) => {
             inherit_request_metadata(&mut reply, request)?;
+            Some(encode_reply(&reply)?)
         }
-        Some(encode_reply(&reply)?)
-    } else {
-        None
+        (None, Some(_)) => {
+            tracing::warn!(
+                command = ?delivery.package.header.cmd,
+                "ignoring handler reply to a non-request TCP delivery"
+            );
+            None
+        }
+        (_, None) => None,
     };
     connection
         .finish_delivery(

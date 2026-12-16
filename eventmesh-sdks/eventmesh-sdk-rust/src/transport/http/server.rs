@@ -48,6 +48,7 @@ pub const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
 /// perspective*. If the runtime runs in Docker and the consumer on the host,
 /// `0.0.0.0` is not a valid target — use [`WebhookServer::with_advertise_url`]
 /// to set a URL the runtime can actually POST to.
+#[must_use = "the bound webhook server must be awaited to serve callbacks"]
 pub struct WebhookServer {
     router: Router,
     addr: SocketAddr,

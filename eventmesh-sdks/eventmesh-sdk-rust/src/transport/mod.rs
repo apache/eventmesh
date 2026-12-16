@@ -81,6 +81,8 @@ mod forwarding_tests {
             ("destination", "old"),
             ("messageid", "broker-id"),
             ("uniq99key", "rocketmq-client-id"),
+            ("delay", "2"),
+            ("tran99msg", "true"),
             ("storehost", "broker"),
             ("storetime", "100"),
             ("store99time", "100"),

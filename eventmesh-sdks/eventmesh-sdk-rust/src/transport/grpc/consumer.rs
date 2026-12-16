@@ -119,6 +119,7 @@ fn encode_message(
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "dropping the consumer stops the stream and heartbeat"]
 pub struct GrpcStreamConsumer {
     subscriptions: Arc<Subscriptions>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
@@ -257,6 +258,10 @@ impl Drop for GrpcStreamConsumer {
 /// to unregister confirmed subscriptions and stop the task. [`shutdown`](Self::shutdown)
 /// signals only local work. [`join`](Self::join) reports terminal heartbeat failures.
 ///
+/// If a registration or removal fails, check
+/// [`delivery_needs_verification`](Self::delivery_needs_verification). If Runtime
+/// fails to restart the consumer group, every topic and URL can be affected.
+///
 /// # Example
 ///
 /// ```no_run
@@ -282,6 +287,7 @@ impl Drop for GrpcStreamConsumer {
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "dropping the consumer stops heartbeats without unregistering webhooks"]
 pub struct GrpcWebhookConsumer {
     subscriptions: Arc<Subscriptions>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
@@ -301,6 +307,22 @@ impl GrpcWebhookConsumer {
             subscriptions,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
         })
+    }
+
+    /// Whether a webhook change on this handle may have interrupted delivery
+    /// for the whole consumer group, including previously confirmed topics.
+    ///
+    /// Runtime can update the registry before restarting the group. Status 17
+    /// or 18, a lost or invalid response, or cancellation of an in-flight
+    /// change leaves the restart outcome uncertain. This includes registration
+    /// replay and cleanup. Validation errors (6 and 7) and subscription ACL
+    /// failures (20) precede registry changes and do not set this flag.
+    ///
+    /// If true, verify actual delivery for each expected topic and callback.
+    /// This flag stays set for the handle's lifetime because successful retries
+    /// and heartbeats cannot prove recovery. A false value is not a health check.
+    pub fn delivery_needs_verification(&self) -> bool {
+        self.subscriptions.delivery_needs_verification()
     }
 
     /// Register asynchronous subscriptions to an HTTP webhook URL.
@@ -600,7 +622,7 @@ mod tests {
             codec::decode_request_reply(&wire).unwrap().kind(),
             reply.kind()
         );
-        assert_eq!(codec::get_text_data(&wire), "pong");
+        assert_eq!(codec::get_text_data(&wire).unwrap(), "pong");
     }
 
     #[tokio::test(start_paused = true)]

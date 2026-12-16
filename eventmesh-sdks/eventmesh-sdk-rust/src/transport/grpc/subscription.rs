@@ -19,6 +19,7 @@
 
 use std::collections::{btree_map::Entry, BTreeMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -135,6 +136,50 @@ pub(super) struct Subscriptions {
     // Every RPC or enqueue, its local commit, and heartbeat replay run under
     // this lock. A stale heartbeat cannot resurrect a confirmed removal.
     batches: Mutex<Vec<Batch>>,
+    // A successful control RPC cannot establish that a group restart worked.
+    delivery_needs_verification: AtomicBool,
+}
+
+// Runtime can change the registry, then fail to restart the entire group.
+// Track this separately from the per-topic cleanup state. Dropping an RPC
+// future after submission leaves the same uncertainty as a lost response.
+struct PendingWebhookChange<'a> {
+    subscriptions: &'a Subscriptions,
+    resolved: bool,
+}
+
+impl Drop for PendingWebhookChange<'_> {
+    fn drop(&mut self) {
+        let flag = &self.subscriptions.delivery_needs_verification;
+        if !self.resolved && !flag.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                group = self.subscriptions.options.group(),
+                "gRPC webhook change may have interrupted the entire consumer group. \
+                 Verify delivery on every topic, including previously confirmed topics"
+            );
+        }
+    }
+}
+
+fn rejected_by_validation(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Server {
+            code: StatusCode::PROTOCOL_HEADER_ERR | StatusCode::PROTOCOL_BODY_ERR,
+            ..
+        }
+    )
+}
+
+fn rejected_before_registration(error: &Error) -> bool {
+    rejected_by_validation(error)
+        || matches!(
+            error,
+            Error::Server {
+                code: StatusCode::ACL_ERR,
+                ..
+            }
+        )
 }
 
 fn validate_batch(items: &[Subscription]) -> Result<()> {
@@ -165,7 +210,12 @@ impl Subscriptions {
             options,
             shutdown: CancellationToken::new(),
             batches: Mutex::new(Vec::new()),
+            delivery_needs_verification: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn delivery_needs_verification(&self) -> bool {
+        self.delivery_needs_verification.load(Ordering::Relaxed)
     }
 
     pub(super) async fn open_stream(
@@ -212,8 +262,15 @@ impl Subscriptions {
         let event = self.event(target.url(), items)?;
         match target {
             Target::Webhook(_) => {
+                let mut change = PendingWebhookChange {
+                    subscriptions: self,
+                    resolved: false,
+                };
                 let response = self.timed(self.client.subscribe_webhook(event)).await?;
-                codec::to_response(&response).ensure_success("subscribe failed")
+                let result = codec::to_response(&response).ensure_success("subscribe failed");
+                change.resolved =
+                    result.is_ok() || result.as_ref().is_err_and(rejected_before_registration);
+                result
             }
             Target::Stream(sender) => {
                 let closed = || Error::ChannelClosed("gRPC stream is not active".into());
@@ -298,13 +355,7 @@ impl Subscriptions {
                     }
                 }
                 // These rejections precede any change to the registry.
-                Error::Server {
-                    code:
-                        StatusCode::PROTOCOL_HEADER_ERR
-                        | StatusCode::PROTOCOL_BODY_ERR
-                        | StatusCode::ACL_ERR,
-                    ..
-                } => {
+                _ if rejected_before_registration(&error) => {
                     for topic in added {
                         batch.topics.remove(topic);
                     }
@@ -322,8 +373,16 @@ impl Subscriptions {
 
     async fn unregister(&self, url: Option<&str>, items: &[Subscription]) -> Result<()> {
         let event = self.event(url, items)?;
+        let mut change = url.map(|_| PendingWebhookChange {
+            subscriptions: self,
+            resolved: false,
+        });
         let response = self.timed(self.client.unsubscribe(event)).await?;
-        codec::to_response(&response).ensure_success("unsubscribe failed")
+        let result = codec::to_response(&response).ensure_success("unsubscribe failed");
+        if let Some(change) = &mut change {
+            change.resolved = result.is_ok() || result.as_ref().is_err_and(rejected_by_validation);
+        }
+        result
     }
 
     pub(super) async fn end_stream(&self, requested: Option<Subscription>) -> Result<()> {
@@ -414,13 +473,7 @@ impl Subscriptions {
         if let Err(error) = self.unregister(Some(&url), &items).await {
             // UnsubscribeProcessor validates the header and body before
             // removing anything. Earlier attempts may still have taken effect.
-            if matches!(
-                error,
-                Error::Server {
-                    code: StatusCode::PROTOCOL_HEADER_ERR | StatusCode::PROTOCOL_BODY_ERR,
-                    ..
-                }
-            ) {
+            if rejected_by_validation(&error) {
                 for (topic, state) in previous {
                     if let Some(registration) = batch.topics.get_mut(topic) {
                         registration.state = state;

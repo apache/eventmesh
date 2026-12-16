@@ -60,6 +60,7 @@ http = ["http-client", "http-server"]
 # HTTP producer, external webhook registration, and framework-independent codec.
 http-client = [
     "dep:reqwest",
+    "dep:percent-encoding",
     "dep:serde_urlencoded",
     "dep:tokio",
     "dep:tokio-util",
@@ -136,6 +137,7 @@ reqwest = { version = "0.13.5", optional = true, default-features = false, featu
     "system-proxy",
     "form",
 ] }
+percent-encoding = { version = "2.3.2", optional = true }
 serde_urlencoded = { version = "0.7.1", optional = true }
 axum = { version = "0.8.9", optional = true }
 

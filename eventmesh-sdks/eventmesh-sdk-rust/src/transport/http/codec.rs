@@ -188,6 +188,11 @@ impl PushMessageRequestBody {
     /// treated as a native EventMesh message. This is the same decoder used
     /// by the built-in webhook server.
     ///
+    /// Native messages retain Runtime instance headers (`eventmeshcluster`,
+    /// `eventmeship`, `eventmeshenv` and `eventmeshidc`) in
+    /// [delivery context](EventMeshMessage::delivery_context). Properties
+    /// with the same names in `extFields` remain business data.
+    ///
     /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
     /// CloudEvents sent to a gRPC webhook return [`crate::Error::Unsupported`]
     /// even with that feature enabled. The Runtime sends only the event data
@@ -256,9 +261,7 @@ impl PushMessageRequestBody {
                         "gRPC webhooks omit CloudEvent attributes. Use a gRPC stream to receive the full event".into(),
                     ));
                 }
-                return serde_json::from_str(&self.content)
-                    .map(Message::CloudEvent)
-                    .map_err(Error::Codec);
+                return decode_cloud_event(&self.content).map(Message::CloudEvent);
             }
 
             #[cfg(not(feature = "cloud_events"))]
@@ -278,7 +281,7 @@ impl PushMessageRequestBody {
         if let Some(context) = message.delivery_context.as_mut() {
             for (key, value) in headers {
                 if let Ok(value) = value.to_str() {
-                    context.insert_missing(key.as_str(), value.to_string());
+                    context.insert_http_header(key.as_str(), value.to_string());
                 }
             }
         }
@@ -332,6 +335,28 @@ impl PushMessageRequestBody {
         }
         crate::transport::decode_native_message(builder.build()?, props, BIZSEQNO_FIRST)
     }
+}
+
+#[cfg(feature = "cloud_events")]
+fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
+    use cloudevents::AttributesWriter;
+    use serde_json::Value;
+
+    // cloudevents-sdk 0.9 checks the literal +json suffix, missing media
+    // parameters and mixed case. Give its version-specific data decoder a
+    // canonical type, then restore the exact label supplied by the producer.
+    let mut envelope: Value = serde_json::from_str(content)?;
+    let original = match envelope.get_mut("datacontenttype") {
+        Some(Value::String(media)) if crate::transport::validation::is_json_content_type(media) => {
+            Some(std::mem::replace(media, "application/json".into()))
+        }
+        _ => None,
+    };
+    let mut event: cloudevents::Event = serde_json::from_value(envelope)?;
+    if let Some(media) = original {
+        event.set_datacontenttype(Some(media));
+    }
+    Ok(event)
 }
 
 // ---------- Encoding helpers (producer side) ----------
@@ -529,7 +554,17 @@ pub fn form_encode(fields: &[(String, String)]) -> String {
 }
 
 /// Decode a webhook push body (form-urlencoded) into fields.
+///
+/// Invalid UTF-8 in percent-encoded fields returns [`Error::Protocol`].
 pub fn parse_push_body(body: &str) -> Result<PushMessageRequestBody> {
+    // serde_urlencoded silently replaces invalid UTF-8. Form separators and
+    // '+' are ASCII, so validating the entire decoded byte stream is sufficient.
+    percent_encoding::percent_decode_str(body)
+        .decode_utf8()
+        .map_err(|e| Error::Protocol {
+            transport: "http",
+            message: format!("invalid UTF-8 in webhook form: {e}"),
+        })?;
     serde_urlencoded::from_str(body).map_err(|e| Error::Protocol {
         transport: "http",
         message: format!("form decode error: {e}"),
@@ -969,6 +1004,88 @@ mod tests {
         let parsed = parse_push_body(body).unwrap();
         assert_eq!(parsed.content, "hello");
         assert_eq!(parsed.topic.as_deref(), Some("test-topic"));
+    }
+
+    #[test]
+    fn webhook_form_rejects_invalid_utf8_but_accepts_literal_replacement_characters() {
+        for body in [
+            "topic=t&content=orders%FF",
+            "topic=t%E2%82&content=orders",
+            "topic=t&content=orders&extFields=%7B%22k%22%3A%22%80%22%7D",
+        ] {
+            assert!(matches!(parse_push_body(body), Err(Error::Protocol { .. })));
+        }
+        let push = parse_push_body("topic=t&content=%E4%B8%AD+%EF%BF%BD%2B\u{fffd}").unwrap();
+        assert_eq!(push.content, "中 \u{fffd}+\u{fffd}");
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn structured_webhook_preserves_json_values_and_parameterized_media_types() {
+        use cloudevents::{AttributesReader, Data};
+        use serde_json::json;
+
+        for version in ["0.3", "1.0"] {
+            for (media, data) in [
+                ("application/problem+json; charset=utf-8", json!({"x": 1})),
+                ("Application/Problem+JSON; charset=UTF-8", json!("text")),
+            ] {
+                let content = json!({
+                    "specversion": version, "id": "1", "type": "issue", "source": "urn:orders",
+                    "datacontenttype": media, "data": data,
+                });
+                let form = form_encode(&[
+                    ("content".into(), content.to_string()),
+                    (
+                        "extFields".into(),
+                        r#"{"protocoltype":"cloudevents"}"#.into(),
+                    ),
+                ]);
+                let message = parse_push_body(&form)
+                    .unwrap()
+                    .to_message(&HeaderMap::new())
+                    .unwrap();
+                let Message::CloudEvent(event) = message else {
+                    panic!("expected a structured CloudEvent");
+                };
+                assert_eq!(event.specversion().to_string(), version);
+                assert_eq!(event.datacontenttype(), Some(media));
+                assert_eq!(event.data(), Some(&Data::Json(data)));
+            }
+        }
+    }
+
+    #[test]
+    fn native_webhook_keeps_runtime_headers_separate_from_business_properties() {
+        let form = form_encode(&[
+            ("topic".into(), "orders".into()),
+            ("content".into(), "created".into()),
+            (
+                "extFields".into(),
+                r#"{"eventmeshcluster":"business"}"#.into(),
+            ),
+        ]);
+        let instance = [
+            ("eventmeshcluster", "cluster-a"),
+            ("eventmeship", "10.0.0.7"),
+            ("eventmeshenv", "prod"),
+            ("eventmeshidc", "west"),
+        ];
+        let mut headers = HeaderMap::new();
+        for (key, value) in instance {
+            headers.insert(key, value.parse().unwrap());
+        }
+        let message = parse_push_body(&form)
+            .unwrap()
+            .to_message(&headers)
+            .unwrap();
+        let native = message.as_event_mesh().unwrap();
+        let context = native.delivery_context().unwrap();
+        for (key, value) in instance {
+            assert_eq!(context.attribute(key), Some(value));
+        }
+        assert_eq!(native.properties().len(), 1);
+        assert_eq!(native.get_prop("eventmeshcluster"), Some("business"));
     }
 
     #[test]

@@ -60,6 +60,8 @@ async fn main() -> eventmesh::Result<()> {
 
 For a gRPC stream or TCP consumer, implement `MessageHandler`. Return `Ok(None)` after processing a notification, `Ok(Some(reply))` for request/reply, and `Err(_)` to report application failure. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
 
+Only return `Some` for a request. TCP checks the frame command. For asynchronous messages, broadcasts and unmatched publisher responses, the SDK logs a warning, ignores an unexpected reply and sends the normal ACK. gRPC lacks an equivalent per-frame signal. Use the application's request contract to decide when to reply.
+
 ```rust,ignore
 struct Log;
 
@@ -88,6 +90,8 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 For both HTTP and gRPC registrations, advertise an absolute HTTP(S) URL with a reachable host and a valid port (1–65535 if specified). A server may bind to `0.0.0.0` or `[::]`, but its advertised address must identify a host.
 
 For an application-owned endpoint, use `HttpClient::webhook_registration` with `eventmesh::http::codec::{parse_push_body, WebhookReply}`. The `http-client` feature suffices without axum. Decode deliveries with `parse_push_body(body)?.to_message(&headers)?`, passing the request's `http::HeaderMap`. The built-in server uses the same decoder.
+
+The decoder rejects invalid UTF-8 in percent-encoded form fields before dispatch. HTTP CloudEvents with a media type such as `application/problem+json; charset=utf-8` retain the JSON value and the original media type. Native callbacks expose the Runtime headers `eventmeshcluster`, `eventmeship`, `eventmeshenv` and `eventmeshidc` through `DeliveryContext::attribute`. Same-named body properties remain in `properties()`.
 
 The built-in server limits the complete form-encoded body to 2 MiB by default. A request above the limit receives HTTP 413 before handler dispatch. Percent encoding can triple the size of UTF-8 input. Include form fields and metadata when setting `WebhookOptions::with_max_body_bytes` for a managed consumer or `WebhookServer::with_max_body_bytes` for a separately bound server.
 
@@ -133,6 +137,8 @@ TCP consumers and publisher push handlers treat unwinding handler panics and ret
 
 ### Consumer lifecycle
 
+Keep the returned handle alive for as long as the role should run. The compiler warns if you discard a consumer, webhook registration, webhook server or TCP producer immediately after creation.
+
 All consumers use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. Managed HTTP consumers and both HTTP and gRPC webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, attempts remote cleanup, and joins local work. Retry failed unregisters with another `close()`. After shutdown, only explicit removal of an unconfirmed gRPC webhook remains available.
 
 ### gRPC streams and webhooks
@@ -146,6 +152,8 @@ keep the owning runtime running to drive the channel and consumer tasks. Opening
 a subscription stream waits up to 15 seconds for response headers; this timeout
 does not limit the lifetime of an established stream.
 
+When a slow handler stops a stream from reading, HTTP/2 connection flow control can delay unrelated publish responses on the same channel. For bursty consumers or tight publish deadlines, call `GrpcChannel::connect(config.clone()).await?` for the producer and `GrpcChannel::connect(config).await?` separately for the consumer. Load-test with your peak payload sizes and handler latency.
+
 - **Subscription acceptance is asynchronous.** `open()` waits for response headers and `subscribe()` queues a request. A subscription or reply rejection received by the driver ends the stream and surfaces through `join()` as `Error::Server`. A rejection never reaches the handler as a new delivery. The default serial driver checks each handler result before dispatching the next message. During shutdown, handlers already running can finish. A reply waiting for queue capacity has up to the configured request timeout. Handler execution itself has no SDK deadline.
 - **Watch `join()` for disconnection.** Unexpected remote EOF returns `Error::ChannelClosed`. Local shutdown and successful unsubscribe still finish normally. Runtime 1.12.0 can close peers in the same group with the same topic and mode when one unsubscribes. Coordinate removal across instances. Open a new stream and subscribe again to recover. Verify actual delivery.
 - **Partial stream unsubscribe is unsupported.** The Runtime closes the shared stream when removing one topic. If several topics share a stream, `unsubscribe(topic)` returns `Error::Unsupported` locally and leaves every subscription active. Call `unsubscribe_all().await`, wait for `join().await`, then open a new stream with the remaining topics. This interrupts delivery. Use separate consumers for independent lifecycles.
@@ -157,6 +165,8 @@ Use `GrpcWebhookConsumer::close().await` to unregister confirmed subscriptions b
 If a gRPC webhook registration times out, is cancelled in flight or could have partially succeeded, the handle reserves each new topic without sending heartbeats for it. While the handle is active you can retry with identical parameters, except after `Error::Server { code: 17, .. }`. This code can indicate a registration persisted before broker restart failed. Verify ownership, explicitly unsubscribe the affected unconfirmed topics with the original parameters, then register again and check delivery. An uncertain removal suspends heartbeats and prevents re-registration until cleanup succeeds.
 
 After cleaning up confirmed registrations, `close()` reports unresolved topics in `Error::UnconfirmedSubscriptions`. It leaves these topics available for explicit `unsubscribe(items, url)` even after shutdown. Runtime 1.12 can remove other callbacks' heartbeat records for the same group, topic and mode. Verify group ownership before removing a registration. A delayed registration may still arrive after a successful unsubscribe.
+
+**Check the entire consumer group after an uncertain webhook change.** Runtime restarts the group when registrations change. If registering or removing topic B fails with status 17 or 18, or the outcome is unknown, topic A may also stop receiving. `consumer.delivery_needs_verification()` records that risk on this handle, including failed replay and cleanup. It stays set even after successful retries or heartbeats. Verify actual delivery to every expected topic and callback. A clear flag alone cannot establish group health.
 
 Use distinct topics within a gRPC subscription batch. An active topic cannot change mode or delivery type. The same handle rejects a second URL for that topic with `Error::Unsupported`. Use a separate consumer group for each independent callback on the same topic. The Runtime can refresh only the first matching registration for one client identity. A Runtime rejection or invalid status during heartbeat or replay ends the consumer and reaches `join()`. Transport failures and timeouts allow another heartbeat at the next tick.
 
@@ -193,6 +203,8 @@ When sending CloudEvents, follow these rules across transports.
 
 For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC and TCP check `seqnum` before `bizseqno`. HTTP callbacks check the form's `bizseqno`, then `extFields.bizseqno`, then `extFields.seqnum`. The TCP frame sequence is independent. On send, gRPC and HTTP generate missing or blank business sequences and unique IDs separately. A reply that supplies its own sequence does not inherit the other spelling from the request.
 
+CloudEvent sends drop blank sequence aliases from the outbound copy, including an unused alias alongside a valid business ID. Nonblank aliases keep their original values. Native gRPC payloads must decode as UTF-8, including the bytes of a serialized protobuf `Any`. Invalid bytes yield `Error::InvalidMessage`. Use CloudEvents for arbitrary bytes.
+
 `properties()` and `get_prop()` expose application-set properties and received business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer reply paths automatically restore the original request's routing; ACKs continue to use the received transport frame.
 
 For compatibility with Java TCP examples, use `.prop("msgtype", "persistent")` on a native builder or `.extension("msgtype", "persistent")` on a CloudEvent. A received native value stays in `DeliveryContext`. Set it explicitly for a new TCP send. TCP preserves the extension on a forwarded CloudEvent, so call `event.remove_extension("msgtype")` to drop it. HTTP and gRPC omit it on new sends. Replies use the current request's value. The field alone does not guarantee persistence.
@@ -203,7 +215,9 @@ Use nonempty lowercase ASCII letters and digits for extension names. Encoding a 
 
 CloudEvent extensions must not shadow standard attributes or payload fields such as `subject`, `data` and `data_base64`. Outbound encoding rejects these conflicts with `Error::InvalidMessage`. The exact key `timeout` controls Runtime push timing. Native messages reserve it for delivery context, and outgoing CloudEvents omit it. Use a distinct business key such as `ordertimeout`.
 
-The TCP `msgtype` option is the sole exception to reserved property validation. `builder.prop(...)` and `builder.props(...)` report `Error::InvalidArgument` at `build()` for reserved keys; `set_prop` and `with_property` now return `Result` and reject them immediately. For example:
+RocketMQ treats `delay` as a delay level and `tran99msg` as a transaction flag. Both are reserved. Native messages expose received values through `DeliveryContext`. CloudEvents keep them on receipt and strip them on outbound operations, even for locally constructed events. Use a distinctive business name such as `orderdelayms` for application data. The SDK does not implement RocketMQ transactional or delayed publishing.
+
+The TCP `msgtype` option is the sole exception to reserved property validation. `builder.prop(...)` and `builder.props(...)` report `Error::InvalidArgument` at `build()` for reserved keys. `set_prop` and `with_property` return `Result` and reject them immediately.
 
 ```rust
 use eventmesh::EventMeshMessage;
@@ -216,6 +230,7 @@ let mut message = EventMeshMessage::builder()
     .prop("tenant", "store-a")
     .build()?;
 message.set_prop("tenant", "store-b")?;
+assert_eq!(message.remove_prop("tenant").as_deref(), Some("store-b"));
 assert!(message.set_prop("protocoldesc", "tcp").is_err());
 # Ok::<(), eventmesh::Error>(())
 ```

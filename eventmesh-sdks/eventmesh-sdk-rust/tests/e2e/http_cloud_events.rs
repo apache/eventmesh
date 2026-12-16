@@ -86,9 +86,20 @@ async fn http_publish_cloud_event() {
         .id("http-ce-e2e-03")
         .build()
         .expect("valid CloudEvent 0.3");
+    let problem = EventBuilderV10::from(event.clone())
+        .id("http-ce-e2e-problem")
+        .extension("bizseqno", "http-order-1")
+        .extension("seqnum", " ")
+        .data(
+            "application/problem+json; charset=utf-8",
+            serde_json::json!({"msg": "hello from HTTP CloudEvents"}),
+        )
+        .build()
+        .unwrap();
     let producer = http_producer();
-    for outbound in [event, legacy] {
+    for outbound in [event, legacy, problem] {
         let version = outbound.specversion();
+        let content_type = outbound.datacontenttype().unwrap().to_owned();
         let receipt = producer
             .publish(Message::from(outbound))
             .await
@@ -101,6 +112,7 @@ async fn http_publish_cloud_event() {
             .expect("CloudEvent handler channel closed");
         assert_eq!(received.subject(), Some(topic.as_str()));
         assert_eq!(received.specversion(), version);
+        assert_eq!(received.datacontenttype(), Some(content_type.as_str()));
         assert_eq!(
             received.extension("protocolversion").unwrap().to_string(),
             version.as_str()

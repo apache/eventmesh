@@ -56,8 +56,16 @@ pub enum MessageKind {
 #[non_exhaustive]
 pub enum Message {
     /// EventMesh's native envelope.
+    ///
+    /// Native gRPC payloads must be UTF-8. Arbitrary bytes require CloudEvents.
     EventMesh(EventMeshMessage),
     /// A native CloudEvent.
+    ///
+    /// Incoming events retain their extensions. A new operation removes
+    /// transport and storage metadata, including the RocketMQ controls
+    /// `delay` and `tran99msg`, even on locally built events. Blank
+    /// `seqnum` and `bizseqno` aliases are omitted from the outgoing copy.
+    /// Replies restore routing from the current request.
     #[cfg(feature = "cloud_events")]
     CloudEvent(cloudevents::Event),
 }

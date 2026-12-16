@@ -46,6 +46,10 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         // RocketMQ maps UNIQ_KEY to this exact name and restores it on send.
         // Other broker properties such as keys and tags are application-owned.
         | "uniq99key"
+        // The RocketMQ plugin restores DELAY and TRAN_MSG on send. Replaying
+        // them can postpone delivery or start a transaction without a commit.
+        | "delay"
+        | "tran99msg"
         | "bornhost"
         | "borntimestamp"
         | "storehost"

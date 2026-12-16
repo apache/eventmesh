@@ -29,6 +29,11 @@ pub use crate::transport::grpc::{GrpcProducer, GrpcStreamConsumer, GrpcWebhookCo
 /// consumers built from clones of the channel share one multiplexed HTTP/2
 /// connection. To use EventMesh from another runtime, connect another channel
 /// in that runtime instead of moving this value across runtime lifetimes.
+///
+/// HTTP/2 flow control applies to the whole connection. Slow stream handlers
+/// can stall responses to unrelated publish and heartbeat requests.
+/// Call [`GrpcChannel::connect`] separately for producers and busy stream
+/// consumers when they need independent progress.
 #[derive(Clone)]
 pub struct GrpcChannel {
     config: GrpcConfig,
@@ -36,7 +41,7 @@ pub struct GrpcChannel {
 }
 
 impl GrpcChannel {
-    /// Validate `config` and connect on the current Tokio runtime.
+    /// Validate `config` and open an independent connection on the current Tokio runtime.
     pub async fn connect(config: GrpcConfig) -> Result<Self> {
         let inner = ChannelClient::connect(&config).await?;
         Ok(Self { config, inner })
