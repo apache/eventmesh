@@ -433,8 +433,10 @@ summarized there:
 * gRPC framing is **Beta**: stable, but the API surface may shift. The
   legacy SDK gRPC surface is served again as an opt-in compatibility bridge
   on `eventmesh.grpc.port` since #5411 (see `docs/feature/protocols.md` §1.1).
-* A2A is **Experimental** until the readiness checks in #5340
-  pass.
+* A2A is **Beta**: the readiness checks in #5340 have landed; the
+  task-semantics contract is documented in
+  [docs/feature/a2a.md](../feature/a2a.md) §Task semantics contract. The
+  Testcontainers E2E (live Nacos + broker) is tracked by #5347.
 
 The Java SDK (`eventmesh-sdk-java`) demotes the OpenMessaging API
 dependency from `api` to `implementation`, so a modern user who

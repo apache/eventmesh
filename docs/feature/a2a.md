@@ -705,6 +705,124 @@ The A2A Protocol v2.0 implementation provides:
 
 ---
 
+---
+
+## Task semantics contract
+
+The A2A gateway exposes one task lifecycle contract. Every client - REST,
+SSE, or the Java SDK - sees the same state machine, the same fencing rules,
+and the same failure surface. The lists below are the written guarantee:
+behavior changes to any row are breaking changes and must be called out in
+release notes.
+
+### Task lifecycle
+
+Internal store states (`TaskStore.Status`): `PENDING`, `RUNNING`,
+`COMPLETED`, `FAILED`, `CANCELED`. The protocol/JSON surface exposes the
+legacy A2A names: `SUBMITTED`, `WORKING`, `COMPLETED`, `FAILED`,
+`CANCELLED` (two L's). Mapping is 1:1 and stable.
+
+```
+SUBMITTED ──► WORKING ──► COMPLETED
+    │            │  ▲
+    │            ▼  │ (agent progress update)
+    ├──► CANCELLED │
+    │              ▼
+    └─────────► FAILED
+```
+
+- `SUBMITTED` → `WORKING` happens when the agent emits a progress update;
+  an agent that only replies with the final result skips `WORKING`.
+- `COMPLETED` / `FAILED` / `CANCELED` are **terminal**: once the store
+  holds a terminal state, a late/duplicate response, a racing cancel, or a
+  restarted writer can never flip the record back (`A2AGatewayService`
+  drops late responses for terminal tasks; the store's CAS rejects stale
+  epochs).
+- Cancellation (`DELETE /a2a/tasks/{id}`) is idempotent: cancelling a
+  non-existent or already-terminal task returns `404` with
+  `not_cancellable` - it never transitions a terminal record.
+
+### Submission semantics
+
+| Mode | Request | Reply | Timeout behavior |
+| --- | --- | --- | --- |
+| Sync | `POST /a2a/tasks {"sync":true}` | HTTP 200 with the final `TaskResult` after the agent replies | `.orTimeout(10s)` on the HTTP path; the gateway-wide task timeout (default 120s) auto-FAILs the store record independently of the HTTP caller |
+| Async | `POST /a2a/tasks` (no `sync`) | HTTP 202 `{"taskId":…,"state":"SUBMITTED"}` immediately; poll `GET /a2a/tasks/{id}` or stream `GET /a2a/tasks/{id}/stream` | same 120s auto-FAIL |
+
+Both modes share one code path: the task is created in the `TaskStore`
+*before* the request event is published, so a submit that the gateway
+accepted is always queryable.
+
+A sync submit never blocks a Netty event loop: the reply is written from
+the future's completion callback (#5483).
+
+### Failure surface (HTTP)
+
+| Condition | Status | Body |
+| --- | --- | --- |
+| Malformed JSON body / missing `targetAgent` or `message` / wrong-typed fields / unknown agent | `400` | `{"error":"bad_request","message":…}` |
+| Wrong or missing bearer token (when `a2a.auth.token` is configured) | `401` | `{"error":"unauthorized"}` |
+| Unknown task id (GET), unknown or expired agent (heartbeat/card GET) | `404` | `{"error":"not_found"/"not_cancellable"}` |
+| Task store backend down (e.g. Meta partitioned) at submit | `500` | `{"error":"internal","message":"task submission failed"}` |
+| Sync submit exceeding 10s | `504` | `{"error":"timeout"}` |
+
+The 400-vs-500 split is contract: caller errors (bad input, unknown agent)
+are 400 and **must not** be retried unchanged; a 500 at submit means the
+task record was **not** created (verified by the multi-instance HA test:
+`realMeta` stays empty when the outage is open), so a safe retry after
+recovery will not duplicate the task.
+
+### Epoch fencing (multi-instance)
+
+Every task record carries a `taskEpoch` assigned at creation:
+`(bootMillis << 20) | (per-process counter & 0xFFFFF)`. Every status
+update is a compare-and-swap (`MetaStore.tryAcquire`) carrying the epoch
+the writer last observed:
+
+- a writer whose epoch is stale (e.g. an instance that restarted, or
+  replayed an old snapshot) gets `updateStatus == false` and cannot
+  overwrite the live record;
+- a late agent response racing a FAILED/CANCELED transition is dropped
+  before it ever reaches the store (terminal-state guard);
+- cancellation on another instance is rejected the same way.
+
+This is what makes the gateway safe to run as several instances against
+one Meta store: failover never resurrects a completed task or clobbers a
+fresh writer.
+
+### Agent discovery and liveness
+
+- Cards live in the Meta-backed registry at `/em/agent-cards/<agentId>`,
+  shared by every gateway instance; each instance serves reads from a
+  local cache refreshed by a prefix watch, so a card registered on
+  instance A is visible on instance B without restart.
+- Registration (`POST /a2a/agents`) is idempotent: re-registering
+  replaces the card and resets the liveness window. Default TTL is 90s
+  (2x the SDK's 30s heartbeat); `ttlMs` overrides it.
+- Heartbeat (`POST /a2a/agents/{id}/heartbeat`) refreshes the TTL; an
+  unknown or expired agent returns `404` and must re-register.
+- Submits to an unregistered agent fail fast with `400` (not a timeout):
+  the gateway checks `isAgentRegistered` before creating any task.
+
+### Expiry vs. timeout (two different reapers)
+
+| | Task timeout (`A2AGatewayService`) | Task reaper (`TaskExpirer`) |
+| --- | --- | --- |
+| Catches | in-flight tasks that miss the response window | terminal tasks nobody retired |
+| Default | 120s, auto-FAILs the record | opt-in; scans every 60s, expires idle > 24h |
+| Scope | always on | must be explicitly started (deployment choice) |
+
+### Where the semantics are enforced (and tested)
+
+| Guarantee | Enforcement | Test |
+| --- | --- | --- |
+| Accepted submit is queryable | create-before-publish ordering | `A2AEndToEndIntegrationTest` |
+| Terminal states are final | terminal guard + epoch CAS | `A2AGatewaySyncSubmitNonBlockingTest`, `A2aMultiInstanceHaIntegrationTest` |
+| Stale writer cannot flip a live record | `taskEpoch` CAS in `MetaBackedTaskStore` | `A2aMultiInstanceHaIntegrationTest#staleEpochWriterCannotFlipTaskStatus` |
+| Meta outage surfaces (no silent drop) | submit failure mapping to 5xx | `A2aMultiInstanceHaIntegrationTest#metaOutageOnSubmittingInstanceSurfacesFailureAndRecovers` |
+| Cards visible across instances | prefix-watch cache in `MetaAgentCardRegistry` | `A2aMultiInstanceHaIntegrationTest#agentCardRegisteredOnAIsVisibleOnB` |
+| Cross-instance roundtrip completes | `EventMeshA2ATransport` exact-topic routing (#5482) | `A2aMultiInstanceHaIntegrationTest#crossInstanceTaskRoundtripCompletes` |
+| Late response cannot un-fail a task | `A2AGatewayService` response guard | `A2AGatewayFailureModeTest` |
 ## Related capabilities
 
 The A2A protocol is one half of EventMesh's agent story; the other half is the
