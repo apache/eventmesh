@@ -103,6 +103,22 @@ fail-closed `connector.admin.token`, and per-pod worker id/address. See
 [Connector HA](../../deploy/kubernetes/README.md#connector-ha-multiple-workers)
 for the assignment mechanism and how to verify a worker registered.
 
+
+#### Connector HA drill (runnable failover verification)
+
+The multi-worker manifest above is the deployment; the drill proves it. `connector-ha-drill.sh`
+boots one runtime + two workers, creates a file source connector, appends lines,
+**kills the owning worker**, and asserts the three HA claims that unit tests cannot cover:
+
+- the connector migrates to the survivor within the worker TTL (15s) + scheduler tick (5s);
+- production continues after the failover (no event loss);
+- the connector **resumes from the remote checkpoint** instead of replaying the source from
+  line 1 (zero duplicate event ids).
+
+It runs in CI on demand and nightly (`.github/workflows/connector-ha-drill.yml`,
+`workflow_dispatch` + 03:00 UTC cron), and an operator can run the same script against a
+real cluster: `bash connector-ha-drill/connector-ha-drill.sh http://runtime:10105 <admin-token>`.
+Evidence template: `connector-ha-drill/evidence-template.md` (fill per run, link the CI run).
 ## Single-instance vs multi-instance
 
 The delivery topology (`-Deventmesh.delivery.topology`, see

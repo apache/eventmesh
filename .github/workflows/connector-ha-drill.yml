@@ -1,0 +1,97 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Connector HA drill — the runnable half of the Connector Runtime
+# production-HA evidence (#5354 C9, deferred in the HA plan as
+# "real-cluster" coverage). Boots the same topology as a real cluster:
+# one runtime + two connector workers, then kills the owning worker and
+# asserts migration + no-replay resume.
+#
+# Runs on every push (docker hub images not required — the connector
+# image is built locally from docker/Dockerfile.connector).
+name: Connector HA Drill
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"   # nightly, off-peak
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Build the connector-runtime image (not on Docker Hub yet)
+        run: docker build -f docker/Dockerfile.connector -t em-connector:drill .
+
+      - name: Boot runtime + two connector workers
+        run: |
+          set -eu
+          docker network create em-drill
+          # Runtime: memory storage + admin token
+          docker run -d --name runtime --network em-drill -p 10105:10105 -p 10106:10106 \
+            -e EVENTMESH_STORAGE_TYPE=memory \
+            -e JAVA_OPTS="-Deventmesh.admin.token=drill-token" \
+            apache/eventmesh:2.0.0-snapshot
+          # Two workers on the shared network. Each publishes lines of the
+          # SAME source file (bind-mounted read-only) — whichever worker owns
+          # the connector reads from it; the other idles until reassigned.
+          for w in 1 2; do
+            docker run -d --name worker-$w --network em-drill \
+              -v "$PWD/connector-ha-drill:/drill:ro" \
+              -e EVENTMESH_RUNTIME_URL=http://runtime:10105 \
+              -e CONNECTOR_ADMIN_PORT=8083 \
+              -e CONNECTOR_OPTS="-Dconnector.admin.bind=0.0.0.0 -Dconnector.admin.token=drill-token -Dconnector.worker.id=worker-$w -Dconnector.worker.address=http://worker-$w:8083 -Dconnector.offset.mode=remote -Dconnector.class.allowlist=org.apache.eventmesh.connector.file.*" \
+              em-connector:drill
+          done
+          # Wait for the runtime admin plane
+          for i in $(seq 1 60); do
+            if curl -sf -H "Authorization: Bearer drill-token" http://localhost:10106/admin/health >/dev/null; then
+              echo "runtime healthy after ${i}s"; break
+            fi
+            sleep 1
+          done
+          # Wait for both workers to register
+          for i in $(seq 1 30); do
+            n=$(curl -s -H "Authorization: Bearer drill-token" http://localhost:10106/admin/connector-workers | grep -o worker- | wc -l)
+            echo "workers registered: $n/2 (attempt $i)"
+            [ "$n" -ge 2 ] && break
+            sleep 2
+          done
+
+      - name: Run the drill
+        run: |
+          # The drill registers the workers itself (heartbeat re-registers),
+          # creates the connector def, appends lines, kills the owner, and
+          # asserts failover + checkpoint resume.
+          bash connector-ha-drill/connector-ha-drill.sh http://localhost:10105 drill-token
+
+      - name: Dump logs on failure
+        if: failure()
+        run: |
+          echo "=== runtime ==="; docker logs runtime 2>&1 | tail -60
+          for w in 1 2; do
+            echo "=== worker-$w ==="; docker logs worker-$w 2>&1 | tail -60
+          done
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f runtime worker-1 worker-2 >/dev/null 2>&1 || true
+          docker network rm em-drill >/dev/null 2>&1 || true
