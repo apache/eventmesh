@@ -18,7 +18,7 @@ public surface.
 | --- | --- | --- | --- | --- |
 | CloudEvents 1.0 over HTTP | **GA** | CloudEvents JSON (binary-mode optional) | runtime ingress / egress (HTTP), `eventmesh-protocol-plugin/eventmesh-protocol-cloudevents` | - |
 | EventMeshFrame (internal) | **GA** | `org.apache.eventmesh.common.wire.EventMeshFrame` (Frame architecture) | runtime internal; producer / storage / push path | - |
-| A2A (Agent-to-Agent) | **Experimental** | A2A JSON-RPC + SSE | `eventmesh-protocol-plugin/eventmesh-protocol-a2a`, A2A gateway on Runtime | - |
+| A2A (Agent-to-Agent) | **Beta** | A2A JSON-RPC + SSE | `eventmesh-protocol-plugin/eventmesh-protocol-a2a`, A2A gateway on Runtime | - |
 | MeshMessage TCP | **Legacy** | length-prefixed `MeshMessage` bytes | runtime `tcp/` subpackage, `eventmesh-protocol-plugin/eventmesh-protocol-meshmessage/resolver/tcp` | CloudEvents HTTP, or A2A (for agent workloads) |
 | gRPC (CloudEvents + EventMeshMessage) | **Beta** | protobuf over HTTP/2 | runtime `grpc/` bridge (issue #5411), `eventmesh-protocol-plugin/eventmesh-protocol-meshmessage/resolver/grpc` | CloudEvents HTTP for new clients |
 | OpenMessaging API (TCP) | **Legacy** | OMA spec, used by the legacy TCP client only | `eventmesh-sdks/eventmesh-sdk-java/client/tcp/impl/openmessage` | CloudEvents HTTP client |
@@ -68,7 +68,7 @@ The runtime discovers protocol adaptors via the
   package. The HTTP and gRPC surfaces remain because they carry
   EventMeshMessage semantics (used by some existing gRPC clients); the TCP
   surface is in maintenance mode and receives only critical bug fixes.
-* `eventmesh-protocol-plugin/eventmesh-protocol-a2a` - **Experimental**.
+* `eventmesh-protocol-plugin/eventmesh-protocol-a2a` - **Beta**.
   A2A wire contract; routes tasks through the A2A gateway on Runtime.
 
 The `eventmesh-architecture-guard` module enforces that connector plugins
