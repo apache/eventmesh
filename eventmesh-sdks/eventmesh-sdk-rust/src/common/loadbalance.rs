@@ -21,22 +21,22 @@
 
 use std::sync::Mutex;
 
-use crate::config::{Endpoint, EndpointSet, LoadBalance};
+use crate::config::{EndpointSet, LoadBalance};
 
-/// EndpointSet guarantees a nonempty slice, nonzero weights and a bounded sum.
-/// Share its immutable storage with the HTTP configuration. Only smooth
-/// weighted round-robin selection needs mutable per-endpoint state.
+/// Return indices in configuration order so the HTTP client can reuse parsed URLs.
+/// A slice of u32 weights sums to less than 2^96 even on a 64-bit target,
+/// leaving headroom for signed smooth round-robin counters.
 pub(crate) struct LoadBalanceSelector {
     endpoints: EndpointSet,
     strategy: LoadBalance,
-    total_weight: i64,
-    counters: Mutex<Vec<i64>>,
+    total_weight: i128,
+    counters: Mutex<Vec<i128>>,
 }
 
 impl LoadBalanceSelector {
     pub(crate) fn new(endpoints: EndpointSet, strategy: LoadBalance) -> Self {
         let nodes = endpoints.endpoints();
-        let total_weight = nodes.iter().map(|node| i64::from(node.weight())).sum();
+        let total_weight = nodes.iter().map(|node| i128::from(node.weight())).sum();
         let counters = if strategy == LoadBalance::WeightedRoundRobin {
             vec![0; nodes.len()]
         } else {
@@ -50,10 +50,10 @@ impl LoadBalanceSelector {
         }
     }
 
-    pub(crate) fn select(&self) -> &Endpoint {
+    pub(crate) fn select(&self) -> usize {
         let nodes = self.endpoints.endpoints();
         match self.strategy {
-            LoadBalance::Random => &nodes[rand::random_range(0..nodes.len())],
+            LoadBalance::Random => rand::random_range(0..nodes.len()),
             LoadBalance::WeightedRandom => {
                 self.select_weighted(rand::random_range(0..self.total_weight))
             }
@@ -61,23 +61,23 @@ impl LoadBalanceSelector {
                 let mut counters = self.counters.lock().expect("counter lock poisoned");
                 let mut best = 0;
                 for (index, node) in nodes.iter().enumerate() {
-                    counters[index] += i64::from(node.weight());
+                    counters[index] += i128::from(node.weight());
                     if counters[index] > counters[best] {
                         best = index;
                     }
                 }
                 counters[best] -= self.total_weight;
-                &nodes[best]
+                best
             }
         }
     }
 
     // One ticket per unit of weight, without expanding the endpoint list.
-    fn select_weighted(&self, mut ticket: i64) -> &Endpoint {
-        for endpoint in self.endpoints.endpoints() {
-            ticket -= i64::from(endpoint.weight());
+    fn select_weighted(&self, mut ticket: i128) -> usize {
+        for (index, endpoint) in self.endpoints.endpoints().iter().enumerate() {
+            ticket -= i128::from(endpoint.weight());
             if ticket < 0 {
-                return endpoint;
+                return index;
             }
         }
         unreachable!("ticket must be in 0..total_weight")
@@ -87,6 +87,7 @@ impl LoadBalanceSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Endpoint;
 
     fn nodes(first_weight: u32) -> EndpointSet {
         EndpointSet::new([
@@ -104,27 +105,41 @@ mod tests {
         let nodes = nodes(1);
         let sel = LoadBalanceSelector::new(nodes.clone(), LoadBalance::Random);
         for _ in 0..20 {
-            assert!(nodes.endpoints().contains(sel.select()));
+            assert!(sel.select() < nodes.endpoints().len());
         }
     }
 
     #[test]
     fn weight_round_robin_distributes_proportionally() {
         let sel = LoadBalanceSelector::new(nodes(5), LoadBalance::WeightedRoundRobin);
-        assert_eq!((0..60).filter(|_| sel.select().host() == "a").count(), 50);
+        assert_eq!((0..60).filter(|_| sel.select() == 0).count(), 50);
     }
 
     #[test]
     fn weight_random_distributes_proportionally() {
         let sel = LoadBalanceSelector::new(nodes(9), LoadBalance::WeightedRandom);
-        let first = (0..10).filter(|ticket| sel.select_weighted(*ticket).host() == "a");
+        let first = (0..10).filter(|ticket| sel.select_weighted(*ticket) == 0);
         assert_eq!(first.count(), 9);
     }
 
     #[test]
-    fn weight_random_handles_large_weight_without_oom() {
-        let sel = LoadBalanceSelector::new(nodes(i32::MAX as u32 - 1), LoadBalance::WeightedRandom);
-        assert_eq!(sel.select_weighted(i64::from(i32::MAX) - 1).host(), "b");
-        sel.select();
+    fn full_width_weights_preserve_ticket_boundaries_and_round_robin_order() {
+        let nodes = EndpointSet::new(["a", "b"].map(|host| {
+            Endpoint::new(host, 1)
+                .unwrap()
+                .with_weight(u32::MAX)
+                .unwrap()
+        }))
+        .unwrap();
+        let random = LoadBalanceSelector::new(nodes.clone(), LoadBalance::WeightedRandom);
+        let weight = i128::from(u32::MAX);
+        assert_eq!(random.total_weight, 2 * weight);
+        assert_eq!(random.select_weighted(weight - 1), 0);
+        assert_eq!(random.select_weighted(weight), 1);
+        assert_eq!(random.select_weighted(2 * weight - 1), 1);
+        assert!(random.select() < 2);
+
+        let smooth = LoadBalanceSelector::new(nodes, LoadBalance::WeightedRoundRobin);
+        assert_eq!(std::array::from_fn(|_| smooth.select()), [0, 1, 0, 1]);
     }
 }

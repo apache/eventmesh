@@ -17,21 +17,10 @@
 
 //! Heartbeat subscription payload model.
 
-use serde::{Deserialize, Serialize};
-
-/// One entry of the heartbeat payload (`text_data` JSON array).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HeartbeatItem {
-    pub topic: String,
-    pub url: String,
-}
-
-#[cfg(feature = "http-client")]
-impl HeartbeatItem {
-    pub fn new(topic: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            topic: topic.into(),
-            url: url.into(),
-        }
-    }
+/// One borrowed entry of an HTTP or gRPC heartbeat payload.
+#[derive(serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct HeartbeatItem<'a> {
+    pub topic: &'a str,
+    pub url: &'a str,
 }

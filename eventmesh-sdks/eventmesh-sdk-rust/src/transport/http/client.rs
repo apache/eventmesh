@@ -33,8 +33,10 @@ const DEFAULT_POOL_SIZE: usize = 30;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 10;
 
 /// The selected Runtime base URL, distinct from an application's webhook URL.
+/// Use the same URL representation for registration keys and outgoing POSTs so
+/// DNS case and equivalent IPv6 spellings cannot reserve a second batch.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct RuntimeEndpoint(Arc<str>);
+pub(super) struct RuntimeEndpoint(Arc<reqwest::Url>);
 
 /// Whether a failed control operation can have changed Runtime state.
 /// Keep this distinction private, preserving the original public error.
@@ -58,9 +60,14 @@ impl RequestFailure {
 /// endpoint selection state and immutable configuration as well.
 #[derive(Clone)]
 pub struct HttpClient {
-    inner: Client,
-    config: Arc<HttpConfig>,
-    selector: Arc<LoadBalanceSelector>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    client: Client,
+    config: HttpConfig,
+    selector: LoadBalanceSelector,
+    endpoints: Box<[RuntimeEndpoint]>,
 }
 
 impl HttpClient {
@@ -70,20 +77,26 @@ impl HttpClient {
     /// [`Error::Http`] so that a POST cannot be replayed at a different node.
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
+        let scheme = if config.tls_enabled() {
+            "https"
+        } else {
+            "http"
+        };
+        let mut endpoints = Vec::with_capacity(config.endpoints().endpoints().len());
         for endpoint in config.endpoints().endpoints() {
+            let url = reqwest::Url::parse(&format!("{scheme}://{}", endpoint.authority()))
+                .map_err(|_| Error::Config("invalid HTTP endpoint".into()))?;
             // URL parsers expand numeric spellings such as 127.1 and octal
             // IPv4 components. Reject aliases before sending any credentials.
             // IPv6 was parsed as a literal by Endpoint and may be compressed.
-            if !endpoint.host().contains(':') {
-                let url = reqwest::Url::parse(&format!("http://{}", endpoint.authority()))
-                    .map_err(|_| Error::Config("invalid HTTP endpoint".into()))?;
-                if !url
+            if !endpoint.host().contains(':')
+                && !url
                     .host_str()
                     .is_some_and(|host| host.eq_ignore_ascii_case(endpoint.host()))
-                {
-                    return Err(Error::Config("ambiguous HTTP endpoint host".into()));
-                }
+            {
+                return Err(Error::Config("ambiguous HTTP endpoint host".into()));
             }
+            endpoints.push(RuntimeEndpoint(Arc::new(url)));
         }
         let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
         let mut builder = Client::builder()
@@ -103,40 +116,30 @@ impl HttpClient {
             builder = builder.https_only(true);
         }
 
-        let inner = builder
+        let client = builder
             .build()
             .map_err(|e| Error::Config(format!("reqwest client build error: {e}")))?;
 
         Ok(Self {
-            inner,
-            config: Arc::new(config),
-            selector: Arc::new(selector),
+            inner: Arc::new(Inner {
+                client,
+                config,
+                selector,
+                endpoints: endpoints.into_boxed_slice(),
+            }),
         })
     }
 
-    fn runtime_endpoint(&self, authority: String) -> RuntimeEndpoint {
-        let scheme = if self.config.tls_enabled() {
-            "https"
-        } else {
-            "http"
-        };
-        RuntimeEndpoint(format!("{scheme}://{authority}").into())
-    }
-
-    fn select_endpoint(&self) -> RuntimeEndpoint {
-        self.runtime_endpoint(self.selector.select().authority())
+    fn select_endpoint(&self) -> &RuntimeEndpoint {
+        &self.inner.endpoints[self.inner.selector.select()]
     }
 
     /// Prefer the shared selector's choice. If this consumer already uses that
     /// endpoint, consider the other configured nodes without spinning the selector.
     pub(super) fn registration_candidates(&self) -> impl Iterator<Item = RuntimeEndpoint> + '_ {
-        std::iter::once(self.select_endpoint()).chain(
-            self.config
-                .endpoints()
-                .endpoints()
-                .iter()
-                .map(|endpoint| self.runtime_endpoint(endpoint.authority())),
-        )
+        std::iter::once(self.select_endpoint())
+            .chain(self.inner.endpoints.iter())
+            .cloned()
     }
 
     /// Send a POST with form-urlencoded body and extra headers. Returns the
@@ -148,7 +151,7 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout: Duration,
     ) -> Result<String> {
-        self.post_form_to(&self.select_endpoint(), path, body, headers, timeout)
+        self.post_form_to(self.select_endpoint(), path, body, headers, timeout)
             .await
             .map_err(RequestFailure::into_error)
     }
@@ -161,10 +164,11 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout: Duration,
     ) -> std::result::Result<String, RequestFailure> {
-        let url = format!("{}{path}", endpoint.0);
+        let mut url = (*endpoint.0).clone();
+        url.set_path(path);
         tracing::debug!("HTTP POST {} (timeout={:?})", url, timeout);
 
-        let mut req = self.inner.post(&url).form(body).timeout(timeout);
+        let mut req = self.inner.client.post(url).form(body).timeout(timeout);
         for (k, v) in headers {
             req = req.header(*k, v);
         }
@@ -183,9 +187,12 @@ impl HttpClient {
             }
         })?;
 
+        let success = resp.status().is_success();
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(|e| {
-            RequestFailure::Unconfirmed(if e.is_timeout() {
+            // Once a rejection is known, its status determines heartbeat retries
+            // even when reading the diagnostic body takes too long.
+            RequestFailure::Unconfirmed(if success && e.is_timeout() {
                 Error::Timeout(timeout)
             } else {
                 Error::Http {
@@ -196,7 +203,7 @@ impl HttpClient {
             })
         })?;
 
-        if !(200..300).contains(&status) {
+        if !success {
             return Err(RequestFailure::Unconfirmed(Error::Http {
                 status,
                 message: text,
@@ -209,7 +216,7 @@ impl HttpClient {
 
     /// Validated public configuration shared by every role.
     pub(crate) fn config(&self) -> &HttpConfig {
-        &self.config
+        &self.inner.config
     }
 }
 
@@ -239,6 +246,26 @@ mod tests {
         for host in ["LOCALHOST", "127.0.0.1", "[::1]", "::1"] {
             assert!(HttpClient::new(config(host)).is_ok());
         }
+    }
+
+    #[test]
+    fn registration_keys_use_canonical_hosts_and_distinguish_ports() {
+        let endpoints = EndpointSet::new([
+            Endpoint::new("RUNTIME.Example", 10105).unwrap(),
+            Endpoint::new("runtime.example", 10105)
+                .unwrap()
+                .with_weight(2)
+                .unwrap(),
+            Endpoint::new("runtime.example", 10106).unwrap(),
+            Endpoint::new("[2001:0DB8:0:0:0:0:0:1]", 10105).unwrap(),
+            Endpoint::new("2001:db8::1", 10105).unwrap(),
+        ])
+        .unwrap();
+        let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+        let candidates = client
+            .registration_candidates()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(candidates.len(), 3);
     }
 
     async fn start_node(

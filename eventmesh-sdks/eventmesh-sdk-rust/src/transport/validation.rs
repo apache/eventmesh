@@ -135,33 +135,18 @@ pub(crate) fn validate_extension_name(key: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_native_publish(message: &EventMeshMessage) -> Result<()> {
-    if message.topic().trim().is_empty() {
-        return Err(Error::InvalidMessage("topic is required".into()));
-    }
-    if let Some(ttl) = message.ttl_millis() {
-        if !(1..=i64::from(i32::MAX)).contains(&ttl) {
-            return Err(Error::InvalidMessage(format!(
-                "ttl must be between 1 and {} milliseconds; EventMesh does not define a never-expire value",
-                i32::MAX,
-            )));
-        }
+    if message.ttl_millis().is_some_and(|ttl| ttl <= 0) {
+        return Err(Error::InvalidMessage(
+            "ttl must be a positive number of milliseconds".into(),
+        ));
     }
     Ok(())
 }
 
-#[cfg(feature = "grpc")]
-pub(crate) fn validate_grpc_publish(message: &EventMeshMessage) -> Result<()> {
+#[cfg(any(feature = "grpc", feature = "tcp"))]
+pub(crate) fn validate_nonempty_publish(message: &EventMeshMessage) -> Result<()> {
     validate_native_publish(message)?;
     if message.content().is_empty() {
-        return Err(Error::InvalidMessage("content is required".into()));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "tcp")]
-pub(crate) fn validate_tcp_publish(message: &EventMeshMessage) -> Result<()> {
-    validate_native_publish(message)?;
-    if message.content().trim().is_empty() {
         return Err(Error::InvalidMessage("content is required".into()));
     }
     Ok(())
@@ -207,17 +192,14 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "grpc", feature = "tcp"))]
+    #[cfg(any(feature = "grpc", feature = "tcp"))]
     #[test]
-    fn publish_validation_is_transport_specific() {
+    fn grpc_and_tcp_accept_whitespace_but_require_a_payload() {
         let empty = EventMeshMessage::new("topic", "").unwrap();
         assert!(validate_native_publish(&empty).is_ok());
-        assert!(validate_grpc_publish(&empty).is_err());
-        assert!(validate_tcp_publish(&empty).is_err());
-
-        let whitespace = EventMeshMessage::new("topic", "\t").unwrap();
-        assert!(validate_grpc_publish(&whitespace).is_ok());
-        assert!(validate_tcp_publish(&whitespace).is_err());
+        assert!(validate_nonempty_publish(&empty).is_err());
+        let whitespace = EventMeshMessage::new("topic", " \t ").unwrap();
+        assert!(validate_nonempty_publish(&whitespace).is_ok());
     }
 
     #[test]
@@ -233,13 +215,14 @@ mod tests {
     }
 
     #[test]
-    fn publish_validation_uses_only_typed_ttl() {
-        EventMeshMessage::builder()
+    fn publish_accepts_positive_ttl_beyond_i32() {
+        let wide = EventMeshMessage::builder()
             .topic("topic")
             .content("content")
-            .ttl_millis(4_000)
+            .ttl_millis(i64::from(i32::MAX) + 1)
             .build()
             .unwrap();
+        validate_native_publish(&wide).unwrap();
 
         let invalid = EventMeshMessage::builder()
             .topic("topic")

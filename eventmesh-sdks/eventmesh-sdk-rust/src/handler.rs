@@ -124,13 +124,16 @@ where
 }
 
 #[cfg(any(feature = "grpc", feature = "tcp"))]
-pub(crate) use dispatch::{check_handler, Handlers};
+pub(crate) use dispatch::Handlers;
+#[cfg(feature = "tcp")]
+pub(crate) use dispatch::{check_handler, NoHandler};
 
 #[cfg(any(feature = "grpc", feature = "tcp"))]
 mod dispatch {
     use super::{Message, NotificationHandler, RequestHandler, Result};
     use crate::{DeliveryType, Error};
 
+    #[cfg(feature = "tcp")]
     pub(crate) fn check_handler(only: Option<DeliveryType>, kind: DeliveryType) -> Result<()> {
         if only.is_some_and(|supported| supported != kind) {
             return Err(Error::Unsupported(format!(

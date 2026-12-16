@@ -219,7 +219,7 @@ pub(super) fn encode_outbound(
                     ));
                 }
             } else {
-                crate::transport::validation::validate_tcp_publish(native)?;
+                crate::transport::validation::validate_nonempty_publish(native)?;
             }
             if let Some(limit) = max_event_size {
                 check_content_size(native.content(), limit)?;
@@ -306,6 +306,27 @@ pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
         pkg.header.desc.clone(),
         None,
     )
+}
+
+/// Runtime may echo its CloudEvent in a publish ACK, including for a native
+/// message. Jackson's event representation is not a structured CloudEvent.
+/// Read just its top-level ID and tolerate older peers without that evidence.
+pub(super) fn publish_ack_id(pkg: &Package) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Echo {
+        id: String,
+    }
+
+    // The frame decoder delivers UTF-8 ACK bodies as text. Serde also
+    // accepts a positional array for a struct, which is not an event.
+    let PackageBody::Text(body) = &pkg.body else {
+        return None;
+    };
+    if !body.trim_start().starts_with('{') {
+        return None;
+    }
+    let Echo { id } = serde_json::from_str(body).ok()?;
+    (!id.trim().is_empty()).then_some(id)
 }
 
 /// During a subscription change, inspect only the routing field. Keep the
@@ -582,6 +603,28 @@ mod tests {
     }
 
     #[test]
+    fn native_send_preserves_whitespace_and_long_ttl() {
+        let ttl = i64::from(i32::MAX) + 1;
+        let message = EventMeshMessage::builder()
+            .topic("orders")
+            .content(" \t\n")
+            .ttl_millis(ttl)
+            .build()
+            .unwrap()
+            .into();
+        for cmd in [
+            Command::AsyncMessageToServer,
+            Command::BroadcastMessageToServer,
+            Command::RequestToServer,
+        ] {
+            let package = encode_outbound(&message, cmd, Some(3)).unwrap();
+            let decoded = decode_message(&package).unwrap().into_event_mesh().unwrap();
+            assert_eq!(decoded.content(), " \t\n");
+            assert_eq!(decoded.ttl_millis(), Some(ttl));
+        }
+    }
+
+    #[test]
     fn native_content_limit_counts_utf16_units_only() {
         let message = EventMeshMessage::new("orders", "小🦀").unwrap().into();
         let cmd = Command::ResponseToServer;
@@ -781,6 +824,23 @@ mod tests {
             Some(EM_MESSAGE_PROTOCOL)
         );
         assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);
+    }
+
+    #[test]
+    fn publish_ack_without_a_verifiable_event_id_uses_header_correlation() {
+        let mut ack = package(Command::AsyncMessageToServerAck);
+        assert_eq!(publish_ack_id(&ack), None);
+        for body in [
+            "OK",
+            r#"["other"]"#,
+            r#"{"data":{"id":"other"}}"#,
+            r#"{"id":null}"#,
+            r#"{"id":123}"#,
+            r#"{"id":"  "}"#,
+        ] {
+            ack.body = PackageBody::Text(body.into());
+            assert_eq!(publish_ack_id(&ack), None);
+        }
     }
 
     #[test]

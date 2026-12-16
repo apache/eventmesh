@@ -100,11 +100,10 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
         .ttl_millis(60_000)
         .build()
         .unwrap();
-    let receipt = producer
+    producer
         .publish(original.clone().into())
         .await
         .expect("publish failed delivery");
-    assert_eq!(receipt.code, 0);
     let failed = tokio::time::timeout(Duration::from_secs(35), failed_rx.recv())
         .await
         .expect("first consumer must receive the original delivery")
@@ -144,7 +143,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     wait_for_tcp_session_count(&topic, 1).await;
 
     for subscribed_topic in [&topic, &other_topic] {
-        let receipt = producer
+        producer
             .publish(
                 EventMeshMessage::new(subscribed_topic, "after-handler-failure")
                     .unwrap()
@@ -152,7 +151,6 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
             )
             .await
             .expect("publish after subscription replay");
-        assert_eq!(receipt.code, 0);
     }
     let mut topics = std::collections::HashSet::new();
     for _ in 0..2 {
@@ -228,10 +226,7 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
             ))
             .await
         {
-            Ok(receipt) => {
-                assert_eq!(receipt.code, 0);
-                break;
-            }
+            Ok(_) => break,
             Err(error) if Instant::now() < deadline => {
                 tracing::debug!(%error, "TCP producer still reconnecting");
                 tokio::time::sleep(Duration::from_secs(1)).await;

@@ -89,8 +89,8 @@ Java 通常把身份、认证、组名放在一个配置对象中；Rust 将其�
 | TCP `UserAgent.token` | `Credentials::with_token(...)`，gRPC 不支持此项 |
 | `producerGroup` / TCP pub `UserAgent.group` | 发布端使用 `ProducerOptions::new(group)`。gRPC 应答端使用 `GrpcConsumerOptions::with_reply_producer_group(group)`，默认 `DefaultProducerGroup` |
 | `consumerGroup` / TCP sub `UserAgent.group` | `ConsumerOptions::new(group)`；gRPC 流用 `GrpcConsumerOptions::new(group)` |
-| 请求超时毫秒数 | `ClientOptions::with_request_timeout(Duration)`，传入配置的 `with_options` |
-| Java TCP 的 `reconnect()` 调用 | `TcpConfig::with_reconnect(ReconnectPolicy)` 配置后续断线恢复 |
+| 请求超时毫秒数 | 在所选协议配置上调用 `with_request_timeout(Duration)` |
+| Java TCP 的 `reconnect()` 调用 | `TcpConfig::with_reconnect(ReconnectPolicy)` 配置后续断线恢复，用 `with_max_retries(0)` 禁用重连 |
 
 `Endpoint` 的 host 不带 URL scheme、路径或内嵌端口，端口类型为 `u16` 且不能为零。
 HTTP 端点集合不能为空。角色创建时要求组名非空，不再隐式使用 Java 默认组名。
@@ -134,7 +134,7 @@ HTTP 使用 RocketMQ 存储时同样应显式配置非空 basic 凭据：存储�
 | gRPC publish / batch | 配置声明 `timeOut = 5000`，这些路径未使用它设置 deadline | 默认实际执行 5 秒超时 |
 | gRPC 原生消息 request/reply | 使用调用参数设置毫秒 deadline | 默认 5 秒，可按客户端或单次调用覆盖 |
 | gRPC CloudEvent request/reply | 接收 `timeout` 参数，但没有应用它 | 同样执行默认或单次指定超时 |
-| HTTP 请求 | 通用默认超时 15 秒，request 可传入单次超时 | 默认 15 秒，通过 `ClientOptions` 覆盖 |
+| HTTP 请求 | 通用默认超时 15 秒，request 可传入单次超时 | 默认 15 秒，通过 `HttpConfig::with_request_timeout` 覆盖 |
 | TCP publish / request/reply | 调用方传入业务超时 | 默认 20 秒；request/reply 可按单次覆盖 |
 | TCP connect / 控制命令 | connect 1 秒；HELLO、LISTEN、订阅等通常 20 秒 | 默认分别为 1 秒 / 20 秒，使用 `with_connect_timeout` / `with_control_timeout` 覆盖 |
 
@@ -197,7 +197,7 @@ Rust 对应完整程序，显式保留 Java gRPC 默认的 `sys123`；实际迁�
 use std::time::Duration;
 
 use eventmesh::{
-    config::{ClientOptions, Credentials, Endpoint, GrpcConfig, Identity, ProducerOptions},
+    config::{Credentials, Endpoint, GrpcConfig, Identity, ProducerOptions},
     EventMeshMessage, GrpcChannel, GrpcProducer, Message,
 };
 
@@ -206,7 +206,7 @@ async fn main() -> eventmesh::Result<()> {
     let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)
         .with_identity(Identity::default().with_system("sys123"))
         .with_credentials(Credentials::new().with_basic("username", "passwd"))
-        .with_options(ClientOptions::default().with_request_timeout(Duration::from_secs(5)));
+        .with_request_timeout(Duration::from_secs(5));
     let channel = GrpcChannel::connect(config).await?;
     let producer = GrpcProducer::new(channel, ProducerOptions::new("orders-producer"))?;
     let message = EventMeshMessage::builder()
@@ -219,7 +219,7 @@ async fn main() -> eventmesh::Result<()> {
         .prop("tenant", "store-a")
         .build()?;
     let receipt = producer.publish(Message::from(message)).await?;
-    println!("code={}, message={:?}", receipt.code, receipt.message);
+    println!("published: {receipt:?}");
     Ok(())
 }
 ```
@@ -235,8 +235,8 @@ Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_ev
   `timeout` 是 Runtime 推送时限，不能用作原生业务属性。发送 CloudEvent 时该扩展也会被过滤。
   builder 的 `prop` / `props` 在 `build()` 时拒绝保留键，`set_prop` / `with_property` 立即返回 `Result`。
 - **构造成功不代表可发布。** 原生消息接收时保留能放入 `i64` 的数值 TTL，畸形值会解码失败；
-  新发布、广播和发起请求要求 TTL 为 `1..=i32::MAX` 毫秒，零或负数不表示永不过期。
-  gRPC/HTTP 未设置时发送 4000 ms；TCP 未设置时交给 Runtime。gRPC 拒绝空内容，TCP 还拒绝全空白内容。
+  新发布、广播和发起请求时，显式设置的 TTL 必须是正整数毫秒。只有 gRPC 请求应答要求它不超过 `i32::MAX`。
+  gRPC/HTTP 未设置时发送 4000 ms，TCP 未设置时交给 Runtime。gRPC 和 TCP 拒绝零字节正文，允许纯空白正文。
   回复有独立的校验规则。TCP 原生回复拒绝零长度正文，允许非空的纯空白正文，TTL 未设置时继承请求值。
 - **HTTP 原生属性发送范围不同。** Java HTTP 原生 producer 只组装固定字段，不发送完整业务 `prop` map；
   Rust 会将业务属性和显式内容类型编码进 `extFields`，并在缺少业务 ID 时补齐。
@@ -315,7 +315,8 @@ async fn main() -> eventmesh::Result<()> {
 | `SubscriptionMode.CLUSTERING` / `BROADCASTING` | `DeliveryMode::Cluster` / `Broadcast`，通过 `with_delivery_mode` 设置 |
 | `SubscriptionType.ASYNC` / `SYNC` | `DeliveryType::Async` / `Sync`，通过 `with_delivery_type` 设置 |
 
-仅处理请求时，使用集群订阅、`DeliveryType::Sync` 和返回 `Result<Message>` 的请求回调。
+仅处理请求时，使用集群订阅和返回 `Result<Message>` 的请求回调。TCP 要求 `DeliveryType::Sync`。
+gRPC 的 `open_requests` 会把整条流的消息交给请求回调，也可以使用默认的 `Subscription::new(topic)`。
 下面的 `reply` 可以直接传给 `GrpcStreamConsumer::open_requests` 或 `TcpClient::request_consumer`。
 
 ```rust,ignore
@@ -375,6 +376,7 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
   SDK 先绑定回调 socket，再注册订阅，并持有 server、心跳和订阅生命周期。
 
 外部回调注册前，应用须已提供 Runtime 可达的 HTTP(S) URL。HTTP 和 gRPC 均会检查主机和显式端口（1–65535）。监听通配地址时，请单独配置对外 URL。
+注册后同时等待 `registration.join()` 和 Ctrl-C。若 Runtime 永久拒绝心跳，`join()` 会返回错误，应用应调用 `close()` 注销订阅。
 
 ```rust,ignore
 use eventmesh::{
@@ -394,8 +396,10 @@ async fn main() -> eventmesh::Result<()> {
                 "http://127.0.0.1:8081/eventmesh/callback",
             )
             .await?;
-        tokio::signal::ctrl_c().await?;
-        Ok(())
+        tokio::select! {
+            result = registration.join() => result,
+            signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
+        }
     }
     .await;
     // 即使订阅响应丢失，Runtime 也可能已登记该回调。
@@ -434,9 +438,10 @@ Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的�
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
 迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。ACK 保留收到的序号。
 
-Runtime 1.12.0 上，Java 和 Rust 同一生产者的并发 TCP 发布都可能已投递却等待 ACK 超时。
+Runtime 1.12.0 上，Java 和 Rust 并发 TCP 发布都可能超时或收到错配的 ACK。
+成功 ACK 中的事件 ID 与原生帧序号或 CloudEvent ID 不符时，Rust 返回 `Error::Protocol`。
 `TcpConfig::with_serialized_publish(true)` 可把一个 Rust producer 的 `publish` 串行化，默认关闭。
-排队和等待 ACK 共用请求超时。其他连接和迟到的请求仍可能影响服务端。超时后请先按业务 ID 查证结果。
+排队和等待 ACK 共用请求超时。其他连接和迟到的请求仍可能影响服务端。超时或 ACK 错配后请先按业务 ID 查证结果。
 
 Runtime 对 TCP 内容另有 `eventMesh.server.maxEventSize` 限制。配套配置是 1000 个 UTF-16 码元，超长回复可能令请求方超时。
 Rust 可按部署开启 `TcpConfig::with_max_event_size(1000)`，超限发送返回 `Error::InvalidArgument`。
@@ -534,7 +539,7 @@ SDK 对出站 gRPC CloudEvent 的 JSON 文本进行校验，非法内容返回 `
 未标记的一元响应仍会检查服务端状态。订阅流中带标记和状态的帧表示 Runtime 对回复的处理结果。
 新回复不隐式继承请求的状态、时间或 schema，需要这些值时请显式设置。
 RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
-gRPC 按声明的内容类型选择 protobuf 数据字段，UTF-8 字节可以作为文本/JSON 发送；`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和非法 Any 在本地返回错误。
+gRPC 按声明的内容类型选择 protobuf 数据字段。UTF-8 字节可以作为文本或 JSON 发送。`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和无法解码的 Any 在本地返回错误。Rust 重新编码 Any 时会丢弃未知字段，需逐字节保留时请使用双方约定的二进制类型。
 
 Java CloudEvent builder 把 `Long` 扩展编码成十进制字符串。Rust 在出站转换后检查整数扩展是否在 i32 范围内。
 较大的业务 ID 请显式传字符串。gRPC 发送时优先用 `seqnum`，HTTP 优先用 `bizseqno`，缺失或空白时回退到另一个字段。
@@ -579,15 +584,14 @@ gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回
 不同连接请显式区分 IP 和 PID 的组合，否则 Runtime 可能覆盖原有流。流和 webhook 也应分组。
 更换 webhook 实例前应注销旧地址。Runtime 1.12 可能保留该地址关联的旧 IP 和 PID。
 第一次心跳返回 30 会重放注册，重放成功后若下一次心跳仍返回 30，
-`delivery_needs_verification()` 会置位，`join()` 将返回 `Error::Server { code: 30, .. }`。
+`join()` 将返回 `Error::Server { code: 30, .. }`。
 请检查消费组归属，调用 `close()` 清理残留注册，重建角色并验证实际投递。
 gRPC 心跳或重订阅遇到拒绝、无效响应或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
 调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
 gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。
 若返回状态 17，Runtime 可能已登记但未完成 broker 消费者重启。对未确认主题，Rust 要求先核实消费组归属，
 用原参数显式退订并等待成功，再重新注册。Java 也受这一 Runtime 行为影响，请用真实投递验证恢复。
-Java SDK 没有对应的整组告警。Rust 的 `delivery_needs_verification()` 会记录本句柄上可能影响整组的变更失败，
-包括状态 17、18、响应丢失和在途取消。心跳和重试成功不会清除该标志。请给同组其他已确认主题也发送探测消息。
+状态 17、18、响应丢失和在途取消都可能影响整个消费组。即使心跳或重试成功，也请给同组其他已确认主题发送探测消息。
 在途退订的结果不确定时，只能继续清理，无法直接重订。`close()` 会重试已确认注册的退订，清理成功后通过
 `Error::UnconfirmedSubscriptions` 报告其余主题。对这些未确认主题，关闭后仍可按原参数显式退订。
 Runtime 1.12 的退订可能移除同组同主题同模式其他地址的心跳记录。先确认消费组归属，并考虑迟到的注册仍可能生效。
@@ -639,7 +643,6 @@ Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响�
   Rust 接收循环会把收到的订阅或回复拒绝通过 `join()` 报告为 `Error::Server`。Java 流消费者不会向调用方传播这些状态。
 - **同组退订可能结束其他流。** Runtime 1.12.0 会影响同组、同主题、同模式的其他实例。Java 1.12 的完成回调只写日志，Rust 的 `join()` 对意外 EOF 返回 `Error::ChannelClosed`。请显式重建流并重新订阅。
 - **gRPC 流不支持部分退订。** Java Runtime 会在退订任一主题时结束共享流。
-  Rust 对多主题流的 `unsubscribe` 返回 `Error::Unsupported`，原订阅继续投递。
   需要独立控制时分开建流，或调用 `unsubscribe_all().await?` 和 `join().await?` 后再建立新流。
 - **切换协议前先验证积压消息。** HTTP 消息可能无法直接转成 gRPC 流事件，原生 HTTP 消息也可能无法直接转成 TCP 帧。可以先在应用中消费并按新协议重新发布。
 - **TCP 不支持用长 TTL 保证慢处理失败后重投。** Runtime 下行清理器读取大写 `TTL` 而非消息中的 `ttl`，

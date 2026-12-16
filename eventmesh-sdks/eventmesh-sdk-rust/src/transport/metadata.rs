@@ -38,7 +38,7 @@ pub(super) fn id_or_generate(value: Option<impl ToString>) -> String {
     value
         .map(|id| id.to_string())
         .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| crate::common::util::RandomStringUtils::generate_num(30))
+        .unwrap_or_else(crate::common::util::generate_business_id)
 }
 
 impl DeliveryContext {

@@ -158,6 +158,24 @@ impl WebhookServer {
         self.shutdown = Some(Box::pin(signal));
         self
     }
+
+    /// Serve the literal path validated by WebhookOptions.
+    pub(crate) async fn serve(self, path: &str) -> Result<()> {
+        info!("webhook server listening on http://{}", self.addr);
+        let router = Router::new()
+            .route(path, self.callback)
+            .layer(DefaultBodyLimit::max(self.options.max_body_bytes));
+        let serve = axum::serve(self.listener, router);
+        let result = if let Some(signal) = self.shutdown {
+            serve.with_graceful_shutdown(signal).await
+        } else {
+            serve.await
+        };
+        result.map_err(|e| Error::Protocol {
+            transport: "http",
+            message: format!("webhook server error: {e}"),
+        })
+    }
 }
 
 impl IntoFuture for WebhookServer {
@@ -165,32 +183,10 @@ impl IntoFuture for WebhookServer {
     type IntoFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self {
-            callback,
-            addr,
-            listener,
-            options,
-            shutdown,
-        } = self;
-
         Box::pin(async move {
-            let path = options.route()?;
-            info!("webhook server listening on http://{addr}");
-
-            let router = Router::new()
-                .route(&path, callback)
-                .layer(DefaultBodyLimit::max(options.max_body_bytes));
-            let serve = axum::serve(listener, router);
-            let result = if let Some(signal) = shutdown {
-                serve.with_graceful_shutdown(signal).await
-            } else {
-                serve.await
-            };
-            result.map_err(|e| Error::Protocol {
-                transport: "http",
-                message: format!("webhook server error: {e}"),
-            })?;
-            Ok(())
+            // Standalone builders can still change the path after binding.
+            let path = self.options.route()?;
+            self.serve(&path).await
         })
     }
 }

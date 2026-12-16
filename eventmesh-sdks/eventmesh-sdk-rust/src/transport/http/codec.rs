@@ -47,10 +47,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use crate::common::status_code::RequestCode;
 #[cfg(feature = "cloud_events")]
-use crate::common::util::RandomStringUtils;
+use crate::common::util::generate_business_id;
 #[cfg(any(test, feature = "cloud_events"))]
 use crate::common::ProtocolKey;
-use crate::common::DEFAULT_MESSAGE_TTL;
+use crate::common::{DEFAULT_MESSAGE_TTL, SDK_LANGUAGE};
 use crate::config::{Credentials, Identity};
 use crate::error::{Error, Result};
 use crate::message::Message;
@@ -404,7 +404,7 @@ pub fn build_headers(
         ("ip", identity.ip().to_string()),
         ("username", credentials.username().to_string()),
         ("passwd", credentials.password().to_string()),
-        ("language", identity.language().to_string()),
+        ("language", SDK_LANGUAGE.to_string()),
         ("version", HTTP_COMMAND_VERSION.to_string()),
         ("protocoltype", protocol_type.as_str().to_string()),
         ("protocolversion", protocol_version.to_string()),
@@ -462,6 +462,20 @@ pub fn encode_publish(msg: &EventMeshMessage, producer_group: &str) -> Vec<(Stri
     fields
 }
 
+// Runtime 1.12 uses cloudevents-json-jackson 3.0.0. Its JSON matcher is
+// case-sensitive and only accepts letters in the prefix before "+json".
+#[cfg(feature = "cloud_events")]
+fn jackson_reads_json(media: &str) -> bool {
+    let media = media.split(';').next().unwrap_or_default();
+    let Some(("application" | "text", subtype)) = media.split_once('/') else {
+        return false;
+    };
+    subtype == "json"
+        || subtype.strip_suffix("+json").is_some_and(|prefix| {
+            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
+
 /// Encode a CloudEvent directly into the HTTP transport envelope.
 ///
 /// The Java Runtime's CloudEvents resolver reads identity from HTTP headers,
@@ -494,7 +508,7 @@ pub(crate) fn encode_cloud_event(
         .extension("uniqueid")
         .is_none_or(|value| value.to_string().trim().is_empty())
     {
-        event.set_extension("uniqueid", RandomStringUtils::generate_num(30));
+        event.set_extension("uniqueid", generate_business_id());
     }
     if event
         .extension("ttl")
@@ -503,6 +517,15 @@ pub(crate) fn encode_cloud_event(
         event.set_extension("ttl", DEFAULT_MESSAGE_TTL.to_string());
     }
     crate::transport::validation::prepare_structured_event(&mut event)?;
+    if let (Some(media), Some(cloudevents::Data::Json(value))) =
+        (event.datacontenttype(), event.data())
+    {
+        if crate::transport::validation::is_json_content_type(media) && !jackson_reads_json(media) {
+            // Otherwise Jackson rejects objects and strips the quotes from
+            // JSON strings. Let the event version select its Base64 encoding.
+            event.set_data_unchecked(cloudevents::Data::Binary(serde_json::to_vec(value)?));
+        }
+    }
     Ok(vec![
         ("producergroup".into(), producer_group.to_string()),
         ("content".into(), serde_json::to_string(&event)?),
@@ -527,7 +550,7 @@ pub fn encode_subscribe(
 
 /// Encode unsubscribe body fields.
 pub fn encode_unsubscribe(
-    topics: &[String],
+    topics: &[&str],
     url: &str,
     consumer_group: &str,
 ) -> Vec<(String, String)> {
@@ -542,13 +565,14 @@ pub fn encode_unsubscribe(
 }
 
 /// Encode heartbeat body fields.
-pub fn encode_heartbeat(items: &[(String, String)], consumer_group: &str) -> Vec<(String, String)> {
+pub(super) fn encode_heartbeat<'a>(
+    topics: impl Iterator<Item = &'a str>,
+    url: &str,
+    consumer_group: &str,
+) -> Vec<(String, String)> {
     use crate::model::HeartbeatItem;
 
-    let entities: Vec<HeartbeatItem> = items
-        .iter()
-        .map(|(topic, url)| HeartbeatItem::new(topic.clone(), url.clone()))
-        .collect();
+    let entities: Vec<_> = topics.map(|topic| HeartbeatItem { topic, url }).collect();
     vec![
         ("consumerGroup".into(), consumer_group.to_string()),
         ("clientType".into(), "2".into()), // SUB
@@ -620,6 +644,48 @@ mod tests {
             encode_cloud_event(&event, "group"),
             Err(Error::InvalidMessage(message)) if message.contains("order_id")
         ));
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn http_json_uses_base64_only_when_jackson_would_treat_it_as_text() {
+        use cloudevents::{AttributesReader, Data, EventBuilder, EventBuilderV03, EventBuilderV10};
+        use serde_json::json;
+
+        for (media, binary) in [
+            ("application/json", false),
+            ("application/problem+json; charset=utf-8", false),
+            ("text/json", false),
+            ("application/merge-patch+json", true),
+            ("application/vnd.api+json", true),
+            ("Application/JSON", true),
+        ] {
+            for value in [json!("42"), json!({"a": 1}), json!(null)] {
+                let event = EventBuilderV10::new()
+                    .id("event-id")
+                    .source("urn:test")
+                    .ty("test")
+                    .subject("orders")
+                    .data(media, value.clone())
+                    .build()
+                    .unwrap();
+                let legacy = EventBuilderV03::from(event.clone()).build().unwrap();
+                for original in [event, legacy] {
+                    let fields: HashMap<_, _> = encode_cloud_event(&original, "group")
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    let content = &fields["content"];
+                    let wire: serde_json::Value = serde_json::from_str(content).unwrap();
+                    let encoded = wire.get("data_base64").is_some()
+                        || wire["datacontentencoding"] == "base64";
+                    assert_eq!(encoded, binary, "{media} {wire}");
+                    let decoded = decode_cloud_event(content).unwrap();
+                    assert_eq!(decoded.datacontenttype(), Some(media));
+                    assert_eq!(decoded.data(), Some(&Data::Json(value.clone())));
+                }
+            }
+        }
     }
 
     #[cfg(feature = "cloud_events")]

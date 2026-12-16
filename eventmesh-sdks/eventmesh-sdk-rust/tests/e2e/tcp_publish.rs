@@ -50,18 +50,21 @@ async fn tcp_publish_single() {
     let (_consumer, mut receiver) = tcp_warm_topic(&topic).await;
 
     let producer = tcp_producer().await;
-    let receipt = producer
+    producer
         .publish(Message::from(
-            EventMeshMessage::new(&topic, "hello from rust TCP e2e")
-                .unwrap()
-                .with_property("msgtype", "persistent")
+            EventMeshMessage::builder()
+                .topic(&topic)
+                .content(" \t ")
+                .ttl_millis(2_147_483_648)
+                .prop("msgtype", "persistent")
+                .build()
                 .unwrap(),
         ))
         .await
         .expect("TCP publish");
-    assert_eq!(receipt.code, 0, "TCP publish should succeed: {receipt:?}");
     let received = receive(&mut receiver).await;
-    assert_eq!(received.content(), "hello from rust TCP e2e");
+    assert_eq!(received.content(), " \t ");
+    assert_eq!(received.ttl_millis(), Some(2_147_483_648));
     assert_eq!(
         received.delivery_context().unwrap().attribute("msgtype"),
         Some("persistent")
@@ -91,7 +94,7 @@ async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
         pending.spawn(async move { producer.publish(message.into()).await });
     }
     while let Some(result) = pending.join_next().await {
-        assert_eq!(result.unwrap().unwrap().code, 0);
+        result.unwrap().unwrap();
     }
     let mut delivered = BTreeSet::new();
     for _ in &expected {
@@ -113,7 +116,7 @@ async fn tcp_broadcast_300() {
     let client = TcpClient::new(
         TcpConfig::new(Endpoint::new(host(), TCP_PORT).unwrap())
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"))
-            .with_reconnect(ReconnectPolicy::default().with_enabled(false)),
+            .with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
     )
     .unwrap();
     let producer = client
@@ -131,11 +134,10 @@ async fn tcp_broadcast_300() {
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
     // A normal publish waits for its own ACK on the same connection.
-    let receipt = producer
+    producer
         .publish(message.into())
         .await
         .expect("publish after 300 broadcasts");
-    assert_eq!(receipt.code, 0);
     producer.shutdown().await;
     producer.join().await.expect("join TCP producer");
 }
@@ -147,13 +149,12 @@ async fn tcp_broadcast() {
     let topic = unique_topic("tcp-broadcast");
     ensure_topic(&topic).await;
     let producer = tcp_producer().await;
-    let receipt = producer
+    producer
         .publish(Message::from(
             EventMeshMessage::new(&topic, "warm TCP broadcast topic").unwrap(),
         ))
         .await
         .expect("warm TCP broadcast topic");
-    assert_eq!(receipt.code, 0, "warm publish should succeed: {receipt:?}");
 
     let (listener, mut receiver) = CollectingListener::new();
     let consumer = tcp_client()

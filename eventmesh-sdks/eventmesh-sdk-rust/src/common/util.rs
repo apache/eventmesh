@@ -17,12 +17,8 @@
 
 //! Small utility helpers: local IP discovery and random string generation.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 use rand::RngExt;
-#[cfg(any(feature = "grpc", all(test, feature = "http-client")))]
-use uuid::Uuid;
 
 /// Best-effort local IPv4 (used to populate the `ip` attribute / header).
 /// Falls back to `127.0.0.1` when nothing suitable is found.
@@ -37,32 +33,13 @@ pub fn local_ip_v4() -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
-/// Random string generators used for `bizSeqNo` / `uniqueId` / CloudEvent id.
+/// Generate a 30-digit business ID for HTTP and gRPC.
 #[cfg(any(feature = "grpc", feature = "http-client"))]
-pub struct RandomStringUtils;
-#[cfg(any(feature = "grpc", feature = "http-client"))]
-impl RandomStringUtils {
-    /// A random UUID v4 (lowercase, hyphenated).
-    #[cfg(any(feature = "grpc", all(test, feature = "http-client")))]
-    pub fn generate_uuid() -> String {
-        Uuid::new_v4().to_string()
-    }
-
-    /// A numeric string of the given length.
-    pub fn generate_num(len: usize) -> String {
-        let mut rng = rand::rng();
-        (0..len)
-            .map(|_| char::from(rng.random_range(b'0'..=b'9')))
-            .collect()
-    }
-}
-
-/// Current time as milliseconds since the Unix epoch.
-pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+pub(crate) fn generate_business_id() -> String {
+    let mut rng = rand::rng();
+    (0..30)
+        .map(|_| char::from(rng.random_range(b'0'..=b'9')))
+        .collect()
 }
 
 #[cfg(test)]
@@ -71,17 +48,8 @@ mod tests {
 
     #[cfg(any(feature = "grpc", feature = "http-client"))]
     #[test]
-    fn uuid_is_unique() {
-        assert_ne!(
-            RandomStringUtils::generate_uuid(),
-            RandomStringUtils::generate_uuid()
-        );
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client"))]
-    #[test]
-    fn num_length() {
-        let s = RandomStringUtils::generate_num(30);
+    fn business_id_is_thirty_digits() {
+        let s = generate_business_id();
         assert_eq!(s.len(), 30);
         assert!(s.chars().all(|c| c.is_ascii_digit()));
     }

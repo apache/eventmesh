@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::config::{ProducerOptions, TcpConfig};
@@ -29,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::handler::Handlers;
 use crate::message::{Message, PublishReceipt};
 use crate::transport::task::BackgroundTask;
-use crate::transport::tcp::connection::{DeliveryFailure, TcpConnection};
+use crate::transport::tcp::connection::{DeliveryFailure, InboundQueue, TcpConnection};
 use crate::transport::tcp::delivery::dispatch;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
@@ -52,9 +51,8 @@ use crate::NotificationHandler;
 #[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,
-    request_timeout: std::time::Duration,
-    response_shutdown: CancellationToken,
-    response_driver: Mutex<Option<BackgroundTask<Result<()>>>>,
+    request_timeout: Duration,
+    responses: Option<Mutex<BackgroundTask<Result<()>>>>,
 }
 
 impl TcpProducer {
@@ -62,16 +60,21 @@ impl TcpProducer {
     ///
     /// The reconnect policy from the config controls automatic reconnection
     /// after I/O failures (enabled by default).
-    pub(crate) async fn connect(config: TcpConfig, options: &ProducerOptions) -> Result<Self> {
+    pub(crate) async fn connect(
+        config: TcpConfig,
+        options: &ProducerOptions,
+        handler: Option<impl NotificationHandler>,
+    ) -> Result<Self> {
+        options.validate()?;
         let user_agent = UserAgent::from_role(&config, options.group(), "pub")?;
         let request_timeout = config.request_timeout();
-        let conn = Arc::new(TcpConnection::connect(config, user_agent).await?);
-
+        let (conn, inbound, _) = TcpConnection::connect(config, user_agent).await?;
+        let responses = handler
+            .map(|handler| Mutex::new(spawn_response_driver(conn.clone(), inbound, handler)));
         Ok(Self {
             conn,
             request_timeout,
-            response_shutdown: CancellationToken::new(),
-            response_driver: Mutex::new(None),
+            responses,
         })
     }
 
@@ -79,8 +82,11 @@ impl TcpProducer {
     ///
     /// [`TcpConfig::with_serialized_publish`] can limit this producer to one
     /// outstanding publish. Waiting for a turn counts against the request
-    /// timeout. A timeout after sending leaves the outcome uncertain. The SDK
-    /// never retries a publish automatically.
+    /// timeout. When a success ACK echoes an event ID, the SDK checks it
+    /// against the native frame sequence or the CloudEvent's own ID. A
+    /// mismatch returns [`Error::Protocol`]. ACKs without a usable event ID
+    /// rely on the frame sequence alone. A mismatch or a timeout after sending
+    /// leaves the outcome uncertain. The SDK never retries automatically.
     ///
     /// To match the Java TCP examples, set `msgtype` to `persistent` as a
     /// native property or CloudEvent extension. A forwarded CloudEvent keeps
@@ -98,11 +104,32 @@ impl TcpProducer {
             Command::AsyncMessageToServer,
             self.conn.max_event_size(),
         )?;
+        let expected_id = match &message {
+            Message::EventMesh(_) => package.header.seq.clone(),
+            #[cfg(feature = "cloud_events")]
+            Message::CloudEvent(event) => {
+                use cloudevents::AttributesReader;
+                Some(event.id().to_owned())
+            }
+        };
+        drop(message);
         let response = self.conn.io(package, self.request_timeout).await?;
-        PublishReceipt::from_response(
+        let receipt = PublishReceipt::from_response(
             message::response_from_pkg(&response),
             "TCP operation failed",
-        )
+        )?;
+        // Concurrent Java Runtime callbacks can use another publish's
+        // sequence in the header while preserving the original event body.
+        if expected_id
+            .zip(message::publish_ack_id(&response))
+            .is_some_and(|(expected, echoed)| expected != echoed)
+        {
+            return Err(Error::Protocol {
+                transport: "tcp",
+                message: "publish ACK event ID mismatch, delivery outcome is uncertain".into(),
+            });
+        }
+        Ok(receipt)
     }
 
     /// Broadcast a message, waiting for its local socket write without a server ACK.
@@ -161,72 +188,13 @@ impl TcpProducer {
         message::decode_message(&response)
     }
 
-    /// Register the publisher push handler inside the transport lifecycle.
-    pub(crate) async fn start_response_handler(
-        &self,
-        handler: impl NotificationHandler,
-    ) -> Result<()> {
-        let mut task = self.response_driver.lock().await;
-        if task.is_some() {
-            return Err(Error::InvalidArgument(
-                "publisher handler is already registered".into(),
-            ));
-        }
-        let inbound = self
-            .conn
-            .take_inbound_rx()
-            .await
-            .ok_or_else(|| Error::Tcp("publisher response receiver is already taken".into()))?;
-        self.conn.enable_orphan_response_delivery();
-        let handlers = Handlers::notifications(handler);
-        let connection = self.conn.clone();
-        let shutdown = self.response_shutdown.clone();
-        *task = Some(BackgroundTask::new(tokio::spawn(async move {
-            let result = loop {
-                let delivery = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break Ok(()),
-                    delivery = inbound.recv() => match delivery {
-                        Some(delivery) => delivery,
-                        None => break Ok(()),
-                    },
-                };
-                if delivery.package.header.cmd != Command::ResponseToClient {
-                    continue;
-                }
-                let handled = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => break Ok(()),
-                    result = dispatch(&delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
-                };
-                if let Err(error) = handled {
-                    if let DeliveryFailure::Permanent(error) = error {
-                        if connection.is_generation_active(delivery.generation).await {
-                            break Err(error);
-                        }
-                        continue;
-                    }
-                    warn!(%error, "publisher push delivery failed, recovering without ACK");
-                    connection
-                        .request_reconnect(delivery.generation, error)
-                        .await;
-                }
-            };
-            connection.shutdown().await;
-            result
-        })));
-        Ok(())
-    }
-
     /// Stop local response handling and await the socket and handler tasks.
     /// An idle socket gets up to 100 ms or the control timeout, whichever
     /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
     pub async fn shutdown(&self) {
-        self.response_shutdown.cancel();
         self.conn.shutdown().await;
-        let mut task = self.response_driver.lock().await;
-        if let Some(task) = task.as_mut() {
-            task.wait().await;
+        if let Some(driver) = &self.responses {
+            driver.lock().await.wait().await;
         }
     }
 
@@ -241,16 +209,48 @@ impl TcpProducer {
     /// trigger recovery. If recovery is disabled or exhausted, this returns
     /// [`Error::Server`] or [`Error::Timeout`] respectively.
     pub async fn join(&self) -> Result<()> {
-        let mut task = self.response_driver.lock().await;
-        match task.as_mut() {
-            Some(driver) => self.conn.join_driver(driver).await,
+        match &self.responses {
+            Some(driver) => self.conn.join_driver(&mut *driver.lock().await).await,
             None => self.conn.wait_for_shutdown().await,
         }
     }
 }
 
-impl Drop for TcpProducer {
-    fn drop(&mut self) {
-        self.response_shutdown.cancel();
-    }
+fn spawn_response_driver(
+    connection: Arc<TcpConnection>,
+    inbound: Arc<InboundQueue>,
+    handler: impl NotificationHandler,
+) -> BackgroundTask<Result<()>> {
+    let handlers = Handlers::notifications(handler);
+    BackgroundTask::new(tokio::spawn(async move {
+        let result = loop {
+            let delivery = tokio::select! {
+                biased;
+                _ = connection.cancelled() => break Ok(()),
+                delivery = inbound.recv() => match delivery {
+                    Some(delivery) => delivery,
+                    None => break Ok(()),
+                },
+            };
+            let handled = tokio::select! {
+                biased;
+                _ = connection.cancelled() => break Ok(()),
+                result = dispatch(&delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
+            };
+            if let Err(error) = handled {
+                if let DeliveryFailure::Permanent(error) = error {
+                    if connection.is_generation_active(delivery.generation).await {
+                        break Err(error);
+                    }
+                    continue;
+                }
+                warn!(%error, "publisher push delivery failed, recovering without ACK");
+                connection
+                    .request_reconnect(delivery.generation, error)
+                    .await;
+            }
+        };
+        connection.shutdown().await;
+        result
+    }))
 }

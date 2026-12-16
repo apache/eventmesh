@@ -37,7 +37,7 @@ struct StoredV1 {
 
 struct Migrated {
     message: EventMeshMessage,
-    // The 2.x builder sets a fresh creation time. Keep the original for auditing.
+    // Keep the original creation time in the application for auditing.
     original_create_time_ms: u64,
     delivery_metadata: HashMap<String, String>,
 }
@@ -80,11 +80,11 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         builder = builder.unique_id(id);
     }
     if let Some(ttl) = prop.remove("ttl") {
-        let millis = ttl.parse::<i32>()?;
+        let millis = ttl.parse::<i64>()?;
         if millis <= 0 {
             return Err("publish TTL must be positive".into());
         }
-        builder = builder.ttl_millis(i64::from(millis));
+        builder = builder.ttl_millis(millis);
     }
     if let Some(media_type) = prop.remove("datacontenttype") {
         // 1.9 wrapped the content in Any.value. Even if those bytes also
@@ -104,7 +104,36 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         let target = match key.as_str() {
             "order_id" | "orderid" => "orderid",
             "region" => "region",
-            "cluster" | "protocoldesc" | "queueoffset" => {
+            // A stored 1.9 gRPC delivery can include the sender's credentials.
+            "username" | "passwd" | "token" => continue,
+            // Keep the original delivery for auditing only. These are the
+            // fields seen on a normal Runtime 1.12 + RocketMQ delivery.
+            "cluster"
+            | "protocoldesc"
+            | "protocoltype"
+            | "protocolversion"
+            | "producergroup"
+            | "env"
+            | "idc"
+            | "ip"
+            | "pid"
+            | "sys"
+            | "language"
+            | "destination"
+            | "messageid"
+            | "queueid"
+            | "queueoffset"
+            | "uniq99key"
+            | "bornhost"
+            | "borntimestamp"
+            | "storehost"
+            | "storetime"
+            | "storetimestamp"
+            | "min99offset"
+            | "max99offset"
+            | "consume99start99time"
+            | "reqmq2eventmeshtimestamp"
+            | "reqeventmesh2ctimestamp" => {
                 delivery_metadata.insert(key, value);
                 continue;
             }
@@ -126,8 +155,10 @@ fn main() {
     let records = [
         r#"{
           "bizSeqNo":"s1", "uniqueId":null, "topic":"orders", "content":"created",
-          "prop":{"seqnum":"s1", "uniqueid":"u1", "ttl":"4000", "datacontenttype":"text/plain",
-                  "order_id":"42", "region":"east", "queueoffset":"8"},
+          "prop":{"seqnum":"s1", "uniqueid":"u1", "ttl":"2147483648", "datacontenttype":"text/plain",
+                  "order_id":"42", "region":"east", "subject":"orders", "protocoltype":"eventmeshmessage",
+                  "producergroup":"orders-pub", "username":"old-user", "passwd":"redacted", "token":"redacted",
+                  "queueid":"0", "queueoffset":"8", "uniq99key":"old-broker-id"},
           "createTime":1700000000123
         }"#,
         r#"{"topic":"orders","content":null,"prop":{},"createTime":2}"#,
@@ -146,11 +177,11 @@ fn main() {
     ];
     let mut migrated = Vec::new();
     let mut quarantine = Vec::new();
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
         match migrate(record) {
             Ok(row) => migrated.push(row),
-            // Keep the source and reason together for review. Avoid logging payloads.
-            Err(reason) => quarantine.push((record, reason)),
+            // Refer back to the protected source instead of copying credentials.
+            Err(reason) => quarantine.push((index, reason)),
         }
     }
     println!(
@@ -163,11 +194,15 @@ fn main() {
     let row = &migrated[0];
     assert_eq!(row.original_create_time_ms, 1_700_000_000_123);
     assert_eq!(row.delivery_metadata["queueoffset"], "8");
+    assert_eq!(row.delivery_metadata["uniq99key"], "old-broker-id");
+    for credential in ["username", "passwd", "token"] {
+        assert!(!row.delivery_metadata.contains_key(credential));
+    }
     assert_eq!(row.message.topic(), "orders");
     assert_eq!(row.message.content(), "created");
     assert_eq!(row.message.biz_seq_no(), Some("s1"));
     assert_eq!(row.message.unique_id(), Some("u1"));
-    assert_eq!(row.message.ttl_millis(), Some(4000));
+    assert_eq!(row.message.ttl_millis(), Some(2_147_483_648));
     assert_eq!(row.message.data_content_type(), Some("text/plain"));
     assert_eq!(row.message.get_prop("orderid"), Some("42"));
     assert_eq!(row.message.get_prop("region"), Some("east"));

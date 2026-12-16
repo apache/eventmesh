@@ -17,6 +17,8 @@
 
 //! Host an EventMesh webhook in an application-owned axum router.
 
+use std::future::IntoFuture;
+
 use axum::{body::Bytes, http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
 use eventmesh::{
     config::{ConsumerOptions, Credentials, Endpoint, EndpointSet, HttpConfig},
@@ -61,14 +63,21 @@ async fn main() -> eventmesh::Result<()> {
         consumer
             .subscribe(Subscription::new("test-topic-rust-sdk"), webhook_url)
             .await?;
-        axum::serve(listener, app)
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut server = axum::serve(listener, app)
             .with_graceful_shutdown(async {
-                if let Err(error) = tokio::signal::ctrl_c().await {
-                    eprintln!("could not listen for Ctrl-C: {error}");
-                }
+                let _ = stopped.await;
             })
-            .await?;
-        Ok(())
+            .into_future();
+        let result = tokio::select! {
+            result = &mut server => return result.map_err(Error::from),
+            result = consumer.join() => result,
+            signal = tokio::signal::ctrl_c() => signal.map_err(Error::from),
+        };
+        // Drain in-flight callbacks on either Ctrl-C or heartbeat failure.
+        let _ = stop.send(());
+        server.await?;
+        result
     }
     .await;
 

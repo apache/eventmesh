@@ -17,7 +17,6 @@
 
 //! Read, write, heartbeat, and push routing for one connected socket.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -66,7 +65,7 @@ pub(super) struct SocketDriver<'a> {
     pub(super) config: &'a TcpConfig,
     pub(super) channels: &'a mut DriverChannels,
     pub(super) dispatcher: &'a mut RpcDispatcher,
-    pub(super) deliver_orphan_responses: &'a AtomicBool,
+    pub(super) is_producer: bool,
 }
 
 impl SocketDriver<'_> {
@@ -255,17 +254,16 @@ impl SocketDriver<'_> {
             return None;
         }
 
-        // A plain producer has no push reader. In particular, Runtime ACKs
-        // each broadcast even though no RPC is waiting for those frames.
+        // Only forward business pushes for this role. A producer without a
+        // handler closes its receiver as soon as it takes the connection.
         match package.header.cmd {
             Command::AsyncMessageToClient
             | Command::BroadcastMessageToClient
-            | Command::RequestToClient => {}
+            | Command::RequestToClient
+                if !self.is_producer => {}
             // A late rejection can be header-only. It is an RPC status,
             // never a business push or a reason to reconnect the session.
-            Command::ResponseToClient
-                if package.header.code == 0
-                    && self.deliver_orphan_responses.load(Ordering::Acquire) => {}
+            Command::ResponseToClient if self.is_producer && package.header.code == 0 => {}
             cmd => {
                 debug!(?cmd, "dropping unmatched TCP response");
                 return None;
@@ -285,7 +283,7 @@ impl SocketDriver<'_> {
                 Some(IoExitReason::SlowConsumer)
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                debug!("inbound channel closed (consumer dropped)");
+                debug!("inbound channel closed (no push reader)");
                 None
             }
         }

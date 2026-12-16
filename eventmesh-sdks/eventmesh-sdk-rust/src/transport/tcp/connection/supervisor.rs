@@ -17,9 +17,6 @@
 
 //! Connection establishment, HELLO handshake, and reconnect supervision.
 
-use std::sync::atomic::AtomicBool;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use futures_util::{SinkExt, StreamExt};
@@ -76,10 +73,7 @@ pub(super) struct ConnectionSupervisor {
     pub(super) inbound_rx: Weak<InboundQueue>,
     pub(super) reconnect_tx: watch::Sender<u64>,
     pub(super) state: Arc<Mutex<ConnectionState>>,
-    pub(super) deliver_orphan_responses: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
-    #[cfg(test)]
-    pub(super) alive: Arc<AtomicBool>,
 }
 
 impl ConnectionSupervisor {
@@ -131,6 +125,7 @@ impl ConnectionSupervisor {
     pub(super) async fn run(mut self, mut framed: Framed<TcpStream, TcpCodec>) -> Result<()> {
         let mut dispatcher = RpcDispatcher::new();
         let reconnect = self.config.reconnect();
+        let is_producer = self.user_agent.purpose == "pub";
         let mut attempt = 0;
         let mut backoff = reconnect.initial_backoff();
         let mut failure = None;
@@ -150,7 +145,7 @@ impl ConnectionSupervisor {
                 config: &self.config,
                 channels: &mut self.channels,
                 dispatcher: &mut dispatcher,
-                deliver_orphan_responses: &self.deliver_orphan_responses,
+                is_producer,
             }
             .run()
             .await;
@@ -160,15 +155,13 @@ impl ConnectionSupervisor {
                 // HELLO restores a producer immediately. A consumer can lose
                 // any number of sockets between HELLO and the final replay ACK.
                 // All of them belong to the same recovery until then.
-                if self.user_agent.purpose == "pub" || state.phase == SocketPhase::Ready {
+                if is_producer || state.phase == SocketPhase::Ready {
                     attempt = 0;
                     backoff = reconnect.initial_backoff();
                     failure = None;
                 }
                 state.phase = SocketPhase::Disconnected;
                 state.generation = state.generation.wrapping_add(1);
-                #[cfg(test)]
-                self.alive.store(false, Ordering::Release);
                 dispatcher.connection_lost();
                 while self.channels.outbound_rx.try_recv().is_ok() {}
                 state.delivery_failure.take()
@@ -201,21 +194,20 @@ impl ConnectionSupervisor {
             failure = failure.or(match delivery_failure {
                 Some(DeliveryFailure::Decode(error))
                 | Some(DeliveryFailure::Processing(error @ Error::Handler(_))) => Some(error),
-                Some(DeliveryFailure::Processing(error)) if !reconnect.enabled() => {
+                Some(DeliveryFailure::Processing(error)) if reconnect.max_retries() == 0 => {
                     Some(Error::ChannelClosed(format!(
                         "TCP session ended with reconnect disabled: {error}"
                     )))
                 }
                 _ => heartbeat_failure,
             });
-            if !reconnect.enabled() {
+            if reconnect.max_retries() == 0 {
                 return Err(failure.unwrap_or_else(|| {
                     Error::ChannelClosed("TCP session ended with reconnect disabled".into())
                 }));
             }
 
-            // No new handshake is possible when retries are set to zero or
-            // the last socket was lost before replay could finish.
+            // Losing the last socket before replay completes exhausts the budget.
             if attempt >= reconnect.max_retries() {
                 warn!(attempts = attempt, "TCP reconnect attempts exhausted");
                 return Err(failure
@@ -253,8 +245,6 @@ impl ConnectionSupervisor {
                             state.phase = SocketPhase::Connected;
                             state.generation
                         };
-                        #[cfg(test)]
-                        self.alive.store(true, Ordering::Release);
                         // Retain the newest generation even if the consumer
                         // is still handling a delivery from an older socket.
                         self.reconnect_tx.send_replace(generation);

@@ -32,7 +32,7 @@ pub use constants::DEFAULT_MESSAGE_TTL;
 #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 pub use protocol_key::ProtocolKey;
 pub use util::local_ip_v4;
-#[cfg(feature = "grpc")]
-pub use util::RandomStringUtils;
+#[cfg(any(feature = "grpc", feature = "http-client"))]
+pub(crate) const SDK_LANGUAGE: &str = "RUST";
 
 pub(crate) mod metadata;

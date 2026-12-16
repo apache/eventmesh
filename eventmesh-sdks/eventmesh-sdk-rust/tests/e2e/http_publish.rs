@@ -39,11 +39,12 @@ async fn http_publish_single() {
     ensure_topic(&topic).await;
     let (handle, mut receiver) = http_warm_topic(&topic).await;
 
-    let receipt = http_producer()
+    http_producer()
         .publish(Message::from(
             EventMeshMessage::builder()
                 .topic(&topic)
                 .content("hello from rust http e2e")
+                .ttl_millis(2_147_483_648)
                 .data_content_type("text/plain")
                 .biz_seq_no(" ")
                 .unique_id("business-id")
@@ -53,9 +54,9 @@ async fn http_publish_single() {
         ))
         .await
         .expect("HTTP publish");
-    assert_eq!(receipt.code, 0, "HTTP publish should succeed: {receipt:?}");
     let delivery = receive(&mut receiver).await;
     assert_eq!(delivery.content(), "hello from rust http e2e");
+    assert_eq!(delivery.ttl_millis(), Some(2_147_483_648));
     assert!(delivery
         .biz_seq_no()
         .is_some_and(|id| !id.trim().is_empty()));

@@ -31,8 +31,7 @@ async fn main() -> eventmesh::Result<()> {
         std::env::var("EVENTMESH_WEBHOOK_URL").unwrap_or_else(|_| DEFAULT_WEBHOOK_URL.to_owned());
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let consumer =
-        GrpcWebhookConsumer::new(channel, ConsumerOptions::new("test-consumerGroup")).await?;
+    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("test-consumerGroup"))?;
 
     let result: eventmesh::Result<()> = async {
         consumer
@@ -47,9 +46,7 @@ async fn main() -> eventmesh::Result<()> {
     .await;
     // An unconfirmed registration requires an explicit decision before removal.
     let shutdown = consumer.close().await;
-    if consumer.delivery_needs_verification() {
-        eprintln!("Verify delivery for every topic still expected in this consumer group.");
-    }
+    // After an uncertain change, verify delivery for every topic left in the group.
     match (result, shutdown) {
         (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
             operation: Box::new(operation),

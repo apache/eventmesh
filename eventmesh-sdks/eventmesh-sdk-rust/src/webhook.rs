@@ -113,16 +113,16 @@ impl WebhookOptions {
         Ok(path)
     }
 
-    pub(crate) fn validate(&self) -> crate::Result<()> {
-        if let Some(url) = &self.advertise_url {
-            validate_webhook_url(url)?;
-        } else if self.bind_addr.ip().is_unspecified() {
+    // Managed servers know their final local route before binding. The shared
+    // registration path checks the final URL once the bound port is known.
+    pub(crate) fn managed_route(&self) -> crate::Result<String> {
+        if self.advertise_url.is_none() && self.bind_addr.ip().is_unspecified() {
             return Err(crate::Error::Config(
                 "an advertise URL is required when the webhook binds to an unspecified address"
                     .into(),
             ));
         }
-        self.route().map(|_| ())
+        self.route()
     }
 }
 
@@ -253,7 +253,7 @@ mod tests {
             assert!(
                 WebhookOptions::new(addr)
                     .with_local_path(path)
-                    .validate()
+                    .managed_route()
                     .is_err(),
                 "{path}"
             );
@@ -267,10 +267,10 @@ mod tests {
     #[test]
     fn unspecified_bind_address_requires_an_advertise_url() {
         let options = WebhookOptions::new("0.0.0.0:8080".parse().unwrap());
-        assert!(options.validate().is_err());
+        assert!(options.managed_route().is_err());
         assert!(options
             .with_advertise_url("http://127.0.0.1:8080/eventmesh/callback")
-            .validate()
+            .managed_route()
             .is_ok());
     }
 }

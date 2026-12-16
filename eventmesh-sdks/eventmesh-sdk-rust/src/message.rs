@@ -97,8 +97,6 @@ impl std::fmt::Debug for Message {
 /// batch. Individual broker writes can still fail asynchronously.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishReceipt {
-    /// The server's acknowledgement code (normally zero).
-    pub code: i64,
     /// Optional acknowledgement text.
     pub message: Option<String>,
     /// Server response timestamp in milliseconds since the Unix epoch, when supplied.
@@ -113,7 +111,6 @@ impl PublishReceipt {
     ) -> Result<Self> {
         response.ensure_success(fallback)?;
         Ok(Self {
-            code: 0,
             message: response.message,
             server_time_millis: response.time,
         })

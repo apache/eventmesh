@@ -30,7 +30,7 @@ async fn main() -> eventmesh::Result<()> {
     let consumer = GrpcStreamConsumer::open_requests(
         channel.clone(),
         GrpcConsumerOptions::new("rust-sdk-grpc-responders"),
-        [Subscription::new(TOPIC).with_delivery_type(eventmesh::DeliveryType::Sync)],
+        [Subscription::new(TOPIC)],
         |request: Message| async move {
             let request = request.into_event_mesh()?;
             Ok(EventMeshMessage::new(request.topic(), "pong")?.into())

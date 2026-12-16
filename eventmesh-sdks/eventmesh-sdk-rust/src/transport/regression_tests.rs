@@ -1027,7 +1027,7 @@ async fn publisher_handler_panic_closes_its_failed_session() {
     });
     let client = TcpClient::new(
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-            .with_reconnect(ReconnectPolicy::default().with_enabled(false)),
+            .with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
     )
     .unwrap();
     let producer = client

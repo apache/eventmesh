@@ -98,12 +98,11 @@ async fn grpc_publish_cloud_event() {
         )
         .build()
         .expect("valid CloudEvent");
-    let receipt = grpc_producer()
+    grpc_producer()
         .await
         .publish(Message::from(event))
         .await
         .expect("publish gRPC CloudEvent");
-    assert_eq!(receipt.code, 0);
 
     let received = receive_cloud_event(&consumer, &mut receiver).await;
     assert_eq!(received.subject(), Some(topic.as_str()));
@@ -222,11 +221,10 @@ async fn grpc_cloud_event_payload_variants_match_runtime_validation() {
             .data(content_type, data)
             .build()
             .unwrap();
-        let receipt = producer
+        producer
             .publish(event.into())
             .await
             .unwrap_or_else(|error| panic!("Runtime rejected {id}: {error}"));
-        assert_eq!(receipt.code, 0);
     }
 }
 

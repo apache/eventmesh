@@ -22,7 +22,6 @@ use std::fmt;
 
 use super::delivery::DeliveryContext;
 use crate::common::metadata::{is_reserved_property, MSG_TYPE};
-use crate::common::util::now_millis;
 use crate::error::{Error, Result};
 
 /// A native EventMesh message with dedicated business fields, business
@@ -43,7 +42,6 @@ pub struct EventMeshMessage {
     pub(crate) topic: String,
     pub(crate) content: String,
     pub(crate) props: HashMap<String, String>,
-    pub(crate) create_time: u64,
     pub(crate) ttl: Option<i64>,
     pub(crate) data_content_type: Option<String>,
     pub(crate) delivery_context: Option<Box<DeliveryContext>>,
@@ -57,7 +55,6 @@ impl fmt::Display for EventMeshMessage {
             .field("unique_id", &self.unique_id)
             .field("content_len", &self.content.len())
             .field("props", &self.props)
-            .field("create_time", &self.create_time)
             .finish()
     }
 }
@@ -116,11 +113,6 @@ impl EventMeshMessage {
     /// Received protocol metadata stays in [`Self::delivery_context`].
     pub fn properties(&self) -> &HashMap<String, String> {
         &self.props
-    }
-
-    /// Return the creation time in epoch milliseconds.
-    pub fn create_time(&self) -> u64 {
-        self.create_time
     }
 
     /// Return the optional EventMesh TTL in milliseconds.
@@ -233,8 +225,8 @@ impl EventMeshMessageBuilder {
     }
     /// Set the optional EventMesh TTL in milliseconds in its dedicated field.
     ///
-    /// This does not modify extension properties. Its transport-specific range
-    /// is validated when the message is sent.
+    /// Publishes, broadcasts and requests require a positive value when sent.
+    /// gRPC request/reply also requires a value no greater than `i32::MAX`.
     pub fn ttl_millis(mut self, v: i64) -> Self {
         self.ttl = Some(v);
         self
@@ -273,7 +265,6 @@ impl EventMeshMessageBuilder {
                 .content
                 .ok_or_else(|| Error::InvalidMessage("content is required".into()))?,
             props: self.props,
-            create_time: now_millis(),
             ttl: self.ttl,
             data_content_type: self.data_content_type,
             delivery_context: None,
@@ -304,7 +295,6 @@ mod tests {
         assert_eq!(m.content(), "c");
         assert_eq!(m.get_prop("k"), Some("v"));
         assert_eq!(m.ttl_millis(), Some(1000));
-        assert!(m.create_time() > 0);
     }
 
     #[test]

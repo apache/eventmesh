@@ -30,7 +30,7 @@ use prost::Message as _;
 use prost_types::Any as PbAny;
 
 use crate::common::constants::{DataContentType, DEFAULT_MESSAGE_TTL, SDK_STREAM_URL};
-use crate::common::{ProtocolKey, RandomStringUtils};
+use crate::common::{ProtocolKey, SDK_LANGUAGE};
 use crate::config::GrpcConfig;
 use crate::error::{Error, Result};
 use crate::message::Message;
@@ -78,7 +78,7 @@ pub(crate) fn common_attributes(
     m.insert(ProtocolKey::IP.into(), attr_str(identity.ip()));
     m.insert(ProtocolKey::PID.into(), attr_str(identity.process_id()));
     m.insert(ProtocolKey::SYS.into(), attr_str(identity.system()));
-    m.insert(ProtocolKey::LANGUAGE.into(), attr_str(identity.language()));
+    m.insert(ProtocolKey::LANGUAGE.into(), attr_str(SDK_LANGUAGE));
     m.insert(
         ProtocolKey::USERNAME.into(),
         attr_str(credentials.username()),
@@ -94,29 +94,24 @@ pub(crate) fn common_attributes(
 
 /// Build the subscription CloudEvent (carries the `Subscription` JSON
 /// list in `text_data`, plus the optional webhook `url`).
-pub(crate) fn build_subscription_event(
+pub(super) fn build_subscription_event(
     config: &GrpcConfig,
     consumer_group: &str,
-    protocol_type: EventMeshProtocolType,
     url: Option<&str>,
     items: &[Subscription],
 ) -> Result<PbCloudEvent> {
-    if items.is_empty() {
-        return Err(Error::InvalidArgument(
-            "subscription items must not be empty".into(),
-        ));
-    }
-    let mut attrs = common_attributes(config, protocol_type, DEFAULT_SPEC_VERSION);
+    let mut attrs = common_attributes(
+        config,
+        EventMeshProtocolType::EventMeshMessage,
+        DEFAULT_SPEC_VERSION,
+    );
     attrs.insert(ProtocolKey::CONSUMERGROUP.into(), attr_str(consumer_group));
     attrs.insert(
         ProtocolKey::DATA_CONTENT_TYPE.into(),
         attr_str(DataContentType::JSON),
     );
-    if let Some(u) = url {
-        let trimmed = u.trim();
-        if !trimmed.is_empty() {
-            attrs.insert(ProtocolKey::URL.into(), attr_str(trimmed));
-        }
+    if let Some(url) = url {
+        attrs.insert(ProtocolKey::URL.into(), attr_str(url));
     }
     let text = serde_json::to_string(items)?;
     Ok(base_event(attrs, Some(PbData::TextData(text))))
@@ -363,7 +358,7 @@ fn base_event(
     data: Option<PbData>,
 ) -> PbCloudEvent {
     PbCloudEvent {
-        id: RandomStringUtils::generate_uuid(),
+        id: uuid::Uuid::new_v4().to_string(),
         source: DEFAULT_SOURCE.into(),
         spec_version: DEFAULT_SPEC_VERSION.into(),
         r#type: CLOUD_EVENT_TYPE.into(),
@@ -691,12 +686,21 @@ pub(crate) fn to_cloudevent(
     Ok(event)
 }
 
-/// Build a heartbeat CloudEvent.
-pub(crate) fn build_heartbeat(
+/// Skip the RPC when all tracked subscriptions are awaiting cleanup.
+pub(super) fn build_heartbeat<'a>(
     config: &GrpcConfig,
     consumer_group: &str,
-    items: &[(String, String)],
-) -> Result<PbCloudEvent> {
+    items: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Option<PbCloudEvent>> {
+    let items: Vec<_> = items
+        .map(|(topic, url)| crate::model::HeartbeatItem {
+            topic,
+            url: url.unwrap_or(SDK_STREAM_URL),
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(None);
+    }
     let mut attrs = common_attributes(
         config,
         EventMeshProtocolType::EventMeshMessage,
@@ -709,19 +713,8 @@ pub(crate) fn build_heartbeat(
         attr_str(DataContentType::JSON),
     );
 
-    let heartbeat_items: Vec<crate::model::HeartbeatItem> = items
-        .iter()
-        .map(|(topic, url)| crate::model::HeartbeatItem {
-            topic: topic.clone(),
-            url: if url.is_empty() {
-                SDK_STREAM_URL.to_string()
-            } else {
-                url.clone()
-            },
-        })
-        .collect();
-    let text = serde_json::to_string(&heartbeat_items)?;
-    Ok(base_event(attrs, Some(PbData::TextData(text))))
+    let text = serde_json::to_string(&items)?;
+    Ok(Some(base_event(attrs, Some(PbData::TextData(text)))))
 }
 
 #[cfg(test)]
@@ -735,6 +728,16 @@ mod tests {
     fn cfg() -> GrpcConfig {
         GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
             .with_identity(Identity::default().with_env("env").with_idc("idc"))
+    }
+
+    #[test]
+    fn native_publishes_get_distinct_envelope_ids() {
+        let message = EventMeshMessage::new("orders", "created").unwrap();
+        let config = cfg();
+        let encode = || from_event_mesh_message(message.clone(), &config, PRODUCER_GROUP).unwrap();
+        let first = encode().id;
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert_ne!(first, encode().id);
     }
 
     #[test]
@@ -826,14 +829,9 @@ mod tests {
 
     #[test]
     fn stream_control_frames_require_an_explicit_status() {
-        let subscription = build_subscription_event(
-            &cfg(),
-            CONSUMER_GROUP,
-            EventMeshProtocolType::EventMeshMessage,
-            None,
-            &[Subscription::new("orders")],
-        )
-        .unwrap();
+        let subscription =
+            build_subscription_event(&cfg(), CONSUMER_GROUP, None, &[Subscription::new("orders")])
+                .unwrap();
         assert!(matches!(
             decode_stream_frame(subscription, false),
             Err(Error::Protocol {
@@ -852,14 +850,9 @@ mod tests {
         )
         .unwrap();
         mark_as_reply(&mut reply);
-        let subscription = build_subscription_event(
-            &cfg(),
-            CONSUMER_GROUP,
-            EventMeshProtocolType::EventMeshMessage,
-            None,
-            &[Subscription::new("orders")],
-        )
-        .unwrap();
+        let subscription =
+            build_subscription_event(&cfg(), CONSUMER_GROUP, None, &[Subscription::new("orders")])
+                .unwrap();
         for mut frame in [reply, subscription] {
             frame.attributes.insert("statuscode".into(), attr_str("7"));
             frame
@@ -1004,14 +997,8 @@ mod tests {
         )
         .unwrap();
         let subscriptions = [Subscription::new("orders")];
-        let subscribe = build_subscription_event(
-            &config,
-            CONSUMER_GROUP,
-            EventMeshProtocolType::EventMeshMessage,
-            None,
-            &subscriptions,
-        )
-        .unwrap();
+        let subscribe =
+            build_subscription_event(&config, CONSUMER_GROUP, None, &subscriptions).unwrap();
 
         for (key, expected) in [
             (ProtocolKey::ENV, "prod"),
@@ -1135,14 +1122,8 @@ mod tests {
     fn builds_subscription_event_with_url() {
         let cfg = cfg();
         let items = vec![Subscription::new("t")];
-        let ce = build_subscription_event(
-            &cfg,
-            CONSUMER_GROUP,
-            EventMeshProtocolType::EventMeshMessage,
-            Some("http://x/y"),
-            &items,
-        )
-        .unwrap();
+        let ce =
+            build_subscription_event(&cfg, CONSUMER_GROUP, Some("http://x/y"), &items).unwrap();
         assert_eq!(
             ce.attributes.get("url").map(attr_as_str).unwrap(),
             "http://x/y"

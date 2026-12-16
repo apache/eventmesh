@@ -34,10 +34,10 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::debug;
 
+use super::GrpcChannel;
 use crate::config::{ConsumerOptions, GrpcConfig, GrpcConsumerOptions};
 use crate::error::{Error, Result};
-use crate::grpc::GrpcChannel;
-use crate::handler::{check_handler, Handlers};
+use crate::handler::Handlers;
 use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
@@ -126,14 +126,13 @@ fn encode_message(
 #[must_use = "dropping the consumer stops the stream and heartbeat"]
 pub struct GrpcStreamConsumer {
     subscriptions: Arc<Subscriptions>,
-    only: Option<DeliveryType>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
 }
 
 impl GrpcStreamConsumer {
-    /// Open a notification stream for [`DeliveryType::Async`] subscriptions.
-    /// The handler cannot send business replies.
+    /// Treat every business delivery as a notification, regardless of the
+    /// subscription's delivery type. The handler cannot send business replies.
     /// Use [`Self::open_requests`] for a request-only stream or
     /// [`Self::open_mixed`] when the application distinguishes both kinds.
     ///
@@ -163,8 +162,8 @@ impl GrpcStreamConsumer {
         .await
     }
 
-    /// Open a stream for [`DeliveryType::Sync`] subscriptions where every
-    /// delivery is a request.
+    /// Treat every business delivery as a request, regardless of the
+    /// subscription's delivery type.
     ///
     /// The callback returns one business reply. The SDK restores the current
     /// request's routing. The Java Runtime does not tag individual gRPC
@@ -249,15 +248,11 @@ impl GrpcStreamConsumer {
         classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
     ) -> Result<Self> {
         options.validate()?;
-        let only = handlers.only();
         let items = subscriptions.into_iter().collect::<Vec<_>>();
-        for item in &items {
-            check_handler(only, item.delivery_type)?;
-        }
         let mut control = Subscriptions::new(channel, options.consumer().clone());
         let (reply_tx, stream) = control.open_stream(items).await?;
         let subscriptions = Arc::new(control);
-        let heartbeat_handle = heartbeat::spawn(subscriptions.clone());
+        let heartbeat_handle = heartbeat::spawn(subscriptions.clone())?;
         let driver_handle = spawn_stream_driver(
             stream,
             reply_tx,
@@ -268,7 +263,6 @@ impl GrpcStreamConsumer {
 
         Ok(Self {
             subscriptions,
-            only,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
             driver_handle: Mutex::new(BackgroundTask::new(driver_handle)),
         })
@@ -280,33 +274,21 @@ impl GrpcStreamConsumer {
     /// As with [`open`](Self::open), [`join`](Self::join) reports Runtime
     /// rejections. A closed or backpressured stream returns an error here.
     /// Changing an active topic's mode or delivery type is unsupported.
-    /// A dedicated stream rejects subscriptions of the other type locally.
+    /// New topics use the same handlers and classification as the original stream.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
-        check_handler(self.only, subscription.delivery_type)?;
         self.subscriptions.subscribe(vec![subscription], None).await
-    }
-
-    /// Remove the sole subscription and end this stream.
-    ///
-    /// The Runtime closes the shared stream when any topic is removed. If
-    /// other topics remain, this returns [`Error::Unsupported`] without
-    /// issuing the RPC. Use [`unsubscribe_all`](Self::unsubscribe_all) and
-    /// open a new stream for the remaining topics, or use separate consumers.
-    /// On Runtime 1.12, this can also close other streams with the same
-    /// consumer group, topic and delivery mode.
-    pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
-        subscription.validate()?;
-        self.subscriptions.end_stream(Some(subscription)).await
     }
 
     /// Unregister all tracked topics in one RPC and end this stream.
     ///
+    /// Removing any topic closes the shared stream on the Runtime. Use
+    /// separate consumers for topics with independent lifecycles.
     /// Call [`join`](Self::join) to wait for the driver and heartbeat to finish.
     /// Opening a replacement stream can interrupt delivery.
     /// Runtime 1.12 can close other streams in this group that share a topic
     /// and delivery mode, even when their client identities differ.
     pub async fn unsubscribe_all(&self) -> Result<()> {
-        self.subscriptions.end_stream(None).await
+        self.subscriptions.end_stream().await
     }
 
     /// Signal the stream driver and heartbeat task to stop.
@@ -371,9 +353,9 @@ impl Drop for GrpcStreamConsumer {
 /// to unregister confirmed subscriptions and stop the task. [`shutdown`](Self::shutdown)
 /// signals only local work. [`join`](Self::join) reports terminal heartbeat failures.
 ///
-/// If a registration or removal fails, check
-/// [`delivery_needs_verification`](Self::delivery_needs_verification). If Runtime
-/// fails to restart the consumer group, every topic and URL can be affected.
+/// After a failed or cancelled registration or removal, verify delivery for
+/// every topic and URL in the group. Runtime may have updated its registry
+/// before failing to restart the consumer group.
 ///
 /// # Example
 ///
@@ -390,7 +372,7 @@ impl Drop for GrpcStreamConsumer {
 /// let consumer = GrpcWebhookConsumer::new(
 ///     channel,
 ///     ConsumerOptions::new("consumer-group"),
-/// ).await?;
+/// )?;
 /// consumer.subscribe(
 ///     [Subscription::new("t")],
 ///     "http://127.0.0.1:8080/cb",
@@ -412,33 +394,15 @@ impl GrpcWebhookConsumer {
     /// The Runtime delivers events to the registered URL over HTTP. Enable
     /// `http-server` for the SDK's managed webhook server, or use your own HTTP
     /// endpoint. A background heartbeat keeps registrations alive.
-    pub async fn new(channel: GrpcChannel, options: ConsumerOptions) -> Result<Self> {
+    /// Returns [`Error::Config`] outside an active Tokio runtime.
+    pub fn new(channel: GrpcChannel, options: ConsumerOptions) -> Result<Self> {
         options.validate()?;
         let subscriptions = Arc::new(Subscriptions::new(channel, options));
-        let heartbeat_handle = heartbeat::spawn(subscriptions.clone());
+        let heartbeat_handle = heartbeat::spawn(subscriptions.clone())?;
         Ok(Self {
             subscriptions,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
         })
-    }
-
-    /// Whether a webhook change on this handle may have interrupted delivery
-    /// for the whole consumer group, including previously confirmed topics.
-    ///
-    /// Runtime can update the registry before restarting the group. Status 17
-    /// or 18, a lost or invalid response, or cancellation of an in-flight
-    /// change leaves the restart outcome uncertain. This includes registration
-    /// replay and cleanup. Validation errors (6 and 7) and subscription ACL
-    /// failures (20) precede registry changes and do not set this flag.
-    /// The flag is also set when Runtime still requests registration (status 30)
-    /// after accepting a webhook replay. Check for an old registration with
-    /// the same URL and a different client identity.
-    ///
-    /// If true, verify actual delivery for each expected topic and callback.
-    /// This flag stays set for the handle's lifetime because successful retries
-    /// and heartbeats cannot prove recovery. A false value is not a health check.
-    pub fn delivery_needs_verification(&self) -> bool {
-        self.subscriptions.delivery_needs_verification()
     }
 
     /// Register asynchronous subscriptions to an HTTP webhook URL.
@@ -561,7 +525,7 @@ fn spawn_stream_driver<
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let shutdown = &subscriptions.shutdown;
-        let config = Arc::new(subscriptions.config.clone());
+        let config = Arc::clone(&subscriptions.channel.config);
         let options = Arc::new(options);
         let mut handlers = JoinSet::new();
         let mut remote_eof = false;
@@ -961,7 +925,6 @@ mod tests {
         heartbeat: JoinHandle<Result<()>>,
     ) -> GrpcStreamConsumer {
         GrpcStreamConsumer {
-            only: Some(DeliveryType::Async),
             subscriptions: Arc::new(Subscriptions::new(
                 GrpcChannel::connect_lazy(config()).unwrap(),
                 ConsumerOptions::new("consumer"),
@@ -1053,7 +1016,6 @@ mod tests {
             GrpcChannel::connect_lazy(config).unwrap(),
             ConsumerOptions::new("consumer"),
         )
-        .await
         .unwrap();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         *consumer.heartbeat_handle.lock().await = BackgroundTask::new(tokio::spawn(async move {
@@ -1083,7 +1045,6 @@ mod tests {
             GrpcChannel::connect_lazy(config).unwrap(),
             ConsumerOptions::new("consumer"),
         )
-        .await
         .unwrap();
         *consumer.heartbeat_handle.lock().await = BackgroundTask::new(tokio::spawn(async {
             panic!("heartbeat panic");

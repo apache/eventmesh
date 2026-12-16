@@ -113,10 +113,7 @@ async fn unsubscribe_stops_delivery() {
         .expect("publish before unsubscribe");
     let _ = receive(&mut receiver).await;
 
-    consumer
-        .unsubscribe(Subscription::new(&topic))
-        .await
-        .expect("unsubscribe");
+    consumer.unsubscribe_all().await.expect("unsubscribe");
     expect_clean_shutdown(&consumer).await;
     wait_for_client_group("grpc", &consumer_group, false).await;
 
@@ -186,7 +183,7 @@ async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
+async fn grpc_rejects_duplicate_stream_and_removes_all_topics() {
     require_runtime!();
     let first = unique_topic("grpc-first");
     let second = unique_topic("grpc-second");
@@ -222,21 +219,6 @@ async fn grpc_rejects_partial_unsubscribe_and_can_remove_all_topics() {
             .await
             .unwrap();
         assert_eq!(receive(&mut rx).await.topic(), topic);
-    }
-    assert!(matches!(
-        consumer.unsubscribe(Subscription::new(&first)).await,
-        Err(Error::Unsupported(_))
-    ));
-    for topic in [&first, &second] {
-        producer
-            .publish(Message::from(
-                EventMeshMessage::new(topic, "after").unwrap(),
-            ))
-            .await
-            .unwrap();
-        let received = receive(&mut rx).await;
-        assert_eq!(received.topic(), topic);
-        assert_eq!(received.content(), "after");
     }
     wait_for_client_group("grpc", &group, true).await;
     consumer.unsubscribe_all().await.unwrap();

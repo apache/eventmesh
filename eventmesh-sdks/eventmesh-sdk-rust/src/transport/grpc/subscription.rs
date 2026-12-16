@@ -19,18 +19,15 @@
 
 use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
 
 use tokio::sync::{mpsc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use super::{codec, ChannelClient};
+use super::{codec, GrpcChannel};
 use crate::common::status_code::StatusCode;
-use crate::config::{ConsumerOptions, GrpcConfig};
+use crate::config::ConsumerOptions;
 use crate::error::{Error, Result};
-use crate::grpc::GrpcChannel;
-use crate::model::EventMeshProtocolType;
 use crate::proto_gen::PbCloudEvent;
 use crate::subscription::Subscription;
 
@@ -107,17 +104,17 @@ enum State {
     // The first webhook registration may have reached Runtime. Only an
     // explicit operation on this exact subscription can resolve it.
     Unconfirmed,
-    // Runtime may have recorded the topic before a failed broker restart.
-    // Retrying the same registration can succeed without restarting it.
-    NeedsUnsubscribe,
-    // A late removal could undo a new registration. Block all registration
-    // attempts and remember whether close may retry cleanup automatically.
-    Removing { confirmed: bool },
+    // A failed group restart or an uncertain removal requires cleanup
+    // before re-registration. Only confirmed topics may be removed by close.
+    CleanupRequired { confirmed: bool },
 }
 
 impl State {
     fn was_confirmed(self) -> bool {
-        matches!(self, Self::Active | Self::Removing { confirmed: true })
+        matches!(
+            self,
+            Self::Active | Self::CleanupRequired { confirmed: true }
+        )
     }
 }
 
@@ -185,39 +182,15 @@ impl Batch {
 }
 
 pub(super) struct Subscriptions {
-    client: ChannelClient,
+    pub(super) channel: GrpcChannel,
     // A synchronous lock lets Drop detach the lease without waiting for an
     // in-flight control operation. Only the Arc is cloned under this lock.
     stream_lease: SyncMutex<Option<Arc<StreamLease>>>,
-    pub(super) config: GrpcConfig,
     options: ConsumerOptions,
     pub(super) shutdown: CancellationToken,
     // Every RPC or enqueue, its local commit, and heartbeat replay run under
     // this lock. A stale heartbeat cannot resurrect a confirmed removal.
     batches: Mutex<Vec<Batch>>,
-    // A successful control RPC cannot establish that a group restart worked.
-    delivery_needs_verification: AtomicBool,
-}
-
-// Runtime can change the registry, then fail to restart the entire group.
-// Track this separately from the per-topic cleanup state. Dropping an RPC
-// future after submission leaves the same uncertainty as a lost response.
-struct PendingWebhookChange<'a> {
-    subscriptions: &'a Subscriptions,
-    resolved: bool,
-}
-
-impl Drop for PendingWebhookChange<'_> {
-    fn drop(&mut self) {
-        let flag = &self.subscriptions.delivery_needs_verification;
-        if !self.resolved && !flag.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                group = self.subscriptions.options.group(),
-                "gRPC webhook change may have interrupted the entire consumer group. \
-                 Verify delivery on every topic, including previously confirmed topics"
-            );
-        }
-    }
 }
 
 fn rejected_by_validation(error: &Error) -> bool {
@@ -247,9 +220,15 @@ fn validate_batch(items: &[Subscription]) -> Result<()> {
             "subscription items must not be empty".into(),
         ));
     }
-    let mut topics = HashSet::with_capacity(items.len());
     for item in items {
         item.validate()?;
+    }
+    validate_distinct_topics(items)
+}
+
+fn validate_distinct_topics(items: &[Subscription]) -> Result<()> {
+    let mut topics = HashSet::with_capacity(items.len());
+    for item in items {
         if !topics.insert(&item.topic) {
             return Err(Error::InvalidArgument(format!(
                 "duplicate topic {:?} in gRPC subscription",
@@ -262,20 +241,13 @@ fn validate_batch(items: &[Subscription]) -> Result<()> {
 
 impl Subscriptions {
     pub(super) fn new(channel: GrpcChannel, options: ConsumerOptions) -> Self {
-        let (client, config) = channel.into_parts();
         Self {
-            client,
+            channel,
             stream_lease: SyncMutex::new(None),
-            config,
             options,
             shutdown: CancellationToken::new(),
             batches: Mutex::new(Vec::new()),
-            delivery_needs_verification: AtomicBool::new(false),
         }
-    }
-
-    pub(super) fn delivery_needs_verification(&self) -> bool {
-        self.delivery_needs_verification.load(Ordering::Relaxed)
     }
 
     fn stream_lease(&self) -> Result<Arc<StreamLease>> {
@@ -302,12 +274,12 @@ impl Subscriptions {
         validate_batch(&items)?;
         let event = self.event(None, &items)?;
         let lease = StreamLease {
-            registry: self.client.streams.clone(),
+            registry: self.channel.streams.clone(),
             group: self.options.group().to_owned(),
             id: Arc::new(()),
         };
         lease.claim(&items)?;
-        let (sender, stream) = self.client.subscribe_stream(event).await?;
+        let (sender, stream) = self.channel.subscribe_stream(event).await?;
         *self
             .stream_lease
             .get_mut()
@@ -327,17 +299,11 @@ impl Subscriptions {
     }
 
     fn event(&self, url: Option<&str>, items: &[Subscription]) -> Result<PbCloudEvent> {
-        codec::build_subscription_event(
-            &self.config,
-            self.options.group(),
-            EventMeshProtocolType::EventMeshMessage,
-            url,
-            items,
-        )
+        codec::build_subscription_event(&self.channel.config, self.options.group(), url, items)
     }
 
     async fn timed<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-        let timeout = self.config.request_timeout();
+        let timeout = self.channel.config.request_timeout();
         tokio::time::timeout(timeout, operation)
             .await
             .map_err(|_| Error::Timeout(timeout))?
@@ -349,15 +315,8 @@ impl Subscriptions {
         let event = self.event(target.url(), items)?;
         match target {
             Target::Webhook(_) => {
-                let mut change = PendingWebhookChange {
-                    subscriptions: self,
-                    resolved: false,
-                };
-                let response = self.timed(self.client.subscribe_webhook(event)).await?;
-                let result = codec::to_response(&response).ensure_success("subscribe failed");
-                change.resolved =
-                    result.is_ok() || result.as_ref().is_err_and(rejected_before_registration);
-                result
+                let response = self.timed(self.channel.subscribe_webhook(event)).await?;
+                codec::to_response(&response).ensure_success("subscribe failed")
             }
             Target::Stream(sender) => {
                 let closed = || Error::ChannelClosed("gRPC stream is not active".into());
@@ -386,8 +345,10 @@ impl Subscriptions {
     ) -> Result<()> {
         if let Some(url) = &url {
             crate::webhook::validate_registration(&items, url)?;
+            validate_distinct_topics(&items)?;
+        } else {
+            validate_batch(&items)?;
         }
-        validate_batch(&items)?;
         let mut batches = self.active().await?;
         for batch in &*batches {
             for item in &items {
@@ -407,7 +368,7 @@ impl Subscriptions {
                         item.topic
                     )));
                 }
-                if matches!(old.state, State::NeedsUnsubscribe | State::Removing { .. }) {
+                if matches!(old.state, State::CleanupRequired { .. }) {
                     return Err(Error::Unsupported(format!(
                         "unsubscribe gRPC topic {:?} with its original parameters before registering it again",
                         item.topic
@@ -441,7 +402,7 @@ impl Subscriptions {
                     for item in items {
                         if let Some(registration) = batch.topics.get_mut(&item.topic) {
                             if registration.state == State::Unconfirmed {
-                                registration.state = State::NeedsUnsubscribe;
+                                registration.state = State::CleanupRequired { confirmed: false };
                             }
                         }
                     }
@@ -465,35 +426,15 @@ impl Subscriptions {
 
     async fn unregister(&self, url: Option<&str>, items: &[Subscription]) -> Result<()> {
         let event = self.event(url, items)?;
-        let mut change = url.map(|_| PendingWebhookChange {
-            subscriptions: self,
-            resolved: false,
-        });
-        let response = self.timed(self.client.unsubscribe(event)).await?;
-        let result = codec::to_response(&response).ensure_success("unsubscribe failed");
-        if let Some(change) = &mut change {
-            change.resolved = result.is_ok() || result.as_ref().is_err_and(rejected_by_validation);
-        }
-        result
+        let response = self.timed(self.channel.unsubscribe(event)).await?;
+        codec::to_response(&response).ensure_success("unsubscribe failed")
     }
 
-    pub(super) async fn end_stream(&self, requested: Option<Subscription>) -> Result<()> {
+    pub(super) async fn end_stream(&self) -> Result<()> {
         let mut batches = self.active().await?;
         let stream = batches
             .first()
             .ok_or_else(|| Error::ChannelClosed("gRPC stream is not active".into()))?;
-        if let Some(item) = requested {
-            if stream.topics.get(&item.topic).map(|r| &r.item) != Some(&item) {
-                return Err(Error::InvalidArgument(format!(
-                    "subscription {item} is not on this stream"
-                )));
-            }
-            if stream.topics.len() > 1 {
-                return Err(Error::Unsupported(
-                    "partial unsubscribe closes the entire gRPC stream; use unsubscribe_all() or separate consumers".into(),
-                ));
-            }
-        }
         let items: Vec<_> = stream.active().cloned().collect();
         // A concurrent shutdown may finish the driver before this RPC
         // returns. Keep a replacement out of reach of the old removal.
@@ -508,7 +449,7 @@ impl Subscriptions {
     // After the driver stops new operations, only a successful end_stream can
     // empty the batch. Bound this wait even if the caller stops polling the RPC.
     pub(super) async fn check_stream_eof(&self) -> Result<()> {
-        if tokio::time::timeout(self.config.request_timeout(), self.batches.lock())
+        if tokio::time::timeout(self.channel.config.request_timeout(), self.batches.lock())
             .await
             .is_ok_and(|batches| batches.is_empty())
         {
@@ -525,7 +466,6 @@ impl Subscriptions {
         url: String,
     ) -> Result<()> {
         validate_batch(&items)?;
-        crate::webhook::validate_webhook_url(&url)?;
         let mut batches = self.batches.lock().await;
         let stopped = self.shutdown.is_cancelled();
         let closed = || Error::ChannelClosed("gRPC consumer is shut down".into());
@@ -557,10 +497,10 @@ impl Subscriptions {
             if let Some(registration) = batch
                 .topics
                 .get_mut(&item.topic)
-                .filter(|r| !matches!(r.state, State::Removing { .. }))
+                .filter(|r| !matches!(r.state, State::CleanupRequired { .. }))
             {
                 previous.push((&item.topic, registration.state));
-                registration.state = State::Removing {
+                registration.state = State::CleanupRequired {
                     confirmed: registration.state.was_confirmed(),
                 };
             }
@@ -629,26 +569,18 @@ impl Subscriptions {
 
     pub(super) async fn heartbeat(&self) -> Result<()> {
         let mut batches = self.batches.lock().await;
-        if batches.is_empty() || self.shutdown.is_cancelled() {
+        if self.shutdown.is_cancelled() {
             return Ok(());
         }
-        let items: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| {
-                batch.active().map(|item| {
-                    // The codec converts an absent webhook URL into the wire
-                    // placeholder used for stream subscriptions.
-                    (
-                        item.topic.clone(),
-                        batch.target.url().unwrap_or_default().to_owned(),
-                    )
-                })
-            })
-            .collect();
-        if items.is_empty() {
+        let items = batches.iter().flat_map(|batch| {
+            let url = batch.target.url();
+            batch.active().map(move |item| (item.topic.as_str(), url))
+        });
+        let Some(event) =
+            codec::build_heartbeat(&self.channel.config, self.options.group(), items)?
+        else {
             return Ok(());
-        }
-        let event = codec::build_heartbeat(&self.config, self.options.group(), &items)?;
+        };
         let replayed = batches
             .iter()
             .all(|batch| batch.webhook_replayed || batch.active().next().is_none());
@@ -657,7 +589,7 @@ impl Subscriptions {
         for batch in &mut *batches {
             batch.webhook_replayed = false;
         }
-        let response = self.timed(self.client.heartbeat(event)).await?;
+        let response = self.timed(self.channel.heartbeat(event)).await?;
         let response = codec::to_response(&response);
         if response.code != Some(i64::from(StatusCode::CLIENT_RESUBSCRIBE)) {
             return response.ensure_success("heartbeat failed");
@@ -666,8 +598,6 @@ impl Subscriptions {
         // without updating its identity. Another replay would keep that entry
         // alive indefinitely while the current client fails every heartbeat.
         if replayed {
-            self.delivery_needs_verification
-                .store(true, Ordering::Relaxed);
             let message = "Runtime requested webhook replay again after a successful replay. \
                            Verify the group, callback URL, and client identity";
             tracing::warn!(group = self.options.group(), "{message}");

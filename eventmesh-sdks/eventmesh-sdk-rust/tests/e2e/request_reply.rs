@@ -92,7 +92,7 @@ async fn request_reply_roundtrip() {
     let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options(),
-        [Subscription::new(&topic).with_delivery_type(DeliveryType::Sync)],
+        [Subscription::new(&topic)],
         ReplyingListener {
             reply_content: "pong".into(),
         },

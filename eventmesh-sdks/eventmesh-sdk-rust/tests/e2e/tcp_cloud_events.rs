@@ -86,11 +86,10 @@ async fn tcp_publish_cloud_event() {
             Err(Error::InvalidMessage(_))
         ));
     }
-    let receipt = producer
+    producer
         .publish(Message::from(event))
         .await
         .expect("publish CloudEvent");
-    assert_eq!(receipt.code, 0);
 
     let received = tokio::time::timeout(Duration::from_secs(35), receiver.recv())
         .await

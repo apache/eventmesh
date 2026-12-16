@@ -55,7 +55,7 @@ async fn main() -> eventmesh::Result<()> {
             r#"{"id": 42}"#,
         )?))
         .await?;
-    println!("accepted with code {}", receipt.code);
+    println!("published: {receipt:?}");
     Ok(())
 }
 ```
@@ -64,8 +64,8 @@ Choose the callback by the kind of work your consumer handles. Async functions a
 
 | Subscriptions | Callback | `GrpcStreamConsumer` | `TcpClient` |
 | --- | --- | --- | --- |
-| Notifications (`Async`, the default) | `NotificationHandler` returns `Result<()>` | `open` | `consumer` |
-| Requests (`Sync`) | `RequestHandler` returns `Result<Message>` | `open_requests` | `request_consumer` |
+| Notifications | `NotificationHandler` returns `Result<()>` | `open` | `consumer` |
+| Requests | `RequestHandler` returns `Result<Message>` | `open_requests` | `request_consumer` |
 | Both | Register both callbacks | `open_mixed` with an application classifier | `consumer_with_requests` |
 
 ```rust,ignore
@@ -82,7 +82,7 @@ async fn answer(message: Message) -> Result<Message> {
 }
 ```
 
-Single-purpose consumers reject incompatible subscriptions locally with `Error::Unsupported`, including later calls to `subscribe`. A request handler can return a fresh message. The SDK restores routing from the current request. Return `Err(_)` to report application failure.
+The gRPC `open` and `open_requests` methods each use one handler for every message, regardless of the subscription's delivery type. Reserve `open_requests` for request-only topics. On TCP, use `Async` (the default) for notifications and `Sync` for requests. Single-purpose TCP consumers reject incompatible subscriptions with `Error::Unsupported`. A request handler can return a fresh message. The SDK restores routing from the current request. Return `Err(_)` to report application failure.
 
 See the runnable transport-specific consumer programs in [examples/README.md](examples/README.md).
 
@@ -98,13 +98,13 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 
 `HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registration and owns the server, heartbeat and registration lifecycle. Managed HTTP callbacks implement `webhook::NotificationHandler`. Pass a closure such as `webhook::notification_handler(|message| async move { /* process message */ Ok(()) })`. The return type is `Result<()>` because HTTP callbacks cannot send a business reply. An error requests redelivery. A startup error triggers a cleanup attempt if registration might have taken effect. Cancelling the startup future stops local work only.
 
-For both HTTP and gRPC registrations, advertise an absolute HTTP(S) URL with a reachable host and a valid port (1–65535 if specified). A server may bind to `0.0.0.0` or `[::]`, but its advertised address must identify a host.
+For both HTTP and gRPC registrations, advertise an absolute HTTP(S) URL with a reachable host and a valid port (1–65535 if specified). A server may bind to `0.0.0.0` or `[::]`, but its advertised address must identify a host. Percent-encode reserved characters in path segments. Java can reject a malformed path such as `/cb%zz` at delivery time.
 
 The built-in server listens on `/eventmesh/callback` by default. Setting `with_advertise_url("https://example.org/orders")` also selects `/orders` locally. If a proxy rewrites that path, use `with_local_path("/internal/orders")` on `WebhookOptions` or `WebhookServer` to match its local target. Only the local path is served. Query parameters stay in the registered URL.
 
 For an application-owned endpoint, use `HttpClient::webhook_registration` with `eventmesh::http::codec::{parse_push_body, WebhookReply}`. The `http-client` feature suffices without axum. Decode deliveries with `parse_push_body(body)?.to_message(&headers)?`, passing the request's `http::HeaderMap`. The built-in server uses the same decoder.
 
-The decoder rejects invalid UTF-8 in percent-encoded form fields before dispatch. HTTP CloudEvents with a media type such as `application/problem+json; charset=utf-8` retain the JSON value and the original media type. Native callbacks expose the Runtime headers `eventmeshcluster`, `eventmeship`, `eventmeshenv` and `eventmeshidc` through `DeliveryContext::attribute`. Same-named body properties remain in `properties()`.
+The decoder rejects invalid UTF-8 in percent-encoded form fields before dispatch. HTTP CloudEvents preserve JSON values and their original media types. For types such as `application/merge-patch+json` that Runtime 1.12 treats as text, the SDK sends the complete JSON document as Base64. Native callbacks expose the Runtime headers `eventmeshcluster`, `eventmeship`, `eventmeshenv` and `eventmeshidc` through `DeliveryContext::attribute`. Same-named body properties remain in `properties()`.
 
 The built-in server limits the complete form-encoded body to 2 MiB by default. A request above the limit receives HTTP 413 before handler dispatch. Percent encoding can triple the size of UTF-8 input. Include form fields and metadata when setting `WebhookOptions::with_max_body_bytes` for a managed consumer or `WebhookServer::with_max_body_bytes` for a separately bound server.
 
@@ -126,7 +126,9 @@ The native HTTP form can encode an empty body, but RocketMQ rejects it. A native
 
 ### TCP delivery
 
-On Runtime 1.12.0 concurrent TCP publishes can time out even when every message reaches the consumer. This also affects Java clients. `TcpConfig::with_serialized_publish(true)` lets one `TcpProducer` wait for each publish ACK before starting the next publish. The default is concurrent. The request timeout includes the wait for a turn. This option cannot isolate other clients or a late ACK after timeout. Treat a timeout as an unknown outcome and use an application deduplication key before retrying. The SDK never resends a timed-out publish automatically.
+Runtime 1.12.0 can misroute ACKs during concurrent TCP publishes. When a success ACK echoes a different event ID, `publish()` returns `Error::Protocol`. ACKs without a usable ID still rely on the frame sequence. A mismatch or timeout leaves delivery uncertain. Check your deduplication key before retrying. The SDK never resends automatically.
+
+TCP publishes are concurrent by default. `TcpConfig::with_serialized_publish(true)` lets one producer wait for each ACK before starting the next publish. The request timeout includes queueing. Other clients and late ACKs can still interfere.
 
 On reconnect the consumer sends LISTEN, then restores confirmed subscriptions. A topic can receive messages as soon as its subscription succeeds. Adding a topic holds back its early deliveries while previously confirmed topics continue. Repeating a subscription succeeds locally only after the current socket finishes recovery. An operation that arrives before replay starts can return `Error::ChannelClosed`. Replay in progress serializes subscription changes. Call `unsubscribe_all()` before changing a topic's mode or delivery type. Broadcast subscriptions only support asynchronous delivery. If a queued subscribe or unsubscribe is rejected, times out or is cancelled, the SDK closes that session. A rejection returns `Error::Server` to the caller. Reconnect replays only confirmed subscriptions. An in-flight handler can already have performed work.
 
@@ -134,9 +136,9 @@ Runtime keeps the first mode and delivery type for a group and topic until the l
 
 TCP unsubscribe is session-wide, so its API is `unsubscribe_all()`. TCP `broadcast().await` waits for the local socket write. A subsequent `shutdown().await` will not discard a completed broadcast from the SDK queue. Queueing and writing share the TCP control timeout. The SDK consumes Runtime broadcast ACKs without waiting for them.
 
-A rejected heartbeat or two consecutive heartbeat timeouts trigger the configured reconnect policy. Each probe uses the control timeout. A successful response resets the count. A producer resets its retry budget after HELLO. A consumer resets it only after LISTEN and all subscription replays succeed, so repeated disconnects during replay count toward the same limit. A rejection or timeout during subscription replay or LISTEN ends the consumer with `Error::TcpReplay`, including the original error and a `TcpReplayOperation` of `Subscribe { topic }` or `Listen`.
+A rejected heartbeat or two consecutive heartbeat timeouts trigger the configured reconnect policy. Use `ReconnectPolicy::default().with_max_retries(0)` to disable reconnects. Each probe uses the control timeout. A successful response resets the count. A producer resets its retry budget after HELLO. A consumer resets it only after LISTEN and all subscription replays succeed, so repeated disconnects during replay count toward the same limit. A rejection or timeout during subscription replay or LISTEN ends the consumer with `Error::TcpReplay`, including the original error and a `TcpReplayOperation` of `Subscribe { topic }` or `Listen`.
 
-A publish, broadcast or request that exceeds the TCP frame limit (4 MiB including protocol overhead) returns `Error::InvalidArgument` locally. The connection and other pending calls remain usable. A server redirect ends the session. The role constructor reports `Error::TcpRedirect { ip, port }` during the initial handshake. Later redirects reach `join()`. The SDK does not follow redirects automatically.
+A publish, broadcast or request that exceeds the TCP frame limit (4 MiB including protocol overhead) returns `Error::InvalidArgument` locally. The connection and other pending calls remain usable. A server redirect ends the session. The role constructor reports `Error::TcpRedirect { ip, port }` during HELLO or the consumer's initial LISTEN. Later redirects reach `join()`. The SDK does not follow redirects automatically.
 
 Runtime also checks `eventMesh.server.maxEventSize` in UTF-16 code units. The bundled configuration uses 1000. An oversized reply can cause a requester timeout even after a successful local write and ACK. Set `TcpConfig::with_max_event_size(1000)` to match that deployment. The optional check rejects oversized sends with `Error::InvalidArgument`. An oversized handler reply stops the consumer without a reply or ACK and returns that error through `join()`. JSON data is measured after normalization, including quotes around JSON strings. Leave room for differences in Java number formatting. A local check cannot confirm Runtime acceptance.
 
@@ -188,11 +190,11 @@ When a slow handler stops a stream from reading, HTTP/2 connection flow control 
 
 - **Subscription acceptance is asynchronous.** `open()` waits for response headers and `subscribe()` queues a request. A subscription or reply rejection received by the driver ends the stream and surfaces through `join()` as `Error::Server`. A rejection never reaches the handler as a new delivery. The default serial driver checks each handler result before dispatching the next message. During shutdown, handlers already running can finish. A reply waiting for queue capacity has up to the configured request timeout. Handler execution itself has no SDK deadline.
 - **Watch `join()` for disconnection.** Unexpected remote EOF returns `Error::ChannelClosed`. Local shutdown and successful unsubscribe still finish normally. Runtime 1.12.0 can close peers in the same group with the same topic and mode when one unsubscribes. Coordinate removal across instances. Open a new stream and subscribe again to recover. Verify actual delivery.
-- **Partial stream unsubscribe is unsupported.** The Runtime closes the shared stream when removing one topic. If several topics share a stream, `unsubscribe(topic)` returns `Error::Unsupported` locally and leaves every subscription active. Call `unsubscribe_all().await`, wait for `join().await`, then open a new stream with the remaining topics. This interrupts delivery. Use separate consumers for independent lifecycles.
+- **Stream unsubscribe removes all topics.** Runtime closes the shared stream when removing any topic. Call `unsubscribe_all().await`, wait for `join().await`, then open a new stream with the remaining topics. This interrupts delivery. Use separate consumers for independent lifecycles.
 
 See [gRPC stream behavior](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the corresponding Runtime and Java SDK paths.
 
-Before replacing a webhook instance, close the old registration. Runtime 1.12 can retain the old IP and PID for a reused URL. A heartbeat requesting resubscription (code 30) triggers one replay. If the next heartbeat also requests replay for the same webhook registrations, `delivery_needs_verification()` becomes true and `join()` reports `Error::Server { code: 30, .. }`. Check ownership, remove stale registrations with `close()`, then register again and verify delivery to the whole group.
+Before replacing a webhook instance, close the old registration. Runtime 1.12 can retain the old IP and PID for a reused URL. A heartbeat requesting resubscription (code 30) triggers one replay. If the next heartbeat also requests replay for the same webhook registrations, `join()` reports `Error::Server { code: 30, .. }`. Check ownership, remove stale registrations with `close()`, then register again and verify delivery to the whole group.
 
 Use `GrpcWebhookConsumer::close().await` to unregister confirmed subscriptions by callback URL and stop the heartbeat. You can retry failed removals with `close()`. Use `unsubscribe(items, url)` to remove selected webhook subscriptions while keeping the handle active. Use the original URL, mode and delivery type. Neither `shutdown()` nor dropping the handle unregisters remote subscriptions.
 
@@ -200,7 +202,7 @@ If a gRPC webhook registration times out, is cancelled in flight or could have p
 
 After cleaning up confirmed registrations, `close()` reports unresolved topics in `Error::UnconfirmedSubscriptions`. It leaves these topics available for explicit `unsubscribe(items, url)` even after shutdown. Runtime 1.12 can remove other callbacks' heartbeat records for the same group, topic and mode. Verify group ownership before removing a registration. A delayed registration may still arrive after a successful unsubscribe.
 
-**Check the entire consumer group after an uncertain webhook change.** Runtime restarts the group when registrations change. If registering or removing topic B fails with status 17 or 18, or the outcome is unknown, topic A may also stop receiving. `consumer.delivery_needs_verification()` records that risk on this handle, including failed replay and cleanup. It stays set even after successful retries or heartbeats. Verify actual delivery to every expected topic and callback. A clear flag alone cannot establish group health.
+**Check the entire consumer group after an uncertain webhook change.** Runtime restarts the group when registrations change. If registering or removing topic B fails with status 17 or 18, or the outcome is unknown, topic A may also stop receiving. Verify delivery to every expected topic and callback even after a successful retry or heartbeat.
 
 Use distinct topics within a gRPC subscription batch. An active topic cannot change mode or delivery type. The same handle rejects a second URL for that topic with `Error::Unsupported`. Use a separate consumer group for each independent callback on the same topic. The Runtime can refresh only the first matching registration for one client identity. A Runtime rejection or invalid status during heartbeat or replay ends the consumer and reaches `join()`. Permanent gRPC failures such as `PermissionDenied`, `Unauthenticated` and `Unimplemented` also reach `join()`. Transient errors and timeouts allow another heartbeat at the next tick.
 
@@ -220,7 +222,7 @@ The native HTTP → TCP conversion can also fail when the stored message retains
 
 - A `publish_batch` receipt confirms that Runtime accepted the batch. Individual broker writes can still fail asynchronously. Use `publish` per message when you need separate acknowledgements.
 - When sending native JSON to a Java SDK 1.12 consumer, use `application/json`. Adding `; charset=utf-8` selects the binary field, which the Java native consumer reads as an empty string. The same applies to `application/octet-stream`. Use CloudEvents and a compatible consumer for arbitrary bytes.
-- gRPC preserves CloudEvents 0.3 and 1.0 and their respective schema attributes. For CloudEvent request/reply, an explicit `ttl` must be an integer or a decimal integer string in `1..=2147483647` milliseconds. The caller's RPC deadline is independent of this value. An unrepresentable deadline such as `Duration::MAX` is rejected locally.
+- gRPC preserves CloudEvents 0.3 and 1.0 and their respective schema attributes. On ordinary publishes, express `ttl` as a decimal number of milliseconds. Java webhook timeout handling parses the value as a signed 64-bit integer. For CloudEvent request/reply, an explicit `ttl` must be an integer or a decimal integer string in `1..=2147483647` milliseconds. The caller's RPC deadline is independent of this value. An unrepresentable deadline such as `Duration::MAX` is rejected locally.
 
 ### Message types and metadata
 
@@ -234,7 +236,7 @@ When sending CloudEvents, follow these rules across transports.
 - Use signed 32-bit integers for numeric extensions. Encode wider business IDs explicitly as decimal strings. The SDK checks the final wire extensions after transport filtering and operation-specific TTL conversion.
 - A gRPC publish prefers a nonblank `seqnum` and HTTP prefers `bizseqno`. Each falls back to the other spelling before generating a value. If both are present, align them before forwarding. Set a stable `uniqueid` separately for deduplication.
 
-`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Set TTL with `EventMeshMessageBuilder::ttl_millis` and content type with `data_content_type`; read them through the matching message accessors. Native decoders preserve numeric TTL and reject malformed or out-of-i64-range TTL. New native publishes, broadcasts, and outgoing requests apply producer content/TTL checks; handler reply encoding does not reapply them. CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
+`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Set TTL with `EventMeshMessageBuilder::ttl_millis` and content type with `data_content_type`. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace. Handler replies have separate encoding rules. CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
 
 For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC and TCP check `seqnum` before `bizseqno`. HTTP callbacks check the form's `bizseqno`, then `extFields.bizseqno`, then `extFields.seqnum`. The TCP frame sequence is independent. On send, gRPC and HTTP generate missing or blank business sequences and unique IDs separately. TCP omits missing or blank native IDs from the frame header and body. A reply that supplies its own sequence does not inherit the other spelling from the request.
 
@@ -247,6 +249,8 @@ For compatibility with Java TCP examples, use `.prop("msgtype", "persistent")` o
 Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its storage extensions. RocketMQ retry and delay-queue fields such as `retry99topic`, `origin99message99id` and `reconsume99time` also stay with the original delivery, as do `store99time` and `leave99time`. The exact key `uniq99key` is reserved. Business keys such as `keys`, `tags` and `uniq99key2` are preserved.
 
 Use nonempty lowercase ASCII letters and digits for extension names. Encoding a key such as `order_id` or `orderId` for Java Runtime returns `Error::InvalidMessage` with the offending name. Map these keys explicitly to avoid merging unrelated fields.
+
+**RocketMQ** rejects blank property values and can truncate values containing `U+0002`. This includes CloudEvent extensions. A TCP reply with a rejected property can leave the caller waiting even after the handler succeeded.
 
 CloudEvent extensions must not shadow standard attributes or payload fields such as `subject`, `data` and `data_base64`. Outbound encoding rejects these conflicts with `Error::InvalidMessage`. The exact key `timeout` controls Runtime push timing. Native messages reserve it for delivery context, and outgoing CloudEvents omit it. Use a distinct business key such as `ordertimeout`.
 
@@ -282,7 +286,7 @@ Use ASCII host names (Punycode for international names) or IP literals and a sep
 
 **Credential visibility.** Runtime 1.12.0 can persist gRPC and HTTP publisher passwords as message extensions and send them to subscribers. Use nonsecret placeholders when authentication is disabled. When it is enabled, treat storage and subscribers as having access to those credentials. The Rust message decoders discard `passwd` and `token` for both dialects. Raw HTTP requests and other clients may still expose them. A nonempty gRPC token returns `Error::Config` before connecting. `with_token` sets a TCP HELLO field or an HTTP header.
 
-Default request timeouts are 5 seconds (gRPC), 15 seconds (HTTP), and 20 seconds (TCP). `ClientOptions::with_request_timeout` changes a client's default; gRPC and TCP producers also have `request_reply_with_timeout` for one call. The gRPC deadline covers the entire unary call, including the response body and trailers. TCP separately has a 1-second connect timeout and a 20-second control timeout.
+Default request timeouts are 5 seconds (gRPC), 15 seconds (HTTP), and 20 seconds (TCP). Call `with_request_timeout(Duration)` on `GrpcConfig`, `HttpConfig`, or `TcpConfig` to change that default. gRPC and TCP producers also have `request_reply_with_timeout` for one call. The gRPC deadline covers the entire unary call, including the response body and trailers. TCP separately has a 1-second connect timeout and a 20-second control timeout.
 
 Match `eventmesh::Error` by variant and use `..` to ignore diagnostic fields. The [migration guide](MIGRATION.md) includes a complete matching example.
 

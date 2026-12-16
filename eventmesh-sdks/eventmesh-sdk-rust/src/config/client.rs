@@ -102,12 +102,6 @@ impl Endpoint {
                 "endpoint weight must be greater than zero".into(),
             ));
         }
-        if weight > i32::MAX as u32 {
-            return Err(Error::Config(format!(
-                "endpoint weight must not exceed {}",
-                i32::MAX
-            )));
-        }
         self.weight = weight;
         Ok(self)
     }
@@ -143,18 +137,6 @@ impl EndpointSet {
         let endpoints: Vec<_> = endpoints.into_iter().collect();
         if endpoints.is_empty() {
             return Err(Error::Config("at least one endpoint is required".into()));
-        }
-        let total_weight = endpoints
-            .iter()
-            .try_fold(0u64, |total, endpoint| {
-                total.checked_add(u64::from(endpoint.weight))
-            })
-            .ok_or_else(|| Error::Config("endpoint weight sum overflowed".into()))?;
-        if total_weight > i32::MAX as u64 {
-            return Err(Error::Config(format!(
-                "endpoint weights must sum to at most {}",
-                i32::MAX
-            )));
         }
         Ok(Self(endpoints.into()))
     }
@@ -234,7 +216,6 @@ pub struct Identity {
     system: String,
     process_id: String,
     ip: String,
-    language: String,
 }
 
 impl Default for Identity {
@@ -245,7 +226,6 @@ impl Default for Identity {
             system: "sys".into(),
             process_id: std::process::id().to_string(),
             ip: crate::common::local_ip_v4(),
-            language: "RUST".into(),
         }
     }
 }
@@ -320,39 +300,6 @@ impl Identity {
             return Err(Error::Config(
                 "HTTP and gRPC process IDs must contain only decimal digits".into(),
             ));
-        }
-        Ok(())
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client"))]
-    pub(crate) fn language(&self) -> &str {
-        &self.language
-    }
-}
-
-/// Options shared by a protocol client.
-#[derive(Debug, Clone, Default)]
-pub struct ClientOptions {
-    request_timeout: Option<Duration>,
-}
-
-impl ClientOptions {
-    /// Override the timeout for unary client operations.
-    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
-        self.request_timeout = Some(request_timeout);
-        self
-    }
-
-    /// Return the request-timeout override, or `None` to use the transport's
-    /// default.
-    pub const fn request_timeout(&self) -> Option<Duration> {
-        self.request_timeout
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    fn validate(&self) -> Result<()> {
-        if let Some(timeout) = self.request_timeout {
-            validate_non_zero_duration("request timeout", timeout)?;
         }
         Ok(())
     }
@@ -510,7 +457,7 @@ pub enum LoadBalance {
 #[derive(Debug, Clone)]
 pub struct GrpcConfig {
     endpoint: Endpoint,
-    options: ClientOptions,
+    request_timeout: Duration,
     identity: Identity,
     credentials: Credentials,
 }
@@ -525,15 +472,15 @@ impl GrpcConfig {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            options: ClientOptions::default(),
+            request_timeout: DEFAULT_GRPC_REQUEST_TIMEOUT,
             identity: Identity::default(),
             credentials: Credentials::new().with_basic("username", "passwd"),
         }
     }
 
-    /// Override common client options.
-    pub fn with_options(mut self, options: ClientOptions) -> Self {
-        self.options = options;
+    /// Set the timeout for individual requests.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -554,9 +501,9 @@ impl GrpcConfig {
         &self.endpoint
     }
 
-    /// Return shared client options.
-    pub const fn options(&self) -> &ClientOptions {
-        &self.options
+    /// Return the effective request timeout, including the protocol default.
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Return the request identity.
@@ -581,15 +528,7 @@ impl GrpcConfig {
             ));
         }
         self.identity.validate_decimal_pid()?;
-        self.options.validate()
-    }
-
-    #[cfg(feature = "grpc")]
-    pub(crate) const fn request_timeout(&self) -> Duration {
-        match self.options.request_timeout {
-            Some(timeout) => timeout,
-            None => DEFAULT_GRPC_REQUEST_TIMEOUT,
-        }
+        validate_non_zero_duration("request timeout", self.request_timeout)
     }
 }
 
@@ -598,7 +537,7 @@ impl GrpcConfig {
 pub struct HttpConfig {
     endpoints: EndpointSet,
     load_balance: LoadBalance,
-    options: ClientOptions,
+    request_timeout: Duration,
     identity: Identity,
     credentials: Credentials,
     use_tls: bool,
@@ -611,7 +550,7 @@ impl HttpConfig {
         Self {
             endpoints,
             load_balance: LoadBalance::Random,
-            options: ClientOptions::default(),
+            request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             identity: Identity::default(),
             credentials: Credentials::default(),
             use_tls: false,
@@ -625,9 +564,9 @@ impl HttpConfig {
         self
     }
 
-    /// Override common client options.
-    pub fn with_options(mut self, options: ClientOptions) -> Self {
-        self.options = options;
+    /// Set the timeout for individual requests.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -669,9 +608,9 @@ impl HttpConfig {
         self.load_balance
     }
 
-    /// Return shared client options.
-    pub const fn options(&self) -> &ClientOptions {
-        &self.options
+    /// Return the effective request timeout, including the protocol default.
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Return the request identity.
@@ -697,22 +636,13 @@ impl HttpConfig {
     #[cfg(feature = "http-client")]
     pub(crate) fn validate(&self) -> Result<()> {
         self.identity.validate_decimal_pid()?;
-        self.options.validate()
-    }
-
-    #[cfg(feature = "http-client")]
-    pub(crate) const fn request_timeout(&self) -> Duration {
-        match self.options.request_timeout {
-            Some(timeout) => timeout,
-            None => DEFAULT_HTTP_REQUEST_TIMEOUT,
-        }
+        validate_non_zero_duration("request timeout", self.request_timeout)
     }
 }
 
 /// TCP reconnect settings.
 #[derive(Debug, Clone)]
 pub struct ReconnectPolicy {
-    enabled: bool,
     max_retries: usize,
     initial_backoff: Duration,
     max_backoff: Duration,
@@ -721,7 +651,6 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
             max_retries: usize::MAX,
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
@@ -730,13 +659,8 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Enable or disable automatic reconnect.
-    pub fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Limit reconnect attempts (`usize::MAX` means indefinitely).
+    /// Set the reconnect attempt limit. Zero disables reconnection.
+    /// The default is `usize::MAX` (keep retrying).
     ///
     /// A successful HELLO resets the count and backoff for a producer.
     /// A consumer resets them only after replaying its subscriptions and
@@ -759,12 +683,7 @@ impl ReconnectPolicy {
         self
     }
 
-    /// Whether reconnection is enabled.
-    pub const fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// The maximum number of reconnect attempts.
+    /// The maximum number of reconnect attempts, or zero if disabled.
     pub const fn max_retries(&self) -> usize {
         self.max_retries
     }
@@ -796,7 +715,7 @@ impl ReconnectPolicy {
 #[derive(Debug, Clone)]
 pub struct TcpConfig {
     endpoint: Endpoint,
-    options: ClientOptions,
+    request_timeout: Duration,
     identity: Identity,
     credentials: Credentials,
     reconnect: ReconnectPolicy,
@@ -812,7 +731,7 @@ impl TcpConfig {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
-            options: ClientOptions::default(),
+            request_timeout: DEFAULT_TCP_REQUEST_TIMEOUT,
             identity: Identity::default(),
             credentials: Credentials::default(),
             reconnect: ReconnectPolicy::default(),
@@ -824,9 +743,9 @@ impl TcpConfig {
         }
     }
 
-    /// Override common client options.
-    pub fn with_options(mut self, options: ClientOptions) -> Self {
-        self.options = options;
+    /// Set the timeout for individual requests.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -900,9 +819,9 @@ impl TcpConfig {
         &self.endpoint
     }
 
-    /// Return shared client options.
-    pub const fn options(&self) -> &ClientOptions {
-        &self.options
+    /// Return the effective request timeout, including the protocol default.
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// Return the request identity.
@@ -942,7 +861,7 @@ impl TcpConfig {
 
     #[cfg(feature = "tcp")]
     pub(crate) fn validate(&self) -> Result<()> {
-        self.options.validate()?;
+        validate_non_zero_duration("request timeout", self.request_timeout)?;
         self.process_id()?;
         if self.max_event_size == Some(0) {
             return Err(Error::Config(
@@ -960,14 +879,6 @@ impl TcpConfig {
         self.identity.process_id().parse().map_err(|_| {
             Error::Config("TCP process ID must be a signed 32-bit decimal integer".into())
         })
-    }
-
-    #[cfg(feature = "tcp")]
-    pub(crate) const fn request_timeout(&self) -> Duration {
-        match self.options.request_timeout {
-            Some(timeout) => timeout,
-            None => DEFAULT_TCP_REQUEST_TIMEOUT,
-        }
     }
 }
 
@@ -1087,7 +998,6 @@ mod tests {
         assert!(EndpointSet::new(Vec::new()).is_err());
     }
 
-    #[cfg(all(feature = "grpc", feature = "http-client", feature = "tcp"))]
     #[test]
     fn transports_keep_their_protocol_specific_default_timeouts() {
         let endpoint = Endpoint::new("127.0.0.1", 10_205).unwrap();
@@ -1110,27 +1020,51 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_weight_must_fit_the_transport_representation() {
-        let endpoint = Endpoint::new("127.0.0.1", 10_105).unwrap();
-        assert!(endpoint.with_weight(i32::MAX as u32 + 1).is_err());
+    fn endpoint_weights_accept_all_positive_u32_values() {
+        let endpoint = Endpoint::new("first", 10_105).unwrap();
+        assert!(endpoint.clone().with_weight(0).is_err());
+        let first = endpoint.with_weight(u32::MAX).unwrap();
+        let second = Endpoint::new("second", 10_105)
+            .unwrap()
+            .with_weight(u32::MAX)
+            .unwrap();
+        let endpoints = EndpointSet::new([first, second]).unwrap();
+        assert!(endpoints
+            .endpoints()
+            .iter()
+            .all(|node| node.weight() == u32::MAX));
     }
 
     #[test]
-    fn endpoint_set_rejects_a_weight_sum_that_exceeds_i32() {
-        let first = Endpoint::new("first", 10_105)
-            .unwrap()
-            .with_weight(i32::MAX as u32)
-            .unwrap();
-        let second = Endpoint::new("second", 10_105).unwrap();
-        assert!(EndpointSet::new([first.clone()]).is_ok());
-        assert!(EndpointSet::new([first, second]).is_err());
+    fn request_timeouts_are_set_on_each_transport() {
+        let endpoint = Endpoint::new("localhost", 10_105).unwrap();
+        let endpoints = EndpointSet::new([endpoint.clone()]).unwrap();
+        let timeout = Duration::from_secs(7);
+        assert_eq!(
+            GrpcConfig::new(endpoint.clone())
+                .with_request_timeout(timeout)
+                .request_timeout(),
+            timeout
+        );
+        assert_eq!(
+            HttpConfig::new(endpoints)
+                .with_request_timeout(timeout)
+                .request_timeout(),
+            timeout
+        );
+        assert_eq!(
+            TcpConfig::new(endpoint)
+                .with_request_timeout(timeout)
+                .request_timeout(),
+            timeout
+        );
     }
 
     #[cfg(feature = "grpc")]
     #[test]
     fn grpc_config_rejects_zero_request_timeout() {
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
-            .with_options(ClientOptions::default().with_request_timeout(Duration::ZERO));
+            .with_request_timeout(Duration::ZERO);
         assert!(config.validate().is_err());
     }
 

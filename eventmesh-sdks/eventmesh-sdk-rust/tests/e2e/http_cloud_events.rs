@@ -96,15 +96,37 @@ async fn http_publish_cloud_event() {
         )
         .build()
         .unwrap();
+    let expected = serde_json::json!({"msg": "hello from HTTP CloudEvents"});
+    let mut cases = vec![
+        (event.clone(), expected.clone()),
+        (legacy, expected.clone()),
+        (problem, expected),
+    ];
+    for (media, value) in [
+        ("application/merge-patch+json", serde_json::json!("42")),
+        ("application/vnd.api+json", serde_json::json!({"a": 1})),
+        ("Application/JSON", serde_json::json!("true")),
+    ] {
+        let current = EventBuilderV10::from(event.clone())
+            .id(format!("http-ce-1-{media}"))
+            .data(media, value.clone())
+            .build()
+            .unwrap();
+        let legacy = EventBuilderV03::from(current.clone())
+            .id(format!("http-ce-03-{media}"))
+            .build()
+            .unwrap();
+        cases.push((current, value.clone()));
+        cases.push((legacy, value));
+    }
     let producer = http_producer();
-    for outbound in [event, legacy, problem] {
+    for (outbound, expected) in cases {
         let version = outbound.specversion();
         let content_type = outbound.datacontenttype().unwrap().to_owned();
-        let receipt = producer
+        producer
             .publish(Message::from(outbound))
             .await
             .expect("publish HTTP CloudEvent");
-        assert_eq!(receipt.code, 0);
 
         let received = tokio::time::timeout(Duration::from_secs(20), receiver.recv())
             .await
@@ -117,12 +139,7 @@ async fn http_publish_cloud_event() {
             received.extension("protocolversion").unwrap().to_string(),
             version.as_str()
         );
-        assert_eq!(
-            received.data(),
-            Some(&cloudevents::Data::Json(
-                serde_json::json!({"msg": "hello from HTTP CloudEvents"})
-            ))
-        );
+        assert_eq!(received.data(), Some(&cloudevents::Data::Json(expected)));
     }
     consumer.close().await.expect("close HTTP consumer");
 }

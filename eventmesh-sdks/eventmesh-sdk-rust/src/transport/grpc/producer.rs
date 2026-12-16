@@ -21,14 +21,12 @@ use std::time::Duration;
 
 use tracing::debug;
 
-use crate::config::{GrpcConfig, ProducerOptions};
+use super::{codec, GrpcChannel};
+use crate::config::ProducerOptions;
 use crate::error::{Error, Result};
-use crate::grpc::GrpcChannel;
 use crate::message::{Message, PublishReceipt};
 use crate::proto_gen::{PbCloudEvent, PbCloudEventBatch};
-use crate::transport::grpc::client::ChannelClient;
-use crate::transport::grpc::codec;
-use crate::transport::validation::validate_grpc_publish;
+use crate::transport::validation::validate_nonempty_publish;
 
 /// gRPC publishing capability over a shared channel.
 ///
@@ -41,8 +39,7 @@ use crate::transport::validation::validate_grpc_publish;
 /// [`Error::InvalidMessage`] before making an RPC. When forwarding a Java
 /// reply with mislabeled text, set its content type to `text/plain` first.
 pub struct GrpcProducer {
-    client: ChannelClient,
-    config: GrpcConfig,
+    channel: GrpcChannel,
     options: ProducerOptions,
 }
 
@@ -50,22 +47,14 @@ impl GrpcProducer {
     /// Create a publishing role over `channel`.
     pub fn new(channel: GrpcChannel, options: ProducerOptions) -> Result<Self> {
         options.validate()?;
-        let (client, config) = channel.into_parts();
-        Ok(Self {
-            client,
-            config,
-            options,
-        })
+        Ok(Self { channel, options })
     }
 
     /// Publish one event and wait for the EventMesh acknowledgement.
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
         let kind = message.kind();
         let event = self.encode_publish(message)?;
-        let response = self
-            .client
-            .publish(event, self.config.request_timeout())
-            .await?;
+        let response = self.channel.publish(event).await?;
         let receipt =
             PublishReceipt::from_response(codec::to_response(&response), "publish failed")?;
         debug!(?kind, "published event");
@@ -96,8 +85,8 @@ impl GrpcProducer {
             .map(|message| self.encode_publish(message))
             .collect::<Result<Vec<_>>>()?;
         let response = self
-            .client
-            .batch_publish(PbCloudEventBatch { events }, self.config.request_timeout())
+            .channel
+            .batch_publish(PbCloudEventBatch { events })
             .await?;
         PublishReceipt::from_response(codec::to_response(&response), "batch publish failed")
     }
@@ -109,11 +98,11 @@ impl GrpcProducer {
     /// In a marked business reply, `statuscode` and `responsemessage` are
     /// business attributes. Java may label plain text replies as JSON. In
     /// that case the SDK preserves the CloudEvent's label and text.
-    /// An explicit CloudEvent `ttl` must be an integer number of milliseconds
+    /// An explicit native or CloudEvent `ttl` must be an integer number of milliseconds
     /// in `1..=i32::MAX`. It controls the Runtime's request separately from
     /// the caller's deadline.
     pub async fn request_reply(&self, message: Message) -> Result<Message> {
-        self.request_reply_with_timeout(message, self.config.request_timeout())
+        self.request_reply_with_timeout(message, self.channel.config.request_timeout())
             .await
     }
 
@@ -132,43 +121,48 @@ impl GrpcProducer {
                 "request/reply timeout must be greater than zero".into(),
             ));
         }
-        #[cfg(feature = "cloud_events")]
-        if let Message::CloudEvent(event) = &message {
-            validate_request_ttl(event)?;
-        }
+        validate_request_ttl(&message)?;
         let event = self.encode_publish(message)?;
-        let response = self.client.request_reply(event, timeout).await?;
+        let response = self.channel.request_reply(event, timeout).await?;
         codec::decode_request_reply(response)
     }
 
     fn encode_publish(&self, message: Message) -> Result<PbCloudEvent> {
         match message {
             Message::EventMesh(message) => {
-                validate_grpc_publish(&message)?;
-                codec::from_event_mesh_message(message, &self.config, self.options.group())
+                validate_nonempty_publish(&message)?;
+                codec::from_event_mesh_message(message, &self.channel.config, self.options.group())
             }
             #[cfg(feature = "cloud_events")]
             Message::CloudEvent(event) => {
-                codec::from_cloudevent(event, &self.config, self.options.group())
+                codec::from_cloudevent(event, &self.channel.config, self.options.group())
             }
         }
     }
 }
 
-// Only the request/reply RPC parses the CloudEvent ttl as a Java int.
-#[cfg(feature = "cloud_events")]
-fn validate_request_ttl(event: &cloudevents::Event) -> Result<()> {
+// The Runtime parses a request's TTL as a Java int. Regular publishing
+// and replies do not have this limit.
+fn validate_request_ttl(message: &Message) -> Result<()> {
+    #[cfg(feature = "cloud_events")]
     use cloudevents::event::ExtensionValue;
 
-    let ttl = match event.extension(crate::common::ProtocolKey::TTL) {
-        None => return Ok(()),
-        Some(ExtensionValue::Integer(value)) => i32::try_from(*value).ok(),
-        Some(ExtensionValue::String(value)) => value.parse::<i32>().ok(),
-        Some(ExtensionValue::Boolean(_)) => None,
+    let ttl = match message {
+        Message::EventMesh(message) => match message.ttl_millis() {
+            None => return Ok(()),
+            Some(value) => i32::try_from(value).ok(),
+        },
+        #[cfg(feature = "cloud_events")]
+        Message::CloudEvent(event) => match event.extension(crate::common::ProtocolKey::TTL) {
+            None => return Ok(()),
+            Some(ExtensionValue::Integer(value)) => i32::try_from(*value).ok(),
+            Some(ExtensionValue::String(value)) => value.parse::<i32>().ok(),
+            Some(ExtensionValue::Boolean(_)) => None,
+        },
     };
     if !matches!(ttl, Some(1..)) {
         return Err(Error::InvalidMessage(format!(
-            "gRPC CloudEvent request ttl must be between 1 and {} milliseconds",
+            "gRPC request ttl must be between 1 and {} milliseconds",
             i32::MAX
         )));
     }
@@ -178,13 +172,14 @@ fn validate_request_ttl(event: &cloudevents::Event) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GrpcConfig;
     use crate::EventMeshMessage;
 
     #[test]
     fn publish_validation_rejects_missing_topic_or_empty_content() {
         assert!(EventMeshMessage::new("", "body").is_err());
-        assert!(validate_grpc_publish(&EventMeshMessage::new("topic", "").unwrap()).is_err());
-        assert!(validate_grpc_publish(&EventMeshMessage::new("topic", " ").unwrap()).is_ok());
+        assert!(validate_nonempty_publish(&EventMeshMessage::new("topic", "").unwrap()).is_err());
+        assert!(validate_nonempty_publish(&EventMeshMessage::new("topic", " ").unwrap()).is_ok());
     }
 
     #[tokio::test]
@@ -194,9 +189,7 @@ mod tests {
             crate::config::Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port())
                 .unwrap(),
         )
-        .with_options(
-            crate::config::ClientOptions::default().with_request_timeout(Duration::from_millis(10)),
-        );
+        .with_request_timeout(Duration::from_millis(10));
         let producer = GrpcProducer::new(
             GrpcChannel::connect_lazy(config).unwrap(),
             ProducerOptions::new("validation-test"),
@@ -208,12 +201,6 @@ mod tests {
                 .topic("orders")
                 .content("payload")
                 .ttl_millis(0)
-                .build()
-                .unwrap(),
-            EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .ttl_millis(i64::from(i32::MAX) + 1)
                 .build()
                 .unwrap(),
         ] {

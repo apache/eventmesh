@@ -39,7 +39,6 @@ use crate::runtime::webhook_host;
 
 async fn register_webhook(topic: &str, url: &str) -> GrpcWebhookConsumer {
     let webhook = GrpcWebhookConsumer::new(grpc_channel().await, consumer_options())
-        .await
         .expect("build gRPC webhook consumer");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

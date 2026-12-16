@@ -26,13 +26,13 @@
 //! Wire format is CloudEvents-protobuf; [`crate::EventMeshMessage`] is converted at
 //! the boundary by [`codec`].
 
-pub(crate) mod client;
+mod client;
 pub(crate) mod codec;
 pub(crate) mod consumer;
 mod heartbeat;
 mod producer;
 
-pub(crate) use client::ChannelClient;
+pub use client::GrpcChannel;
 pub use consumer::{GrpcStreamConsumer, GrpcWebhookConsumer};
 pub use producer::GrpcProducer;
 

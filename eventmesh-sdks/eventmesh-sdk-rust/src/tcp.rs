@@ -19,16 +19,17 @@
 
 use crate::config::{ConsumerOptions, ProducerOptions, TcpConfig};
 use crate::error::Result;
-use crate::handler::Handlers;
+use crate::handler::{Handlers, NoHandler};
 use crate::{NotificationHandler, RequestHandler};
 
 pub use crate::transport::tcp::{TcpConsumer, TcpProducer};
 
 /// A configured EventMesh TCP client.
 ///
-/// A redirect during the initial HELLO returns [`crate::Error::TcpRedirect`]
-/// from the role factory. Later redirects end the session and surface through
-/// the role's `join()`. The SDK does not follow the advertised target.
+/// A redirect during HELLO or the consumer's initial LISTEN returns
+/// [`crate::Error::TcpRedirect`] from the role factory. Later redirects end
+/// the session and surface through the role's `join()`. The SDK does not
+/// follow the advertised target.
 #[derive(Clone)]
 pub struct TcpClient {
     config: TcpConfig,
@@ -43,8 +44,7 @@ impl TcpClient {
 
     /// Connect a producer role to the TCP endpoint.
     pub async fn producer(&self, options: ProducerOptions) -> Result<TcpProducer> {
-        options.validate()?;
-        TcpProducer::connect(self.config.clone(), &options).await
+        TcpProducer::connect(self.config.clone(), &options, None::<NoHandler>).await
     }
 
     /// Connect a producer that handles unmatched server response pushes.
@@ -56,9 +56,7 @@ impl TcpClient {
         options: ProducerOptions,
         notifications: impl NotificationHandler,
     ) -> Result<TcpProducer> {
-        let producer = self.producer(options).await?;
-        producer.start_response_handler(notifications).await?;
-        Ok(producer)
+        TcpProducer::connect(self.config.clone(), &options, Some(notifications)).await
     }
 
     /// Connect a consumer for asynchronous deliveries and broadcasts.
@@ -182,7 +180,7 @@ mod tests {
         .await
         .unwrap();
         for message in [
-            crate::EventMeshMessage::new("orders", " \t\n").unwrap(),
+            crate::EventMeshMessage::new("orders", "").unwrap(),
             crate::EventMeshMessage::builder()
                 .topic("orders")
                 .content("payload")
@@ -192,7 +190,7 @@ mod tests {
             crate::EventMeshMessage::builder()
                 .topic("orders")
                 .content("payload")
-                .ttl_millis(i64::from(i32::MAX) + 1)
+                .ttl_millis(-1)
                 .build()
                 .unwrap(),
         ] {
@@ -354,7 +352,7 @@ mod tests {
         });
         let client = TcpClient::new(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-                .with_reconnect(crate::config::ReconnectPolicy::default().with_enabled(false)),
+                .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
         )
         .unwrap();
         let producer = client
@@ -449,7 +447,7 @@ mod tests {
         });
         let client = TcpClient::new(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-                .with_reconnect(crate::config::ReconnectPolicy::default().with_enabled(false)),
+                .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
         )
         .unwrap();
         let producer = client
@@ -519,7 +517,7 @@ mod tests {
             });
             let client = TcpClient::new(
                 TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
-                    .with_reconnect(crate::config::ReconnectPolicy::default().with_enabled(false)),
+                    .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
             )
             .unwrap();
             let options = ProducerOptions::new("publisher");

@@ -36,7 +36,7 @@ async fn main() -> eventmesh::Result<()> {
         .collect::<eventmesh::Result<Vec<_>>>()?;
 
     // A successful batch response does not confirm individual broker writes.
-    let receipt = producer.publish_batch(messages).await?;
-    println!("Runtime accepted the batch with code {}", receipt.code);
+    producer.publish_batch(messages).await?;
+    println!("Runtime accepted the batch");
     Ok(())
 }

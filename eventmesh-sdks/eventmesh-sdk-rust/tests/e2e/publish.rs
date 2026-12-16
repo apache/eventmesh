@@ -45,6 +45,7 @@ async fn publish_single() {
             EventMeshMessage::builder()
                 .topic(&topic)
                 .content("hello from rust e2e")
+                .ttl_millis(2_147_483_648)
                 .biz_seq_no(" ")
                 .unique_id(" ")
                 .build()
@@ -52,10 +53,10 @@ async fn publish_single() {
         ))
         .await
         .expect("publish");
-    assert_eq!(receipt.code, 0, "publish should succeed: {receipt:?}");
     assert!(receipt.server_time_millis.is_some_and(|time| time > 0));
     let delivery = receive(&mut receiver).await;
     assert_eq!(delivery.content(), "hello from rust e2e");
+    assert_eq!(delivery.ttl_millis(), Some(2_147_483_648));
     assert!(delivery
         .biz_seq_no()
         .is_some_and(|id| !id.trim().is_empty()));
@@ -107,12 +108,11 @@ async fn publish_batch() {
             Message::from(EventMeshMessage::new(&topic, format!("batch message #{index}")).unwrap())
         })
         .collect();
-    let receipt = grpc_producer()
+    grpc_producer()
         .await
         .publish_batch(messages)
         .await
         .expect("batch publish");
-    assert_eq!(receipt.code, 0, "batch publish should succeed: {receipt:?}");
     let mut contents = Vec::new();
     for _ in 0..3 {
         contents.push(receive(&mut receiver).await.content().to_owned());

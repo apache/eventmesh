@@ -49,9 +49,12 @@ fn retryable(error: &Error) -> bool {
     }
 }
 
-pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> JoinHandle<Result<()>> {
+pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> Result<JoinHandle<Result<()>>> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+        Error::Config("gRPC consumer construction requires an active Tokio runtime".into())
+    })?;
     let first_tick = tokio::time::Instant::now() + HEARTBEAT_INITIAL_DELAY;
-    tokio::spawn(async move {
+    Ok(runtime.spawn(async move {
         // A terminal error must also stop a stream driver waiting on input.
         let shutdown = &subscriptions.shutdown;
         let _stop_driver = shutdown.clone().drop_guard();
@@ -77,5 +80,5 @@ pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> JoinHandle<Result<()>>
                 Err(error) => return Err(error),
             }
         }
-    })
+    }))
 }
