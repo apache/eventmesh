@@ -495,9 +495,13 @@ impl TcpConnection {
     }
 
     /// Producer push handlers stop with the connection, even mid-callback.
-    /// Cancelling a single generation for recovery does not stop the handler.
+    /// The supervisor keeps the outbound receiver across reconnects and drops
+    /// it on every terminal exit, including those without explicit shutdown.
     pub(super) async fn cancelled(&self) {
-        self.cancel.cancelled().await;
+        tokio::select! {
+            _ = self.cancel.cancelled() => {}
+            _ = self.outbound_tx.closed() => {}
+        }
     }
 
     /// Cancel queued work immediately. The driver can flush a best-effort
@@ -1115,36 +1119,106 @@ mod tests {
         producer.join().await.unwrap();
     }
 
+    async fn producer_with_blocked_push(
+        listener: &TcpListener,
+    ) -> (
+        crate::tcp::TcpProducer,
+        Framed<tokio::net::TcpStream, TcpCodec>,
+        oneshot::Sender<()>,
+    ) {
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config = TcpConfig::new(endpoint).with_reconnect(
+            ReconnectPolicy::default()
+                .with_max_retries(1)
+                .with_initial_backoff(Duration::from_millis(20)),
+        );
+        let client = crate::TcpClient::new(config).unwrap();
+        let (started, mut received) = mpsc::unbounded_channel();
+        let (producer, mut socket) = tokio::join!(
+            client.producer_with_handler(ProducerOptions::new("g"), move |_| {
+                let (release, blocked) = oneshot::channel();
+                started.send(release).unwrap();
+                async move {
+                    blocked.await.unwrap();
+                    Ok(())
+                }
+            }),
+            accept_hello(listener)
+        );
+        let push = message::build_message_package(
+            &EventMeshMessage::new("orders", "push").unwrap(),
+            Command::ResponseToClient,
+        )
+        .unwrap();
+        socket.send(push).await.unwrap();
+        (producer.unwrap(), socket, received.recv().await.unwrap())
+    }
+
     #[tokio::test]
     async fn producer_shutdown_cancels_a_blocked_push_handler_without_ack() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
-        let client = crate::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
-        let (started, mut received) = mpsc::unbounded_channel();
         tokio::time::timeout(Duration::from_secs(3), async {
-            let (producer, mut socket) = tokio::join!(
-                client.producer_with_handler(ProducerOptions::new("g"), move |_| {
-                    started.send(()).unwrap();
-                    std::future::pending()
-                }),
-                accept_hello(&listener)
-            );
-            let producer = producer.unwrap();
-            let push = message::build_message_package(
-                &EventMeshMessage::new("orders", "push").unwrap(),
-                Command::ResponseToClient,
-            )
-            .unwrap();
-            socket.send(push).await.unwrap();
-            received.recv().await.unwrap();
+            let (producer, mut socket, release) = producer_with_blocked_push(&listener).await;
             let (result, ()) = tokio::join!(producer.join(), producer.shutdown());
             result.unwrap();
+            assert!(release.is_closed());
             while let Some(frame) = socket.next().await {
                 assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
             }
         })
         .await
         .expect("shutdown must interrupt a blocked publisher handler");
+    }
+
+    #[tokio::test]
+    async fn producer_redirect_cancels_a_blocked_push_handler_without_ack() {
+        use crate::transport::tcp::frame::RedirectInfo;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (producer, mut socket, release) = producer_with_blocked_push(&listener).await;
+            let redirect = message::package(Command::RedirectToClient).with_body(
+                PackageBody::RedirectInfo(RedirectInfo {
+                    ip: "10.0.0.9".into(),
+                    port: 10000,
+                }),
+            );
+            socket.send(redirect).await.unwrap();
+            assert!(matches!(
+                producer.join().await,
+                Err(Error::TcpRedirect { ip, port: 10000 }) if ip == "10.0.0.9"
+            ));
+            assert!(release.is_closed());
+            assert!(socket.next().await.is_none());
+        })
+        .await
+        .expect("redirect must interrupt a blocked publisher handler");
+    }
+
+    #[tokio::test]
+    async fn producer_reconnect_exhaustion_cancels_a_blocked_push_handler() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (producer, socket, release) = producer_with_blocked_push(&listener).await;
+            drop(socket);
+            // Recover once, then fail the next HELLO to exhaust the new budget.
+            drop(accept_hello(&listener).await);
+            let mut retry = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            let hello = retry.next().await.unwrap().unwrap();
+            assert_eq!(hello.header.cmd, Command::HelloRequest);
+            assert!(
+                !release.is_closed(),
+                "recovery must leave the handler running"
+            );
+            drop(retry);
+            assert!(matches!(
+                producer.join().await,
+                Err(Error::TcpReconnect { attempts: 1, .. })
+            ));
+            assert!(release.is_closed());
+        })
+        .await
+        .expect("exhausted retries must interrupt a blocked publisher handler");
     }
 
     /// Loopback test: a request/reply round-trip must produce a

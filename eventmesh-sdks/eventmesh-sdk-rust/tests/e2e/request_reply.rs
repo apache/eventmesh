@@ -118,6 +118,44 @@ async fn request_reply_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn request_reply_during_consumer_shutdown() {
+    require_runtime!();
+    let topic = unique_topic("req-reply-shutdown");
+    ensure_topic(&topic).await;
+    let (entered, mut started) = tokio::sync::mpsc::channel(1);
+    let consumer = GrpcStreamConsumer::open_requests(
+        grpc_channel().await,
+        grpc_consumer_options(),
+        [Subscription::new(&topic)],
+        move |message: Message| {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            entered.try_send(resume).unwrap();
+            async move {
+                wait.await.unwrap();
+                Ok(EventMeshMessage::new(message.into_event_mesh()?.topic(), "pong")?.into())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let_stream_settle().await;
+
+    let producer = grpc_producer().await;
+    let request = EventMeshMessage::new(topic, "ping").unwrap();
+    let shutdown = async {
+        let resume = tokio::time::timeout(Duration::from_secs(10), started.recv())
+            .await
+            .expect("request never reached the handler")
+            .unwrap();
+        consumer.shutdown();
+        resume.send(()).unwrap();
+        consumer.join().await.unwrap();
+    };
+    let (reply, ()) = tokio::join!(producer.request_reply(request.into()), shutdown);
+    assert_eq!(reply.unwrap().into_event_mesh().unwrap().content(), "pong");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
     require_runtime!();
     let topic = unique_topic("mixed-reply");

@@ -27,7 +27,6 @@
 //!   the URL over HTTP).  No listener, no receive loop.
 //!
 use std::sync::Arc;
-#[cfg(test)]
 use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex};
@@ -311,8 +310,10 @@ impl GrpcStreamConsumer {
     /// The driver stops dispatching when it observes a handler error or a
     /// Runtime rejection of a subscription or reply. It waits for handlers
     /// already running. Each reply has up to the configured request timeout
-    /// to enter the outbound queue, including during shutdown. This does not
-    /// bound application handler time or confirm delivery to the Runtime.
+    /// to enter the outbound queue, including during shutdown. If any reply
+    /// was queued, local shutdown then allows one more request timeout for
+    /// the Runtime to finish the stream. A rejection or timeout reaches
+    /// `join()`. This does not bound handler time or confirm broker delivery.
     ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
@@ -528,13 +529,18 @@ fn spawn_stream_driver<
         let config = Arc::clone(&subscriptions.channel.config);
         let options = Arc::new(options);
         let mut handlers = JoinSet::new();
+        let mut reply_queued = false;
+        let mut local_shutdown = false;
         let mut remote_eof = false;
         let mut result = loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break Ok(()),
+                _ = shutdown.cancelled() => {
+                    local_shutdown = true;
+                    break Ok(());
+                }
                 Some(completed) = handlers.join_next(), if !handlers.is_empty() => {
-                    if let Err(error) = handler_result(completed) {
+                    if let Err(error) = handler_result(completed, &mut reply_queued) {
                         break Err(error);
                     }
                 }
@@ -576,7 +582,13 @@ fn spawn_stream_driver<
         // work. Dropping the consumer still aborts this task and its JoinSet.
         shutdown.cancel();
         while let Some(completed) = handlers.join_next().await {
-            result = result.and(handler_result(completed));
+            result = result.and(handler_result(completed, &mut reply_queued));
+        }
+        // The last sender lets tonic finish the request body. Dropping the
+        // response stream now could reset HTTP/2 before queued replies flush.
+        drop(reply_tx);
+        if local_shutdown && reply_queued {
+            result = result.and(finish_replies(&mut stream, config.request_timeout()).await);
         }
         // Preserve a specific handler failure over a generic disconnect.
         if remote_eof && result.is_ok() {
@@ -587,10 +599,30 @@ fn spawn_stream_driver<
     })
 }
 
-fn handler_result(completed: std::result::Result<Result<()>, JoinError>) -> Result<()> {
-    completed.map_err(|error| {
+async fn finish_replies(
+    stream: &mut tonic::Streaming<PbCloudEvent>,
+    timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        while let Some(event) = stream.message().await? {
+            // A late rejection still matters. Never dispatch another delivery.
+            codec::check_stream_control(&event)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::Timeout(timeout))?
+}
+
+fn handler_result(
+    completed: std::result::Result<Result<DeliveryType>, JoinError>,
+    reply_queued: &mut bool,
+) -> Result<()> {
+    let kind = completed.map_err(|error| {
         Error::ChannelClosed(format!("gRPC message handler task failed: {error}"))
-    })?
+    })??;
+    *reply_queued |= kind == DeliveryType::Sync;
+    Ok(())
 }
 
 struct StreamHandler<N, R, C> {
@@ -611,11 +643,12 @@ async fn handle_one<
     reply_tx: mpsc::Sender<PbCloudEvent>,
     config: Arc<GrpcConfig>,
     options: Arc<GrpcConsumerOptions>,
-) -> Result<()> {
-    match (listener.classify)(&message) {
+) -> Result<DeliveryType> {
+    let kind = (listener.classify)(&message);
+    match kind {
         DeliveryType::Async => {
             drop(metadata);
-            listener.handlers.notifications.notify(message).await
+            listener.handlers.notifications.notify(message).await?;
         }
         DeliveryType::Sync => {
             let reply = listener.handlers.requests.handle_request(message).await?;
@@ -624,9 +657,10 @@ async fn handle_one<
             tokio::time::timeout(timeout, reply_tx.send(event))
                 .await
                 .map_err(|_| Error::Timeout(timeout))?
-                .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))
+                .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
         }
     }
+    Ok(kind)
 }
 
 /// Preserve routing and inheritable attributes in their original protobuf

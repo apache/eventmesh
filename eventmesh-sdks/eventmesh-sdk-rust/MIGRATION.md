@@ -368,7 +368,9 @@ gRPC 流没有单条业务 ACK。Runtime 可能在 handler 完成前推进消费
 
 gRPC handler 默认串行执行；用 `GrpcConsumerOptions::with_max_concurrent_handlers(n)` 启用有界并发时，
 完成及回复顺序可能改变。串行模式先检查上一个 handler 的执行结果，再分派下一条消息。
-停机时等待已开始的 handler，回复入队最多等待一次请求超时。业务代码的执行时间需由应用自行限制。
+停机时等待已开始的 handler，每条回复入队最多等待一次请求超时。业务代码的执行时间需由应用自行限制。
+如果该流有过回复入队，SDK 随后关闭发送端，再等待 Runtime 结束响应流，最多再等一次请求超时。
+请检查 `join()` 返回的超时或拒绝错误。流正常结束也不能保证 broker 已投递回复。
 HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定相同顺序。
 
 ### 当前 gRPC 流订阅限制
@@ -655,6 +657,8 @@ TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知
 JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
 推送解码失败时不调用 handler，也不发送 ACK。若未启用重连或重连次数耗尽，`join()` 返回原始解码错误。
 非零状态的推送同样不调用 handler 或发送 ACK，错误保留为 `Error::Server`。
+TCP producer 的推送 handler 在重连期间可以继续执行。显式关闭或连接最终终止会取消尚未完成的 handler，不发送 ACK。
+通过 `join()` 获取重定向或重试耗尽等终止错误。
 
 Runtime 1.12.0 上的并发 TCP 发布可能超时或收到其他消息的 ACK。成功 ACK 中可核验的事件 ID 不匹配时，
 `publish()` 返回 `Error::Protocol`。没有可核验 ID 时仍按帧序号关联。按需启用 `TcpConfig::with_serialized_publish(true)`，

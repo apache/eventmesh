@@ -48,6 +48,8 @@ use crate::NotificationHandler;
 ///
 /// A producer handler receives unmatched responses as notifications. A
 /// successful notification sends an ACK without sending another reply.
+/// The handler may continue across reconnects. Shutdown or a terminal
+/// connection failure cancels an in-flight handler without an ACK.
 #[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,

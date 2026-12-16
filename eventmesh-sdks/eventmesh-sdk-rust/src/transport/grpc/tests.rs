@@ -58,6 +58,14 @@ fn frame(event: &PbCloudEvent) -> Vec<u8> {
     bytes
 }
 
+// HTTP/2 DATA chunks can split or combine gRPC frames.
+fn take_frame(data: &mut Vec<u8>) -> Option<PbCloudEvent> {
+    let end = 5 + u32::from_be_bytes(data.get(1..5)?.try_into().unwrap()) as usize;
+    let event = PbCloudEvent::decode(data.get(5..end)?).unwrap();
+    data.drain(..end);
+    Some(event)
+}
+
 async fn peer(deliveries: Vec<u8>, finish: bool) -> GrpcChannel {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -513,6 +521,109 @@ async fn blocked_reply_sender_does_not_prevent_shutdown() {
     assert!(matches!(result, Err(Error::Timeout(value)) if value == DEADLINE));
 }
 
+// Like Runtime, finish the response only after the client half-closes.
+// Read through the HTTP/2 window so even a large reply can reach the peer.
+async fn reply_peer(
+    deliveries: Vec<u8>,
+    reject: bool,
+) -> (GrpcChannel, tokio::task::JoinHandle<PbCloudEvent>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        let headers = http::Response::builder()
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut stream = respond.send_response(headers, false).unwrap();
+        stream.send_data(deliveries.into(), false).unwrap();
+        let mut body = request.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("client reset the stream before half-close");
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            data.extend_from_slice(&chunk);
+        }
+        let mut reply = None;
+        while let Some(event) = take_frame(&mut data) {
+            if event.attributes.get(ProtocolKey::SUB_MESSAGE_TYPE)
+                == Some(&attr_str(ProtocolKey::SUBSCRIPTION_REPLY))
+            {
+                assert!(reply.replace(event).is_none(), "unexpected second reply");
+            }
+        }
+        assert!(data.is_empty(), "incomplete gRPC frame at half-close");
+        let mut reply = reply.expect("missing reply at half-close");
+        if reject {
+            reply
+                .attributes
+                .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("7"));
+            stream.send_data(frame(&reply).into(), false).unwrap();
+        }
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        stream.send_trailers(trailers).unwrap();
+        reply
+    });
+    (GrpcChannel::connect(config(port)).await.unwrap(), server)
+}
+
+async fn shutdown_during_reply(channel: GrpcChannel, size: usize) -> crate::Result<()> {
+    let (entered, mut started) = mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open_requests(
+        channel,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders")],
+        move |_: Message| {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            entered.send(resume).unwrap();
+            async move {
+                wait.await.unwrap();
+                Ok(EventMeshMessage::new("orders", "x".repeat(size))?.into())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let resume = timeout(TEST_LIMIT, started.recv()).await.unwrap().unwrap();
+    consumer.shutdown();
+    resume.send(()).unwrap();
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(started.try_recv().is_err(), "dispatched during shutdown");
+    result
+}
+
+#[tokio::test]
+async fn shutdown_drains_replies_and_reports_late_rejections() {
+    for (size, reject) in [(100_000, false), (4, true)] {
+        let frames = [delivery("query", true), delivery("late", true)].concat();
+        let (channel, server) = reply_peer(frames, reject).await;
+        let result = shutdown_during_reply(channel, size).await;
+        if reject {
+            assert!(
+                matches!(result, Err(Error::Server { code: 7, .. })),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+        let reply = timeout(TEST_LIMIT, server).await.unwrap().unwrap();
+        assert_eq!(codec::get_text_data(reply.data).unwrap(), "x".repeat(size));
+    }
+}
+
+#[tokio::test]
+async fn shutdown_bounds_the_wait_for_reply_stream_completion() {
+    let result = shutdown_during_reply(peer(delivery("query", true), false).await, 4).await;
+    assert!(
+        matches!(result, Err(Error::Timeout(value)) if value == DEADLINE),
+        "{result:?}"
+    );
+}
+
 #[tokio::test]
 async fn webhook_rejects_sync_before_opening_a_registration_rpc() {
     let consumer = GrpcWebhookConsumer::new(
@@ -611,19 +722,11 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
             if method == "subscribeStream" {
                 subscription_streams.push(respond.send_response(headers, false).unwrap());
                 tokio::spawn(async move {
-                    // A DATA chunk may contain any number of gRPC messages.
                     let mut data = Vec::new();
                     while let Some(Ok(chunk)) = body.data().await {
                         data.extend_from_slice(&chunk);
-                        while data.len() >= 5 {
-                            let end =
-                                5 + u32::from_be_bytes(data[1..5].try_into().unwrap()) as usize;
-                            if data.len() < end {
-                                break;
-                            }
-                            let event = PbCloudEvent::decode(&data[5..end]).unwrap();
+                        while let Some(event) = take_frame(&mut data) {
                             tx.send((method.clone(), event)).unwrap();
-                            data.drain(..end);
                         }
                     }
                 });
@@ -1048,8 +1151,9 @@ async fn conflicting_subscriptions_leave_the_original_registration_intact() {
 #[tokio::test]
 async fn dedicated_streams_dispatch_independently_of_subscription_type() {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (channel, server) = reply_peer(delivery("query", true), false).await;
     let requests = GrpcStreamConsumer::open_requests(
-        peer(delivery("query", true), false).await,
+        channel,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders")],
         move |message: Message| {
@@ -1067,6 +1171,7 @@ async fn dedicated_streams_dispatch_independently_of_subscription_type() {
     assert_eq!(query.into_event_mesh().unwrap().content(), "query");
     requests.shutdown();
     requests.join().await.unwrap();
+    server.await.unwrap();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let sync = |topic| Subscription::new(topic).with_delivery_type(DeliveryType::Sync);

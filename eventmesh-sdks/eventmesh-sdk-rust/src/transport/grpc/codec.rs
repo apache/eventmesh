@@ -237,23 +237,30 @@ pub(super) fn decode_request_reply(event: PbCloudEvent) -> Result<Message> {
 /// A subscription response has no delivery IDs. A rejected reply echoes
 /// both its original IDs and the reply marker, with a Runtime status added.
 /// An ordinary delivery can have an extension named `statuscode` on its own.
-pub(super) fn decode_stream_frame(
-    event: PbCloudEvent,
-    json_text_fallback: bool,
-) -> Result<Option<Message>> {
+pub(super) fn check_stream_control(event: &PbCloudEvent) -> Result<bool> {
     let has_status = event
         .attributes
         .contains_key(ProtocolKey::GRPC_RESPONSE_CODE);
-    let reply_response = has_status && is_subscription_reply(&event);
-    if has_delivery_id(&event) && !reply_response {
-        return decode_message(event, json_text_fallback).map(Some);
+    let reply_response = has_status && is_subscription_reply(event);
+    if has_delivery_id(event) && !reply_response {
+        return Ok(false);
     }
-    to_response(&event).ensure_success(if reply_response {
+    to_response(event).ensure_success(if reply_response {
         "stream reply rejected"
     } else {
         "stream subscription rejected"
     })?;
-    Ok(None)
+    Ok(true)
+}
+
+pub(super) fn decode_stream_frame(
+    event: PbCloudEvent,
+    json_text_fallback: bool,
+) -> Result<Option<Message>> {
+    if check_stream_control(&event)? {
+        return Ok(None);
+    }
+    decode_message(event, json_text_fallback).map(Some)
 }
 
 /// Decode a delivered CloudEvent back into an [`EventMeshMessage`].

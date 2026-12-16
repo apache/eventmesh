@@ -114,6 +114,12 @@ first matching topic for one identity. A webhook handle therefore rejects
 another callback URL for an already active topic. The stream driver owns the sender.
 A weak sender lets the controller reserve capacity without keeping the stream alive.
 
+On local shutdown the driver waits for running handlers and drops the last
+sender so tonic can half-close the request stream. If any handler queued a
+reply, the driver retains the response stream until EOF or one request timeout.
+Dropping it earlier can reset HTTP/2 while replies are still in transit.
+During this wait the driver checks control frames and skips business deliveries.
+
 The lock spans the remote operation, local commit, heartbeat and replay.
 `grpc/heartbeat.rs` schedules ticks and handles shutdown. On
 `CLIENT_RESUBSCRIBE`, replay uses the same submit path as an explicit registration.
@@ -252,6 +258,10 @@ handles REDIRECT before passing business frames to the role. A redirect terminat
 the supervisor with `Error::TcpRedirect { ip, port }` even if EOF follows immediately. The consumer
 and producer retain the supervisor outcome until `join()` has completed all waits.
 Failure details from an old socket cannot replace a later terminal reason.
+
+Producer push handlers observe both explicit shutdown and closure of the outbound
+channel. The supervisor owns the receiver across reconnects. Its final exit
+cancels a blocked handler so `join()` can return the connection error.
 
 Caller-supplied requests and broadcasts enter the outbound queue as
 `EncodedFrame` values. Size checks and serialization finish before registering

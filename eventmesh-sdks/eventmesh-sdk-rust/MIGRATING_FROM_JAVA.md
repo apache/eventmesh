@@ -614,8 +614,10 @@ Rust 对已确认的相同订阅直接返回成功。同组跨节点分批追加
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
 可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
-gRPC 流会等待已开始的 handler，回复入队受请求超时限制。TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK。
-上述写操作失败时应检查 `join()`。TCP producer 的显式 shutdown 会取消进行中的推送 handler。
+gRPC 流会等待已开始的 handler，每条回复入队受请求超时限制。若该流有过回复入队，SDK 随后关闭发送端，
+最多再等一次请求超时，让 Runtime 结束响应流。超时或拒绝由 `join()` 报告。
+TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
+TCP producer 的推送 handler 可在重连期间继续执行，显式关闭或连接最终终止会取消它。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 
 HTTP 托管消费者在退订成功后会对旧主题的新投递返回 RETRY。独立服务器由应用控制主题筛选。
