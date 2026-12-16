@@ -70,6 +70,21 @@ impl HttpClient {
     /// [`Error::Http`] so that a POST cannot be replayed at a different node.
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
+        for endpoint in config.endpoints().endpoints() {
+            // URL parsers expand numeric spellings such as 127.1 and octal
+            // IPv4 components. Reject aliases before sending any credentials.
+            // IPv6 was parsed as a literal by Endpoint and may be compressed.
+            if !endpoint.host().contains(':') {
+                let url = reqwest::Url::parse(&format!("http://{}", endpoint.authority()))
+                    .map_err(|_| Error::Config("invalid HTTP endpoint".into()))?;
+                if !url
+                    .host_str()
+                    .is_some_and(|host| host.eq_ignore_ascii_case(endpoint.host()))
+                {
+                    return Err(Error::Config("ambiguous HTTP endpoint host".into()));
+                }
+            }
+        }
         let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -209,6 +224,22 @@ mod tests {
 
     use super::*;
     use crate::config::{Endpoint, EndpointSet};
+
+    #[test]
+    fn http_rejects_ambiguous_numeric_hosts() {
+        let config = |host: &str| {
+            HttpConfig::new(EndpointSet::new([Endpoint::new(host, 10105).unwrap()]).unwrap())
+        };
+        for host in ["127.1", "0177.0.0.1", "0x7f000001"] {
+            assert!(matches!(
+                HttpClient::new(config(host)),
+                Err(Error::Config(_))
+            ));
+        }
+        for host in ["LOCALHOST", "127.0.0.1", "[::1]", "::1"] {
+            assert!(HttpClient::new(config(host)).is_ok());
+        }
+    }
 
     async fn start_node(
         name: &'static str,

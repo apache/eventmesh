@@ -137,7 +137,7 @@ impl GrpcProducer {
         }
         let event = self.encode_publish(&message)?;
         let response = self.client.request_reply(event, timeout).await?;
-        codec::decode_request_reply(&response)
+        codec::decode_request_reply(response)
     }
 
     fn encode_publish(&self, message: &Message) -> Result<PbCloudEvent> {

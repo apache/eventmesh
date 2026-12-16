@@ -17,7 +17,7 @@
 
 use eventmesh::{
     config::{ConsumerOptions, Endpoint, ProducerOptions, TcpConfig},
-    DeliveryType, EventMeshMessage, Message, Subscription, TcpClient,
+    request_handler, DeliveryType, EventMeshMessage, Message, Subscription, TcpClient,
 };
 use std::time::Duration;
 
@@ -25,14 +25,16 @@ const TOPIC: &str = "test-topic-rust-sdk";
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
+    // Match eventMesh.server.maxEventSize in the bundled Runtime configuration.
+    let config = TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?).with_max_event_size(1000);
+    let client = TcpClient::new(config)?;
     let consumer = client
         .request_consumer(
             ConsumerOptions::new("test-consumerGroup"),
-            |request: Message| async move {
+            request_handler(|request| async move {
                 let request = request.into_event_mesh()?;
                 Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
-            },
+            }),
         )
         .await?;
     consumer

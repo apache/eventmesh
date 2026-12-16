@@ -93,15 +93,10 @@ impl HttpClient {
         let registration =
             WebhookRegistration::new(self.clone(), options, lifecycle.child_token())?;
         let abort_handlers = CancellationToken::new();
-        let mut server =
-            WebhookServer::bind_with_abort(webhook.bind_addr(), handler, abort_handlers.clone())
-                .await?
-                .with_max_body_bytes(webhook.max_body_bytes);
-        if let Some(url) = webhook.advertise_url() {
-            server = server.with_advertise_url(url);
-        }
+        let server =
+            WebhookServer::bind_with_abort(webhook, handler, abort_handlers.clone()).await?;
         let webhook_url = server.url();
-        server = server.with_graceful_shutdown(lifecycle.clone().cancelled_owned());
+        let server = server.with_graceful_shutdown(lifecycle.clone().cancelled_owned());
 
         let task_lifecycle = lifecycle.clone();
         let server_handle = tokio::spawn(async move {
@@ -484,6 +479,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_serves_advertised_path_or_explicit_proxy_target() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let server = WebhookServer::bind(address, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let public = server
+            .url()
+            .replace("/eventmesh/callback", "/orders?source=mesh");
+        let server = server.with_advertise_url(&public);
+        let task = tokio::spawn(async move { server.await });
+        assert_eq!(
+            http.post(&public)
+                .body("topic=t&content=x")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        task.abort();
+
+        let server = WebhookServer::bind(address, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let bound = reqwest::Url::parse(&server.url()).unwrap();
+        let server = server
+            .with_local_path("/internal")
+            .with_advertise_url("https://proxy.example/orders");
+        assert_eq!(server.url(), "https://proxy.example/orders");
+        let task = tokio::spawn(async move { server.await });
+        for (path, status) in [("/internal", 200), ("/orders", 404)] {
+            assert_eq!(
+                http.post(bound.join(path).unwrap())
+                    .body("topic=t&content=x")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                status
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn webhook_limit_counts_encoded_bytes_before_dispatch() {
         let (client, _, runtime) = mock_runtime(0, 0).await;
         let address = "127.0.0.1:0".parse().unwrap();
@@ -506,7 +547,9 @@ mod tests {
         let consumer = client
             .consumer(
                 ConsumerOptions::new("group"),
-                WebhookOptions::new(address).with_max_body_bytes(form.len()),
+                WebhookOptions::new(address)
+                    .with_local_path("/orders")
+                    .with_max_body_bytes(form.len()),
                 [Subscription::new("orders")],
                 crate::webhook::notification_handler(move |msg| {
                     let tx = tx.clone();
@@ -519,6 +562,7 @@ mod tests {
             .await
             .unwrap();
         let url = consumer.webhook_url();
+        assert!(url.ends_with("/orders"));
         assert_eq!(post(url).await.unwrap().status(), 200);
         let message = rx.try_recv().unwrap();
         assert_eq!(message.as_event_mesh().unwrap().content(), content);

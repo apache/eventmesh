@@ -40,13 +40,14 @@ use super::dispatcher::RpcDispatcher;
 use super::driver::{DriverChannels, IoExitReason, SocketDriver};
 use super::{deadline_after, DeliveryFailure, InboundQueue};
 
-/// A successful HELLO permits replay. Only the following LISTEN confirms
-/// that a consumer's subscriptions are ready on this particular socket.
+/// LISTEN precedes subscription replay. A socket is ready for user changes
+/// and a fresh retry budget only after the last replay response.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SocketPhase {
     Disconnected,
     Connected,
-    Listening,
+    Replaying(usize),
+    Ready,
 }
 
 #[derive(Debug)]
@@ -154,9 +155,9 @@ impl ConnectionSupervisor {
             let delivery_failure = {
                 let mut state = self.state.lock().await;
                 // HELLO restores a producer immediately. A consumer can lose
-                // any number of sockets between HELLO and the replayed LISTEN.
-                // All of them belong to the same recovery until LISTEN succeeds.
-                if self.user_agent.purpose == "pub" || state.phase == SocketPhase::Listening {
+                // any number of sockets between HELLO and the final replay ACK.
+                // All of them belong to the same recovery until then.
+                if self.user_agent.purpose == "pub" || state.phase == SocketPhase::Ready {
                     attempt = 0;
                     backoff = reconnect.initial_backoff();
                     failure = None;

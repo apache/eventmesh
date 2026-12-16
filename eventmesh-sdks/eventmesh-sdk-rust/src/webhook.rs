@@ -21,7 +21,10 @@
 pub use crate::{notification_handler, NotificationHandler};
 
 #[cfg(feature = "http-server")]
-pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(feature = "http-server")]
+const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
 
 /// Network settings for an SDK-managed HTTP webhook consumer.
 #[cfg(feature = "http-server")]
@@ -29,6 +32,7 @@ pub(crate) const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub struct WebhookOptions {
     bind_addr: std::net::SocketAddr,
     advertise_url: Option<String>,
+    local_path: Option<String>,
     pub(crate) max_body_bytes: usize,
 }
 
@@ -39,6 +43,7 @@ impl WebhookOptions {
         Self {
             bind_addr,
             advertise_url: None,
+            local_path: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
@@ -48,8 +53,18 @@ impl WebhookOptions {
     /// This is normally required when binding to `0.0.0.0` or when EventMesh
     /// runs in a container or on another host. Use an absolute HTTP(S) URL
     /// with a reachable host and an optional port in `1..=65535`.
+    /// The server listens on the advertised path unless you override it
+    /// with [`Self::with_local_path`] for a rewriting proxy.
     pub fn with_advertise_url(mut self, url: impl Into<String>) -> Self {
         self.advertise_url = Some(url.into());
+        self
+    }
+
+    /// Listen on this literal path (for example `/internal/orders`).
+    /// Without an advertised URL, the SDK registers this path on the bound
+    /// address. The default without either option is `/eventmesh/callback`.
+    pub fn with_local_path(mut self, path: impl Into<String>) -> Self {
+        self.local_path = Some(path.into());
         self
     }
 
@@ -65,12 +80,41 @@ impl WebhookOptions {
         self.bind_addr
     }
 
-    pub(crate) fn advertise_url(&self) -> Option<&str> {
-        self.advertise_url.as_deref()
+    pub(crate) fn url(&self, addr: std::net::SocketAddr) -> String {
+        self.advertise_url.clone().unwrap_or_else(|| {
+            let path = self.local_path.as_deref().unwrap_or(DEFAULT_WEBHOOK_PATH);
+            format!("http://{addr}{path}")
+        })
+    }
+
+    pub(crate) fn route(&self) -> crate::Result<String> {
+        let path = match (&self.local_path, &self.advertise_url) {
+            (Some(path), _) => path.clone(),
+            (None, Some(url)) => url
+                .parse::<http::Uri>()
+                .map_err(|_| crate::Error::Config("invalid advertised webhook URL".into()))?
+                .path()
+                .to_owned(),
+            (None, None) => DEFAULT_WEBHOOK_PATH.to_owned(),
+        };
+        // The callback is one literal route. Never pass patterns or invalid
+        // paths to axum, which can panic during route construction.
+        if !path.starts_with('/')
+            || path.contains(['?', '#', '{', '}'])
+            || path.parse::<http::uri::PathAndQuery>().is_err()
+            || path
+                .split('/')
+                .any(|segment| segment.starts_with([':', '*']))
+        {
+            return Err(crate::Error::Config(
+                "webhook requires a literal absolute path".into(),
+            ));
+        }
+        Ok(path)
     }
 
     pub(crate) fn validate(&self) -> crate::Result<()> {
-        if let Some(url) = self.advertise_url() {
+        if let Some(url) = &self.advertise_url {
             validate_webhook_url(url)?;
         } else if self.bind_addr.ip().is_unspecified() {
             return Err(crate::Error::Config(
@@ -78,7 +122,7 @@ impl WebhookOptions {
                     .into(),
             ));
         }
-        Ok(())
+        self.route().map(|_| ())
     }
 }
 
@@ -197,6 +241,26 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn local_path_is_literal_and_overrides_the_advertised_route() {
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        for path in [
+            "relative", "/{id}", "/:id", "/a/*path", "/a?b", "/a#b", "/a b",
+        ] {
+            assert!(
+                WebhookOptions::new(addr)
+                    .with_local_path(path)
+                    .validate()
+                    .is_err(),
+                "{path}"
+            );
+        }
+        let options = WebhookOptions::new(addr).with_local_path("/orders");
+        assert_eq!(options.url(addr), "http://127.0.0.1:8080/orders");
+        assert_eq!(options.route().unwrap(), "/orders");
     }
 
     #[cfg(feature = "http-server")]

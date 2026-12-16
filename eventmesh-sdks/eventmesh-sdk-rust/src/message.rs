@@ -26,7 +26,7 @@
 //! Native messages expose business properties separately from their read-only
 //! [`DeliveryContext`]. Publishers ignore that context; consumers use the
 //! original request context to correlate replies automatically. CloudEvents
-//! keep their standard attributes and extensions.
+//! keep their standard attributes and business extensions. Decoders discard `passwd` and `token`.
 
 #[cfg(feature = "cloud_events")]
 use crate::error::Error;
@@ -61,9 +61,9 @@ pub enum Message {
     EventMesh(EventMeshMessage),
     /// A native CloudEvent.
     ///
-    /// Incoming events retain their extensions. A new operation removes
+    /// Incoming events omit `passwd` and `token`. A new operation removes
     /// transport and storage metadata, including the RocketMQ controls
-    /// `delay` and `tran99msg`, even on locally built events. Blank
+    /// `delay`, `tran99msg` and `wait`, even on locally built events. Blank
     /// `seqnum` and `bizseqno` aliases are omitted from the outgoing copy.
     /// Replies restore routing from the current request.
     #[cfg(feature = "cloud_events")]

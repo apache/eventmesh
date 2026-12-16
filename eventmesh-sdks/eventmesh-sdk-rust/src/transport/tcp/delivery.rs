@@ -22,25 +22,13 @@ use std::panic::AssertUnwindSafe;
 use futures::FutureExt;
 
 use super::connection::{DeliveryFailure, InboundPackage, TcpConnection};
-use super::frame::{Command, Package};
+use super::frame::Command;
 use super::message;
 use crate::error::{Error, Result};
 use crate::handler::{check_handler, Handlers};
 use crate::message::Message;
 use crate::transport::metadata::SEQNUM_FIRST;
 use crate::{DeliveryType, NotificationHandler, RequestHandler};
-
-pub(crate) fn encode_reply(message: &Message) -> Result<Package> {
-    match message {
-        Message::EventMesh(message) => {
-            message::build_message_package(message, Command::ResponseToServer)
-        }
-        #[cfg(feature = "cloud_events")]
-        Message::CloudEvent(event) => {
-            message::build_cloud_event_package(event, Command::ResponseToServer)
-        }
-    }
-}
 
 /// Retain the request route while the handler owns the message. The payload
 /// can be several MiB and is never needed to construct a reply.
@@ -242,7 +230,18 @@ pub(super) async fn dispatch(
     let reply = match reply {
         Some((mut reply, request)) => {
             inherit_request_metadata(&mut reply, request)?;
-            Some(encode_reply(&reply)?)
+            // A new socket cannot make an oversized reply acceptable. Report
+            // this through join() before writing either the reply or its ACK.
+            let package = message::encode_outbound(
+                &reply,
+                Command::ResponseToServer,
+                connection.max_event_size(),
+            )
+            .map_err(|error| match error {
+                Error::InvalidArgument(_) => DeliveryFailure::InvalidReply(error),
+                _ => DeliveryFailure::Processing(error),
+            })?;
+            Some(package)
         }
         None => None,
     };
@@ -288,7 +287,7 @@ mod tests {
         ] {
             let mut reply = Message::CloudEvent(event.clone());
             inherit_request_metadata(&mut reply, (&original).into()).unwrap();
-            let wire = encode_reply(&reply).unwrap();
+            let wire = message::encode_outbound(&reply, Command::ResponseToServer, None).unwrap();
             let decoded = message::parse_cloud_event(&wire.body).unwrap();
             assert_eq!(decoded.subject(), Some("orders"));
             assert_eq!(decoded.data(), event.data());
@@ -375,7 +374,7 @@ mod tests {
         let mut reply = Message::EventMesh(native);
 
         inherit_request_metadata(&mut reply, (&Message::CloudEvent(request)).into()).unwrap();
-        let wire = encode_reply(&reply).unwrap();
+        let wire = message::encode_outbound(&reply, Command::ResponseToServer, None).unwrap();
         let decoded = message::parse_message(&wire.body).unwrap();
         assert_eq!(
             decoded.delivery_context().unwrap().attribute("msgtype"),

@@ -24,12 +24,13 @@
 //!
 //! See [`crate::tcp`] for the public client and consumer API.
 
+use std::collections::{HashSet, VecDeque};
 #[cfg(test)]
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Mutex};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -41,11 +42,13 @@ use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
 use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
-use crate::transport::task::BackgroundTask;
-use crate::transport::tcp::connection::{DeliveryFailure, InboundQueue, TcpConnection};
+use crate::transport::task::{combine_cleanup_results, BackgroundTask};
+use crate::transport::tcp::connection::{
+    DeliveryFailure, InboundPackage, InboundQueue, TcpConnection, CHANNEL_CAPACITY,
+};
 use crate::transport::tcp::delivery::dispatch;
 #[cfg(test)]
-use crate::transport::tcp::delivery::{encode_reply, inherit_request_metadata};
+use crate::transport::tcp::delivery::inherit_request_metadata;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
 use crate::{NotificationHandler, RequestHandler};
@@ -56,7 +59,7 @@ use crate::{NotificationHandler, RequestHandler};
 /// [`crate::tcp::TcpClient::request_consumer`] for requests, or
 /// [`crate::tcp::TcpClient::consumer_with_requests`] for both.
 ///
-/// After reconnect, subscription changes resume when replay and LISTEN succeed.
+/// After reconnect, subscription changes resume when LISTEN and replay succeed.
 /// The background tasks are stopped when the consumer is dropped or explicitly
 /// via [`shutdown`](Self::shutdown) / [`join`](Self::join).
 ///
@@ -76,6 +79,7 @@ pub struct TcpConsumer {
     conn: Arc<TcpConnection>,
     shutdown: CancellationToken,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
+    pending: watch::Sender<Pending>,
     only: Option<DeliveryType>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
 }
@@ -86,8 +90,8 @@ impl TcpConsumer {
     ///
     /// The reconnect policy from the config controls automatic reconnection
     /// after I/O failures or failed deliveries (enabled by default). After a
-    /// successful reconnect, the receive loop automatically replays all
-    /// subscriptions and re-issues `LISTEN_REQUEST`.
+    /// successful reconnect, the receive loop sends `LISTEN_REQUEST` before
+    /// replaying the confirmed subscriptions.
     pub(crate) async fn connect(
         config: TcpConfig,
         options: &ConsumerOptions,
@@ -99,6 +103,7 @@ impl TcpConsumer {
 
         let shutdown = CancellationToken::new();
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
+        let pending = watch::Sender::new(Pending::None);
 
         // Send LISTEN_REQUEST and verify it succeeds.
         conn.control(message::listen()).await?;
@@ -124,6 +129,7 @@ impl TcpConsumer {
             reconnect_rx,
             handlers,
             Arc::clone(&subscriptions),
+            pending.clone(),
             shutdown.clone(),
         );
 
@@ -131,6 +137,7 @@ impl TcpConsumer {
             conn,
             shutdown,
             subscriptions,
+            pending,
             only,
             driver_handle: Mutex::new(BackgroundTask::new(driver_handle)),
         })
@@ -140,13 +147,15 @@ impl TcpConsumer {
     ///
     /// Repeating the same subscription is idempotent. Changing an active
     /// topic's mode or delivery type requires [`Self::unsubscribe_all`] first.
+    /// Existing topics continue receiving deliveries while a new topic waits
+    /// for confirmation. Early pushes on the new topic wait for its response.
     /// Coordinate with every other session in the group. Runtime keeps the
     /// original settings until the last session leaves that topic.
     /// TCP broadcasts cannot be synchronous. A delivery type with no matching
     /// handler is rejected before sending the request. If a queued change is rejected,
     /// times out or is cancelled, its session closes. Reconnection restores
     /// only confirmed subscriptions. A call during reconnect can return
-    /// [`Error::ChannelClosed`] until replay and LISTEN succeed on the new socket.
+    /// [`Error::ChannelClosed`] until LISTEN and replay succeed on the new socket.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         subscription.validate()?;
         let mut subscriptions = self.subscriptions.lock().await;
@@ -165,7 +174,7 @@ impl TcpConsumer {
             .find(|item| item.topic == subscription.topic)
         {
             return if existing == &subscription {
-                self.conn.listening_generation().await.map(|_| ())
+                self.conn.ready_generation().await.map(|_| ())
             } else {
                 Err(Error::Unsupported(
                     "cannot change an active TCP subscription without unsubscribe_all".into(),
@@ -173,6 +182,10 @@ impl TcpConsumer {
             };
         }
         let package = message::subscribe(std::slice::from_ref(&subscription));
+        let _change = PendingChange::start(
+            &self.pending,
+            Pending::Topics(HashSet::from([subscription.topic.clone()])),
+        );
         self.conn.control(package).await?;
         subscriptions.push(subscription);
         Ok(())
@@ -184,7 +197,7 @@ impl TcpConsumer {
     /// session. Failed requests keep local subscriptions available for replay.
     /// Rejection, timeout or cancellation of a queued request closes that
     /// session and applies the configured reconnect policy.
-    /// A call during reconnect can return [`Error::ChannelClosed`] before LISTEN.
+    /// A call during reconnect can return [`Error::ChannelClosed`] before replay starts.
     pub async fn unsubscribe_all(&self) -> Result<()> {
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
@@ -193,6 +206,7 @@ impl TcpConsumer {
                 "TCP consumer has no active subscriptions".into(),
             ));
         }
+        let _change = PendingChange::start(&self.pending, Pending::All);
         self.conn.control(message::unsubscribe()).await?;
         subscriptions.clear();
         Ok(())
@@ -222,9 +236,10 @@ impl TcpConsumer {
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
     /// malformed push. A delivery with no matching handler returns
-    /// [`Error::Unsupported`]. Application errors wrapped with [`Error::handler`]
-    /// retain their source. Only a successful LISTEN after subscription replay
-    /// clears the failed socket's error and resets the retry budget.
+    /// [`Error::Unsupported`]. A reply exceeding the configured event size
+    /// limit returns [`Error::InvalidArgument`]. Application errors wrapped with [`Error::handler`]
+    /// retain their source. Only a successful LISTEN and complete subscription replay
+    /// clear the failed socket's error and reset the retry budget.
     /// A rejected or timed-out subscription or LISTEN replay returns
     /// [`Error::TcpReplay`] with the [`TcpReplayOperation`] and underlying error.
     /// Concurrent driver and connection failures are both available in
@@ -256,20 +271,27 @@ impl Drop for TcpConsumer {
 /// Spawn the receive loop as a background task.
 ///
 /// Dispatches deliveries to the matching handler and sends ACKs / replies.
-/// On reconnect, replays all subscriptions and re-issues `LISTEN_REQUEST`.
+/// On reconnect, sends LISTEN and replays the confirmed subscriptions.
 /// Channel closure signals that the connection task has ended. Its result
 /// carries the reason, including redirects and exhausted reconnects.
 fn spawn_driver(
     conn: Arc<TcpConnection>,
     inbound_rx: Arc<InboundQueue>,
-    mut reconnect_rx: tokio::sync::watch::Receiver<u64>,
+    mut reconnect_rx: watch::Receiver<u64>,
     handlers: Handlers<impl NotificationHandler, impl RequestHandler>,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
+    pending: watch::Sender<Pending>,
     shutdown: CancellationToken,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let mut recovering_generation = None;
-        let result = loop {
+        let mut replays = JoinSet::new();
+        let mut inbox = ConsumerInbox {
+            inbound_rx,
+            pending: pending.subscribe(),
+            deferred: VecDeque::new(),
+        };
+        let mut result = loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
@@ -277,54 +299,56 @@ fn spawn_driver(
                     break Ok(());
                 }
 
-                // Reconnect event: the connection task has re-established
-                // the TCP session. Replay all subscriptions + LISTEN.
-                event = reconnect_rx.changed() => {
-                    if event.is_err() {
-                        break Ok(());
-                    }
-                    let generation = *reconnect_rx.borrow_and_update();
-                    if recovering_generation.is_some_and(|minimum| generation < minimum) {
-                        continue;
-                    }
-                    if !conn.is_generation_active(generation).await {
-                        continue;
-                    }
-                    info!("connection reconnected, replaying subscriptions");
-                    // Hold the subscription lock through replay and LISTEN.
-                    // Shutdown must interrupt both lock acquisition and I/O.
-                    let replay = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break Ok(()),
-                        result = replay_subscriptions(&conn, &subscriptions, generation) => result,
-                    };
-                    match replay {
-                        Ok(()) => recovering_generation = None,
-                        // A retired socket drops its pending RPCs. The supervisor
-                        // owns recovery and the original failure (e.g. a rejected
-                        // heartbeat). Wait for the next HELLO or its terminal result.
-                        Err(Error::TcpReplay { source, .. })
-                            if matches!(*source, Error::ChannelClosed(_))
-                                && !conn.is_generation_active(generation).await =>
-                        {
-                            recovering_generation = Some(generation.wrapping_add(1));
-                        }
+                // A replay must keep progressing even when the current handler
+                // is slow or wants to change its own subscriptions.
+                Some(result) = replays.join_next() => {
+                    match replay_outcome(result, &conn).await {
+                        Ok(Some(next)) => recovering_generation = Some(next),
+                        Ok(None) => {}
                         Err(error) => break Err(error),
                     }
                 }
 
-                // Inbound message from the server.
-                pkg = inbound_rx.recv(), if recovering_generation.is_none() => {
-                    let Some(delivery) = pkg else { break Ok(()) };
-                    // Runtime can push a message before confirming SUBSCRIBE.
-                    // Wait for the mutation to commit or invalidate its socket
-                    // before dispatch checks the generation. Never hold the
-                    // lock while invoking application code.
-                    tokio::select! {
+                event = reconnect_rx.changed(), if replays.is_empty() => {
+                    if event.is_err() {
+                        break Ok(());
+                    }
+                    let generation = *reconnect_rx.borrow_and_update();
+                    if recovering_generation.is_some_and(|minimum| generation < minimum)
+                        || !conn.is_generation_active(generation).await
+                    {
+                        continue;
+                    }
+                    info!("connection reconnected, replaying subscriptions");
+                    let confirmed = tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => break Ok(()),
-                        guard = subscriptions.lock() => drop(guard),
-                    }
+                        guard = subscriptions.clone().lock_owned() => guard,
+                    };
+                    inbox.deferred.retain(|(_, push)| push.generation == generation);
+                    pending.send_replace(Pending::All);
+                    recovering_generation = None;
+                    let conn = conn.clone();
+                    let pending = pending.clone();
+                    let shutdown = shutdown.clone();
+                    replays.spawn(async move {
+                        // A handler may be waiting to acquire the control lock.
+                        // Release it on shutdown even before that handler returns.
+                        let result = tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return (generation, Ok(())),
+                            result = replay_subscriptions(&conn, &confirmed, generation, &pending) => result,
+                        };
+                        if result.is_ok() {
+                            pending.send_replace(Pending::None);
+                        }
+                        (generation, result)
+                    });
+                }
+
+                // The supervisor closes both channels on exit. Observe closure
+                // through reconnect_rx so an in-flight replay can report errors.
+                Some(delivery) = inbox.recv(), if recovering_generation.is_none() => {
                     let ack = match delivery.package.header.cmd {
                         Command::RequestToClient => Command::RequestToClientAck,
                         Command::AsyncMessageToClient => Command::AsyncMessageToClientAck,
@@ -335,9 +359,9 @@ fn spawn_driver(
                         }
                     };
                     if let Err(error) = dispatch(&delivery, &conn, &handlers, ack).await {
-                        // Runtime keeps the group's first topic settings. A replay
-                        // cannot add the callback missing from this consumer.
-                        if let DeliveryFailure::MissingHandler(error) = error {
+                        // Replaying cannot add a missing callback or change the
+                        // configured size limit for an oversized reply.
+                        if let DeliveryFailure::MissingHandler(error) | DeliveryFailure::InvalidReply(error) = error {
                             if conn.is_generation_active(delivery.generation).await {
                                 break Err(error);
                             }
@@ -353,20 +377,132 @@ fn spawn_driver(
             }
         };
 
-        conn.shutdown().await;
         shutdown.cancel();
+        // Replay selects on shutdown, so a pending RPC is interrupted. Drain
+        // its result instead of discarding a rejection that arrived while a
+        // handler was running.
+        while let Some(replay) = replays.join_next().await {
+            let replay = replay_outcome(replay, &conn).await.map(|_| ());
+            result = combine_cleanup_results(result, replay);
+        }
+        conn.shutdown().await;
         result
     })
+}
+
+/// A retired socket drops its pending RPC. The supervisor owns the original
+/// error and the next attempt, even if shutdown races with the replay.
+async fn replay_outcome(
+    task: std::result::Result<(u64, Result<()>), JoinError>,
+    conn: &TcpConnection,
+) -> Result<Option<u64>> {
+    let (generation, result) =
+        task.map_err(|_| Error::ChannelClosed("TCP replay task failed".into()))?;
+    match result {
+        Ok(()) => Ok(None),
+        Err(Error::TcpReplay { source, .. })
+            if matches!(*source, Error::ChannelClosed(_))
+                && !conn.is_generation_active(generation).await =>
+        {
+            Ok(Some(generation.wrapping_add(1)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The mutation mutex serializes changes. The receiver only needs to know
+/// which topics still lack confirmation on the current socket.
+enum Pending {
+    None,
+    All,
+    Topics(HashSet<String>),
+}
+
+impl Pending {
+    fn blocks(&self, topic: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Topics(topics) => topics.contains(topic),
+        }
+    }
+}
+
+/// Dropping a queued mutation retires its socket before lifting the gate.
+/// Dispatch checks that generation again before invoking an application.
+struct PendingChange<'a>(&'a watch::Sender<Pending>);
+
+impl<'a> PendingChange<'a> {
+    fn start(sender: &'a watch::Sender<Pending>, change: Pending) -> Self {
+        sender.send_replace(change);
+        Self(sender)
+    }
+}
+
+impl Drop for PendingChange<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(Pending::None);
+    }
+}
+
+struct ConsumerInbox {
+    inbound_rx: Arc<InboundQueue>,
+    pending: watch::Receiver<Pending>,
+    deferred: VecDeque<(String, InboundPackage)>,
+}
+
+impl ConsumerInbox {
+    /// Keep FIFO within each topic, but let a confirmed topic bypass early
+    /// pushes for a pending one. At capacity, leave backpressure to the
+    /// bounded socket inbox, whose overflow retires the current generation.
+    async fn recv(&mut self) -> Option<InboundPackage> {
+        loop {
+            {
+                let pending = self.pending.borrow_and_update();
+                if let Some(index) = self
+                    .deferred
+                    .iter()
+                    .position(|(topic, _)| !pending.blocks(topic))
+                {
+                    return self.deferred.remove(index).map(|(_, delivery)| delivery);
+                }
+            }
+            let delivery = tokio::select! {
+                _ = self.pending.changed(), if !self.deferred.is_empty() => continue,
+                delivery = self.inbound_rx.recv(), if self.deferred.len() < CHANNEL_CAPACITY => delivery?,
+            };
+            if self.deferred.is_empty() && matches!(*self.pending.borrow(), Pending::None) {
+                return Some(delivery);
+            }
+            // A confirmation may have arrived at the same time as this push.
+            // Consider the older pushes first, even if the gate is now open.
+            // Leave malformed or unroutable frames to the normal decoder.
+            let topic = message::delivery_topic(&delivery.package).unwrap_or_default();
+            self.deferred.push_back((topic, delivery));
+        }
+    }
 }
 
 /// Replay a single generation under the same control lock as subscription RPCs.
 async fn replay_subscriptions(
     conn: &TcpConnection,
-    subscriptions: &Mutex<Vec<Subscription>>,
+    subscriptions: &[Subscription],
     generation: u64,
+    pending: &watch::Sender<Pending>,
 ) -> Result<()> {
-    let subscriptions = subscriptions.lock().await;
-    for item in subscriptions.iter() {
+    conn.replay_listen(generation, subscriptions.len())
+        .await
+        .map_err(|source| Error::TcpReplay {
+            operation: TcpReplayOperation::Listen,
+            source: Box::new(source),
+        })?;
+    pending.send_replace(Pending::Topics(
+        subscriptions
+            .iter()
+            .map(|item| item.topic.clone())
+            .collect(),
+    ));
+    for item in subscriptions {
         let package = message::subscribe(std::slice::from_ref(item));
         conn.replay_control(package, generation)
             .await
@@ -376,13 +512,13 @@ async fn replay_subscriptions(
                 },
                 source: Box::new(source),
             })?;
+        pending.send_modify(|gate| {
+            if let Pending::Topics(topics) = gate {
+                topics.remove(&item.topic);
+            }
+        });
     }
-    conn.replay_control(message::listen(), generation)
-        .await
-        .map_err(|source| Error::TcpReplay {
-            operation: TcpReplayOperation::Listen,
-            source: Box::new(source),
-        })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -669,6 +805,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut second = Framed::new(stream, TcpCodec::new());
             confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
             for expected in subscriptions {
                 let replay = confirm_request(
                     &mut second,
@@ -681,8 +818,6 @@ mod tests {
                 };
                 assert_eq!(serde_json::to_value(subscription).unwrap(), expected);
             }
-            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
-
             // Simulate Runtime redelivery only after the new session is ready.
             second.send(delivery).await.unwrap();
             let reply = second.next().await.unwrap().unwrap();
@@ -845,12 +980,6 @@ mod tests {
             reconnected_tx.send(()).unwrap();
             // The late failure belongs to the retired socket. It must neither
             // close this healthy replacement nor ACK the old delivery here.
-            confirm_request(
-                &mut second,
-                Command::SubscribeRequest,
-                Command::SubscribeResponse,
-            )
-            .await;
             let listen = second.next().await.unwrap().unwrap();
             assert_eq!(listen.header.cmd, Command::ListenRequest);
             // Runtime may push on the replacement before confirming LISTEN.
@@ -862,6 +991,12 @@ mod tests {
                 .send(message::ack(Command::ListenResponse, &listen))
                 .await
                 .unwrap();
+            confirm_request(
+                &mut second,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse,
+            )
+            .await;
             let ack = second.next().await.unwrap().unwrap();
             assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
             assert_eq!(ack.header.seq, fresh.header.seq);
@@ -1212,6 +1347,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listen_with_unconfirmed_subscriptions_does_not_reset_the_retry_budget() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, listener, mut first) =
+                heartbeat_session(short_reconnect_policy().with_max_retries(1)).await;
+            let (subscribed, _) = tokio::join!(
+                consumer.subscribe(Subscription::new("orders")),
+                confirm_request(&mut first, Command::SubscribeRequest, Command::SubscribeResponse),
+            );
+            subscribed.unwrap();
+            let seq = next_heartbeat(&mut first).await;
+            reject_heartbeat(&mut first, seq).await;
+
+            let mut second = accept_consumer(&listener).await;
+            let replay = second.next().await.unwrap().unwrap();
+            assert_eq!(replay.header.cmd, Command::SubscribeRequest);
+            drop(second);
+            tokio::select! {
+                result = consumer.join() => assert!(matches!(result,
+                    Err(Error::Server { code: 1, message }) if message == "heartbeat rejected"
+                )),
+                _ = listener.accept() => panic!("unexpected retry before the final subscription ACK"),
+            }
+        }).await.expect("partial replay must consume the last attempt");
+    }
+
+    #[tokio::test]
     async fn successful_listen_restores_the_retry_budget() {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (consumer, listener, mut socket) =
@@ -1262,6 +1423,9 @@ mod tests {
         drop(first);
         let mut second = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
         confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+        if command == Command::SubscribeRequest {
+            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
+        }
         let replay = second.next().await.unwrap().unwrap();
         assert_eq!(replay.header.cmd, command);
         // Leave the replay RPC pending when the heartbeat retires its socket.
@@ -1283,8 +1447,8 @@ mod tests {
             let mut third = Framed::new(socket, TcpCodec::new());
             for (request, response) in [
                 (Command::HelloRequest, Command::HelloResponse),
-                (Command::SubscribeRequest, Command::SubscribeResponse),
                 (Command::ListenRequest, Command::ListenResponse),
+                (Command::SubscribeRequest, Command::SubscribeResponse),
             ] {
                 confirm_request(&mut third, request, response).await;
             }
@@ -1782,7 +1946,8 @@ mod tests {
         .unwrap();
         let mut reply = Message::from(reply);
         inherit_request_metadata(&mut reply, (&Message::from(request)).into()).unwrap();
-        let pkg = encode_reply(&reply).expect("encode reply");
+        let pkg = message::encode_outbound(&reply, Command::ResponseToServer, None)
+            .expect("encode reply");
         let encoded = message::parse_message(&pkg.body).expect("decode reply");
 
         assert_eq!(encoded.ttl_millis(), Some(4000));
@@ -1830,6 +1995,86 @@ mod tests {
         Cancel,
         Timeout,
         Rejected,
+    }
+
+    #[tokio::test]
+    async fn confirmed_topics_progress_during_subscribe_and_replay_without_reordering() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::tcp::TcpClient::new(
+            TcpConfig::new(endpoint).with_reconnect(short_reconnect_policy()),
+        )
+        .unwrap();
+        let (seen, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+        let notify = move |message: Message| {
+            seen.send(message.into_event_mesh().unwrap().content().to_string())
+                .unwrap();
+            async { Ok(()) }
+        };
+        let push = |topic, content| {
+            message::build_message_package(
+                &EventMeshMessage::new(topic, content).unwrap(),
+                Command::AsyncMessageToClient,
+            )
+            .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, mut socket) = tokio::join!(
+                client.consumer(ConsumerOptions::new("g"), notify),
+                accept_consumer(&listener),
+            );
+            let consumer = consumer.unwrap();
+            for replay in [false, true] {
+                if replay {
+                    drop(socket);
+                    socket = accept_consumer(&listener).await;
+                }
+                let subscribe = async {
+                    if !replay {
+                        for topic in ["confirmed", "pending"] {
+                            consumer.subscribe(Subscription::new(topic)).await.unwrap();
+                        }
+                    }
+                };
+                let serve = async {
+                    confirm_request(
+                        &mut socket,
+                        Command::SubscribeRequest,
+                        Command::SubscribeResponse,
+                    )
+                    .await;
+                    let pending = socket.next().await.unwrap().unwrap();
+                    assert_eq!(pending.header.cmd, Command::SubscribeRequest);
+                    let early = push("pending", "early");
+                    let active = push("confirmed", "active");
+                    let next = push("pending", "next");
+                    socket.feed(early.clone()).await.unwrap();
+                    socket.send(active.clone()).await.unwrap();
+                    let ack = socket.next().await.unwrap().unwrap();
+                    assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+                    assert_eq!(ack.header.seq, active.header.seq);
+                    assert_eq!(deliveries.try_recv().unwrap(), "active");
+                    assert!(deliveries.try_recv().is_err());
+                    socket
+                        .feed(message::ack(Command::SubscribeResponse, &pending))
+                        .await
+                        .unwrap();
+                    socket.send(next.clone()).await.unwrap();
+                    for expected in [early, next] {
+                        let ack = socket.next().await.unwrap().unwrap();
+                        assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+                        assert_eq!(ack.header.seq, expected.header.seq);
+                    }
+                    assert_eq!(deliveries.try_recv().unwrap(), "early");
+                    assert_eq!(deliveries.try_recv().unwrap(), "next");
+                };
+                tokio::join!(subscribe, serve);
+            }
+            consumer.shutdown();
+            consumer.join().await.unwrap();
+        })
+        .await
+        .expect("a pending topic cannot hold up confirmed deliveries");
     }
 
     #[tokio::test]
@@ -1903,6 +2148,15 @@ mod tests {
                 .unwrap()
             };
             first.send(push("pending", "stale")).await.unwrap();
+            if command == Command::SubscribeRequest {
+                // A pending topic must not block an unrelated, confirmed one,
+                // even if its own early delivery reached the inbox first.
+                let active = push("confirmed", "active");
+                first.send(active.clone()).await.unwrap();
+                let ack = first.next().await.unwrap().unwrap();
+                assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+                assert_eq!(ack.header.seq, active.header.seq);
+            }
             // The driver can only answer this control frame after it has
             // queued the preceding delivery.
             first
@@ -1934,6 +2188,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut second = Framed::new(stream, TcpCodec::new());
             confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
+            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
             let replay = confirm_request(
                 &mut second,
                 Command::SubscribeRequest,
@@ -1944,7 +2199,6 @@ mod tests {
                 panic!("missing subscription")
             };
             assert_eq!(replay.topic_list, [Subscription::new("confirmed")]);
-            confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse).await;
             let fresh = push("confirmed", "fresh");
             second.send(fresh.clone()).await.unwrap();
             let ack = second.next().await.unwrap().unwrap();
@@ -2001,6 +2255,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        if command == Command::SubscribeRequest {
+            assert_eq!(deliveries.try_recv().unwrap(), "active");
+        }
         if reconnect {
             assert_eq!(deliveries.try_recv().unwrap(), "fresh");
             consumer.shutdown();
@@ -2217,6 +2474,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_preserves_replay_rejection_while_an_active_handler_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::tcp::TcpClient::new(
+            TcpConfig::new(endpoint).with_reconnect(short_reconnect_policy()),
+        )
+        .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let notify = {
+            let started = started.clone();
+            let release = release.clone();
+            move |_: Message| {
+                started.notify_one();
+                let release = release.clone();
+                async move {
+                    release.notified().await;
+                    Ok(())
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (consumer, mut first) = tokio::join!(
+                client.consumer(ConsumerOptions::new("g"), notify),
+                accept_consumer(&listener),
+            );
+            let consumer = consumer.unwrap();
+            for topic in ["active", "pending"] {
+                let (result, _) = tokio::join!(
+                    consumer.subscribe(Subscription::new(topic)),
+                    confirm_request(
+                        &mut first,
+                        Command::SubscribeRequest,
+                        Command::SubscribeResponse
+                    ),
+                );
+                result.unwrap();
+            }
+            drop(first);
+
+            let mut second = accept_consumer(&listener).await;
+            confirm_request(
+                &mut second,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse,
+            )
+            .await;
+            let pending = second.next().await.unwrap().unwrap();
+            assert_eq!(pending.header.cmd, Command::SubscribeRequest);
+            let push = message::build_message_package(
+                &EventMeshMessage::new("active", "payload").unwrap(),
+                Command::AsyncMessageToClient,
+            )
+            .unwrap();
+            second.send(push).await.unwrap();
+            started.notified().await;
+            let mut rejection = message::ack(Command::SubscribeResponse, &pending);
+            rejection.header.code = 17;
+            second.send(rejection).await.unwrap();
+            // The replay owns this lock until it has observed the rejection.
+            drop(consumer.subscriptions.lock().await);
+            consumer.shutdown();
+            release.notify_one();
+
+            let ack = second.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+            let err = consumer.join().await.unwrap_err();
+            let Error::TcpReplay { operation, source } = err else {
+                panic!("expected replay failure, got {err:?}");
+            };
+            assert_eq!(
+                operation,
+                TcpReplayOperation::Subscribe {
+                    topic: "pending".into()
+                }
+            );
+            assert!(matches!(*source, Error::Server { code: 17, .. }));
+        })
+        .await
+        .expect("shutdown must finish after the handler is released");
+    }
+
+    #[tokio::test]
     async fn rejected_reconnect_replay_stops_the_consumer() {
         for (rejected, expected_operation) in [
             (
@@ -2246,14 +2586,10 @@ mod tests {
                 let mut second = Framed::new(stream, TcpCodec::new());
                 confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
                 let response = if rejected == Command::ListenRequest {
-                    confirm_request(
-                        &mut second,
-                        Command::SubscribeRequest,
-                        Command::SubscribeResponse,
-                    )
-                    .await;
                     Command::ListenResponse
                 } else {
+                    confirm_request(&mut second, Command::ListenRequest, Command::ListenResponse)
+                        .await;
                     Command::SubscribeResponse
                 };
                 let replay = second.next().await.unwrap().unwrap();

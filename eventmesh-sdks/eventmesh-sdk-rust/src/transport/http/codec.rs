@@ -166,7 +166,8 @@ pub struct PushMessageRequestBody {
     /// Optional destination topic.
     #[serde(default)]
     pub topic: Option<String>,
-    /// JSON-encoded `Map<String,String>` of extension attributes.
+    /// Raw JSON-encoded `Map<String,String>` of extension attributes.
+    /// May include credentials. Use [`Self::to_message`] for filtered metadata.
     #[serde(default, rename = "extFields")]
     pub extfields: Option<String>,
 }
@@ -188,6 +189,7 @@ impl PushMessageRequestBody {
     /// treated as a native EventMesh message. This is the same decoder used
     /// by the built-in webhook server.
     ///
+    /// Both dialects discard `passwd` and `token` from the decoded message.
     /// Native messages retain Runtime instance headers (`eventmeshcluster`,
     /// `eventmeship`, `eventmeshenv` and `eventmeshidc`) in
     /// [delivery context](EventMeshMessage::delivery_context). Properties
@@ -356,7 +358,7 @@ fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
     if let Some(media) = original {
         event.set_datacontenttype(Some(media));
     }
-    Ok(event)
+    Ok(crate::transport::metadata::sanitize_cloud_event(event))
 }
 
 // ---------- Encoding helpers (producer side) ----------
@@ -957,6 +959,34 @@ mod tests {
     }
 
     #[test]
+    fn callback_credentials_are_removed_from_body_and_headers() {
+        let form = serde_urlencoded::to_string([
+            ("topic", "orders"),
+            ("content", "hello"),
+            (
+                "extFields",
+                r#"{"passwd":"secret","tenant":"sales","wait":"500"}"#,
+            ),
+        ])
+        .unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("token", "secret".parse().unwrap());
+        let message = parse_push_body(&form)
+            .unwrap()
+            .to_message(&headers)
+            .unwrap()
+            .into_event_mesh()
+            .unwrap();
+        let context = message.delivery_context().unwrap();
+        for key in ["passwd", "token"] {
+            assert_eq!(context.attribute(key), None);
+            assert_eq!(message.get_prop(key), None);
+        }
+        assert_eq!(context.attribute("wait"), Some("500"));
+        assert_eq!(message.get_prop("tenant"), Some("sales"));
+    }
+
+    #[test]
     fn native_webhook_sequence_prefers_form_then_http_extension_then_grpc_alias() {
         for (form, biz, seq, expected) in [
             ("form", "http", "grpc", Some("form")),
@@ -1032,6 +1062,7 @@ mod tests {
             ] {
                 let content = json!({
                     "specversion": version, "id": "1", "type": "issue", "source": "urn:orders",
+                    "token": "old-token", "passwd": "old-secret",
                     "datacontenttype": media, "data": data,
                 });
                 let form = form_encode(&[
@@ -1049,6 +1080,8 @@ mod tests {
                     panic!("expected a structured CloudEvent");
                 };
                 assert_eq!(event.specversion().to_string(), version);
+                assert!(event.extension("token").is_none());
+                assert!(event.extension("passwd").is_none());
                 assert_eq!(event.datacontenttype(), Some(media));
                 assert_eq!(event.data(), Some(&Data::Json(data)));
             }

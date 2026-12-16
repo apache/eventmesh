@@ -134,7 +134,7 @@ impl EventMeshMessage {
     /// Insert or overwrite a business extension property.
     ///
     /// Reserved names such as `ttl`, `cluster`, and the RocketMQ controls
-    /// `delay` and `tran99msg` return
+    /// `delay`, `tran99msg` and `wait` return
     /// [`crate::Error::InvalidArgument`]. Use dedicated builder fields for
     /// business metadata and client configuration for transport settings.
     /// The Java TCP property `msgtype` may be set explicitly for a new TCP
@@ -322,6 +322,7 @@ mod tests {
         for key in [
             "ttl",
             "timeout",
+            "wait",
             "protocoldesc",
             "sys",
             "passwd",

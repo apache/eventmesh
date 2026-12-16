@@ -43,22 +43,12 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Construct an endpoint.  Host names and IP literals are accepted; port
-    /// zero and blank hosts are rejected.
+    /// Construct an endpoint from an ASCII host name or IP literal and a
+    /// nonzero port. Use the ASCII (Punycode) spelling of an international name.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
         let host = host.into();
         if host.trim().is_empty() {
             return Err(Error::Config("endpoint host must not be empty".into()));
-        }
-        if host.chars().any(char::is_whitespace) {
-            return Err(Error::Config(
-                "endpoint host must not contain whitespace".into(),
-            ));
-        }
-        if host.contains("://") || host.chars().any(|c| matches!(c, '/' | '?' | '#')) {
-            return Err(Error::Config(
-                "endpoint host must not contain a scheme, path, query, or fragment".into(),
-            ));
         }
         if host.contains(':') {
             let literal = host
@@ -70,6 +60,20 @@ impl Endpoint {
                     "endpoint host containing ':' must be a valid IPv6 literal".into(),
                 ));
             }
+        } else if host
+            .strip_suffix('.')
+            .unwrap_or(&host)
+            .split('.')
+            .any(|label| {
+                label.is_empty()
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            // Never let a URL parser reinterpret the host as user info, a
+            // path, or an escaped authority. Allow container names with '_'.
+            return Err(Error::Config("invalid endpoint host name".into()));
         }
         if port == 0 {
             return Err(Error::Config("endpoint port must not be zero".into()));
@@ -180,13 +184,17 @@ impl Credentials {
     }
 
     /// Configure username/password authentication.
+    ///
+    /// Runtime 1.12 can include gRPC and HTTP passwords in stored events and
+    /// downstream deliveries. Use nonsecret placeholders with authentication disabled.
     pub fn with_basic(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.username = Some(username.into());
         self.password = Some(password.into());
         self
     }
 
-    /// Configure bearer/token authentication.
+    /// Set the TCP HELLO token or HTTP `token` header.
+    /// gRPC rejects nonempty tokens because Runtime would forward them as event data.
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
@@ -563,6 +571,15 @@ impl GrpcConfig {
 
     #[cfg(feature = "grpc")]
     pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .credentials
+            .token()
+            .is_some_and(|token| !token.is_empty())
+        {
+            return Err(Error::Config(
+                "gRPC does not support token authentication".into(),
+            ));
+        }
         self.identity.validate_decimal_pid()?;
         self.options.validate()
     }
@@ -787,6 +804,7 @@ pub struct TcpConfig {
     heartbeat_interval: Duration,
     connect_timeout: Duration,
     control_timeout: Duration,
+    max_event_size: Option<usize>,
 }
 
 impl TcpConfig {
@@ -802,6 +820,7 @@ impl TcpConfig {
             heartbeat_interval: Duration::from_secs(30),
             connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
             control_timeout: DEFAULT_TCP_CONTROL_TIMEOUT,
+            max_event_size: None,
         }
     }
 
@@ -862,6 +881,20 @@ impl TcpConfig {
         self
     }
 
+    /// Check outgoing message and reply content against the deployment's
+    /// `eventMesh.server.maxEventSize` (positive UTF-16 code units).
+    /// The bundled Runtime uses 1000. By default only the frame limit applies.
+    /// Leave room for serializer differences when sending JSON numbers.
+    pub fn with_max_event_size(mut self, limit: usize) -> Self {
+        self.max_event_size = Some(limit);
+        self
+    }
+
+    /// Return the configured content limit in UTF-16 code units, if enabled.
+    pub const fn max_event_size(&self) -> Option<usize> {
+        self.max_event_size
+    }
+
     /// Return the configured server endpoint.
     pub const fn endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -911,6 +944,11 @@ impl TcpConfig {
     pub(crate) fn validate(&self) -> Result<()> {
         self.options.validate()?;
         self.process_id()?;
+        if self.max_event_size == Some(0) {
+            return Err(Error::Config(
+                "TCP max event size must be greater than zero".into(),
+            ));
+        }
         validate_non_zero_duration("TCP heartbeat interval", self.heartbeat_interval)?;
         validate_non_zero_duration("TCP connect timeout", self.connect_timeout)?;
         validate_non_zero_duration("TCP control timeout", self.control_timeout)?;
@@ -985,6 +1023,37 @@ mod tests {
     fn endpoint_rejects_a_url_or_embedded_port() {
         assert!(Endpoint::new("http://localhost", 10_105).is_err());
         assert!(Endpoint::new("localhost:10105", 10_105).is_err());
+        for host in [
+            "host1@host2",
+            r"host1\orders",
+            "%65xample.org",
+            "[host]",
+            "a\0b",
+            "mesh..org",
+        ] {
+            assert!(Endpoint::new(host, 10_105).is_err(), "{host:?}");
+        }
+        for host in ["mesh-1.example.org", "mesh_1", "127.0.0.1", "[::1]"] {
+            assert!(Endpoint::new(host, 10_105).is_ok(), "{host}");
+        }
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn grpc_rejects_tokens_before_connecting() {
+        let config = GrpcConfig::new(Endpoint::new("localhost", 10_205).unwrap());
+        let credentials = Credentials::new().with_basic("alice", "secret");
+        let error = config
+            .clone()
+            .with_credentials(credentials.clone().with_token("sensitive"))
+            .validate()
+            .unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
+        assert!(!error.to_string().contains("sensitive"));
+        config
+            .with_credentials(credentials.with_token(""))
+            .validate()
+            .unwrap();
     }
 
     #[cfg(feature = "grpc")]
@@ -1063,6 +1132,18 @@ mod tests {
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
             .with_options(ClientOptions::default().with_request_timeout(Duration::ZERO));
         assert!(config.validate().is_err());
+    }
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn tcp_event_size_limit_is_opt_in_and_positive() {
+        let config = TcpConfig::new(Endpoint::new("localhost", 10_000).unwrap());
+        assert_eq!(config.max_event_size(), None);
+        assert!(config.clone().with_max_event_size(0).validate().is_err());
+        assert_eq!(
+            config.with_max_event_size(1000).max_event_size(),
+            Some(1000)
+        );
     }
 
     #[cfg(feature = "tcp")]

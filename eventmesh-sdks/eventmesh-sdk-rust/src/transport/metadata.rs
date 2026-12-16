@@ -19,9 +19,9 @@
 
 use std::collections::HashMap;
 
-use crate::common::metadata::is_reserved_property;
 #[cfg(any(feature = "http-client", feature = "tcp"))]
 use crate::common::metadata::{classify, WireAttribute};
+use crate::common::metadata::{is_reserved_property, is_sensitive};
 use crate::DeliveryContext;
 
 // The codec selects the order. Both spellings denote one business sequence,
@@ -51,8 +51,12 @@ impl DeliveryContext {
             attributes: HashMap::new(),
         };
         attributes.retain(|key, value| {
-            if is_reserved_property(key) {
-                context.attributes.insert(key.clone(), value.clone());
+            if is_sensitive(key) {
+                false
+            } else if is_reserved_property(key) {
+                context
+                    .attributes
+                    .insert(key.clone(), std::mem::take(value));
                 false
             } else {
                 true
@@ -85,7 +89,7 @@ impl DeliveryContext {
             "protocoldesc" => {
                 self.protocol_description.get_or_insert(value);
             }
-            _ if classify(key) != WireAttribute::Other => {
+            _ if !is_sensitive(key) && classify(key) != WireAttribute::Other => {
                 self.attributes.entry(key.to_string()).or_insert(value);
             }
             _ => {}
@@ -174,6 +178,18 @@ fn is_blank(value: &cloudevents::event::ExtensionValue) -> bool {
 #[cfg(feature = "cloud_events")]
 pub(super) fn is_blank_sequence(key: &str, value: &cloudevents::event::ExtensionValue) -> bool {
     matches!(key, "seqnum" | "bizseqno") && is_blank(value)
+}
+
+/// Strip credentials from structured callbacks before exposing the event.
+#[cfg(all(
+    feature = "cloud_events",
+    any(feature = "http-client", feature = "tcp")
+))]
+pub(super) fn sanitize_cloud_event(mut event: cloudevents::Event) -> cloudevents::Event {
+    for key in crate::common::metadata::SENSITIVE_KEYS {
+        event.remove_extension(key);
+    }
+    event
 }
 
 /// Copy a CloudEvent for a new operation without carrying an earlier client's

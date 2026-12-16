@@ -60,6 +60,10 @@ async fn http_subscribe_and_receive() {
     let message = receive(&mut receiver).await;
     assert_eq!(message.content(), "delivered-via-http");
     let context = message.delivery_context().unwrap();
+    for key in ["passwd", "token"] {
+        assert_eq!(context.attribute(key), None);
+        assert_eq!(message.get_prop(key), None);
+    }
     for key in [
         "eventmeshcluster",
         "eventmeship",

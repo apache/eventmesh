@@ -228,10 +228,24 @@ impl SocketDriver<'_> {
             self.dispatcher
                 .take_response(self.generation, package.header.cmd, seq)
         {
-            if package.header.cmd == Command::ListenResponse && package.header.code == 0 {
-                // Record readiness before the next read can observe EOF,
-                // even if the replay task has yet to poll its response.
-                self.state.lock().await.phase = SocketPhase::Listening;
+            if package.header.code == 0
+                && matches!(
+                    package.header.cmd,
+                    Command::ListenResponse | Command::SubscribeResponse
+                )
+            {
+                // Commit readiness before an immediately following EOF. Replay
+                // and user changes are serialized, so only replay responses
+                // can arrive while a subscription count is outstanding.
+                let mut state = self.state.lock().await;
+                match (&mut state.phase, package.header.cmd) {
+                    (SocketPhase::Connected, Command::ListenResponse)
+                    | (SocketPhase::Replaying(1), Command::SubscribeResponse) => {
+                        state.phase = SocketPhase::Ready;
+                    }
+                    (SocketPhase::Replaying(left), Command::SubscribeResponse) => *left -= 1,
+                    _ => {}
+                }
             }
             if package.header.cmd == Command::ResponseToClient {
                 let ack = message::response_to_client_ack(&package);

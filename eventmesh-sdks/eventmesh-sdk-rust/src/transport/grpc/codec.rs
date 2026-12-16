@@ -89,11 +89,6 @@ pub(crate) fn common_attributes(
         attr_str(protocol_type.as_str()),
     );
     m.insert(ProtocolKey::PROTOCOL_VERSION.into(), attr_str(version));
-    if let Some(token) = credentials.token() {
-        if !token.is_empty() {
-            m.insert("token".into(), attr_str(token));
-        }
-    }
     m
 }
 
@@ -165,9 +160,8 @@ pub(crate) fn from_event_mesh_message(
         attr_str(data_content_type.as_str()),
     );
 
-    // Rebuild transport metadata from this client, even when an optional
-    // attribute such as token is unset. Never inherit a previous sender's
-    // credentials when forwarding a received message.
+    // Rebuild transport metadata from this client. Never inherit a previous
+    // sender's credentials when forwarding a received message.
     for (k, v) in &message.props {
         if !crate::common::metadata::is_reserved_property(k) {
             crate::transport::validate_extension_name(k)?;
@@ -195,7 +189,7 @@ pub(crate) fn from_event_mesh_message(
 }
 
 /// Both stream deliveries and unary replies carry their own dialect.
-pub(super) fn decode_message(event: &PbCloudEvent, _json_text_fallback: bool) -> Result<Message> {
+pub(super) fn decode_message(event: PbCloudEvent, _json_text_fallback: bool) -> Result<Message> {
     let protocol_type = event
         .attributes
         .get(ProtocolKey::PROTOCOL_TYPE)
@@ -203,7 +197,7 @@ pub(super) fn decode_message(event: &PbCloudEvent, _json_text_fallback: bool) ->
         .unwrap_or_default();
     if protocol_type == EventMeshProtocolType::CloudEvents.as_str() {
         #[cfg(feature = "cloud_events")]
-        return to_cloudevent(event.clone(), _json_text_fallback).map(Message::CloudEvent);
+        return to_cloudevent(event, _json_text_fallback).map(Message::CloudEvent);
 
         #[cfg(not(feature = "cloud_events"))]
         return Err(Error::Unsupported(
@@ -235,13 +229,13 @@ fn is_subscription_reply(event: &PbCloudEvent) -> bool {
 /// On the unary RPC a marked reply comes from the responder. Runtime errors
 /// are standalone responses or echo our original, unmarked request. The same
 /// marker has a different meaning on the responder's subscription stream.
-pub(super) fn decode_request_reply(event: &PbCloudEvent) -> Result<Message> {
+pub(super) fn decode_request_reply(event: PbCloudEvent) -> Result<Message> {
     if event
         .attributes
         .contains_key(ProtocolKey::GRPC_RESPONSE_CODE)
-        && !(is_subscription_reply(event) && has_delivery_id(event))
+        && !(is_subscription_reply(&event) && has_delivery_id(&event))
     {
-        to_response(event).ensure_success("request/reply failed")?;
+        to_response(&event).ensure_success("request/reply failed")?;
     }
     decode_message(event, false)
 }
@@ -250,17 +244,17 @@ pub(super) fn decode_request_reply(event: &PbCloudEvent) -> Result<Message> {
 /// both its original IDs and the reply marker, with a Runtime status added.
 /// An ordinary delivery can have an extension named `statuscode` on its own.
 pub(super) fn decode_stream_frame(
-    event: &PbCloudEvent,
+    event: PbCloudEvent,
     json_text_fallback: bool,
 ) -> Result<Option<Message>> {
     let has_status = event
         .attributes
         .contains_key(ProtocolKey::GRPC_RESPONSE_CODE);
-    let reply_response = has_status && is_subscription_reply(event);
-    if has_delivery_id(event) && !reply_response {
+    let reply_response = has_status && is_subscription_reply(&event);
+    if has_delivery_id(&event) && !reply_response {
         return decode_message(event, json_text_fallback).map(Some);
     }
-    to_response(event).ensure_success(if reply_response {
+    to_response(&event).ensure_success(if reply_response {
         "stream reply rejected"
     } else {
         "stream subscription rejected"
@@ -269,13 +263,20 @@ pub(super) fn decode_stream_frame(
 }
 
 /// Decode a delivered CloudEvent back into an [`EventMeshMessage`].
-pub(crate) fn to_event_mesh_message(cloud_event: &PbCloudEvent) -> Result<EventMeshMessage> {
-    let mut props = HashMap::with_capacity(cloud_event.attributes.len());
-    for (key, value) in &cloud_event.attributes {
-        props.insert(key.clone(), attr_as_str(value));
-    }
-    let topic = get_subject(cloud_event);
-    let content = get_text_data(cloud_event)?;
+pub(crate) fn to_event_mesh_message(cloud_event: PbCloudEvent) -> Result<EventMeshMessage> {
+    let topic = get_subject(&cloud_event);
+    let content = get_text_data(cloud_event.data)?;
+    let props = cloud_event
+        .attributes
+        .into_iter()
+        .map(|(key, value)| {
+            let text = match value.attr {
+                Some(PbAttr::CeString(s) | PbAttr::CeUri(s) | PbAttr::CeUriRef(s)) => s,
+                _ => attr_as_str(&value),
+            };
+            (key, text)
+        })
+        .collect();
     crate::transport::decode_native_message(
         EventMeshMessage::new(topic, content)?,
         props,
@@ -342,10 +343,10 @@ pub(crate) fn get_subject(cloud_event: &PbCloudEvent) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn get_text_data(cloud_event: &PbCloudEvent) -> Result<String> {
-    let bytes = match &cloud_event.data {
-        Some(PbData::TextData(s)) => return Ok(s.clone()),
-        Some(PbData::BinaryData(b)) => b.clone(),
+pub(super) fn get_text_data(data: Option<PbData>) -> Result<String> {
+    let bytes = match data {
+        Some(PbData::TextData(s)) => return Ok(s),
+        Some(PbData::BinaryData(b)) => b,
         Some(PbData::ProtoData(any)) => any.encode_to_vec(),
         None => return Ok(String::new()),
     };
@@ -555,24 +556,6 @@ pub(crate) fn to_cloudevent(
         ))
     })?;
     let topic = get_subject(&cloud_event);
-    // Use the protobuf `id` field (the standard CE id) rather than the
-    // EventMesh-specific UNIQUE_ID extension, so cross-language consumers
-    // can dedup and correlate correctly.
-    let ce_id = if cloud_event.id.is_empty() {
-        get_unique_id(&cloud_event)
-    } else {
-        cloud_event.id.clone()
-    };
-    let source = if cloud_event.source.is_empty() {
-        DEFAULT_SOURCE.to_string()
-    } else {
-        cloud_event.source.clone()
-    };
-    let ty = if cloud_event.r#type.is_empty() {
-        ProtocolKey::CLOUD_EVENTS_PROTOCOL_NAME.to_string()
-    } else {
-        cloud_event.r#type.clone()
-    };
     let content_type = cloud_event
         .attributes
         .get(ProtocolKey::DATA_CONTENT_TYPE)
@@ -583,6 +566,24 @@ pub(crate) fn to_cloudevent(
     let allow_reply_text = content_type.as_deref() == Some(DataContentType::JSON)
         && is_subscription_reply(&cloud_event)
         && has_delivery_id(&cloud_event);
+    // Use the protobuf `id` field (the standard CE id) rather than the
+    // EventMesh-specific UNIQUE_ID extension, so cross-language consumers
+    // can dedup and correlate correctly.
+    let ce_id = if cloud_event.id.is_empty() {
+        get_unique_id(&cloud_event)
+    } else {
+        cloud_event.id
+    };
+    let source = if cloud_event.source.is_empty() {
+        DEFAULT_SOURCE.to_string()
+    } else {
+        cloud_event.source
+    };
+    let ty = if cloud_event.r#type.is_empty() {
+        ProtocolKey::CLOUD_EVENTS_PROTOCOL_NAME.to_string()
+    } else {
+        cloud_event.r#type
+    };
     let untyped_binary =
         content_type.is_none() && matches!(cloud_event.data, Some(PbData::BinaryData(_)));
     let content_type = content_type.as_deref().unwrap_or(DataContentType::JSON);
@@ -639,7 +640,8 @@ pub(crate) fn to_cloudevent(
     }
 
     for (k, v) in cloud_event.attributes {
-        if k == schema
+        if crate::common::metadata::is_sensitive(&k)
+            || k == schema
             || matches!(
                 k.as_str(),
                 ProtocolKey::SUBJECT | ProtocolKey::TIME | ProtocolKey::DATA_CONTENT_TYPE
@@ -662,9 +664,9 @@ pub(crate) fn to_cloudevent(
                 })?;
                 builder.extension(k.as_str(), value)
             }
-            Some(PbAttr::CeTimestamp(value)) => {
-                builder.extension(k.as_str(), format!("{}.{}", value.seconds, value.nanos))
-            }
+            // The Rust extension model has no timestamp variant. Prost's
+            // RFC 3339 formatter preserves the instant at nanosecond precision.
+            Some(PbAttr::CeTimestamp(value)) => builder.extension(k.as_str(), value.to_string()),
             None => builder,
         };
     }
@@ -759,7 +761,7 @@ mod tests {
                 .collect(),
             data: Some(PbData::TextData("订单 42".into())),
         };
-        let message = decode_stream_frame(&legacy, false)
+        let message = decode_stream_frame(legacy.clone(), false)
             .unwrap()
             .unwrap()
             .into_event_mesh()
@@ -791,7 +793,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            decode_stream_frame(&subscription, false),
+            decode_stream_frame(subscription, false),
             Err(Error::Protocol {
                 transport: "grpc",
                 ..
@@ -822,16 +824,16 @@ mod tests {
                 .attributes
                 .insert("responsemessage".into(), attr_str("invalid body"));
             assert!(matches!(
-                decode_stream_frame(&frame, false),
+                decode_stream_frame(frame.clone(), false),
                 Err(Error::Server { code: 7, message }) if message == "invalid body"
             ));
             frame.attributes.insert("statuscode".into(), attr_int(0));
-            assert!(decode_stream_frame(&frame, false).unwrap().is_none());
+            assert!(decode_stream_frame(frame.clone(), false).unwrap().is_none());
             frame
                 .attributes
                 .insert("statuscode".into(), attr_str("bad"));
             assert!(matches!(
-                decode_stream_frame(&frame, false),
+                decode_stream_frame(frame, false),
                 Err(Error::Protocol { .. })
             ));
         }
@@ -848,11 +850,11 @@ mod tests {
         event.attributes.insert("statuscode".into(), attr_str("22"));
         // Runtime failures can echo the entire request, including its IDs.
         assert!(matches!(
-            decode_request_reply(&event),
+            decode_request_reply(event.clone()),
             Err(Error::Server { code: 22, .. })
         ));
         mark_as_reply(&mut event);
-        let reply = decode_request_reply(&event)
+        let reply = decode_request_reply(event.clone())
             .unwrap()
             .into_event_mesh()
             .unwrap();
@@ -863,7 +865,7 @@ mod tests {
         event.attributes.remove("seqnum");
         event.attributes.remove("uniqueid");
         assert!(matches!(
-            decode_request_reply(&event),
+            decode_request_reply(event),
             Err(Error::Server { code: 22, .. })
         ));
     }
@@ -880,7 +882,7 @@ mod tests {
         for key in ["uniqueid", "seqnum"] {
             let mut frame = delivery.clone();
             frame.attributes.remove(key);
-            let message = decode_stream_frame(&frame, false).unwrap().unwrap();
+            let message = decode_stream_frame(frame, false).unwrap().unwrap();
             assert_eq!(message.into_event_mesh().unwrap().content(), "created");
         }
     }
@@ -894,7 +896,7 @@ mod tests {
         )
         .unwrap();
         event.data = Some(PbData::BinaryData("订单".as_bytes().to_vec()));
-        let message = decode_message(&event, false)
+        let message = decode_message(event.clone(), false)
             .unwrap()
             .into_event_mesh()
             .unwrap();
@@ -908,7 +910,7 @@ mod tests {
         ] {
             event.data = Some(data);
             assert!(matches!(
-                decode_message(&event, false),
+                decode_message(event.clone(), false),
                 Err(Error::InvalidMessage(_))
             ));
         }
@@ -926,13 +928,13 @@ mod tests {
         }
         #[cfg(feature = "cloud_events")]
         assert!(matches!(
-            decode_message(&event, false),
+            decode_message(event, false),
             Ok(Message::CloudEvent(event))
                 if event.data() == Some(&cloudevents::Data::Binary(vec![0, 128, 255]))
         ));
         #[cfg(not(feature = "cloud_events"))]
         assert!(matches!(
-            decode_message(&event, false),
+            decode_message(event, false),
             Err(Error::Unsupported(_))
         ));
     }
@@ -977,13 +979,14 @@ mod tests {
             (ProtocolKey::IP, "192.0.2.10"),
             (ProtocolKey::USERNAME, "alice"),
             (ProtocolKey::PASSWD, "secret"),
-            ("token", "token"),
         ] {
             assert_eq!(
                 publish.attributes.get(key).map(attr_as_str).as_deref(),
                 Some(expected)
             );
         }
+        assert!(!publish.attributes.contains_key("token"));
+        assert!(!subscribe.attributes.contains_key("token"));
         assert_eq!(
             publish
                 .attributes
@@ -1003,6 +1006,38 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_extensions_preserve_nanoseconds_across_the_epoch() {
+        for (seconds, expected) in [
+            (1, "1970-01-01T00:00:01.000000001Z"),
+            (-1, "1969-12-31T23:59:59.000000001Z"),
+        ] {
+            let mut wire = from_event_mesh_message(
+                &EventMeshMessage::new("orders", "order").unwrap(),
+                &cfg(),
+                PRODUCER_GROUP,
+            )
+            .unwrap();
+            wire.attributes.insert(
+                "expires".into(),
+                PbCloudEventAttributeValue {
+                    attr: Some(PbAttr::CeTimestamp(prost_types::Timestamp {
+                        seconds,
+                        nanos: 1,
+                    })),
+                },
+            );
+
+            #[cfg(feature = "cloud_events")]
+            {
+                let event = to_cloudevent(wire.clone(), false).unwrap();
+                assert_eq!(event.extension("expires").unwrap().to_string(), expected);
+            }
+            let message = to_event_mesh_message(wire).unwrap();
+            assert_eq!(message.get_prop("expires"), Some(expected));
+        }
+    }
+
+    #[test]
     fn round_trips_message_to_cloud_event() {
         let cfg = cfg();
         let msg = EventMeshMessage::builder()
@@ -1016,10 +1051,10 @@ mod tests {
         let ce = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
         assert_eq!(get_subject(&ce), "test-topic");
         assert_eq!(get_seq_num(&ce), "seq-1");
-        assert_eq!(get_text_data(&ce).unwrap(), "hello");
+        assert_eq!(ce.data, Some(PbData::TextData("hello".into())));
         assert_eq!(ce.attributes.get("custom").map(attr_as_str).unwrap(), "val");
 
-        let back = to_event_mesh_message(&ce).unwrap();
+        let back = to_event_mesh_message(ce).unwrap();
         assert_eq!(back.topic(), "test-topic");
         assert_eq!(back.content(), "hello");
     }
@@ -1037,7 +1072,7 @@ mod tests {
         // even though they are rejected for a new outbound operation.
         wire.attributes
             .insert(ProtocolKey::TTL.into(), attr_str("2147483648"));
-        let decoded = to_event_mesh_message(&wire).unwrap();
+        let decoded = to_event_mesh_message(wire).unwrap();
         assert_eq!(decoded.content(), " \t");
         assert_eq!(decoded.get_prop(ProtocolKey::TTL), None);
         assert_eq!(decoded.ttl_millis(), Some(2_147_483_648));
@@ -1051,7 +1086,7 @@ mod tests {
         let mut wire = from_event_mesh_message(&msg, &cfg, PRODUCER_GROUP).unwrap();
         wire.attributes
             .insert(ProtocolKey::TTL.into(), attr_str("java-specific"));
-        assert!(to_event_mesh_message(&wire).is_err());
+        assert!(to_event_mesh_message(wire).is_err());
     }
 
     #[test]
@@ -1075,7 +1110,7 @@ mod tests {
             "cg"
         );
         // The topic list is carried as JSON in text_data.
-        assert!(get_text_data(&ce).unwrap().contains("\"topic\":\"t\""));
+        assert!(get_text_data(ce.data).unwrap().contains("\"topic\":\"t\""));
     }
 
     #[test]

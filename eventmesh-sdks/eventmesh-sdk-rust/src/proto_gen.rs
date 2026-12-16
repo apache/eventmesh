@@ -57,7 +57,7 @@ pub(crate) fn attr_as_str(value: &PbCloudEventAttributeValue) -> String {
         Some(PbAttr::CeBoolean(b)) => b.to_string(),
         Some(PbAttr::CeInteger(i)) => i.to_string(),
         Some(PbAttr::CeBytes(b)) => String::from_utf8_lossy(b).into_owned(),
-        Some(PbAttr::CeTimestamp(ts)) => format!("{}.{}", ts.seconds, ts.nanos),
+        Some(PbAttr::CeTimestamp(ts)) => ts.to_string(),
         None => String::new(),
     }
 }

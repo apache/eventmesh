@@ -106,6 +106,23 @@ where
     }
 }
 
+/// Infer the [`Message`] argument type of a request callback.
+///
+/// ```
+/// use eventmesh::{request_handler, EventMeshMessage};
+/// let handler = request_handler(|message| async move {
+///     let request = message.into_event_mesh()?;
+///     Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+/// });
+/// ```
+pub fn request_handler<F, Fut>(callback: F) -> impl RequestHandler
+where
+    F: Fn(Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Message>> + Send,
+{
+    callback
+}
+
 #[cfg(any(feature = "grpc", feature = "tcp"))]
 pub(crate) use dispatch::{check_handler, Handlers};
 

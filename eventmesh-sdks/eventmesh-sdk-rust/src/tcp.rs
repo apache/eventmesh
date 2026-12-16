@@ -73,6 +73,9 @@ impl TcpClient {
 
     /// Connect a consumer for [`crate::DeliveryType::Sync`] subscriptions.
     /// A successful handler must return a reply, which is sent before the ACK.
+    /// A reply exceeding [`TcpConfig::with_max_event_size`] stops the consumer
+    /// without sending either frame. [`TcpConsumer::join`] returns
+    /// [`crate::Error::InvalidArgument`].
     pub async fn request_consumer(
         &self,
         options: ConsumerOptions,
@@ -85,7 +88,8 @@ impl TcpClient {
     ///
     /// The incoming TCP command selects the handler. Only `REQUEST_TO_CLIENT`
     /// calls the request handler, even if other consumers in the group
-    /// registered the topic with different settings.
+    /// registered the topic with different settings. The same reply limit
+    /// and failure behavior as [`Self::request_consumer`] apply.
     pub async fn consumer_with_requests(
         &self,
         options: ConsumerOptions,
@@ -164,11 +168,13 @@ mod tests {
                 );
             }
         });
-        let producer = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
-            .unwrap()
-            .producer(ProducerOptions::new("validation-test"))
-            .await
-            .unwrap();
+        let producer = TcpClient::new(
+            TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()).with_max_event_size(3),
+        )
+        .unwrap()
+        .producer(ProducerOptions::new("validation-test"))
+        .await
+        .unwrap();
         for message in [
             crate::EventMeshMessage::new("orders", " \t\n").unwrap(),
             crate::EventMeshMessage::builder()
@@ -197,7 +203,76 @@ mod tests {
                 Err(Error::InvalidMessage(_))
             ));
         }
+        let oversized = || {
+            crate::EventMeshMessage::new("orders", "小🦀!")
+                .unwrap()
+                .into()
+        };
+        for result in [
+            producer.publish(oversized()).await.map(|_| ()),
+            producer.broadcast(oversized()).await,
+            producer.request_reply(oversized()).await.map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidArgument(reason))
+                if reason.contains("maxEventSize")));
+        }
         producer.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_handler_reply_stops_the_consumer_without_reply_or_ack() {
+        use crate::transport::tcp::message;
+        use crate::{DeliveryType, EventMeshMessage, Subscription};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = Framed::new(stream, TcpCodec::new());
+            for (request, response) in [
+                (Command::HelloRequest, Command::HelloResponse),
+                (Command::ListenRequest, Command::ListenResponse),
+                (Command::SubscribeRequest, Command::SubscribeResponse),
+            ] {
+                let frame = framed.next().await.unwrap().unwrap();
+                assert_eq!(frame.header.cmd, request);
+                framed
+                    .send(Package::new(Header::new(
+                        response,
+                        frame.header.seq.unwrap(),
+                    )))
+                    .await
+                    .unwrap();
+            }
+            let request = message::build_message_package(
+                &EventMeshMessage::new("orders", "ping").unwrap(),
+                Command::RequestToClient,
+            )
+            .unwrap();
+            framed.send(request).await.unwrap();
+            while let Some(frame) = framed.next().await {
+                assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+            }
+        });
+        let consumer = TcpClient::new(
+            TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()).with_max_event_size(1000),
+        )
+        .unwrap()
+        .request_consumer(ConsumerOptions::new("reply-limit"), |_: Message| async {
+            Ok(EventMeshMessage::new("orders", "a".repeat(1001))?.into())
+        })
+        .await
+        .unwrap();
+        consumer
+            .subscribe(Subscription::new("orders").with_delivery_type(DeliveryType::Sync))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), consumer.join())
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Error::InvalidArgument(reason))
+            if reason.contains("maxEventSize")));
         server.await.unwrap();
     }
 

@@ -84,7 +84,7 @@ pub mod tcp;
 #[cfg(feature = "tcp")]
 pub use error::TcpReplayOperation;
 pub use error::{Error, Result};
-pub use handler::{notification_handler, NotificationHandler, RequestHandler};
+pub use handler::{notification_handler, request_handler, NotificationHandler, RequestHandler};
 pub use message::{
     DeliveryContext, EventMeshMessage, EventMeshMessageBuilder, Message, MessageKind,
     PublishReceipt,

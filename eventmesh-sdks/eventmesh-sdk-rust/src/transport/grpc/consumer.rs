@@ -43,7 +43,7 @@ use crate::message::Message;
 use crate::model::EventMeshMessage;
 #[cfg(all(test, feature = "cloud_events"))]
 use crate::model::EventMeshProtocolType;
-use crate::proto_gen::PbCloudEvent;
+use crate::proto_gen::{PbCloudEvent, PbCloudEventAttributeValue};
 use crate::subscription::Subscription;
 use crate::transport::grpc::codec;
 use crate::transport::grpc::heartbeat;
@@ -313,8 +313,9 @@ impl GrpcStreamConsumer {
 
     /// Wait for stream shutdown and report task or transport failures.
     ///
-    /// Terminal heartbeat errors, including a Runtime rejection or an invalid
-    /// control response, also stop the driver and surface through this wait.
+    /// Terminal heartbeat errors, including a Runtime rejection, a permanent
+    /// gRPC status such as permission denied or an invalid control response,
+    /// also stop the driver and surface through this wait.
     /// A clean remote end of stream without local shutdown or a successful
     /// unsubscribe returns [`Error::ChannelClosed`]. Open a new stream to resume.
     /// If the heartbeat and driver both fail, [`Error::Cleanup`] retains the
@@ -502,8 +503,9 @@ impl GrpcWebhookConsumer {
 
     /// Wait for the heartbeat task to stop and report task failures.
     ///
-    /// A Runtime refusal or invalid response during heartbeat or replay ends
-    /// the task. Transport failures and timeouts are retried at the next tick.
+    /// A Runtime refusal, permanent gRPC status (such as permission denied)
+    /// or invalid response during heartbeat or replay ends the task.
+    /// Transient transport failures and timeouts retry on the next tick.
     ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
@@ -569,10 +571,17 @@ fn spawn_stream_driver<
                         }
                         Err(status) => break Err(Error::from(status)),
                     };
-                    match codec::decode_stream_frame(&event, options.json_text_fallback()) {
+                    // Decoding consumes the frame. Only request-capable streams
+                    // need to preserve wire attributes for a possible reply.
+                    let metadata = if listener.handlers.only() == Some(DeliveryType::Async) {
+                        ReplyMetadata::default()
+                    } else {
+                        ReplyMetadata::from(&event)
+                    };
+                    match codec::decode_stream_frame(event, options.json_text_fallback()) {
                         Ok(Some(message)) => {
                             handlers.spawn(handle_one(
-                                event,
+                                metadata,
                                 message,
                                 Arc::clone(&listener),
                                 reply_tx.clone(),
@@ -619,7 +628,7 @@ async fn handle_one<
     R: RequestHandler,
     C: Fn(&Message) -> DeliveryType + Send + Sync,
 >(
-    request: PbCloudEvent,
+    metadata: ReplyMetadata,
     message: Message,
     listener: Arc<StreamHandler<N, R, C>>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
@@ -627,16 +636,60 @@ async fn handle_one<
     options: Arc<GrpcConsumerOptions>,
 ) -> Result<()> {
     match (listener.classify)(&message) {
-        DeliveryType::Async => listener.handlers.notifications.notify(message).await,
+        DeliveryType::Async => {
+            drop(metadata);
+            listener.handlers.notifications.notify(message).await
+        }
         DeliveryType::Sync => {
             let reply = listener.handlers.requests.handle_request(message).await?;
-            let event = build_reply(&reply, &request, &config, options.reply_producer_group())?;
+            let event = build_reply(&reply, metadata, &config, options.reply_producer_group())?;
             let timeout = config.request_timeout();
             tokio::time::timeout(timeout, reply_tx.send(event))
                 .await
                 .map_err(|_| Error::Timeout(timeout))?
                 .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))
         }
+    }
+}
+
+/// Preserve routing and inheritable attributes in their original protobuf
+/// types. The handler owns the payload and never needs a second copy of it.
+#[derive(Default)]
+pub(crate) struct ReplyMetadata {
+    route: Vec<(String, PbCloudEventAttributeValue)>,
+    properties: Vec<(String, PbCloudEventAttributeValue)>,
+}
+
+impl From<&PbCloudEvent> for ReplyMetadata {
+    fn from(request: &PbCloudEvent) -> Self {
+        use crate::common::metadata::{classify, WireAttribute};
+        use crate::common::ProtocolKey;
+
+        let mut metadata = Self::default();
+        let request_schema = codec::schema_key(&request.spec_version);
+        for (key, value) in &request.attributes {
+            let target = match classify(key) {
+                WireAttribute::Transport | WireAttribute::Storage => continue,
+                WireAttribute::ReplyRoute => &mut metadata.route,
+                WireAttribute::Other => {
+                    // A reply has its own sequence, status and schema.
+                    if key == request_schema
+                        || crate::transport::metadata::SEQNUM_FIRST.contains(&key.as_str())
+                        || matches!(
+                            key.as_str(),
+                            ProtocolKey::GRPC_RESPONSE_CODE
+                                | ProtocolKey::GRPC_RESPONSE_MESSAGE
+                                | ProtocolKey::GRPC_RESPONSE_TIME
+                        )
+                    {
+                        continue;
+                    }
+                    &mut metadata.properties
+                }
+            };
+            target.push((key.clone(), value.clone()));
+        }
+        metadata
     }
 }
 
@@ -648,53 +701,26 @@ async fn handle_one<
 /// authentication always come from this consumer's configuration.
 pub(crate) fn build_reply(
     reply: &Message,
-    request: &PbCloudEvent,
+    metadata: ReplyMetadata,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
-    use crate::common::metadata::{classify, WireAttribute};
-    use crate::common::ProtocolKey;
-
     let mut event = encode_message(reply, config, producer_group)?;
-    let request_schema = codec::schema_key(&request.spec_version);
-    for (key, value) in &request.attributes {
-        match classify(key) {
-            WireAttribute::Transport | WireAttribute::Storage => continue,
-            WireAttribute::ReplyRoute => {
-                event.attributes.insert(key.clone(), value.clone());
+    event.attributes.extend(metadata.route);
+    for (key, value) in metadata.properties {
+        #[cfg(feature = "cloud_events")]
+        if let Message::CloudEvent(reply) = reply {
+            // A fresh reply can inherit the topic, but a native request's
+            // business properties must never replace CloudEvent fields.
+            if key != crate::common::ProtocolKey::SUBJECT
+                && crate::transport::validation::is_cloud_event_field(reply, &key)
+            {
+                continue;
             }
-            WireAttribute::Other => {
-                // The reply encoder already supplied its own seqnum. Copying
-                // an HTTP alias from the request can give the reply two IDs.
-                // Status, event time and schema also belong to one message.
-                if key == request_schema
-                    || crate::transport::metadata::SEQNUM_FIRST.contains(&key.as_str())
-                    || matches!(
-                        key.as_str(),
-                        ProtocolKey::GRPC_RESPONSE_CODE
-                            | ProtocolKey::GRPC_RESPONSE_MESSAGE
-                            | ProtocolKey::GRPC_RESPONSE_TIME
-                    )
-                {
-                    continue;
-                }
-                #[cfg(feature = "cloud_events")]
-                if let Message::CloudEvent(reply) = reply {
-                    // A fresh reply can inherit the topic, but a native request's
-                    // business properties must never replace CloudEvent fields.
-                    if key != ProtocolKey::SUBJECT
-                        && crate::transport::validation::is_cloud_event_field(reply, key)
-                    {
-                        continue;
-                    }
-                }
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    event.attributes.entry(key.clone())
-                {
-                    crate::transport::validate_extension_name(key)?;
-                    entry.insert(value.clone());
-                }
-            }
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = event.attributes.entry(key) {
+            crate::transport::validate_extension_name(entry.key())?;
+            entry.insert(value);
         }
     }
     codec::mark_as_reply(&mut event);
@@ -729,21 +755,23 @@ mod tests {
             ProtocolKey::DATA_CONTENT_TYPE.into(),
             crate::proto_gen::attr_str("application/order+json"),
         );
-        let mut reply = codec::decode_stream_frame(&request, true).unwrap().unwrap();
+        let mut reply = codec::decode_stream_frame(request.clone(), true)
+            .unwrap()
+            .unwrap();
         assert!(matches!(
-            build_reply(&reply, &request, &config(), "replies"),
+            build_reply(&reply, (&request).into(), &config(), "replies"),
             Err(Error::InvalidMessage(_))
         ));
         let Message::CloudEvent(event) = &mut reply else {
             panic!("expected a CloudEvent");
         };
         event.set_datacontenttype(Some("text/plain"));
-        let wire = build_reply(&reply, &request, &config(), "replies").unwrap();
+        let wire = build_reply(&reply, (&request).into(), &config(), "replies").unwrap();
         assert_eq!(
-            codec::decode_request_reply(&wire).unwrap().kind(),
+            codec::decode_request_reply(wire.clone()).unwrap().kind(),
             reply.kind()
         );
-        assert_eq!(codec::get_text_data(&wire).unwrap(), "pong");
+        assert_eq!(codec::get_text_data(wire.data).unwrap(), "pong");
     }
 
     #[tokio::test(start_paused = true)]
@@ -759,7 +787,7 @@ mod tests {
             classify: |_: &Message| DeliveryType::Sync,
         });
         let result = handle_one(
-            request,
+            ReplyMetadata::from(&request),
             message,
             listener,
             tx,
@@ -785,7 +813,7 @@ mod tests {
             crate::proto_gen::attr_str("openmessage"),
         );
 
-        let error = decode_message(&wire, false).unwrap_err();
+        let error = decode_message(wire, false).unwrap_err();
         assert!(matches!(
             error,
             Error::Protocol {
@@ -813,7 +841,8 @@ mod tests {
             .unique_id("unique-reply")
             .build()
             .unwrap();
-        let mut wire = build_reply(&reply.into(), &request, &config(), "responder").unwrap();
+        let mut wire =
+            build_reply(&reply.into(), (&request).into(), &config(), "responder").unwrap();
         assert!(!wire.attributes.contains_key("bizseqno"));
         // Older or foreign responders may still echo the request alias.
         wire.attributes
@@ -821,7 +850,7 @@ mod tests {
         for (seq, expected) in [("reply", "reply"), (" ", "old")] {
             wire.attributes
                 .insert("seqnum".into(), crate::proto_gen::attr_str(seq));
-            let decoded = codec::decode_request_reply(&wire)
+            let decoded = codec::decode_request_reply(wire.clone())
                 .unwrap()
                 .into_event_mesh()
                 .unwrap();
@@ -846,16 +875,20 @@ mod tests {
             ("reply99to99client", "request-client"),
             ("req0sys", "request-system"),
             ("token", "sender-token"),
+            ("passwd", "sender-password"),
         ] {
             request
                 .attributes
                 .insert(key.into(), crate::proto_gen::attr_str(value));
         }
-        let decoded = decode_message(&request, false)
+        let decoded = decode_message(request.clone(), false)
             .unwrap()
             .into_event_mesh()
             .unwrap();
         assert!(decoded.properties().is_empty());
+        for key in ["token", "passwd"] {
+            assert!(decoded.delivery_context().unwrap().attribute(key).is_none());
+        }
         assert_eq!(
             decoded
                 .delivery_context()
@@ -866,7 +899,7 @@ mod tests {
 
         let reply = build_reply(
             &Message::from(EventMeshMessage::new("orders", "reply").unwrap()),
-            &request,
+            (&request).into(),
             &config(),
             "reply-group",
         )
@@ -879,6 +912,10 @@ mod tests {
             assert_eq!(reply.attributes.get(key), request.attributes.get(key));
         }
         assert!(!reply.attributes.contains_key("token"));
+        assert_eq!(
+            reply.attributes[ProtocolKey::PASSWD],
+            crate::proto_gen::attr_str(config().credentials().password())
+        );
     }
 
     #[test]
@@ -895,8 +932,9 @@ mod tests {
             .ttl_millis(i64::from(i32::MAX) + 1)
             .build()
             .unwrap();
-        let reply = build_reply(&message.into(), &request, &config(), "reply-group").unwrap();
-        let decoded = codec::to_event_mesh_message(&reply).unwrap();
+        let reply =
+            build_reply(&message.into(), (&request).into(), &config(), "reply-group").unwrap();
+        let decoded = codec::to_event_mesh_message(reply).unwrap();
         assert_eq!(decoded.ttl_millis(), Some(i64::from(i32::MAX) + 1));
         assert_eq!(decoded.content(), "reply");
     }
@@ -1058,7 +1096,7 @@ mod tests {
             .unwrap();
         let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
         let Some(Message::CloudEvent(delivered)) =
-            codec::decode_stream_frame(&wire, false).unwrap()
+            codec::decode_stream_frame(wire.clone(), false).unwrap()
         else {
             panic!("expected a CloudEvent delivery")
         };
@@ -1078,7 +1116,13 @@ mod tests {
             .data("application/json", r#"{"accepted":true}"#)
             .build()
             .unwrap();
-        let fresh = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
+        let fresh = build_reply(
+            &reply.clone().into(),
+            (&wire).into(),
+            &config(),
+            "reply-group",
+        )
+        .unwrap();
         assert!(fresh.attributes.contains_key("tenant"));
         assert_eq!(
             fresh.attributes[ProtocolKey::PRODUCERGROUP],
@@ -1089,8 +1133,14 @@ mod tests {
         }
         reply.set_extension("statuscode", "approved");
         reply.set_extension("responsemessage", "done");
-        let marked = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
-        let Message::CloudEvent(decoded) = codec::decode_request_reply(&marked).unwrap() else {
+        let marked = build_reply(
+            &reply.clone().into(),
+            (&wire).into(),
+            &config(),
+            "reply-group",
+        )
+        .unwrap();
+        let Message::CloudEvent(decoded) = codec::decode_request_reply(marked).unwrap() else {
             panic!("expected a CloudEvent reply")
         };
         assert_eq!(
@@ -1129,14 +1179,20 @@ mod tests {
             .data("text/plain", "pong")
             .build()
             .unwrap();
-        let result = build_reply(&reply.clone().into(), &wire, &config(), "reply-group").unwrap();
+        let result = build_reply(
+            &reply.clone().into(),
+            (&wire).into(),
+            &config(),
+            "reply-group",
+        )
+        .unwrap();
         assert_eq!(codec::get_subject(&result), "orders");
         assert!(!result.attributes.contains_key("schemaurl"));
 
         let mut request = reply.clone();
         request.set_extension("schemaurl", "business");
         let wire = codec::from_cloudevent(&request, &config(), "producer").unwrap();
-        let result = build_reply(&reply.into(), &wire, &config(), "reply-group").unwrap();
+        let result = build_reply(&reply.into(), (&wire).into(), &config(), "reply-group").unwrap();
         assert_eq!(
             crate::proto_gen::attr_as_str(&result.attributes["schemaurl"]),
             "business"
@@ -1160,14 +1216,30 @@ mod tests {
         let mut request =
             encode_message(&original, &config(), "producer").expect("encode CloudEvent request");
         request.attributes.insert(
-            "correlationid".into(),
+            "correlation99id".into(),
             crate::proto_gen::attr_str("request-7"),
         );
-
-        let decoded = decode_message(&request, false).expect("decode CloudEvent request");
-        assert!(matches!(decoded, Message::CloudEvent(_)));
-        let reply =
-            build_reply(&original, &request, &config(), "reply-group").expect("encode reply");
+        request
+            .attributes
+            .insert("token".into(), crate::proto_gen::attr_str("sender-token"));
+        request.attributes.insert(
+            "passwd".into(),
+            crate::proto_gen::attr_str("sender-password"),
+        );
+        let decoded = decode_message(request.clone(), false).expect("decode CloudEvent request");
+        let Message::CloudEvent(delivery) = &decoded else {
+            panic!("expected a CloudEvent");
+        };
+        for key in ["token", "passwd"] {
+            assert!(delivery.extension(key).is_none());
+        }
+        let reply = build_reply(&decoded, (&request).into(), &config(), "reply-group")
+            .expect("encode reply");
+        assert!(!reply.attributes.contains_key("token"));
+        assert_eq!(
+            reply.attributes[ProtocolKey::PASSWD],
+            crate::proto_gen::attr_str(config().credentials().password())
+        );
         assert_eq!(
             reply
                 .attributes
@@ -1179,7 +1251,7 @@ mod tests {
         assert_eq!(
             reply
                 .attributes
-                .get("correlationid")
+                .get("correlation99id")
                 .map(crate::proto_gen::attr_as_str)
                 .as_deref(),
             Some("request-7")

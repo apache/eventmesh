@@ -83,6 +83,7 @@ mod forwarding_tests {
             ("uniq99key", "rocketmq-client-id"),
             ("delay", "2"),
             ("tran99msg", "true"),
+            ("wait", "500"),
             ("storehost", "broker"),
             ("storetime", "100"),
             ("store99time", "100"),
@@ -153,11 +154,7 @@ mod forwarding_tests {
     fn forwarding_rebuilds_transport_metadata_without_changing_the_received_message() {
         let source_config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap())
             .with_identity(Identity::default().with_system("source-system"))
-            .with_credentials(
-                Credentials::new()
-                    .with_basic("source-user", "source-password")
-                    .with_token("source-token"),
-            );
+            .with_credentials(Credentials::new().with_basic("source-user", "source-password"));
         let original = EventMeshMessage::builder()
             .topic("orders")
             .content("payload")
@@ -168,9 +165,15 @@ mod forwarding_tests {
             .prop("tag", "order-created")
             .build()
             .unwrap();
-        let wire = grpc::codec::from_event_mesh_message(&original, &source_config, "source-group")
-            .unwrap();
-        let received = grpc::codec::to_event_mesh_message(&wire).unwrap();
+        let mut wire =
+            grpc::codec::from_event_mesh_message(&original, &source_config, "source-group")
+                .unwrap();
+        wire.attributes
+            .insert("token".into(), crate::proto_gen::attr_str("source-token"));
+        let received = grpc::codec::to_event_mesh_message(wire).unwrap();
+        for key in ["token", "passwd"] {
+            assert_eq!(received.delivery_context().unwrap().attribute(key), None);
+        }
         let before = received.clone();
         assert_eq!(received.properties(), original.properties());
         assert_eq!(received.data_content_type(), Some("text/plain"));
@@ -372,7 +375,7 @@ mod ttl_tests {
                 for (key, value) in properties {
                     wire.attributes.insert(key, attr_str(value));
                 }
-                grpc::codec::to_event_mesh_message(&wire)
+                grpc::codec::to_event_mesh_message(wire)
             }
             "tcp" => {
                 let json = serde_json::json!({

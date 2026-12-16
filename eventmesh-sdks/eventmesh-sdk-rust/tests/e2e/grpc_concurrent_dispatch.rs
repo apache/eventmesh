@@ -89,11 +89,13 @@ async fn concurrent_dispatch_overlaps_handlers() {
             .expect("publish");
     }
 
-    for _ in 0..COUNT {
-        tokio::time::timeout(Duration::from_secs(15), completions.recv())
-            .await
-            .expect("timed out waiting for handler completion")
-            .expect("handler completion channel closed");
+    for completed in 0..COUNT {
+        let result = tokio::time::timeout(Duration::from_secs(15), completions.recv()).await;
+        if !matches!(result, Ok(Some(()))) {
+            consumer.shutdown();
+            let exit = consumer.join().await;
+            panic!("{topic}: completed {completed}/{COUNT} handlers, receive={result:?}, consumer exit={exit:?}");
+        }
     }
     let observed = max_active.load(Ordering::SeqCst);
     assert!(

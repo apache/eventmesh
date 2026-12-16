@@ -80,6 +80,9 @@ gRPC 依赖由 tonic 0.10 / prost 0.12 升到 tonic 0.14 / prost 0.14。应用�
 
 ## 3. 拆分连接配置与角色配置
 
+`Endpoint::new` 分开接收主机和端口。可传 IPv4、IPv6 或 ASCII 主机名，国际化域名使用 Punycode。
+HTTP 客户端拒绝 `127.1` 等会被 URL 解析器转换成其他写法的数字地址。
+
 旧配置把服务器、身份、认证及生产/消费组放在一个对象里，新版分别由以下对象持有：
 
 - `GrpcConfig`：端点、身份、认证、请求选项。
@@ -114,8 +117,13 @@ gRPC 依赖由 tonic 0.10 / prost 0.12 升到 tonic 0.14 / prost 0.14。应用�
 | gRPC 发布请求超时 | 配置存有 `5000` ms，但旧 publish/batch 路径没有应用它 | publish/batch/request-reply 默认实际使用 5 秒 |
 
 如果部署依赖旧环境、系统、分组或密码，迁移时显式填入原值。`with_credentials` 会替换整个认证对象，
-不会补上默认的用户名和密码。Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空；
-使用 token 时同时配置非空 basic 字段，不能只传 `Credentials::new().with_token(...)`。
+不会补上默认的用户名和密码。Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空。
+gRPC 在连接前拒绝非空 token 并返回 `Error::Config`。`with_token` 只用于 TCP HELLO 或 HTTP 请求头。
+
+**升级前核对凭据的可见范围。** Runtime 1.12.0 可能把 gRPC 和 HTTP 发布方的密码写入消息并投递给订阅方。
+关闭鉴权时请使用非敏感占位值。开启鉴权时，存储和订阅方都可能接触发布凭据。
+Rust 解码原生消息和 CloudEvent 时会移除 `passwd`、`token`。这无法清除存储、原始 HTTP 回调或其他 SDK 收到的内容。
+
 HTTP、TCP 以及通用 `Credentials::default()` 的认证默认值为空。
 
 ## 4. 迁移发布代码与消息构造
@@ -210,11 +218,12 @@ Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的
 旧业务字段 `timeout` 请改成 `ordertimeout` 等明确的名称。Runtime 将 `timeout` 用作推送时限。
 新版原生消息将收到的值放入 `delivery_context()`，禁止把它设为业务属性。CloudEvent 发送时也会移除该扩展。
 
-升级前扫描历史 `prop` 和 CloudEvent 扩展中的 `delay` 与 `tran99msg`。RocketMQ 插件会把它们解释为
-延时级别和事务标志，发布回执成功也可能无法立即收到消息。新版原生消息在接收时将它们存入
-`DeliveryContext`，用作业务属性时会报错。CloudEvent 在接收时保留这两个扩展，在发送副本和回复中移除。
+升级前扫描历史 `prop` 和 CloudEvent 扩展中的 `delay`、`tran99msg` 和 `wait`。RocketMQ 插件会将它们解释为
+延时级别、事务标志和存储确认开关。`wait=500` 可能关闭等待存储确认，且接收方取不到原值。
+新版原生消息在接收时将它们存入 `DeliveryContext`，用作业务属性时会报错。
+CloudEvent 在接收时保留这些扩展，在发送副本和回复中移除。
 如果 `delay` 表示订单等待毫秒数，确认单位后改名为 `orderdelayms`。真实依赖 RocketMQ 延时或事务语义的
-生产者应先保留原发布路径，验证替代方案后再切换。迁移示例会隔离这两类记录。
+生产者应先保留原发布路径，验证替代方案后再切换。`wait` 表示等待毫秒数时可以改成 `orderwaitms`。迁移示例会隔离这三类记录。
 
 ### TTL、内容类型和投递上下文分开处理
 
@@ -230,7 +239,7 @@ Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的
 | `get_prop("protocoldesc")` | `delivery_context().and_then(|c| c.protocol_description())` |
 | 收到的 `cluster`、`req0*` / `rsp0*` 等已知路由字段 | `delivery_context().and_then(|c| c.attribute("cluster"))` 等只读访问 |
 | `get_prop("queueoffset")` 等存储属性 | `delivery_context().and_then(|c| c.attribute("queueoffset"))` |
-| 每条消息设置 `sys`、`username`、`passwd`、`token` | 在目标客户端的 `Identity` / `Credentials` 中配置 |
+| 每条消息设置 `sys`、`username`、`passwd` | 在目标客户端的 `Identity` / `Credentials` 中配置，gRPC 不支持 token |
 
 HTTP 和 gRPC 发送时会为缺失或全为空白的业务流水号和 `uniqueid` 分别生成新值。
 需要稳定去重键时，显式设置非空白的 `unique_id`。
@@ -483,6 +492,7 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 目标字段缺失时回退到另一名称。若两者冲突，请在转发前明确选定值。发出的整数扩展需落在 i32 范围内，
 更大的标识请显式传十进制字符串。此限制针对扩展，JSON 正文可保留更大的数字。
 
+gRPC 的时间戳扩展解码为纳秒精度的 RFC 3339 字符串，转发时仍是字符串。标准 `time` 字段保持时间类型。
 gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 request/reply 时，显式的 `ttl` 扩展
 必须是 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。它和客户端等待回复的时限分别生效。
 扩展名与标准属性或载荷字段重名时，编码返回 `Error::InvalidMessage`。例如，请使用 `.subject(...)` 设置主题，避免再添加名为 `subject` 的扩展。
@@ -536,7 +546,7 @@ Runtime 重启的是整个消费组。修改 B 失败时，即使 A 仍处于已
 `close()` 成功清理已确认项后，仍有未确认主题时返回 `Error::UnconfirmedSubscriptions`。
 Runtime 1.12 退订可能影响同组同主题同模式的其他回调心跳。确认可以清理后，用原始参数显式 `unsubscribe`，关闭后仍允许此操作。
 退订结果不确定时，暂停心跳、重放和重新注册。未确认主题请显式重试退订，已确认主题也可用 `close()` 重试。
-gRPC 心跳或重新注册收到明确拒绝或无效业务码时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
+gRPC 心跳或重新注册收到明确拒绝、无效业务码或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
 该角色只管理注册和心跳，不会自动启动 HTTP 回调端点；
 先启动应用自己的服务器，或启用 `http-server` 使用 `webhook::WebhookServer`。
 HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `DeliveryType::Sync`，整批都会在本地返回 `Error::Unsupported`。
@@ -586,10 +596,11 @@ HTTP 托管回调实现 `webhook::NotificationHandler`，也可用 `webhook::not
 确认节点重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
 在原节点恢复整个批次。心跳和重复调用普通 `subscribe` 都无法恢复。请勿定期向健康节点重放订阅。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
+默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。如果反向代理改写路径，用 `with_local_path` 指定本地路由。
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
-TCP 订阅只有在当前连接完成 LISTEN 后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
+TCP 新增订阅等待确认时，已确认主题仍可投递。重复订阅只有在当前连接完成 LISTEN 和订阅恢复后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
 修改主题模式或类型时，`unsubscribe_all()` 只清理本会话。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
 升级前协调所有旧实例退订，再按新配置注册完整集合。切换新消费组时应先确认消费位点和重叠期的去重策略。
 切换到同步投递后，要验证请求方确实收到回复。
@@ -597,6 +608,9 @@ TCP 订阅只有在当前连接完成 LISTEN 后才可本地幂等成功。重�
 HTTP 和 gRPC 的进程 ID 必须是非空 ASCII 数字串，保留前导零。TCP 需要有符号 32 位整数。配置无效时返回 `Error::Config`。
 TCP 收到匹配序号的失败心跳，或连续两次心跳超过控制超时，会按配置触发恢复。
 TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 MiB 限制，返回 `Error::InvalidArgument`，同一连接仍可继续使用。
+另请核对 Runtime 的 `eventMesh.server.maxEventSize`。配套配置为 1000 个 UTF-16 码元，超长回复可能令请求方超时。
+可用 `TcpConfig::with_max_event_size(1000)` 开启对应的本地检查。超限发送返回 `Error::InvalidArgument`。
+超限的 handler 回复不会发出，原请求不发 ACK，消费者停止，`join()` 返回该错误。JSON 数字格式差异可能影响临界长度。
 新请求使用 UUID 作为协议序号。匹配的回复交给等待请求的 future，`producer_with_handler` 只处理未匹配的成功回复。
 迟到的错误响应会被忽略，不影响同一连接上的其他请求。
 若服务器发送重定向，`join()` 会通过 `Error::Tcp` 报告目标地址，应用决定如何建立新连接。
@@ -612,8 +626,8 @@ Runtime 1.12.0 上的并发 TCP 发布可能已送达却等不到 ACK。按需�
 
 TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避从 1 秒到最多 30 秒；
 通过 `TcpConfig::with_reconnect(ReconnectPolicy::...)` 调整。handler 返回错误或发生可展开 panic 时，
-SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连成功后重放确认过的订阅并恢复 LISTEN。
-生产者在 HELLO 成功后重置重试次数，消费者等到 LISTEN 成功才重置。重放时断线仍消耗同一重试预算。禁用重试或重试耗尽时，`join()` 报告终止错误。
+SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连握手后先执行 LISTEN，再逐个重放已确认的订阅。
+生产者在 HELLO 成功后重置重试次数，消费者等到 LISTEN 和全部订阅恢复成功才重置。重放时断线仍消耗同一重试预算。禁用重试或重试耗尽时，`join()` 报告终止错误。
 重放订阅或 LISTEN 遭拒或超时会终止消费者，`join()` 返回 `Error::TcpReplay`。
 TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。

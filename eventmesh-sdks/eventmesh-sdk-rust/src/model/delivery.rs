@@ -25,7 +25,7 @@ use std::fmt;
 /// Created only by SDK decoders and available through
 /// [`crate::EventMeshMessage::delivery_context`]. Producers never publish this
 /// context. Consumer reply paths use it internally to restore correlation.
-/// CloudEvents retain their standard attributes and extensions instead.
+/// CloudEvents keep their standard attributes and business extensions.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeliveryContext {
     pub(crate) protocol_type: Option<String>,
@@ -54,7 +54,8 @@ impl DeliveryContext {
     ///
     /// Values are an inbound snapshot, not configuration for a future publish.
     /// Broker attributes such as `queueid`, `queueoffset`, `messageid`,
-    /// `uniq99key`, `delay` and `tran99msg` are available when supplied by Runtime.
+    /// `uniq99key`, `delay`, `tran99msg` and `wait` are available when supplied by Runtime.
+    /// Decoding discards `passwd` and `token` before exposing a message.
     /// Native HTTP callbacks also expose the Runtime headers `eventmeshcluster`,
     /// `eventmeship`, `eventmeshenv` and `eventmeshidc`. Same-named properties
     /// in the body stay in [`crate::EventMeshMessage::properties`].
@@ -77,7 +78,7 @@ impl fmt::Debug for DeliveryContext {
             .map(|(key, value)| {
                 (
                     key.as_str(),
-                    if matches!(key.as_str(), "passwd" | "token") {
+                    if crate::common::metadata::is_sensitive(key) {
                         "***"
                     } else {
                         value.as_str()

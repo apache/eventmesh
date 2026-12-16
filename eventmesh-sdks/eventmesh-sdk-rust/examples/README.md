@@ -19,7 +19,7 @@ Each example is a small executable with one responsibility. The network examples
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |
 | TCP | `tcp_producer_cloud_events` | Publish a CloudEvent over TCP | `cargo run --example tcp_producer_cloud_events --features tcp,cloud_events` |
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
-| TCP | `tcp_request_reply` | Use `request_consumer` with a `RequestHandler` | `cargo run --example tcp_request_reply --features tcp` |
+| TCP | `tcp_request_reply` | Use `request_handler` and match the bundled Runtime content limit with `with_max_event_size(1000)` | `cargo run --example tcp_request_reply --features tcp` |
 
 For a CloudEvent producer, start a matching consumer with CloudEvent decoding enabled.
 
@@ -29,7 +29,9 @@ For a CloudEvent producer, start a matching consumer with CloudEvent decoding en
 
 Run a consumer first, then run its corresponding producer. The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint); they advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime.
 
-The HTTP examples explicitly use the bundled Runtime credentials (`eventmesh` / `eventmesh`); replace them for your deployment. RocketMQ rejects empty username/password message properties even with authentication disabled. The examples intentionally use minimal configuration. For timeouts, identity, credentials, HTTP TLS, endpoint weights, and TCP reconnect tuning, consult the public rustdoc with `cargo doc --features full --no-deps --open`.
+The built-in server listens on the advertised URL path unless `with_local_path` sets a different proxy target.
+
+Runtime may store and forward basic credentials with gRPC and HTTP events. Use nonsecret placeholders on the bundled deployment. The HTTP examples explicitly use the bundled Runtime credentials (`eventmesh` / `eventmesh`); replace them for your deployment. RocketMQ rejects empty username/password message properties even with authentication disabled. The examples intentionally use minimal configuration. For timeouts, identity, credentials, HTTP TLS, endpoint weights, and TCP reconnect tuning, consult the public rustdoc with `cargo doc --features full --no-deps --open`.
 
 The two HTTP consumer examples handle Ctrl-C and call `close().await`, which drains an in-flight heartbeat, stops further scheduling, unregisters remote subscriptions, and joins local background work. Use the same shutdown pattern in long-running applications.
 

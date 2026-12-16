@@ -265,7 +265,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
     assert!(requests.try_recv().is_err());
     // The same frame on the responder's stream indicates a rejected reply.
     assert!(matches!(
-        codec::decode_stream_frame(&wire, false),
+        codec::decode_stream_frame(wire, false),
         Err(Error::Server { code: 201, .. })
     ));
 }
@@ -507,6 +507,7 @@ const CALLBACK: &str = "http://127.0.0.1:8080/webhook";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlReply {
     Code(&'static str),
+    Grpc(tonic::Code),
     Missing,
     Pending,
     Reset,
@@ -572,6 +573,15 @@ async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel,
                 }
                 let event = PbCloudEvent::decode(&data[5..]).unwrap();
                 tx.send((method, event)).unwrap();
+                if let ControlReply::Grpc(status) = code {
+                    let mut headers = headers;
+                    headers.headers_mut().insert(
+                        "grpc-status",
+                        i32::from(status).to_string().parse().unwrap(),
+                    );
+                    respond.send_response(headers, true).unwrap();
+                    return;
+                }
                 if code == ControlReply::Reset {
                     respond.send_reset(h2::Reason::INTERNAL_ERROR);
                     return;
@@ -1024,7 +1034,7 @@ async fn webhook_close_retries_only_failed_urls_and_reuses_the_original_modes() 
         assert_eq!(method, "unsubscribe");
         let url = attr_as_str(&event.attributes[ProtocolKey::URL]);
         let mut items: Vec<Subscription> =
-            serde_json::from_str(&codec::get_text_data(&event).unwrap()).unwrap();
+            serde_json::from_str(&codec::get_text_data(event.data).unwrap()).unwrap();
         items.sort_by(|a, b| a.topic.cmp(&b.topic));
         match url.as_str() {
             CALLBACK => assert_eq!(items, [orders.clone(), returns.clone()]),
@@ -1061,7 +1071,7 @@ async fn webhook_close_drains_replay_before_unregistering() {
         assert_eq!(method, expected);
         assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), CALLBACK);
         assert_eq!(
-            serde_json::from_str::<Vec<Subscription>>(&codec::get_text_data(&event).unwrap())
+            serde_json::from_str::<Vec<Subscription>>(&codec::get_text_data(event.data).unwrap())
                 .unwrap(),
             std::slice::from_ref(&orders)
         );
@@ -1104,18 +1114,54 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
     let (method, heartbeat) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(method, "heartbeat");
     let items: serde_json::Value =
-        serde_json::from_str(&codec::get_text_data(&heartbeat).unwrap()).unwrap();
+        serde_json::from_str(&codec::get_text_data(heartbeat.data).unwrap()).unwrap();
     assert_eq!(items[0]["url"], crate::common::constants::SDK_STREAM_URL);
     let (method, replay) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(method, "subscribeStream");
     assert_eq!(
-        codec::get_text_data(&initial).unwrap(),
-        codec::get_text_data(&replay).unwrap()
+        codec::get_text_data(initial.data).unwrap(),
+        codec::get_text_data(replay.data).unwrap()
     );
     assert!(!replay.attributes.contains_key(ProtocolKey::URL));
     advance_heartbeat(30).await;
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Server { code: 17, .. })));
+}
+
+#[tokio::test]
+async fn heartbeat_retries_unavailable_then_surfaces_permanent_grpc_status() {
+    use tonic::Code::{PermissionDenied, Unauthenticated, Unavailable, Unimplemented};
+
+    for status in [PermissionDenied, Unauthenticated, Unimplemented] {
+        let (consumer, mut requests) = registered_webhook([
+            Code("0"),
+            ControlReply::Grpc(Unavailable),
+            ControlReply::Grpc(status),
+        ])
+        .await;
+        for seconds in [10, 30] {
+            advance_heartbeat(seconds).await;
+            let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(method, "heartbeat");
+        }
+        let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+        assert!(matches!(result, Err(Error::Grpc { code, .. }) if code == i32::from(status)));
+    }
+}
+
+#[tokio::test]
+async fn permanent_grpc_status_on_webhook_replay_ends_heartbeat_and_allows_cleanup() {
+    let status = tonic::Code::InvalidArgument;
+    let (consumer, mut requests) =
+        registered_webhook([Code("0"), Code("30"), ControlReply::Grpc(status), Code("0")]).await;
+    advance_heartbeat(10).await;
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(matches!(result, Err(Error::Grpc { code, .. }) if code == i32::from(status)));
+    assert!(consumer.delivery_needs_verification());
+    consumer.close().await.unwrap();
+    for method in ["heartbeat", "subscribe", "unsubscribe"] {
+        assert_eq!(requests.try_recv().unwrap().0, method);
+    }
 }
 
 #[tokio::test]
@@ -1209,7 +1255,7 @@ async fn expect_webhook_request(
 ) {
     let (actual, event) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(actual, method);
-    let body = codec::get_text_data(&event).unwrap();
+    let body = codec::get_text_data(event.data).unwrap();
     if method == "heartbeat" {
         let items: Vec<crate::model::HeartbeatItem> = serde_json::from_str(&body).unwrap();
         assert_eq!(items.len(), expected.len());

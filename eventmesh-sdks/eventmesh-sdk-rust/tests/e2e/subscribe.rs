@@ -65,6 +65,10 @@ async fn subscribe_and_receive() {
     let received = receive(&mut receiver).await;
     assert_eq!(received.content(), "delivered-payload");
     assert_eq!(received.topic(), topic.as_str());
+    for key in ["passwd", "token"] {
+        assert_eq!(received.delivery_context().unwrap().attribute(key), None);
+        assert_eq!(received.get_prop(key), None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -33,7 +33,6 @@ use crate::transport::tcp::connection::TcpConnection;
 use crate::transport::tcp::delivery::dispatch;
 use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
-use crate::transport::validation::validate_tcp_publish;
 use crate::NotificationHandler;
 
 /// TCP-based producer.
@@ -41,8 +40,9 @@ use crate::NotificationHandler;
 /// Created via [`crate::tcp::TcpClient::producer`], which opens a TCP connection, performs
 /// the HELLO handshake (role = pub), and starts the background heartbeat.
 ///
-/// Publishing, broadcasting, and sending a request validate the encoded frame
-/// before queueing. Exceeding the 4 MiB limit returns [`Error::InvalidArgument`]
+/// Publishing, broadcasting, and sending a request check both the optional
+/// [`TcpConfig::with_max_event_size`] content limit and the 4 MiB frame limit
+/// before queueing. Exceeding either returns [`Error::InvalidArgument`]
 /// without interrupting other requests or closing the socket.
 ///
 /// A producer handler receives unmatched responses as notifications. A
@@ -91,7 +91,11 @@ impl TcpProducer {
     /// extensions must fit in `i32`. Use decimal strings for wider values.
     /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
-        let package = encode_outbound(&message, Command::AsyncMessageToServer)?;
+        let package = message::encode_outbound(
+            &message,
+            Command::AsyncMessageToServer,
+            self.conn.max_event_size(),
+        )?;
         let response = self.conn.io(package, self.request_timeout).await?;
         PublishReceipt::from_response(
             message::response_from_pkg(&response),
@@ -105,7 +109,11 @@ impl TcpProducer {
     /// timeout does not establish whether the server received the message.
     /// CloudEvents have the same requirements as [`Self::publish`].
     pub async fn broadcast(&self, message: Message) -> Result<()> {
-        let package = encode_outbound(&message, Command::BroadcastMessageToServer)?;
+        let package = message::encode_outbound(
+            &message,
+            Command::BroadcastMessageToServer,
+            self.conn.max_event_size(),
+        )?;
         self.conn.send_and_flush(package).await
     }
 
@@ -142,7 +150,11 @@ impl TcpProducer {
                 "request/reply timeout must be greater than zero".into(),
             ));
         }
-        let package = encode_outbound(&message, Command::RequestToServer)?;
+        let package = message::encode_outbound(
+            &message,
+            Command::RequestToServer,
+            self.conn.max_event_size(),
+        )?;
         let response = self.conn.io(package, timeout).await?;
         message::decode_message(&response)
     }
@@ -224,17 +236,6 @@ impl TcpProducer {
             Some(driver) => self.conn.join_driver(driver).await,
             None => self.conn.wait_for_shutdown().await,
         }
-    }
-}
-
-fn encode_outbound(message: &Message, command: Command) -> Result<super::frame::Package> {
-    match message {
-        Message::EventMesh(message) => {
-            validate_tcp_publish(message)?;
-            message::build_message_package(message, command)
-        }
-        #[cfg(feature = "cloud_events")]
-        Message::CloudEvent(event) => message::build_cloud_event_package(event, command),
     }
 }
 

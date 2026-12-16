@@ -23,7 +23,7 @@ use crate::transport::{
     },
 };
 use crate::{
-    config::{ConsumerOptions, Credentials, Endpoint, GrpcConfig, ReconnectPolicy, TcpConfig},
+    config::{ConsumerOptions, Endpoint, GrpcConfig, ReconnectPolicy, TcpConfig},
     DeliveryType, Message, NotificationHandler, RequestHandler, Result, Subscription, TcpClient,
 };
 use cloudevents::{EventBuilder, EventBuilderV10};
@@ -248,7 +248,7 @@ fn grpc_untyped_binary_roundtrips_including_as_a_reply() {
     let request = codec::from_cloudevent(&text_event("request"), &config(), "group").unwrap();
     let reply = build_reply(
         &Message::CloudEvent(event.clone()),
-        &request,
+        (&request).into(),
         &config(),
         "group",
     )
@@ -278,7 +278,7 @@ fn text_cloud_event_reply_preserves_decodable_content_type() {
     let request = codec::from_cloudevent(&event, &config(), "group").unwrap();
     let wire = build_reply(
         &Message::CloudEvent(event),
-        &request,
+        (&request).into(),
         &config(),
         "reply-group",
     )
@@ -325,7 +325,7 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
         );
         let wire = build_reply(
             &Message::CloudEvent(reply),
-            &request,
+            (&request).into(),
             &config(),
             "reply-group",
         )
@@ -479,6 +479,8 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("delay", "2")
         .extension("tran99msg", "true")
         .extension("retry99topic", "old-topic")
+        .extension("wait", "500")
+        .extension("waitms", "500")
         .extension("reconsume99time", "3")
         .extension("store99time", "100")
         .extension("leave99time", "400")
@@ -520,6 +522,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         for key in [
             "delay",
             "tran99msg",
+            "wait",
             "retry99topic",
             "reconsume99time",
             "store99time",
@@ -529,7 +532,7 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         ] {
             assert!(outbound.extension(key).is_none(), "{key}");
         }
-        for key in ["keys", "tags", "uniq99key2"] {
+        for key in ["keys", "tags", "uniq99key2", "waitms"] {
             assert_eq!(outbound.extension(key), event.extension(key));
         }
         assert_ne!(
@@ -560,10 +563,21 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
 }
 
 #[test]
-fn forwarded_cloud_event_drops_previous_sender_token() {
-    let source = config().with_credentials(Credentials::new().with_token("source-token"));
-    let wire = codec::from_cloudevent(&text_event("source"), &source, "source").unwrap();
+fn received_cloud_events_hide_sender_credentials_before_forwarding() {
+    let mut event = text_event("source");
+    event.set_extension("token", "source-token");
+    event.set_extension("passwd", "source-password");
+    let body = PackageBody::Text(serde_json::to_string(&event).unwrap());
+    let tcp = super::tcp::message::parse_cloud_event(&body).unwrap();
+    let mut wire = codec::from_cloudevent(&event, &config(), "source").unwrap();
+    assert!(!wire.attributes.contains_key("token"));
+    wire.attributes
+        .insert("token".into(), crate::proto_gen::attr_str("source-token"));
     let received = codec::to_cloudevent(wire, false).unwrap();
+    for key in ["token", "passwd"] {
+        assert!(received.extension(key).is_none());
+        assert!(tcp.extension(key).is_none());
+    }
     let forwarded = codec::from_cloudevent(&received, &config(), "destination").unwrap();
     assert!(
         !forwarded.attributes.contains_key("token"),
@@ -595,7 +609,7 @@ fn cloud_event_reply_uses_current_request_routing() {
     reply.set_extension("correlation99id", "foreign-request");
     let result = build_reply(
         &Message::CloudEvent(reply),
-        &request,
+        (&request).into(),
         &config(),
         "reply-group",
     )
@@ -697,8 +711,8 @@ async fn late_delivery_keeps_its_session(command: Command) {
             .unwrap();
         release.add_permits(1);
         for (expected, reply) in [
-            (Command::SubscribeRequest, Command::SubscribeResponse),
             (Command::ListenRequest, Command::ListenResponse),
+            (Command::SubscribeRequest, Command::SubscribeResponse),
         ] {
             loop {
                 let frame = socket.next().await.unwrap().unwrap();
@@ -801,6 +815,12 @@ async fn subscription_replay_control(shutdown_during_replay: bool) {
             .send(response(Command::HelloResponse, &hello))
             .await
             .unwrap();
+        let listen = socket.next().await.unwrap().unwrap();
+        assert_eq!(listen.header.cmd, Command::ListenRequest);
+        socket
+            .send(response(Command::ListenResponse, &listen))
+            .await
+            .unwrap();
         let replay = socket.next().await.unwrap().unwrap();
         assert_eq!(replay.header.cmd, Command::SubscribeRequest);
         replaying_tx.send(()).unwrap();
@@ -817,14 +837,12 @@ async fn subscription_replay_control(shutdown_during_replay: bool) {
                 .send(response(Command::SubscribeResponse, &replay))
                 .await
                 .unwrap();
-            for (expected, reply) in [
-                (Command::ListenRequest, Command::ListenResponse),
-                (Command::UnsubscribeRequest, Command::UnsubscribeResponse),
-            ] {
-                let request = socket.next().await.unwrap().unwrap();
-                assert_eq!(request.header.cmd, expected);
-                socket.send(response(reply, &request)).await.unwrap();
-            }
+            let request = socket.next().await.unwrap().unwrap();
+            assert_eq!(request.header.cmd, Command::UnsubscribeRequest);
+            socket
+                .send(response(Command::UnsubscribeResponse, &request))
+                .await
+                .unwrap();
         }
         while let Some(frame) = socket.next().await {
             assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);

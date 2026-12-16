@@ -28,8 +28,8 @@
 //! an I/O error or server-side close. An optional reconnect-event channel
 //! ([`TcpConnection::take_reconnect_rx`]) lets consumers replay their
 //! subscriptions after HELLO. A successful HELLO resets the producer's
-//! retry budget and backoff. Consumers require a confirmed LISTEN after
-//! replay before their budget and backoff reset.
+//! retry budget and backoff. Consumers require LISTEN and every replayed
+//! subscription to succeed before their budget and backoff reset.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -99,6 +99,8 @@ pub(super) enum DeliveryFailure {
     #[error(transparent)]
     MissingHandler(Error),
     #[error(transparent)]
+    InvalidReply(Error),
+    #[error(transparent)]
     Decode(Error),
     #[error(transparent)]
     Processing(#[from] Error),
@@ -107,7 +109,10 @@ pub(super) enum DeliveryFailure {
 impl DeliveryFailure {
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::MissingHandler(error) | Self::Decode(error) | Self::Processing(error) => error,
+            Self::MissingHandler(error)
+            | Self::InvalidReply(error)
+            | Self::Decode(error)
+            | Self::Processing(error) => error,
         }
     }
 }
@@ -145,6 +150,7 @@ pub struct TcpConnection {
     /// Shared budget for control RPCs and socket writes. Business requests
     /// use their own per-call deadline.
     control_timeout: Duration,
+    max_event_size: Option<usize>,
     /// Set to `false` by the background task when it exits for any reason
     /// (cancellation, I/O error, server close, all-senders-dropped). Mirrors
     /// Java's `channel.isActive()` more faithfully than the cancellation token
@@ -168,6 +174,7 @@ impl TcpConnection {
     /// exponential backoff after failures.
     pub async fn connect(config: TcpConfig, user_agent: UserAgent) -> Result<Self> {
         let control_timeout = config.control_timeout();
+        let max_event_size = config.max_event_size();
         let publish_lock = config.serialized_publish().then(|| Mutex::new(()));
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
@@ -217,10 +224,15 @@ impl TcpConnection {
             deliver_orphan_responses,
             cancel,
             control_timeout,
+            max_event_size,
             #[cfg(test)]
             alive,
             join: Mutex::new(Some(BackgroundTask::new(join))),
         })
+    }
+
+    pub(super) fn max_event_size(&self) -> Option<usize> {
+        self.max_event_size
     }
 
     /// Send a request and await a matching response command and sequence on
@@ -236,6 +248,21 @@ impl TcpConnection {
         self.io_at_generation(pkg, self.control_timeout, None)
             .await
             .map(|_| ())
+    }
+
+    /// LISTEN makes this socket eligible for pushes. It only completes
+    /// recovery by itself if no subscriptions need to be restored.
+    pub(super) async fn replay_listen(&self, generation: u64, count: usize) -> Result<()> {
+        {
+            let mut state = self.state.lock().await;
+            if !state.is_active() || state.generation != generation {
+                return Err(Self::inactive_error());
+            }
+            if count != 0 {
+                state.phase = SocketPhase::Replaying(count);
+            }
+        }
+        self.replay_control(message::listen(), generation).await
     }
 
     /// Subscription replay is valid only on the socket that requested it.
@@ -282,7 +309,7 @@ impl TcpConnection {
                 Command::SubscribeResponse | Command::UnsubscribeResponse
             );
         let generation = if user_mutation {
-            self.listening_generation().await?
+            self.ready_generation().await?
         } else {
             self.active_generation().await?
         };
@@ -462,12 +489,12 @@ impl TcpConnection {
 
     /// A caller can hold the subscription lock or be the old handler that
     /// must finish before replay starts. Never wait for replay here.
-    pub(super) async fn listening_generation(&self) -> Result<u64> {
+    pub(super) async fn ready_generation(&self) -> Result<u64> {
         let state = self.state.lock().await;
-        if state.phase == SocketPhase::Listening && state.is_active() {
+        if state.phase == SocketPhase::Ready && state.is_active() {
             Ok(state.generation)
         } else {
-            Err(Error::ChannelClosed("TCP session is not listening".into()))
+            Err(Error::ChannelClosed("TCP session is not ready".into()))
         }
     }
 
@@ -492,7 +519,7 @@ impl TcpConnection {
     /// re-established, so it can replay subscriptions.
     ///
     /// Each change reports the latest connected generation. Consumers should
-    /// re-send `SUBSCRIBE_REQUEST` + `LISTEN_REQUEST` before handling deliveries.
+    /// send `LISTEN_REQUEST` before restoring their subscriptions.
     pub async fn take_reconnect_rx(&self) -> Option<watch::Receiver<u64>> {
         self.reconnect_rx.lock().await.take()
     }
@@ -624,6 +651,7 @@ mod tests {
             deliver_orphan_responses: Arc::new(AtomicBool::new(false)),
             cancel,
             control_timeout,
+            max_event_size: None,
             alive: Arc::new(AtomicBool::new(true)),
             join: Mutex::new(None),
         };

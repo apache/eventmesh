@@ -21,6 +21,13 @@
 /// set it explicitly on new messages, independently of the reply route.
 pub(crate) const MSG_TYPE: &str = "msgtype";
 
+/// Runtime can include these credentials in the first delivery.
+pub(crate) const SENSITIVE_KEYS: [&str; 2] = ["passwd", "token"];
+
+pub(crate) fn is_sensitive(key: &str) -> bool {
+    SENSITIVE_KEYS.contains(&key)
+}
+
 /// Classification of wire attributes outside the native message fields.
 /// Only the current request can supply the reply route. Storage locations
 /// describe the original delivery and must never be copied to a new frame.
@@ -36,9 +43,10 @@ pub(crate) enum WireAttribute {
 pub(crate) fn classify(key: &str) -> WireAttribute {
     match key {
         "protocoltype" | "protocolversion" | "protocoldesc" | "code" | "version" | "env"
-        | "idc" | "ip" | "pid" | "sys" | "username" | "passwd" | "token" | "language"
+        | "idc" | "ip" | "pid" | "sys" | "username" | "language"
         // Runtime reads timeout as the HTTP push deadline, independently of ttl.
         | "producergroup" | "timeout" => WireAttribute::Transport,
+        _ if is_sensitive(key) => WireAttribute::Transport,
         "queueid"
         | "queueoffset"
         | "destination"
@@ -50,6 +58,8 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         // them can postpone delivery or start a transaction without a commit.
         | "delay"
         | "tran99msg"
+        // WAIT controls whether RocketMQ waits for storage confirmation.
+        | "wait"
         | "bornhost"
         | "borntimestamp"
         | "storehost"

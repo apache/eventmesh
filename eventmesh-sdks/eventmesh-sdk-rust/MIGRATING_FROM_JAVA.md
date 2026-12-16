@@ -85,7 +85,8 @@ Java 通常把身份、认证、组名放在一个配置对象中；Rust 将其�
 | HTTP 地址中的权重、`loadBalanceType` | `Endpoint::with_weight(...)`、`HttpConfig::with_load_balance(...)` |
 | `env` / `idc` / `sys`；TCP `UserAgent.subsystem` | `Identity::default().with_env(...).with_idc(...).with_system(...)` |
 | HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)`。TCP 要求 PID 可解析为有符号 32 位整数，HTTP 和 gRPC 要求非空 ASCII 数字串，保留前导零 |
-| `userName` / `password`；TCP `UserAgent.token` | `Credentials::new().with_basic(...).with_token(...)` |
+| `userName` / `password` | `Credentials::new().with_basic(...)` |
+| TCP `UserAgent.token` | `Credentials::with_token(...)`，gRPC 不支持此项 |
 | `producerGroup` / TCP pub `UserAgent.group` | 发布端使用 `ProducerOptions::new(group)`。gRPC 应答端使用 `GrpcConsumerOptions::with_reply_producer_group(group)`，默认 `DefaultProducerGroup` |
 | `consumerGroup` / TCP sub `UserAgent.group` | `ConsumerOptions::new(group)`；gRPC 流用 `GrpcConsumerOptions::new(group)` |
 | 请求超时毫秒数 | `ClientOptions::with_request_timeout(Duration)`，传入配置的 `with_options` |
@@ -109,13 +110,21 @@ TCP 的完整 `UserAgent` 不作为公共配置暴露，不能逐项照搬其 `p
 | 生产组 / 消费组 | gRPC/HTTP 默认 `DefaultProducerGroup` / `DefaultConsumerGroup` | 发布和订阅各自在角色 options 中指定，gRPC 流的回复生产组可单独覆盖 |
 | HTTP 负载均衡 | 默认随机 | 默认 `LoadBalance::Random`；另有 `WeightedRandom`、`WeightedRoundRobin` |
 
+为 `Endpoint::new` 分别传入主机和端口。Rust 支持 IPv4、IPv6 和 ASCII 主机名，国际化域名使用 Punycode。
+HTTP 客户端拒绝 `127.1` 等有歧义的数字地址。
+
 不要依赖默认身份保持不变，尤其是 gRPC 的 `sys123` 与 HTTP 的空身份字段。
 按原部署填写 `Identity`，保持 topic、消费者组、订阅模式和鉴权身份一致。
 
 `with_credentials` 替换整个认证对象，不会与 gRPC 默认值合并。
 通用 `Credentials::default()` 本身仍为空；默认用户名/密码只由 `GrpcConfig::new` 提供。
-Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空；只设置 token 不满足此验证。
-需要 token 时同时提供非空 basic 字段，例如 `Credentials::new().with_basic(user, password).with_token(token)`。
+Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空。Java gRPC 没有 token 认证配置。
+Rust gRPC 连接前拒绝非空 token，返回 `Error::Config`。HTTP 使用 `token` 请求头，TCP 通过 HELLO 发送。
+
+**凭据可见范围。** Runtime 1.12.0 可能把 Java 或 Rust 通过 gRPC 和 HTTP 发布时提供的密码随消息存储、投递。
+关闭鉴权时使用非敏感占位值。开启鉴权时，存储和订阅方都可能接触发布凭据。
+Rust 解码原生消息和 CloudEvent 时会丢弃 `passwd`、`token`，原始请求和其他客户端仍可能拿到这些字段。
+
 HTTP 使用 RocketMQ 存储时同样应显式配置非空 basic 凭据：存储客户端拒绝空用户属性，即使 Runtime 关闭鉴权。HTTP 默认值仍与 Java 一样为空，示例显式提供随附 Runtime 的凭据。
 
 ### 超时需要重新核对
@@ -401,7 +410,8 @@ async fn main() -> eventmesh::Result<()> {
 ```
 
 回调 URL 必须从 Runtime 所在网络可达；容器中的 `127.0.0.1` 不指向宿主机应用。
-托管方式用 `WebhookOptions::with_advertise_url` 设置可达地址。
+托管方式用 `WebhookOptions::with_advertise_url` 设置可达地址。默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。
+若代理将 `/orders` 改写为 `/internal`，同时配置 `with_local_path("/internal")`，对外地址仍保留 `/orders`。
 内置服务对编码后的完整表单默认限制为 2 MiB，超限返回 HTTP 413。按需用
 `WebhookOptions::with_max_body_bytes` 或 `WebhookServer::with_max_body_bytes` 调整，计算时要计入百分号转义和元数据。
 完整实现见 [托管 HTTP consumer](examples/http/consumer_server.rs) 与 [应用自托管回调](examples/http/consumer_custom.rs)。
@@ -428,17 +438,22 @@ Runtime 1.12.0 上，Java 和 Rust 同一生产者的并发 TCP 发布都可能�
 `TcpConfig::with_serialized_publish(true)` 可把一个 Rust producer 的 `publish` 串行化，默认关闭。
 排队和等待 ACK 共用请求超时。其他连接和迟到的请求仍可能影响服务端。超时后请先按业务 ID 查证结果。
 
+Runtime 对 TCP 内容另有 `eventMesh.server.maxEventSize` 限制。配套配置是 1000 个 UTF-16 码元，超长回复可能令请求方超时。
+Rust 可按部署开启 `TcpConfig::with_max_event_size(1000)`，超限发送返回 `Error::InvalidArgument`。
+超限回复会停止消费者，不发送回复或 ACK，`join()` 报告该错误。JSON 数字在两端的格式可能不同，建议为临界长度预留空间。
+
 Rust 默认启用断线重连，重试次数不设上限，指数退避从 1 秒增长到最多 30 秒。
 TCP 业务帧必须声明 `protocoltype`。缺少或无法识别该值会返回 `Error::Protocol`，
 缺少 CloudEvents 功能会返回 `Error::Unsupported`。JSON 解码错误由 `Error::Codec` 保留，
 原生字段校验失败返回 `Error::InvalidMessage`。请求回复直接返回这些错误。
 推送解码失败时不调用 handler，也不发送 ACK。重连禁用或次数耗尽时，`join()` 返回原始解码错误。
-消费者重连后重放已确认订阅并再次 LISTEN，成功后才恢复投递。生产者在 HELLO 成功后重置重试次数，消费者在 LISTEN 成功后重置。反复在重放期间断线会耗尽有限的重试次数。
+Java 重连时先重放订阅再执行 LISTEN。Rust 先执行 LISTEN，再逐项恢复订阅。已确认主题可以先投递，新主题等待确认。
+生产者在 HELLO 成功后重置重试次数，消费者在 LISTEN 和全部订阅恢复成功后重置。反复在重放期间断线会耗尽有限的重试次数。
 Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心跳拒绝，或连续两次等待响应超过控制超时，也会按重连策略恢复。
 重放订阅或 LISTEN 遭拒或超时会终止消费者。`join()` 返回的 `Error::TcpReplay` 保留原始错误，操作为 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen`。
 
 `unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；无已跟踪订阅时返回 `Error::InvalidArgument`。
-完全相同的订阅只有在当前连接完成 LISTEN 后才会在本地成功。重放开始前，请求可能返回 `Error::ChannelClosed`。
+完全相同的订阅只有在当前连接完成 LISTEN 和订阅恢复后才会在本地成功。重放开始前，请求可能返回 `Error::ChannelClosed`。
 相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
 同组修改模式或类型时，先协调旧实例全部退出该主题，再注册新集合。Runtime 会保留该组该主题的首个配置直到最后一个会话离开。
 旧 Java 客户端退订后可能在重连时重放旧订阅，应停止旧实例。使用新组并行升级时，先规划起始位点和重叠期间的去重。
@@ -470,9 +485,9 @@ RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检�
 如有同名自定义字段，请在发送前改名。其他键如 `keys`、`tag`、`tags`、`uniq99key2` 仍作为业务属性保留。
 
 **迁移前检查 RocketMQ 控制字段。** Java 原生 gRPC、TCP 及三种协议的 CloudEvent 构包均可带出
-`delay` 和 `tran99msg`。Java 原生 HTTP 的固定表单不透传这些自定义属性。RocketMQ 分别将它们还原为
-`DELAY` 和 `TRAN_MSG`，可能延迟或阻止普通消费。Rust 原生消息在接收时将值放入 `DeliveryContext`，
-拒绝把这两个键设为业务属性。CloudEvent 接收时保留，出站时移除。业务同名字段请按真实含义改名，
+`delay`、`tran99msg` 和 `wait`。Java 原生 HTTP 的固定表单不透传这些自定义属性。RocketMQ 分别将它们还原为
+`DELAY`、`TRAN_MSG` 和 `WAIT`，可能延迟或阻止普通消费，或改变是否等待存储确认。`wait=500` 可能关闭该等待。
+Rust 原生消息在接收时将值放入 `DeliveryContext`，拒绝把这三个键设为业务属性。CloudEvent 接收时保留，出站时移除。业务同名字段请按真实含义改名，
 例如 `orderdelayms`。依赖存储插件延时或事务功能的应用需要单独验证发布路径。
 
 下列名称仍按普通扩展透传，RocketMQ 也为它们定义了系统属性。升级时请按业务用途和实际后端核对，
@@ -482,7 +497,7 @@ RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检�
 | --- | --- |
 | 应用常用的消息键和标签 | `keys`、`tags` |
 | 实例、分组、地域和追踪 | `instance99id`、`pgroup`、`msg99region`、`trace99on` |
-| 其他 RocketMQ 系统属性 | `buyer99id`、`correction99flag`、`inner99multi99queue99offset`、`mq299flag`、`transfer99flag`、`wait` |
+| 其他 RocketMQ 系统属性 | `buyer99id`、`correction99flag`、`inner99multi99queue99offset`、`mq299flag`、`transfer99flag` |
 
 Java HTTP 消费者注册应用自己的回调地址，接收端自行决定保留哪些头。Rust 原生 HTTP 回调会在
 `DeliveryContext::attribute` 中保留 `eventmeshcluster`、`eventmeship`、`eventmeshenv`、`eventmeshidc`。
@@ -491,7 +506,8 @@ Java HTTP 消费者注册应用自己的回调地址，接收端自行决定保�
 Java 1.12 的 HTTP CloudEvent 生产者根据 `datacontenttype` 查找整个事件的序列化器。
 在默认配置下直接发送 `application/problem+json` 可能在构包时失败，请分别验证生产和回调两端。
 
-CloudEvents 接收时保留标准属性、数据和业务扩展；发送过滤不修改原始事件。
+CloudEvents 接收时保留标准属性、数据和业务扩展。发送过滤不修改原始事件。
+Java gRPC 的 CloudEvent 时间戳扩展在 Rust 中以 RFC 3339 字符串保留纳秒精度，转发时仍为字符串。标准 `time` 字段保持时间类型。
 新发送会去掉空白的流水号别名，避免有效 ID 旁边的空 `seqnum` 或 `bizseqno` 导致 Runtime 拒绝整条消息。
 Java HTTP CloudEvent 生产者会重新生成 `bizseqno` 和 `uniqueid`，Java gRPC CloudEvent 生产者只补缺失的
 `seqnum` 和 `uniqueid`。混部时请在收件端核对实际 ID。发送方已经覆盖的值无法在下游还原。
@@ -557,7 +573,7 @@ TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求
 
 gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
-心跳或重订阅遇到拒绝或无效响应时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
+gRPC 心跳或重订阅遇到拒绝、无效响应或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
 调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
 gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。
 若返回状态 17，Runtime 可能已登记但未完成 broker 消费者重启。对未确认主题，Rust 要求先核实消费组归属，

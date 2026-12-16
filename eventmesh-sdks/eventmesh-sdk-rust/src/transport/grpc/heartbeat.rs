@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tonic::Code;
 use tracing::warn;
 
 use super::subscription::Subscriptions;
@@ -28,6 +29,25 @@ use crate::error::{Error, Result};
 
 const HEARTBEAT_INITIAL_DELAY: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+fn retryable(error: &Error) -> bool {
+    match error {
+        Error::Timeout(_) | Error::GrpcTransport(_) | Error::Io(_) => true,
+        // Tonic can also report a reset HTTP/2 stream as Cancelled, Internal
+        // or Unknown. Keep the next tick active for those failures.
+        Error::Grpc { code, .. } => matches!(
+            Code::from(*code),
+            Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::ResourceExhausted
+                | Code::Aborted
+                | Code::Cancelled
+                | Code::Internal
+                | Code::Unknown
+        ),
+        _ => false,
+    }
+}
 
 pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> JoinHandle<Result<()>> {
     let first_tick = tokio::time::Instant::now() + HEARTBEAT_INITIAL_DELAY;
@@ -51,12 +71,7 @@ pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> JoinHandle<Result<()>>
             };
             match result {
                 Ok(()) => {}
-                Err(
-                    error @ (Error::Timeout(_)
-                    | Error::Grpc { .. }
-                    | Error::GrpcTransport(_)
-                    | Error::Io(_)),
-                ) => {
+                Err(error) if retryable(&error) => {
                     warn!(%error, "gRPC heartbeat or replay failed, retrying on next heartbeat");
                 }
                 Err(error) => return Err(error),

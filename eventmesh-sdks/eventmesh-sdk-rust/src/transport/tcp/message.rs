@@ -187,6 +187,39 @@ pub fn response_to_client_ack(in_pkg: &Package) -> Package {
 // User-message builders
 // ---------------------------------------------------------------------------
 
+/// All business writes, including handler replies, share the content limit.
+/// Control frames and ACKs echoing a delivery are not checked by Runtime.
+pub(super) fn encode_outbound(
+    message: &Message,
+    cmd: Command,
+    max_event_size: Option<usize>,
+) -> Result<Package> {
+    match message {
+        Message::EventMesh(native) => {
+            if cmd != Command::ResponseToServer {
+                crate::transport::validation::validate_tcp_publish(native)?;
+            }
+            if let Some(limit) = max_event_size {
+                check_content_size(native.content(), limit)?;
+            }
+            build_message_package(native, cmd)
+        }
+        #[cfg(feature = "cloud_events")]
+        Message::CloudEvent(event) => encode_cloud_event(event, cmd, max_event_size),
+    }
+}
+
+/// MessageTransferProcessor checks Java String.length() on the decoded data.
+fn check_content_size(content: &str, limit: usize) -> Result<()> {
+    let size = content.encode_utf16().count();
+    if size > limit {
+        return Err(Error::InvalidArgument(format!(
+            "TCP content length {size} exceeds configured maxEventSize {limit} (UTF-16 code units)"
+        )));
+    }
+    Ok(())
+}
+
 /// Wrap an [`EventMeshMessage`] into a [`Package`] with the given command.
 ///
 /// Sets the `protocoltype`/`protocolversion`/`protocoldesc` header properties
@@ -255,6 +288,32 @@ pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
         pkg.header.desc.clone(),
         None,
     )
+}
+
+/// During a subscription change, inspect only the routing field. Keep the
+/// original bytes for the ACK without also retaining a decoded payload.
+pub(super) fn delivery_topic(pkg: &Package) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Native {
+        topic: String,
+    }
+    #[derive(Deserialize)]
+    struct CloudEvent {
+        subject: String,
+    }
+
+    let bytes = match &pkg.body {
+        PackageBody::Text(text) => text.as_bytes(),
+        PackageBody::Bytes(bytes) => bytes,
+        _ => return None,
+    };
+    match pkg.header.get_string_property(PROTOCOL_TYPE_KEY) {
+        Some(EM_MESSAGE_PROTOCOL) => Some(serde_json::from_slice::<Native>(bytes).ok()?.topic),
+        Some(CLOUD_EVENTS_PROTOCOL) => {
+            Some(serde_json::from_slice::<CloudEvent>(bytes).ok()?.subject)
+        }
+        _ => None,
+    }
 }
 
 /// Decode a business frame using the dialect advertised by the sender.
@@ -347,7 +406,11 @@ pub fn is_cloudevents(pkg: &Package) -> bool {
 /// `cloudevents` protocol type and writes the raw bytes without further
 /// JSON encoding.
 #[cfg(feature = "cloud_events")]
-pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Result<Package> {
+fn encode_cloud_event(
+    event: &cloudevents::Event,
+    cmd: Command,
+    max_event_size: Option<usize>,
+) -> Result<Package> {
     use cloudevents::AttributesReader;
 
     validate_cloud_event(event)?;
@@ -387,10 +450,23 @@ pub fn build_cloud_event_package(event: &cloudevents::Event, cmd: Command) -> Re
         }
     }
     crate::transport::validation::prepare_structured_event(&mut outbound)?;
+    // JsonCloudEventData.toBytes() renders a compact JSON document, including
+    // quotes around a JSON string. Measure after normalizing text/byte input.
+    if let (Some(limit), Some(cloudevents::Data::Json(data))) = (max_event_size, outbound.data()) {
+        check_content_size(&serde_json::to_string(data)?, limit)?;
+    }
     let json = serde_json::to_vec(&outbound)?;
     pkg.body = PackageBody::Bytes(json);
 
     Ok(pkg)
+}
+
+#[cfg(all(test, feature = "cloud_events"))]
+pub(crate) fn build_cloud_event_package(
+    event: &cloudevents::Event,
+    cmd: Command,
+) -> Result<Package> {
+    encode_cloud_event(event, cmd, None)
 }
 
 #[cfg(feature = "cloud_events")]
@@ -435,7 +511,7 @@ fn validate_cloud_event(event: &cloudevents::Event) -> Result<()> {
 ///
 /// On the wire, CloudEvents bodies arrive as a JSON string in `Text` (the
 /// codec decodes valid UTF-8 bodies as strings). This function reverses the
-/// serialization done by [`build_cloud_event_package`].
+/// serialization done by [`encode_cloud_event`].
 #[cfg(feature = "cloud_events")]
 pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
     let bytes = match body {
@@ -447,12 +523,118 @@ pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
             ))
         }
     };
-    Ok(serde_json::from_slice(bytes)?)
+    Ok(crate::transport::metadata::sanitize_cloud_event(
+        serde_json::from_slice(bytes)?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_content_limit_counts_utf16_units_only() {
+        let message = EventMeshMessage::new("orders", "小🦀").unwrap().into();
+        let cmd = Command::ResponseToServer;
+        encode_outbound(&message, cmd, Some(3)).unwrap();
+        assert!(matches!(
+            encode_outbound(&message, cmd, Some(2)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn native_delivery_hides_credentials_in_the_body_and_frame_headers() {
+        let mut frame = package(Command::RequestToClient);
+        frame
+            .header
+            .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
+        frame.header.set_property("passwd", "frame-secret");
+        frame.header.set_property("token", "frame-secret");
+        frame.body = PackageBody::Text(
+            serde_json::json!({
+                "topic": "orders", "body": "request",
+                "properties": {"passwd": "body-secret"},
+                "headers": {"token": "body-secret"}
+            })
+            .to_string(),
+        );
+        let message = decode_message(&frame).unwrap().into_event_mesh().unwrap();
+        for key in ["passwd", "token"] {
+            assert_eq!(message.get_prop(key), None);
+            assert_eq!(message.delivery_context().unwrap().attribute(key), None);
+        }
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn cloud_event_limit_counts_normalized_json_data_without_the_envelope() {
+        use cloudevents::{Data, EventBuilder, EventBuilderV10};
+
+        // Java counts the JSON string quotes, but ignores formatting whitespace.
+        for data in [
+            Data::Json(serde_json::json!("🦀")),
+            Data::String("  \"🦀\"  ".into()),
+            Data::Binary("  \"🦀\"  ".as_bytes().to_vec()),
+        ] {
+            let message = EventBuilderV10::new()
+                .id("1")
+                .source("urn:test")
+                .ty("test")
+                .subject("orders")
+                .data(REQUIRED_CE_DATA_CONTENT_TYPE, data)
+                .build()
+                .unwrap()
+                .into();
+            for cmd in [Command::AsyncMessageToServer, Command::ResponseToServer] {
+                encode_outbound(&message, cmd, Some(4)).unwrap();
+                assert!(matches!(
+                    encode_outbound(&message, cmd, Some(3)),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn incoming_cloud_events_hide_sender_credentials() {
+        use cloudevents::{EventBuilder, EventBuilderV10};
+
+        let event = EventBuilderV10::new()
+            .id("1")
+            .source("urn:test")
+            .ty("test")
+            .subject("orders")
+            .extension("token", "sender")
+            .extension("passwd", "sender")
+            .extension("orderid", "123")
+            .build()
+            .unwrap();
+        let wire = PackageBody::Bytes(serde_json::to_vec(&event).unwrap());
+        let received = parse_cloud_event(&wire).unwrap();
+        assert!(received.extension("token").is_none());
+        assert!(received.extension("passwd").is_none());
+        assert_eq!(received.extension("orderid"), event.extension("orderid"));
+    }
+
+    #[test]
+    fn pending_delivery_uses_the_dialect_routing_field_only() {
+        let mut frame = package(Command::AsyncMessageToClient);
+        frame
+            .header
+            .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
+        let wire = r#"{"topic":"orders","subject":"other","body":"payload"}"#;
+        frame.body = PackageBody::Text(wire.into());
+        assert_eq!(delivery_topic(&frame).as_deref(), Some("orders"));
+        frame
+            .header
+            .set_property(PROTOCOL_TYPE_KEY, CLOUD_EVENTS_PROTOCOL);
+        frame.body = PackageBody::Bytes(wire.as_bytes().to_vec());
+        assert_eq!(delivery_topic(&frame).as_deref(), Some("other"));
+        frame.body = PackageBody::Text("{".into());
+        assert_eq!(delivery_topic(&frame), None);
+    }
 
     #[test]
     fn native_tcp_sequence_prefers_seqnum_without_changing_the_frame_sequence() {

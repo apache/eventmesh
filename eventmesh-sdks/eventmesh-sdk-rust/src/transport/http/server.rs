@@ -27,16 +27,17 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::{extract::DefaultBodyLimit, routing::post, Router};
+use axum::{
+    extract::DefaultBodyLimit,
+    routing::{post, MethodRouter},
+    Router,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::error::{Error, Result};
 use crate::transport::http::webhook::{WebhookHandler, WebhookState};
-use crate::webhook::NotificationHandler;
-
-/// Default path the webhook server listens on.
-pub const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
+use crate::webhook::{NotificationHandler, WebhookOptions};
 
 /// A built-in axum-based webhook server.
 ///
@@ -50,11 +51,10 @@ pub const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
 /// to set a URL the runtime can actually POST to.
 #[must_use = "the bound webhook server must be awaited to serve callbacks"]
 pub struct WebhookServer {
-    router: Router,
+    callback: MethodRouter,
     addr: SocketAddr,
     listener: tokio::net::TcpListener,
-    advertise_url: Option<String>,
-    max_body_bytes: usize,
+    options: WebhookOptions,
     shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
 }
 
@@ -78,28 +78,26 @@ impl WebhookServer {
     where
         H: NotificationHandler,
     {
-        Self::bind_with_abort(addr, handler, CancellationToken::new()).await
+        Self::bind_with_abort(WebhookOptions::new(addr), handler, CancellationToken::new()).await
     }
 
     pub(crate) async fn bind_with_abort<H>(
-        addr: SocketAddr,
+        options: WebhookOptions,
         handler: H,
         abort_handlers: CancellationToken,
     ) -> Result<Self>
     where
         H: NotificationHandler,
     {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = tokio::net::TcpListener::bind(options.bind_addr()).await?;
         let addr = listener.local_addr()?;
-        let router = Router::new()
-            .route(DEFAULT_WEBHOOK_PATH, post(WebhookHandler::handle))
+        let callback = post(WebhookHandler::handle)
             .with_state(Arc::new(WebhookState::new(handler, abort_handlers)));
         Ok(Self {
-            router,
+            callback,
             addr,
             listener,
-            advertise_url: None,
-            max_body_bytes: crate::webhook::DEFAULT_MAX_BODY_BYTES,
+            options,
             shutdown: None,
         })
     }
@@ -111,9 +109,7 @@ impl WebhookServer {
     /// when bound to `0.0.0.0` the derived URL is unreachable from another host
     /// (or a Docker container) — use `with_advertise_url` in those cases.
     pub fn url(&self) -> String {
-        self.advertise_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{}{DEFAULT_WEBHOOK_PATH}", self.addr))
+        self.options.url(self.addr)
     }
 
     /// Override the webhook URL returned by [`url`](Self::url).
@@ -121,8 +117,16 @@ impl WebhookServer {
     /// Use this when the bind address is not reachable from the EventMesh
     /// runtime (e.g. bound to `0.0.0.0`, or the runtime is in a Docker
     /// container). Example: `http://127.0.0.1:9090/eventmesh/callback`.
+    /// The advertised path also selects the route unless [`Self::with_local_path`] is set.
     pub fn with_advertise_url(mut self, url: impl Into<String>) -> Self {
-        self.advertise_url = Some(url.into());
+        self.options = self.options.with_advertise_url(url);
+        self
+    }
+
+    /// Set the literal local route when a proxy rewrites the advertised path.
+    /// Invalid paths cause the server future to return a configuration error.
+    pub fn with_local_path(mut self, path: impl Into<String>) -> Self {
+        self.options = self.options.with_local_path(path);
         self
     }
 
@@ -130,7 +134,7 @@ impl WebhookServer {
     /// Larger requests receive HTTP 413 before the handler runs. For a managed
     /// consumer, use [`crate::webhook::WebhookOptions::with_max_body_bytes`].
     pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
-        self.max_body_bytes = bytes;
+        self.options = self.options.with_max_body_bytes(bytes);
         self
     }
 
@@ -151,18 +155,20 @@ impl IntoFuture for WebhookServer {
 
     fn into_future(self) -> Self::IntoFuture {
         let Self {
-            router,
+            callback,
             addr,
             listener,
-            advertise_url: _,
-            max_body_bytes,
+            options,
             shutdown,
         } = self;
 
         Box::pin(async move {
-            info!("webhook server listening on http://{addr}{DEFAULT_WEBHOOK_PATH}");
+            let path = options.route()?;
+            info!("webhook server listening on http://{addr}");
 
-            let router = router.layer(DefaultBodyLimit::max(max_body_bytes));
+            let router = Router::new()
+                .route(&path, callback)
+                .layer(DefaultBodyLimit::max(options.max_body_bytes));
             let serve = axum::serve(listener, router);
             let result = if let Some(signal) = shutdown {
                 serve.with_graceful_shutdown(signal).await
