@@ -26,7 +26,7 @@ use crate::error::Result;
 use crate::message::{Message, PublishReceipt};
 use crate::model::EventMeshProtocolType;
 use crate::transport::http::client::HttpClient;
-use crate::transport::http::codec::{self, uri};
+use crate::transport::http::codec;
 
 /// HTTP publishing capability created by [`HttpClient::producer`].
 pub struct HttpProducer {
@@ -41,6 +41,11 @@ impl HttpProducer {
     }
 
     /// Publish one native EventMesh message or CloudEvent and await acceptance.
+    ///
+    /// A conflicting HTTP `code` response header returns [`crate::Error::Protocol`].
+    /// The header identifies the command, so it cannot distinguish two publishes.
+    /// For deployments that can return duplicate responses, disable connection
+    /// reuse with [`HttpConfig::with_publish_connection_reuse`](crate::config::HttpConfig::with_publish_connection_reuse).
     ///
     /// `Error::Server { code: 15, .. }` leaves delivery uncertain. The Java
     /// Runtime can retry the broker send ten seconds after reporting this
@@ -93,10 +98,7 @@ impl HttpProducer {
                 (codec::encode_cloud_event(event, &self.group)?, headers)
             }
         };
-        let text = self
-            .client
-            .post_form(uri::ROOT, &body, &headers, config.request_timeout())
-            .await?;
+        let text = self.client.post_publish(&body, &headers).await?;
         let response = codec::parse_response(&text)?;
         PublishReceipt::from_response(response, "publish failed")
     }

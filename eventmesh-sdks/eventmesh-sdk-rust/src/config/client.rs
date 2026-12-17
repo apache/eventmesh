@@ -562,6 +562,7 @@ pub struct HttpConfig {
     credentials: Credentials,
     use_tls: bool,
     proxy_from_env: bool,
+    publish_connection_reuse: bool,
 }
 
 impl HttpConfig {
@@ -575,6 +576,7 @@ impl HttpConfig {
             credentials: Credentials::default(),
             use_tls: false,
             proxy_from_env: false,
+            publish_connection_reuse: true,
         }
     }
 
@@ -618,6 +620,27 @@ impl HttpConfig {
         self
     }
 
+    /// Control connection reuse for HTTP publishes. Enabled by default.
+    ///
+    /// Disable reuse with Runtime 1.12 standalone or other deployments that
+    /// can send duplicate publish responses. A delayed response can otherwise
+    /// be mistaken for the result of the next publish on the same connection.
+    /// Subscriptions, unsubscriptions and heartbeats always use fresh connections.
+    ///
+    /// ```
+    /// use eventmesh::config::{Endpoint, HttpConfig};
+    ///
+    /// let config = HttpConfig::new(Endpoint::new("localhost", 10105)?);
+    /// assert!(config.publish_connection_reuse());
+    /// let config = config.with_publish_connection_reuse(false);
+    /// assert!(!config.publish_connection_reuse());
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn with_publish_connection_reuse(mut self, enabled: bool) -> Self {
+        self.publish_connection_reuse = enabled;
+        self
+    }
+
     /// Return the configured endpoints.
     pub const fn endpoints(&self) -> &EndpointSet {
         &self.endpoints
@@ -651,6 +674,11 @@ impl HttpConfig {
     /// Whether proxy settings are loaded from the process environment.
     pub const fn proxy_from_env(&self) -> bool {
         self.proxy_from_env
+    }
+
+    /// Whether HTTP publishes can reuse connections.
+    pub const fn publish_connection_reuse(&self) -> bool {
+        self.publish_connection_reuse
     }
 
     #[cfg(feature = "http-client")]

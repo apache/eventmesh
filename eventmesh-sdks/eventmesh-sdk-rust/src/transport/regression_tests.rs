@@ -1161,26 +1161,36 @@ async fn publisher_handler_recovers_and_join_can_be_cancelled() {
 }
 
 #[tokio::test]
-async fn http_roles_and_clones_reuse_one_connection_pool() {
-    use crate::{config::HttpConfig, HttpClient};
+async fn http_only_publishes_reuse_connections_by_default() {
+    use crate::{
+        config::{HttpConfig, DEFAULT_HEARTBEAT_INTERVAL},
+        HttpClient,
+    };
     use axum::{
         extract::{ConnectInfo, State},
         routing::post,
         Router,
     };
     use std::{collections::HashSet, net::SocketAddr};
+
+    async fn advance(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let record_peer = post(
+        |State(tx): State<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
+         ConnectInfo(peer): ConnectInfo<SocketAddr>,
+         _: String| async move {
+            tx.send(peer).unwrap();
+            r#"{"retCode":0}"#
+        },
+    );
     let app = Router::new()
-        .route(
-            "/",
-            post(
-                |State(tx): State<tokio::sync::mpsc::UnboundedSender<SocketAddr>>,
-                 ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
-                    tx.send(peer).unwrap();
-                    r#"{"retCode":0}"#
-                },
-            ),
-        )
+        .route("/", record_peer.clone())
+        .route("/eventmesh/heartbeat", record_peer)
         .with_state(tx);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
@@ -1192,32 +1202,47 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
         .await
         .unwrap();
     });
-    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
-    for role in [
-        client.producer("a").unwrap(),
-        client.clone().producer("b").unwrap(),
+    let defaults = HttpConfig::new(endpoint);
+    let message = || crate::EventMeshMessage::new("orders", "payload").unwrap();
+    for (config, reuse) in [
+        (defaults.clone(), true),
+        (defaults.with_publish_connection_reuse(false), false),
     ] {
-        role.publish(crate::EventMeshMessage::new("orders", "payload").unwrap())
+        let client = HttpClient::new(config).unwrap();
+        let registration = client
+            .webhook_registration("group", "http://127.0.0.1:8080/callback")
+            .unwrap();
+        let producer = client.producer("a").unwrap();
+        let other = client.clone().producer("b").unwrap();
+
+        // Keep all five requests within the publish pool's 10s idle timeout.
+        let until_tick = Duration::from_secs(5);
+        advance(DEFAULT_HEARTBEAT_INTERVAL - until_tick).await;
+        producer.publish(message()).await.unwrap();
+        let first = rx.try_recv().unwrap();
+        registration
+            .subscribe_all([Subscription::new("orders")])
             .await
             .unwrap();
+        let subscribe = rx.try_recv().unwrap();
+        advance(until_tick).await;
+        let heartbeat = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected a heartbeat")
+            .unwrap();
+        registration.close().await.unwrap();
+        let unsubscribe = rx.try_recv().unwrap();
+        let peers = HashSet::from([first, subscribe, heartbeat, unsubscribe]);
+        assert_eq!(peers.len(), 4, "each control POST needs a fresh connection");
+
+        other.publish(message()).await.unwrap();
+        let second = rx.try_recv().unwrap();
+        if reuse {
+            assert_eq!(second, first, "producers should share the publish pool");
+        } else {
+            assert!(!peers.contains(&second), "publish reuse is disabled");
+        }
     }
-    let registration = client
-        .webhook_registration("group", "http://127.0.0.1:8080/callback")
-        .unwrap();
-    registration
-        .subscribe_all([Subscription::new("orders")])
-        .await
-        .unwrap();
-    registration.close().await.unwrap();
-    let mut peers = HashSet::new();
-    for _ in 0..4 {
-        peers.insert(rx.recv().await.unwrap());
-    }
-    assert_eq!(
-        peers.len(),
-        1,
-        "role factories must reuse the client's pool"
-    );
     server.abort();
 }
 

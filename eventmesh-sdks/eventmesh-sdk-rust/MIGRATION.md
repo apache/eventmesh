@@ -683,13 +683,17 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 | request/reply | 支持 | 无完整公开 responder 路径 | 支持 |
 | broadcast 操作 | 无公开方法 | 无公开方法 | 支持；等待本地 socket 写完，不等待 Runtime ACK |
 | 默认业务请求超时 | 5 秒 | 15 秒 | 20 秒；另有连接 1 秒、控制操作 20 秒 |
-| 连接与重连 | channel 克隆共享连接；流结束不自动重建消费 | client 克隆及角色共享连接池和端点选择器 | 每个角色建立独立 session；自动重连并重放已确认订阅 |
+| 连接与重连 | channel 克隆共享连接；流结束不自动重建消费 | 共享端点选择器，默认仅发布请求复用连接 | 每个角色建立独立 session；自动重连并重放已确认订阅 |
 | 取消订阅 | 流只支持整体退订 | 托管和外部回调都用 `unsubscribe_all()` | 会话级 `unsubscribe_all()` |
 
 `HttpConfig::new` 可接收单个 `Endpoint` 或非空 `EndpointSet`，支持权重、TLS 和代理配置。
 每次发布独立选择节点。每个 HTTP 注册句柄只管理一个回调 URL，首次通过本地校验的订阅按负载均衡策略选择一个 Runtime 节点。
 此后即使首次请求失败或退订后重新注册，句柄也沿用该节点。心跳、退订和清理重试同样如此。
 通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
+
+HTTP 订阅、退订和心跳每次都新建连接。Runtime 1.12.0 使用 standalone 等同步完成回调的存储插件时，
+同一次发布可能收到两份响应，导致下一次发布误报成功。建议用 `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`
+关闭发布连接复用。通过代理时还需单独检查代理到 Runtime 的连接复用策略。
 
 如果曾用一个 2.0 开发版句柄注册多个 URL，请为每个 URL 分别调用 `client.webhook_registration(group, url)?`，
 分别用 `join()` 监测任务错误，退出时逐个调用 `close()`。各句柄独立维护心跳，彼此不协调选址，也不校验其他句柄的订阅。

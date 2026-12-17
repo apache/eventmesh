@@ -107,6 +107,12 @@ For example, Runtime can fail to convert TCP records before a gRPC stream receiv
 
 ### HTTP publishing
 
+Producers created from the same `HttpClient` or its clones share a connection pool by default. Each HTTP subscribe, unsubscribe and heartbeat request opens a fresh connection to the registration's selected node.
+
+**With Runtime 1.12.0 and standalone storage, use `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`.** Runtime can send two responses to one publish when the storage callback completes synchronously. On a reused connection, the next publish can then appear to succeed even if Runtime rejects it. Disabling reuse opens a new connection for each publish, adding TCP and any TLS handshake costs. If you use a proxy, check its connection reuse policy toward Runtime separately.
+
+When a 2xx response includes a `code` header, it must match the request command. A mismatch returns `Error::Protocol` and leaves the outcome uncertain. This check cannot distinguish two publishes.
+
 Runtime responses must contain an integer `retCode` in the signed 32-bit range. Invalid JSON returns `Error::Codec`. A valid JSON response with an invalid envelope or status returns `Error::Protocol`. An explicit nonzero status returns `Error::Server`.
 
 An HTTP publish returning `Error::Server { code: 15, .. }` has an uncertain outcome. Java Runtime can retry the broker send once after ten seconds. Before the first attempt, set stable `unique_id` and `biz_seq_no` values (CloudEvent extensions `uniqueid` and `bizseqno`). Reuse them on application retries and deduplicate on the consumer. The SDK generates missing IDs separately for each publish.

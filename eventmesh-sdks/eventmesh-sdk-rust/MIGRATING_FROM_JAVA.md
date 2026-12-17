@@ -67,8 +67,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 - 在驱动连接的 runtime 内调用 `GrpcChannel::connect`；同一 runtime 内可克隆 channel 供多个角色共享。
   使用另一个 Tokio runtime 时，应在其中重新连接。
   同一 HTTP/2 连接上的慢消费流可能拖慢发布响应。对发布时限敏感的服务应分别调用 `connect` 建立生产和消费连接。
-- 一个 `HttpClient` 的克隆、生产者和注册句柄共享连接池及端点选择状态。
-  加权轮询会随所有角色的操作共同推进；需要独立选择状态时创建独立客户端。
+- 一个 `HttpClient` 的克隆、生产者和注册句柄共享端点选择状态。使用加权轮询时，每次发布和每个注册句柄的首次选址都会推进轮询。
+  注册句柄固定使用选中的节点，订阅、退订和心跳每次都新建连接。需要独立选择状态时创建独立客户端。
 - `TcpClient` 是配置与工厂句柄，每次创建生产者或消费者都会建立独立 TCP 会话。
 
 `GrpcProducer` / `HttpProducer` 没有 Java `AutoCloseable.close()` 的对应方法。
@@ -156,6 +156,10 @@ gRPC 和 TCP 的周期应短于 Runtime 的会话过期时间（`eventMesh.serve
 Java gRPC 的 `useTls` 配置并未改变当前生产者/消费者的 `usePlaintext()` 路径；Rust gRPC 也只提供明文连接。
 HTTP 的 HTTPS 使用 `HttpConfig::with_tls()`。Java 的 JKS 配置及连接池参数没有逐项对应的 Rust 公共 setter。
 Rust HTTP 默认不读取环境代理，需通过 `with_proxy_from_env(true)` 显式启用。
+
+Java SDK 1.12 按消息类型分别创建 HTTP 生产者客户端。Rust 中从同一个 `HttpClient` 及其克隆创建的生产者默认共享发布连接池。
+Runtime 1.12.0 使用 standalone 等同步完成回调的存储插件时，一次发布可能收到两份响应，下一次发布就可能误用上一次的结果。
+这类部署建议在 `HttpConfig` 上调用 `with_publish_connection_reuse(false)`。代理到 Runtime 的连接复用需另行配置。
 
 ## 4. 迁移消息构造和发布
 

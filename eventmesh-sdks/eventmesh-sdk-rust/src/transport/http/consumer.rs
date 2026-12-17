@@ -93,7 +93,7 @@ impl Registration {
         };
         let text = self
             .client
-            .post_form_to(endpoint, path, body, &headers, config.request_timeout())
+            .post_control(endpoint, path, body, &headers)
             .await?;
         codec::parse_response(&text)
             .and_then(|response| response.ensure_success("HTTP control operation failed"))
@@ -936,6 +936,46 @@ mod tests {
             assert_eq!(requests.try_recv().unwrap().0, RequestCode::SUBSCRIBE);
             assert_eq!(requests.try_recv().unwrap().0, RequestCode::UNSUBSCRIBE);
             assert!(unexpected.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn mismatched_response_code_cannot_confirm_a_publish_or_reject_a_subscription() {
+            let (node, mut requests) = peer([
+                Some(([("code", "206")], SUCCESS).into_response()),
+                Some(([("code", "104")], r#"{"retCode":7}"#).into_response()),
+                Some(([("code", "207")], SUCCESS).into_response()),
+            ])
+            .await;
+            let client = client([node]);
+            let producer = client.producer("senders").unwrap();
+            let message = crate::EventMeshMessage::new("orders", "created").unwrap();
+            assert!(matches!(
+                producer.publish(message).await,
+                Err(Error::Protocol {
+                    transport: "http",
+                    ..
+                })
+            ));
+
+            // A validation rejection for another command says nothing about
+            // whether this registration took effect. Keep it for cleanup.
+            let handle = client.webhook_registration("group", URL).unwrap();
+            assert!(matches!(
+                handle.subscribe_all([Subscription::new("orders")]).await,
+                Err(Error::Protocol {
+                    transport: "http",
+                    ..
+                })
+            ));
+            handle.close().await.unwrap();
+            for code in [
+                RequestCode::MSG_SEND_ASYNC,
+                RequestCode::SUBSCRIBE,
+                RequestCode::UNSUBSCRIBE,
+            ] {
+                assert_eq!(requests.try_recv().unwrap().0, code);
+            }
+            assert!(requests.try_recv().is_err());
         }
 
         #[tokio::test]

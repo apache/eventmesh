@@ -15,14 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Low-level HTTP client: reqwest wrapper with connection pooling and
-//! load balancing across multiple EventMesh nodes.
+//! HTTP connections and endpoint selection for publishing and registration.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
 
+use super::codec::uri;
 use crate::common::loadbalance::LoadBalanceSelector;
 use crate::config::HttpConfig;
 use crate::error::{Error, Result};
@@ -47,28 +47,30 @@ impl RequestFailure {
     }
 }
 
-/// A pooled, load-balanced HTTP client connected to one or more EventMesh
-/// runtime nodes.
+/// A load-balanced HTTP client for one or more EventMesh Runtime nodes.
 ///
-/// Cheaply cloneable: reqwest shares its pool internally, and clones share
-/// endpoint selection state and immutable configuration as well.
+/// Clones share configuration, endpoint selection and the optional publish
+/// connection pool. Each subscribe, unsubscribe and heartbeat request opens
+/// a fresh connection to the registration's selected node.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    client: Client,
+    publish: Client,
+    control: Client,
     config: HttpConfig,
     selector: LoadBalanceSelector,
     endpoints: Box<[reqwest::Url]>,
 }
 
 impl HttpClient {
-    /// Build one pooled client and selector shared by all roles.
+    /// Build an HTTP client and selector shared by all roles.
     ///
     /// Configure the final Runtime endpoints. HTTP redirects return
     /// [`Error::Http`] so that a POST cannot be replayed at a different node.
+    /// See [`HttpConfig::with_publish_connection_reuse`] for standalone storage.
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
         let scheme = if config.tls_enabled() {
@@ -93,9 +95,30 @@ impl HttpClient {
             endpoints.push(url);
         }
         let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
+        // Runtime 1.12 can answer a control POST twice. Never put that socket
+        // back into a pool, even for another command of the same kind.
+        let control = Self::build_client(&config, 0)?;
+        let publish = if config.publish_connection_reuse() {
+            Self::build_client(&config, DEFAULT_POOL_SIZE)?
+        } else {
+            control.clone()
+        };
+
+        Ok(Self {
+            inner: Arc::new(Inner {
+                publish,
+                control,
+                config,
+                selector,
+                endpoints: endpoints.into_boxed_slice(),
+            }),
+        })
+    }
+
+    fn build_client(config: &HttpConfig, max_idle_per_host: usize) -> Result<Client> {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(DEFAULT_POOL_SIZE)
+            .pool_max_idle_per_host(max_idle_per_host)
             .pool_idle_timeout(Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)))
             .tcp_nodelay(true);
 
@@ -110,51 +133,56 @@ impl HttpClient {
             builder = builder.https_only(true);
         }
 
-        let client = builder
+        builder
             .build()
-            .map_err(|e| Error::Config(format!("reqwest client build error: {e}")))?;
-
-        Ok(Self {
-            inner: Arc::new(Inner {
-                client,
-                config,
-                selector,
-                endpoints: endpoints.into_boxed_slice(),
-            }),
-        })
+            .map_err(|e| Error::Config(format!("reqwest client build error: {e}")))
     }
 
     pub(super) fn select_endpoint(&self) -> &reqwest::Url {
         &self.inner.endpoints[self.inner.selector.select()]
     }
 
-    /// Send a POST with form-urlencoded body and extra headers. Returns the
-    /// response body text.
-    pub(crate) async fn post_form(
+    pub(super) async fn post_publish(
         &self,
-        path: &str,
         body: &[(String, String)],
         headers: &[(&str, String)],
-        timeout: Duration,
     ) -> Result<String> {
-        self.post_form_to(self.select_endpoint(), path, body, headers, timeout)
-            .await
-            .map_err(RequestFailure::into_error)
+        self.post_form(
+            &self.inner.publish,
+            self.select_endpoint(),
+            uri::ROOT,
+            body,
+            headers,
+        )
+        .await
+        .map_err(RequestFailure::into_error)
     }
 
-    pub(super) async fn post_form_to(
+    pub(super) async fn post_control(
         &self,
         endpoint: &reqwest::Url,
         path: &str,
         body: &[(String, String)],
         headers: &[(&str, String)],
-        timeout: Duration,
     ) -> std::result::Result<String, RequestFailure> {
+        self.post_form(&self.inner.control, endpoint, path, body, headers)
+            .await
+    }
+
+    async fn post_form(
+        &self,
+        client: &Client,
+        endpoint: &reqwest::Url,
+        path: &str,
+        body: &[(String, String)],
+        headers: &[(&str, String)],
+    ) -> std::result::Result<String, RequestFailure> {
+        let timeout = self.config().request_timeout();
         let mut url = endpoint.clone();
         url.set_path(path);
         tracing::debug!("HTTP POST {} (timeout={:?})", url, timeout);
 
-        let mut req = self.inner.client.post(url).form(body).timeout(timeout);
+        let mut req = client.post(url).form(body).timeout(timeout);
         for (k, v) in headers {
             req = req.header(*k, v);
         }
@@ -175,6 +203,17 @@ impl HttpClient {
 
         let success = resp.status().is_success();
         let status = resp.status().as_u16();
+        // Some peers omit the command echo. A conflicting echo leaves the
+        // outcome unknown, even when the body claims success or rejection.
+        let echoed = resp.headers().get_all("code");
+        if let Some((_, expected)) = headers.iter().find(|(key, _)| *key == "code") {
+            if success && echoed.iter().any(|code| code != expected.as_str()) {
+                return Err(RequestFailure::Unconfirmed(Error::Protocol {
+                    transport: "http",
+                    message: format!("response code header does not match command {expected}"),
+                }));
+            }
+        }
         let text = resp.text().await.map_err(|e| {
             // Once a rejection is known, its status determines heartbeat retries
             // even when reading the diagnostic body takes too long.
@@ -281,10 +320,7 @@ mod tests {
 
         for _ in 0..4 {
             assert_eq!(
-                client
-                    .post_form("/", &[], &[], Duration::from_secs(2))
-                    .await
-                    .unwrap(),
+                client.post_publish(&[], &[]).await.unwrap(),
                 r#"{"retCode":0}"#
             );
         }
@@ -317,10 +353,7 @@ mod tests {
             });
             let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
             let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
-            let error = client
-                .post_form("/", &[], &[], Duration::from_secs(2))
-                .await
-                .unwrap_err();
+            let error = client.post_publish(&[], &[]).await.unwrap_err();
             server.await.unwrap();
 
             let Error::Http {
@@ -350,10 +383,11 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
-        let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
         let timeout = Duration::from_millis(25);
+        let client =
+            HttpClient::new(HttpConfig::new(endpoint).with_request_timeout(timeout)).unwrap();
 
-        let error = client.post_form("/", &[], &[], timeout).await.unwrap_err();
+        let error = client.post_publish(&[], &[]).await.unwrap_err();
 
         assert!(matches!(error, Error::Timeout(value) if value == timeout));
         server.abort();

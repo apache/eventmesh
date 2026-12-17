@@ -83,9 +83,10 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
   create a separate channel in each runtime. Publisher, consumer and heartbeat
   stubs apply the channel's receive limit (8 MiB by default) to each incoming
   protobuf message. Runtime metadata can enlarge a delivery after publication.
-- `HttpConfig` converts a single `Endpoint` into an `EndpointSet`. Weights feed the shared
-  load balancer and identity/credentials ride as HTTP headers. One `HttpClient`
-  builds one reqwest pool and stateful selector; its roles and clones share both.
+- `HttpConfig` converts a single `Endpoint` into an `EndpointSet`. An `HttpClient`, its
+  clones and all roles share one endpoint selector. Identity and credentials travel
+  in HTTP headers. By default, only publishes use the shared reqwest connection pool.
+  `with_publish_connection_reuse(false)` disables pooling for all outbound requests.
   `http-client` enables no callback framework; `http-server` adds axum and managed
   server APIs. The existing `http` aggregate includes both.
 - HTTP and gRPC validate PID as a nonempty decimal string before connecting. TCP uses the signed 32-bit HELLO field.
@@ -201,6 +202,8 @@ On the unary request/reply RPC, the responder marks its reply with `submessagety
 The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/` and `eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/core/protocol/grpc/` in this repository. Public usage constraints are documented in the README and `GrpcStreamConsumer` rustdoc.
 
 ## HTTP lifecycle and routing
+
+Each SUBSCRIBE, UNSUBSCRIBE and HEARTBEAT request uses a fresh connection to the pinned endpoint. In Runtime 1.12.0, a processor can schedule a response through `AsyncContext.onComplete` and mark the operation complete before `AbstractHTTPServer` checks it. The dispatcher then sends a second response, which a client could attribute to the next request on that connection. This can also happen when a publish callback completes early. Successive publishes share the same HTTP `code` header.
 
 The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
 can replace invalid bytes. For structured HTTP CloudEvents it temporarily
