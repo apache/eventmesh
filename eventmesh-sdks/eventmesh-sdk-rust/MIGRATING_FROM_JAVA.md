@@ -139,6 +139,8 @@ HTTP 使用 RocketMQ 存储时同样应显式配置非空 basic 凭据：存储�
 | TCP connect / 控制命令 | connect 1 秒；HELLO、LISTEN、订阅等通常 20 秒 | 默认分别为 1 秒 / 20 秒，使用 `with_connect_timeout` / `with_control_timeout` 覆盖 |
 
 gRPC 流建立另有等待响应头的 15 秒限制，不限制已建立流的存活时间。
+Rust 的 gRPC 接收上限默认为每条 protobuf 消息 8 MiB。通过 `GrpcConfig::with_max_decoding_message_size(bytes)` 修改时，
+请为 Runtime 追加的元数据留出空间。流投递超限会在调用 handler 前终止消费流，`join()` 返回 gRPC 错误码 11。
 业务消息 TTL 与请求超时是两个不同参数，不能互相替代。
 
 Rust 与 Java SDK 使用相同的默认心跳周期。首次调度从心跳任务启动时算起。
@@ -398,6 +400,7 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
 `client.webhook_registration`。先持有注册句柄，再调用 `subscribe_all`。失败或取消后仍可用同一句柄在原节点调用 `close()`。
 
 外部回调注册前，应用须已提供 Runtime 可达的 HTTP(S) URL。HTTP 和 gRPC 均会检查主机和显式端口（1–65535）。监听通配地址时，请单独配置对外 URL。
+注册和注销期间保持回调服务运行，见[自托管示例](examples/http/consumer_custom.rs)。取消独立 `WebhookServer` 的服务 future 会停止分派并取消待完成的回调。正常停机可触发 graceful shutdown 信号并等待服务退出。
 注册后同时等待 `registration.join()` 和 Ctrl-C。若 Runtime 永久拒绝心跳，`join()` 会返回错误，应用应调用 `close()` 注销订阅。
 
 ```rust,ignore
@@ -581,7 +584,7 @@ HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
 CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。
 Rust 默认的 `serde_json` 和 Java Runtime 在转换 JSON 时都可能舍入数字。大整数 ID 和精确金额请使用十进制字符串。
-对于 0.3 和 1.0 结构化 HTTP 回调，缺少媒体类型的显式 Base64 在 SDK 中按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
+对于 0.3 和 1.0 结构化 HTTP 回调，显式 Base64 在媒体类型缺省或使用 `application/json-seq` 等非单个 JSON 文档类型时按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
 RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
@@ -600,7 +603,7 @@ TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求
 | `GrpcStreamConsumer` | `shutdown()`，再 `join().await` | 停止流和心跳，不调用逐项 unsubscribe RPC；流限制见下一节 |
 | `GrpcWebhookConsumer` | `close().await` | 按 URL 注销已确认订阅，失败项可以重试。单独停止本地任务不注销远端 |
 | `HttpConsumer` / `WebhookRegistration` | `close().await` | 等待已提交心跳，停止后续调度，注销跟踪的订阅，再等待本地任务 |
-| `TcpConsumer` | 按需 `unsubscribe_all().await`，再 `shutdown()` / `join().await` | unsubscribe 是会话级操作 |
+| `TcpConsumer` | 需要排空时先 `unsubscribe_all().await` 和 `drain().await`，再 `shutdown()` 和 `join().await` | 退订只改变当前会话的订阅，排空单独等待本地投递 |
 | `TcpProducer` | `shutdown()`，再 `join().await` | 没有消费订阅；join 仍用于观察终止的连接/推送 handler 错误 |
 
 gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
@@ -648,7 +651,9 @@ gRPC 流关闭时停止分派新消息，等待已开始的 handler，每条回�
 最多再等一次请求超时，让 Runtime 结束响应流。超时或拒绝由 `join()` 报告。
 若等待期间读到了业务帧，驱动会跳过这些帧并汇总输出一条 WARN，包含 `group` 和 `skipped_deliveries`。
 未读取的消息不计入统计。Runtime 可能已推进消费进度，`join()` 成功也无法保证所有在途消息都已处理。
-TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
+TCP consumer 直接停机时丢弃排队消息，等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
+退订成功后仍可能开始处理已接收的推送。切换业务状态前可调用 `drain().await` 等待当前连接已接收的消息和本地写入。
+之后的推送不延长等待。排空之前断线会中断等待，重连后调用只覆盖新连接。Runtime 的过期计时包含 SDK 内的排队时间。
 TCP producer 的推送 handler 可在重连期间继续执行，显式关闭或连接最终终止会取消它。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 

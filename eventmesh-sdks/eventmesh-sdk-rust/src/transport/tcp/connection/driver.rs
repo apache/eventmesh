@@ -274,8 +274,16 @@ impl SocketDriver<'_> {
             }
         }
 
+        let position = if self.is_producer {
+            0
+        } else {
+            let mut state = self.state.lock().await;
+            state.deliveries.received += 1;
+            state.deliveries.received
+        };
         match self.channels.inbound_tx.try_send(InboundPackage {
             generation: self.generation,
+            position,
             package,
         }) {
             Ok(()) => None,
@@ -355,6 +363,7 @@ mod tests {
                 phase: SocketPhase::Ready,
                 socket_cancel: cancel,
                 delivery_failure: None,
+                deliveries: Default::default(),
             }),
             config: &TcpConfig::new(Endpoint::new("127.0.0.1", addr.port()).unwrap()),
             channels: &mut DriverChannels {

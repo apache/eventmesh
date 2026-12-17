@@ -66,6 +66,8 @@ fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
 /// A server push with the identity of the socket that received it.
 pub(crate) struct InboundPackage {
     pub(crate) generation: u64,
+    /// Receive order within the consumer's socket. Producer pushes use zero.
+    pub(super) position: u64,
     pub(crate) package: Package,
 }
 
@@ -186,6 +188,7 @@ impl TcpConnection {
             phase: SocketPhase::Connected,
             socket_cancel: cancel.child_token(),
             delivery_failure: None,
+            deliveries: Default::default(),
         }));
         let supervisor = ConnectionSupervisor {
             config,
@@ -416,6 +419,45 @@ impl TcpConnection {
         state.is_active() && state.generation == generation
     }
 
+    /// Snapshot the current socket without holding any locks across the wait.
+    pub(super) async fn drain(&self) -> Result<()> {
+        let (target, mut flushed) = {
+            let state = self.state.lock().await;
+            if state.phase != SocketPhase::Ready || !state.is_active() {
+                return Err(Self::inactive_error());
+            }
+            (
+                state.deliveries.received,
+                state.deliveries.flushed.subscribe(),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = self.stop_reconnect.cancelled() => Err(Self::inactive_error()),
+            result = flushed.wait_for(|position| *position >= target) => {
+                result.map(|_| ()).map_err(|_| Error::ChannelClosed(
+                    "TCP socket closed before deliveries drained".into(),
+                ))
+            }
+        }
+    }
+
+    pub(super) async fn mark_flushed(&self, generation: u64, through: u64) {
+        let mut state = self.state.lock().await;
+        if state.generation == generation && state.is_active() {
+            // Completed pushes may have bypassed a deferred topic. Only
+            // advancing the contiguous prefix can satisfy a waiting drain.
+            state.deliveries.completed += 1;
+            state.deliveries.flushed.send_if_modified(|last| {
+                if through <= *last {
+                    return false;
+                }
+                *last = through;
+                true
+            });
+        }
+    }
+
     /// Wait for the package to be flushed to the local socket, without
     /// waiting for a server ACK. Queueing and write completion share one
     /// timeout budget. A timeout during a write leaves delivery uncertain.
@@ -614,6 +656,7 @@ mod tests {
                 phase: SocketPhase::Connected,
                 socket_cancel: cancel.child_token(),
                 delivery_failure: None,
+                deliveries: Default::default(),
             })),
             stop_reconnect: cancel.child_token(),
             reconnect_enabled: true,

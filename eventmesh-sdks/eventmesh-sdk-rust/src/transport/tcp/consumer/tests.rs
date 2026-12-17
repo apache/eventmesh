@@ -226,7 +226,15 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
+    let mut drain = std::pin::pin!(consumer.drain());
+    assert!(futures_util::poll!(&mut drain).is_pending());
     consumer.shutdown();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), drain)
+            .await
+            .unwrap(),
+        Err(Error::ChannelClosed(_))
+    ));
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(3), async {
         (consumer.join().await, server.await.unwrap())
@@ -445,6 +453,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let (reconnected_tx, reconnected_rx) = tokio::sync::oneshot::channel();
+    let (retire_tx, retire_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut first = Framed::new(stream, TcpCodec::new());
@@ -462,7 +471,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         )
         .unwrap();
         first.send(delivery.clone()).await.unwrap();
-        started_rx.await.unwrap();
+        retire_rx.await.unwrap();
         if fill_inbox {
             // The blocked handler leaves the queue full. One additional
             // push must retire only this socket, with no ACK.
@@ -528,7 +537,12 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
+        started_rx.await.unwrap();
+        let mut drain = std::pin::pin!(consumer.drain());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        retire_tx.send(()).unwrap();
         reconnected_rx.await.unwrap();
+        assert!(matches!(drain.await, Err(Error::ChannelClosed(_))));
         while consumer.conn.active_generation().await.is_err() {
             tokio::task::yield_now().await;
         }
@@ -542,6 +556,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
             consumer.subscribe(Subscription::new("orders")).await,
             consumer.subscribe(Subscription::new("new-topic")).await,
             consumer.unsubscribe_all().await,
+            consumer.drain().await,
         ] {
             assert!(matches!(result, Err(Error::ChannelClosed(_))), "{result:?}");
         }
@@ -1242,6 +1257,111 @@ async fn accept_consumer(listener: &TcpListener) -> Framed<TcpStream, TcpCodec> 
 }
 
 #[tokio::test]
+async fn drain_includes_unsubscribe_backlog_and_stops_at_its_snapshot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let client = crate::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
+    let (started, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let notify = move |message: Message| {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        started
+            .send((
+                message.into_event_mesh().unwrap().content().to_owned(),
+                release,
+            ))
+            .unwrap();
+        async move {
+            wait.await.unwrap();
+            Ok(())
+        }
+    };
+    let push = |body| {
+        message::build_message_package(
+            EventMeshMessage::new("orders", body).unwrap(),
+            Command::AsyncMessageToClient,
+        )
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (consumer, mut socket) =
+            tokio::join!(client.consumer("g", notify), accept_consumer(&listener));
+        let consumer = consumer.unwrap();
+        consumer.drain().await.unwrap();
+        let (subscribed, _) = tokio::join!(
+            consumer.subscribe(Subscription::new("orders")),
+            confirm_request(
+                &mut socket,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse
+            )
+        );
+        subscribed.unwrap();
+        let first = push("active");
+        let second = push("queued");
+        socket.send(first.clone()).await.unwrap();
+        let (body, release) = seen.recv().await.unwrap();
+        assert_eq!(body, "active");
+        let (unsubscribed, _) = tokio::join!(consumer.unsubscribe_all(), async {
+            let request = socket.next().await.unwrap().unwrap();
+            assert_eq!(request.header.cmd, Command::UnsubscribeRequest);
+            socket.feed(second.clone()).await.unwrap();
+            socket
+                .send(message::echo_response(
+                    Command::UnsubscribeResponse,
+                    request,
+                ))
+                .await
+                .unwrap();
+        });
+        unsubscribed.unwrap();
+        {
+            let mut cancelled = std::pin::pin!(consumer.drain());
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+        }
+        let mut drain = std::pin::pin!(consumer.drain());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        release.send(()).unwrap();
+        let (body, release) = seen.recv().await.unwrap();
+        assert_eq!(body, "queued");
+        assert!(futures_util::poll!(&mut drain).is_pending());
+
+        // A later subscription and delivery must not prolong the earlier wait.
+        let ack = socket.next().await.unwrap().unwrap();
+        assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+        assert_eq!(ack.header.seq, first.header.seq);
+        let (subscribed, _) = tokio::join!(
+            consumer.subscribe(Subscription::new("orders")),
+            confirm_request(
+                &mut socket,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse
+            )
+        );
+        subscribed.unwrap();
+        socket.send(push("late")).await.unwrap();
+        release.send(()).unwrap();
+        let (body, release) = seen.recv().await.unwrap();
+        assert_eq!(body, "late");
+        drain.await.unwrap();
+        let ack = socket.next().await.unwrap().unwrap();
+        assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+        assert_eq!(ack.header.seq, second.header.seq);
+        let mut later = std::pin::pin!(consumer.drain());
+        assert!(futures_util::poll!(&mut later).is_pending());
+        release.send(()).unwrap();
+        later.await.unwrap();
+        consumer.shutdown();
+        consumer.join().await.unwrap();
+        assert!(matches!(
+            consumer.drain().await,
+            Err(Error::ChannelClosed(_))
+        ));
+    })
+    .await
+    .expect("drain must not hold the subscription lock or wait for later pushes");
+}
+
+#[tokio::test]
 async fn single_handler_rejects_incompatible_subscriptions_and_never_acks_mismatched_pushes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
@@ -1632,6 +1752,12 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
                 assert_eq!(ack.header.seq, active.header.seq);
                 assert_eq!(deliveries.try_recv().unwrap(), "active");
                 assert!(deliveries.try_recv().is_err());
+                // Finishing the later, confirmed delivery cannot complete a
+                // drain that also covers the early push. Replay is not ready yet.
+                let mut drain = std::pin::pin!(consumer.drain());
+                if !replay {
+                    assert!(futures_util::poll!(&mut drain).is_pending());
+                }
                 socket
                     .feed(message::echo_response(Command::SubscribeResponse, pending))
                     .await
@@ -1644,6 +1770,9 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
                 }
                 assert_eq!(deliveries.try_recv().unwrap(), "early");
                 assert_eq!(deliveries.try_recv().unwrap(), "next");
+                if !replay {
+                    drain.await.unwrap();
+                }
             };
             tokio::join!(subscribe, serve);
         }

@@ -57,8 +57,9 @@ use crate::{NotificationHandler, RequestHandler};
 /// via [`shutdown`](Self::shutdown) / [`join`](Self::join).
 ///
 /// The Java Runtime's TCP cleaner can acknowledge an outstanding delivery
-/// after three seconds, even when the message has a longer `ttl`. A handler
-/// that fails after this point cannot rely on redelivery after reconnect.
+/// after three seconds, even when the message has a longer `ttl`. This includes
+/// time queued behind other handlers. Before stopping, use
+/// [`Self::unsubscribe_all`] and [`Self::drain`] to finish local deliveries.
 ///
 /// The incoming command selects the handler. A missing handler stops the
 /// consumer without an ACK or reconnect. Only `REQUEST_TO_CLIENT` sends a business reply.
@@ -191,6 +192,8 @@ impl TcpConsumer {
     /// On a ready session with no subscriptions this succeeds locally.
     /// The Java Runtime ignores the unsubscribe body and clears the entire
     /// session. Failed requests keep local subscriptions available for replay.
+    /// A push received before the response may start its handler after this
+    /// method returns. Use [`Self::drain`] before switching application state.
     /// Rejection, timeout or cancellation of a queued request closes that
     /// session and applies the configured reconnect policy.
     /// A call during reconnect can return [`Error::ChannelClosed`] before replay starts.
@@ -206,6 +209,23 @@ impl TcpConsumer {
         Ok(())
     }
 
+    /// Wait for deliveries already accepted on the current socket, including
+    /// deferred pushes and the active handler. Success includes local writes
+    /// of replies and ACKs. It does not confirm receipt by Runtime.
+    ///
+    /// This takes a snapshot and leaves subscriptions and the connection open.
+    /// Later pushes do not extend the wait. To stop, call [`Self::unsubscribe_all`],
+    /// then `drain().await`, [`Self::shutdown`] and [`Self::join`]. Runtime can still
+    /// send a late push after the snapshot. An unready socket, shutdown or
+    /// disconnection before completion returns [`Error::ChannelClosed`].
+    /// A new call after recovery covers only the replacement socket.
+    ///
+    /// Cancelling the wait leaves processing running. No handler deadline is
+    /// imposed. Do not await a drain inside this consumer's own handler.
+    pub async fn drain(&self) -> Result<()> {
+        self.conn.drain().await
+    }
+
     fn ensure_running(&self) -> Result<()> {
         if self.shutdown.is_cancelled() {
             return Err(Error::ChannelClosed("TCP consumer is shut down".into()));
@@ -215,6 +235,7 @@ impl TcpConsumer {
 
     /// Stop reconnecting and signal the receive-loop driver to stop.
     ///
+    /// Queued deliveries are discarded. Call [`Self::drain`] first to finish them.
     /// An active handler can finish. The driver waits up to one control
     /// timeout for its reply and ACK to flush locally on the original socket.
     /// [`Self::join`] reports a failure to finish that delivery.
@@ -287,6 +308,7 @@ fn spawn_driver(
             inbound_rx,
             pending: pending.subscribe(),
             deferred: VecDeque::new(),
+            last_received: 0,
         };
         let mut result = loop {
             tokio::select! {
@@ -371,6 +393,8 @@ fn spawn_driver(
                             Ok(next) => recovering_generation = Some(next),
                             Err(error) => break Err(error),
                         }
+                    } else {
+                        conn.mark_flushed(generation, inbox.flushed_through()).await;
                     }
                 }
             }
@@ -448,9 +472,18 @@ struct ConsumerInbox {
     inbound_rx: Arc<InboundQueue>,
     pending: watch::Receiver<Pending>,
     deferred: VecDeque<(String, InboundPackage)>,
+    last_received: u64,
 }
 
 impl ConsumerInbox {
+    // A confirmed topic can bypass an earlier deferred push. After dispatch
+    // completes, the oldest remaining deferral bounds the contiguous prefix.
+    fn flushed_through(&self) -> u64 {
+        self.deferred
+            .front()
+            .map_or(self.last_received, |(_, push)| push.position - 1)
+    }
+
     /// Keep FIFO within each topic, but let a confirmed topic bypass early
     /// pushes for a pending one. At capacity, leave backpressure to the
     /// bounded socket inbox, whose overflow retires the current generation.
@@ -470,6 +503,7 @@ impl ConsumerInbox {
                 _ = self.pending.changed(), if !self.deferred.is_empty() => continue,
                 delivery = self.inbound_rx.recv(), if self.deferred.len() < CHANNEL_CAPACITY => delivery?,
             };
+            self.last_received = delivery.position;
             if self.deferred.is_empty() && matches!(*self.pending.borrow(), Pending::None) {
                 return Some(delivery);
             }

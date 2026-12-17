@@ -95,6 +95,8 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 
 ### HTTP publishing
 
+Runtime responses must contain an integer `retCode` in the signed 32-bit range. Invalid JSON returns `Error::Codec`. A valid JSON response with an invalid envelope or status returns `Error::Protocol`. An explicit nonzero status returns `Error::Server`.
+
 An HTTP publish returning `Error::Server { code: 15, .. }` has an uncertain outcome. Java Runtime can retry the broker send once after ten seconds. Before the first attempt, set stable `unique_id` and `biz_seq_no` values (CloudEvent extensions `uniqueid` and `bizseqno`). Reuse them on application retries and deduplicate on the consumer. The SDK generates missing IDs separately for each publish.
 
 ### HTTP callbacks and registration
@@ -113,7 +115,7 @@ For an application-owned endpoint, create a handle with `client.webhook_registra
 2. Run the server while calling `registration.subscribe_all(items)`. Keep the handle outside any timeout or cancellation around that call.
 3. Even if registration fails, call `registration.close().await`. Retry failed removal on the same handle while you still own the group. Shut down the server separately.
 
-See the [standalone server example](src/transport/http/server.rs) for the shutdown sequence.
+See the [standalone server example](src/transport/http/server.rs) for the shutdown sequence. Keep serving through registration and removal. Dropping the serving future cancels pending callbacks and prevents new dispatch on keep-alive connections. For a graceful drain, trigger the shutdown signal and keep awaiting the server.
 
 The decoder rejects invalid UTF-8 in percent-encoded form fields before dispatch. HTTP CloudEvents retain the original media type of JSON data. For types such as `application/merge-patch+json` that Runtime 1.12 treats as text, the SDK sends the complete JSON document as Base64. Native callbacks expose the Runtime headers `eventmeshcluster`, `eventmeship`, `eventmeshenv` and `eventmeshidc` through `DeliveryContext::attribute`. Same-named body properties remain in `properties()`.
 
@@ -175,11 +177,15 @@ An in-flight producer push handler can continue during reconnect. Explicit shutd
 
 Coordinate delivery types across Java and Rust consumers in the same group. Runtime keeps the first subscription's settings for a topic. If the peer sends a command the consumer has no callback for, the consumer stops without an ACK or reconnect. `join()` reports `Error::Unsupported`.
 
-TCP consumer shutdown interrupts reconnect backoff and any in-progress reconnect handshake. The consumer lets an in-flight handler finish and waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
+**To finish queued work before switching topics or stopping**, call `unsubscribe_all().await?` and then `drain().await?`. A push queued during unsubscribe can start its handler after unsubscribe returns. A drain waits for the current socket's deliveries accepted by the SDK at the time of the snapshot, including deferred pushes, the running handler and local reply and ACK writes. Later arrivals do not extend the wait. See the [TCP consumer example](examples/tcp/consumer.rs).
+
+You can also drain while subscribed. A drain leaves the consumer running and imposes no handler timeout. Cancelling the wait leaves delivery running. Never await it from the same consumer's handler. An unready socket, shutdown or disconnect before the snapshot finishes returns `Error::ChannelClosed`. If the socket has already been replaced between unsubscribe and drain, the new drain covers only the replacement. Runtime can still send late pushes.
+
+TCP consumer `shutdown()` discards queued work, interrupts reconnect backoff and stops any in-progress reconnect handshake. The consumer lets an in-flight handler finish and waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
 
 TCP consumers and publisher push handlers treat unwinding handler panics and returned errors alike: they log the failure, send no reply or ACK for that delivery, and close its failed session. With reconnect enabled, they reconnect using the configured backoff and retry limit. Consumers re-issue LISTEN and restore confirmed subscriptions. Every delivery is bound to its socket generation. Buffered old deliveries and results of handlers that outlive that socket cannot send ACKs or replies on a replacement session; late failures also leave a healthy replacement session intact. Disabled or exhausted reconnect stops the role; a rejected subscription replay or LISTEN stops the consumer. `TcpProducer::join()` reports terminal socket/handler failures, including after `shutdown()`. Redelivery depends on the Runtime and storage backend, including subscription mode, available sessions, and TTL. The SDK does not restore handler-owned state after a panic, and `panic = "abort"` cannot be caught.
 
-**A longer message TTL cannot guarantee TCP redelivery after a slow handler fails.** Runtime can expire and acknowledge an outstanding delivery after its 3-second default even when the received message carries a longer TTL. Use idempotent processing and an application-level recovery mechanism if a missed retry is unacceptable.
+**A longer TTL cannot guarantee TCP redelivery.** Runtime can acknowledge an outstanding delivery after its 3-second default, including time spent waiting behind earlier handlers. TCP processes one delivery at a time per consumer. Overflow of the 256-frame socket inbox closes the connection and triggers the configured recovery policy. The SDK logs `unfinished` when a socket retires with incomplete deliveries. Use idempotent processing and an application-level recovery mechanism if a missed retry is unacceptable.
 
 ### Role lifecycle
 
@@ -188,6 +194,8 @@ Keep the returned handle alive for as long as the role should run. The compiler 
 All consumers and `TcpProducer` use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. Managed HTTP consumers and both HTTP and gRPC webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, attempts remote cleanup, and joins local work. Retry failed unregisters with another `close()`. After shutdown, only explicit removal of an unconfirmed gRPC webhook remains available. Use `combine_cleanup_results(result, handle.close().await)` to retain both failures as `Error::Cleanup` if an operation and its cleanup both fail.
 
 ### gRPC streams and webhooks
+
+The default receive limit is 8 MiB per protobuf message, including Runtime and broker metadata. Use `GrpcConfig::with_max_decoding_message_size(bytes)` to tune it for all responses on a channel. Allow space beyond the largest published body. An oversized delivery ends the stream before the handler runs and `join()` reports `Error::Grpc` with code 11. Changing the receive limit leaves server and broker limits unchanged.
 
 As in the Java SDK, gRPC consumers schedule the first heartbeat after 10 seconds and subsequent heartbeats every 30 seconds by default. Ticks with no active subscriptions skip the RPC. Set `GrpcConfig::with_heartbeat_interval` before connecting to change the period for both roles. A period shorter than 10 seconds also advances the first tick. Leave room for scheduling and network delays below Runtime's session expiry (`eventMesh.server.session.expiredInMills`, default 60000 ms).
 
@@ -262,7 +270,7 @@ When sending CloudEvents, follow these rules across transports.
 - Use a valid URI reference as the CloudEvent source. Relative paths such as `/orders` are allowed. Escape spaces as `%20`.
 - For JSON objects, use `.data("application/json", serde_json::json!({"id": 42}))`. TCP requires `application/cloudevents+json`. A string or byte buffer labeled as JSON must contain a complete JSON document. Use `serde_json::json!("hello")` for a literal JSON string. Invalid JSON fails locally, including before acknowledging a TCP request with an invalid reply.
 - Forwarding JSON can change formatting, reorder keys and drop duplicate keys. By default, `serde_json` may round high-precision decimals and integers below `i64::MIN` or above `u64::MAX`. The Java Runtime can also round numbers. Use decimal strings for large IDs and exact amounts.
-- For arbitrary bytes, use gRPC CloudEvents with a compatible consumer. Binary data without a content type keeps the type absent. The HTTP decoder preserves explicit Base64 with no media type as `Data::Binary` in both 0.3 and 1.0. Runtime may already have transformed the envelope before sending the callback. On TCP, agree on a JSON envelope such as an object with a Base64 field.
+- For arbitrary bytes, use gRPC CloudEvents with a compatible consumer. Binary data without a content type keeps the type absent. The HTTP decoder preserves explicit Base64 with no media type or a non-JSON media type such as `application/json-seq` as `Data::Binary` in both 0.3 and 1.0. Runtime may already have transformed the envelope before sending the callback. On TCP, agree on a JSON envelope such as an object with a Base64 field.
 - Use signed 32-bit integers for numeric extensions. Encode wider business IDs explicitly as decimal strings. The SDK checks the final wire extensions after transport filtering and operation-specific TTL conversion.
 - A gRPC publish prefers a nonblank `seqnum` and HTTP prefers `bizseqno`. Each falls back to the other spelling before generating a value. If both are present, align them before forwarding. Set a stable `uniqueid` separately for deduplication.
 

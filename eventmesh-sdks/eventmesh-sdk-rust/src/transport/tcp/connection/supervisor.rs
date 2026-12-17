@@ -54,6 +54,26 @@ pub(super) struct ConnectionState {
     /// Belongs to this generation only. A recovered delivery failure must
     /// never replace the reason a later session terminates.
     pub(super) delivery_failure: Option<DeliveryFailure>,
+    pub(super) deliveries: DeliveryProgress,
+}
+
+/// Consumer pushes on one socket, numbered from one in receive order.
+/// The sender stays in the connection state. Replacing it wakes old drains.
+#[derive(Debug)]
+pub(super) struct DeliveryProgress {
+    pub(super) received: u64,
+    pub(super) completed: u64,
+    pub(super) flushed: watch::Sender<u64>,
+}
+
+impl Default for DeliveryProgress {
+    fn default() -> Self {
+        Self {
+            received: 0,
+            completed: 0,
+            flushed: watch::Sender::new(0),
+        }
+    }
 }
 
 impl ConnectionState {
@@ -221,6 +241,14 @@ impl ConnectionSupervisor {
                 }
                 state.phase = SocketPhase::Disconnected;
                 state.generation = state.generation.wrapping_add(1);
+                let progress = std::mem::take(&mut state.deliveries);
+                let unfinished = progress.received - progress.completed;
+                if unfinished != 0 {
+                    warn!(
+                        generation,
+                        unfinished, "TCP socket closed with unfinished deliveries"
+                    );
+                }
                 dispatcher.connection_lost();
                 while self.channels.outbound_rx.try_recv().is_ok() {}
                 state.delivery_failure.take()

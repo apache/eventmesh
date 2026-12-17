@@ -45,6 +45,11 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 /// Bind with [`WebhookServer::bind`], optionally call
 /// [`WebhookServer::with_graceful_shutdown`], then `.await` to run.
 ///
+/// Dropping the serving future signals cancellation of pending handlers and
+/// prevents further dispatch on existing connections. Callbacks request
+/// redelivery where the connection allows it. To let active handlers finish,
+/// trigger the graceful shutdown signal and keep awaiting the server.
+///
 /// The server binds to `addr`, but the URL registered with the EventMesh
 /// runtime (via [`WebhookServer::url`]) must be reachable *from the runtime's
 /// perspective*. If the runtime runs in Docker and the consumer on the host,
@@ -100,6 +105,7 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 #[must_use = "the bound webhook server must be awaited to serve callbacks"]
 pub struct WebhookServer {
     callback: MethodRouter,
+    abort_handlers: CancellationToken,
     addr: SocketAddr,
     listener: tokio::net::TcpListener,
     options: WebhookOptions,
@@ -148,11 +154,12 @@ impl WebhookServer {
         let addr = listener.local_addr()?;
         let callback = post(WebhookHandler::handle).with_state(Arc::new(WebhookState::new(
             handler,
-            abort_handlers,
+            abort_handlers.clone(),
             subscription,
         )));
         Ok(Self {
             callback,
+            abort_handlers,
             addr,
             listener,
             options,
@@ -213,9 +220,22 @@ impl WebhookServer {
         let router = Router::new()
             .route(path, self.callback)
             .layer(DefaultBodyLimit::max(self.options.max_body_bytes));
+        // Axum dispatches callbacks on separate connection tasks. Keep the
+        // guard through graceful drain so only cancellation interrupts them.
+        let _abort = self.abort_handlers.drop_guard();
         let serve = axum::serve(self.listener, router);
         let result = if let Some(signal) = self.shutdown {
-            serve.with_graceful_shutdown(signal).await
+            // Axum also spawns its signal future. Tie that task to this
+            // listener even if the application signal never resolves.
+            let (_serving, dropped) = tokio::sync::oneshot::channel::<()>();
+            serve
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        () = signal => {}
+                        _ = dropped => {}
+                    }
+                })
+                .await
         } else {
             serve.await
         };
@@ -236,5 +256,90 @@ impl IntoFuture for WebhookServer {
             let path = self.options.route()?;
             self.serve(&path).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    #[tokio::test]
+    async fn aborting_standalone_server_stops_keep_alive_and_releases_shutdown_signal() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invoked = calls.clone();
+        let (signal, dropped) = oneshot::channel::<()>();
+        let server = WebhookServer::bind("127.0.0.1:0".parse().unwrap(), move |_| {
+            invoked.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap()
+        .with_graceful_shutdown(async move {
+            let _alive = signal;
+            pending().await
+        });
+        let url = server.url();
+        let task = tokio::spawn(server.into_future());
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .timeout(LIMIT)
+            .build()
+            .unwrap();
+        let push = || http.post(&url).body("topic=orders&content=x").send();
+        let reply: serde_json::Value = push().await.unwrap().json().await.unwrap();
+        assert_eq!(reply["retCode"], 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        // An existing connection can race graceful shutdown. It may return
+        // RETRY or close, but it must never dispatch another callback.
+        if let Ok(response) = push().await {
+            let reply: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(reply["retCode"], 2);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        timeout(LIMIT, dropped)
+            .await
+            .expect("shutdown signal remained alive after cancellation")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn aborting_standalone_server_cancels_inflight_handler_without_shutdown_signal() {
+        let (entered, mut running) = mpsc::unbounded_channel();
+        let server = WebhookServer::bind("127.0.0.1:0".parse().unwrap(), move |_| {
+            let entered = entered.clone();
+            async move {
+                let (_alive, dropped) = oneshot::channel::<()>();
+                entered.send(dropped).unwrap();
+                pending().await
+            }
+        })
+        .await
+        .unwrap();
+        let url = server.url();
+        let task = tokio::spawn(server.into_future());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let push = tokio::spawn(http.post(url).body("topic=orders&content=x").send());
+        let dropped = timeout(LIMIT, running.recv()).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        timeout(LIMIT, dropped)
+            .await
+            .expect("in-flight handler remained alive after cancellation")
+            .unwrap_err();
+        let response = timeout(LIMIT, push).await.unwrap().unwrap().unwrap();
+        let reply: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(reply["retCode"], 2);
     }
 }

@@ -60,27 +60,33 @@ async fn main() -> eventmesh::Result<()> {
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
     let registration = client.webhook_registration("test-consumerGroup", webhook_url)?;
-    let operation: eventmesh::Result<()> = async {
-        registration
-            .subscribe_all([Subscription::new("test-topic-rust-sdk")])
-            .await?;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let mut server = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .into_future();
-        let result = tokio::select! {
-            result = &mut server => return result.map_err(Error::from),
-            result = registration.join() => result,
-            signal = tokio::signal::ctrl_c() => signal.map_err(Error::from),
-        };
-        // Drain in-flight callbacks on either Ctrl-C or heartbeat failure.
-        let _ = stop.send(());
-        combine_cleanup_results(result, server.await.map_err(Error::from))
-    }
-    .await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut server = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .into_future();
 
-    // Runtime may have registered the callback even if subscribe returned an error.
-    combine_cleanup_results(operation, registration.close().await)
+    // Runtime can deliver a callback before the subscription RPC returns.
+    let result = tokio::select! {
+        result = &mut server => {
+            return combine_cleanup_results(result.map_err(Error::from), registration.close().await);
+        }
+        signal = tokio::signal::ctrl_c() => signal.map_err(Error::from),
+        result = async {
+            registration
+                .subscribe_all([Subscription::new("test-topic-rust-sdk")])
+                .await?;
+            registration.join().await
+        } => result,
+    };
+
+    // Keep serving during unregister, even after a failed or cancelled startup.
+    let unregister = async {
+        let cleanup = registration.close().await;
+        let _ = stop.send(());
+        combine_cleanup_results(result, cleanup)
+    };
+    let (operation, drained) = tokio::join!(unregister, server);
+    combine_cleanup_results(operation, drained.map_err(Error::from))
 }

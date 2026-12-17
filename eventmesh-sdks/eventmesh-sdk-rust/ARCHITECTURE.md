@@ -80,7 +80,9 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
 - `GrpcChannel::connect` creates the tonic channel on the current Tokio
   runtime. Roles receive the channel explicitly and clones share its
   multiplexed HTTP/2 connection. Applications using multiple Tokio runtimes
-  create a separate channel in each runtime.
+  create a separate channel in each runtime. Publisher, consumer and heartbeat
+  stubs apply the channel's receive limit (8 MiB by default) to each incoming
+  protobuf message. Runtime metadata can enlarge a delivery after publication.
 - `HttpConfig` converts a single `Endpoint` into an `EndpointSet`. Weights feed the shared
   load balancer and identity/credentials ride as HTTP headers. One `HttpClient`
   builds one reqwest pool and stateful selector; its roles and clones share both.
@@ -96,6 +98,8 @@ TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+
   trigger recovery. Closing the socket discards that probe's state.
 
 ## Response status
+
+HTTP requires a JSON object with a signed 32-bit integer `retCode`. Invalid JSON syntax produces `Error::Codec`. A syntactically valid response that violates the envelope schema produces `Error::Protocol`. The decoder checks syntax separately on deserialization failure to distinguish a field error from a truncated response.
 
 `PublishResponse::ensure_success` requires an explicit zero for publish receipts and ordinary control responses. Out-of-range or malformed codes produce `Error::Protocol`. A nonzero server response preserves its original code in `Error::Server`. Delivery may still succeed. For HTTP publish error 15, `SendAsyncMessageProcessor` can schedule a delayed broker retry. A gRPC business reply may omit the status attribute altogether. A normal stream delivery can carry a business extension named `statuscode`, so the decoder identifies control frames before interpreting the value.
 
@@ -199,7 +203,10 @@ The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/
 The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
 can replace invalid bytes. For structured HTTP CloudEvents it temporarily
 normalizes JSON media types for the CloudEvents deserializer, then restores
-the exact label, including parameters. For explicit Base64 without a media type the decoder supplies `application/octet-stream` temporarily to prevent JSON inference, then restores the absent type. Native callbacks record four Runtime
+the exact label, including parameters. For explicit Base64 with a missing or
+non-JSON media type it temporarily supplies `application/octet-stream` to
+prevent JSON inference from prefixes such as `application/json-seq`. It then
+restores the original or absent type. Native callbacks record four Runtime
 headers (`eventmeshcluster`, `eventmeship`, `eventmeshenv`, `eventmeshidc`)
 in the delivery context. The same names in the body remain business data.
 
@@ -222,6 +229,8 @@ Handles share no registration state. Applications that share a RocketMQ group ac
 A managed listener holds the fixed consumer group and reads a snapshot of the registration topics without waiting for the control lock. The snapshot becomes visible before SUBSCRIBE and is cleared on a definitive pre-registration failure or successful removal. An uncertain registration may still receive traffic. A standalone listener has no registration snapshot or group check.
 
 A permanent heartbeat failure cancels the managed server. A regular close stops only the heartbeat first so the server remains available during unregister.
+
+Axum runs connections and graceful shutdown signals on separate tasks. The serving future owns a drop guard for handler cancellation and wakes the signal task on drop. Graceful shutdown retains the guard until the server has drained. This also covers keep-alive connections on standalone servers.
 
 Managed HTTP handlers observe a separate cancellation token for owner drop and failed startup. Axum may already have dispatched them on connection tasks. A failed registration cancels handlers before unregistering and joining the server, since a handler can depend on startup returning. Normal graceful shutdown lets these handlers finish. Axum extracts the body before the handler observes cancellation. Both shutdown paths can wait for unfinished body reads.
 
@@ -249,6 +258,8 @@ and a timeout can still leave remote acceptance uncertain. A later `close()`
 can retry a failed unregister. Shutdown and close block new subscriptions.
 
 ## TCP connection lifecycle
+
+The socket driver numbers consumer pushes in receive order within each generation. `TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
 
 Runtime retains the first subscription for a topic. The first subscription also determines delivery for other sessions in the same group. Changing modes requires every session to leave the topic. The consumer handles exact repeats and empty `unsubscribe_all` calls locally only when the current generation is ready. On reconnect LISTEN precedes the first SUBSCRIBE so Runtime can select the session before it starts consuming the topic. User subscription mutations cannot run on a socket that has completed only HELLO. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation. `Error::TcpReplay` records `TcpReplayOperation::Subscribe { topic }` or `TcpReplayOperation::Listen` and a boxed SDK error. When both the driver and the connection fail, `Error::Cleanup` preserves both results.
 

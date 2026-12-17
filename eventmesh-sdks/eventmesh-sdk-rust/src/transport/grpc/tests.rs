@@ -67,6 +67,14 @@ fn take_frame(data: &mut Vec<u8>) -> Option<PbCloudEvent> {
 }
 
 async fn peer(deliveries: Vec<u8>, finish: bool) -> GrpcChannel {
+    peer_with_config(deliveries, finish, config).await
+}
+
+async fn peer_with_config(
+    deliveries: Vec<u8>,
+    finish: bool,
+    config: impl FnOnce(u16) -> GrpcConfig,
+) -> GrpcChannel {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -90,6 +98,78 @@ async fn peer(deliveries: Vec<u8>, finish: bool) -> GrpcChannel {
         while connection.accept().await.is_some() {}
     });
     GrpcChannel::connect(config(port)).await.unwrap()
+}
+
+#[tokio::test]
+async fn default_receive_limit_leaves_room_for_delivery_metadata() {
+    // A 4 MiB payload plus its protobuf envelope exceeds tonic's own default.
+    assert_eq!(config(10205).max_decoding_message_size(), 8 * 1024 * 1024);
+    let size = 4 * 1024 * 1024;
+    let response = delivery(&"x".repeat(size), true);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open(
+        peer(response.clone(), false).await,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders")],
+        move |message: Message| {
+            tx.send(message).unwrap();
+            async { Ok(()) }
+        },
+    )
+    .await
+    .unwrap();
+    let Some(received) = timeout(TEST_LIMIT, rx.recv()).await.unwrap() else {
+        panic!("stream ended before dispatch: {:?}", consumer.join().await);
+    };
+    assert_eq!(received.into_event_mesh().unwrap().content().len(), size);
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+
+    let producer = GrpcProducer::new(peer(response, true).await, "producer").unwrap();
+    let request = EventMeshMessage::new("orders", "ping").unwrap();
+    let reply = producer
+        .request_reply_with_timeout(request, TEST_LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(reply.into_event_mesh().unwrap().content().len(), size);
+}
+
+#[tokio::test]
+async fn custom_receive_limit_checks_each_protobuf_envelope() {
+    let response = delivery("reply", true);
+    // The five-byte gRPC prefix is outside the configured limit.
+    let size = response.len() - 5;
+    let smaller = |port| config(port).with_max_decoding_message_size(size - 1);
+    let exact = |port| config(port).with_max_decoding_message_size(size);
+
+    let channel = peer_with_config(response.clone(), true, exact).await;
+    channel.heartbeat(PbCloudEvent::default()).await.unwrap();
+    let channel = peer_with_config(response.clone(), true, smaller).await;
+    assert!(matches!(
+        channel.heartbeat(PbCloudEvent::default()).await,
+        Err(Error::Grpc { code: 11, .. })
+    ));
+
+    let channel = peer_with_config(response.clone(), true, smaller).await;
+    let producer = GrpcProducer::new(channel, "producer").unwrap();
+    let request = EventMeshMessage::new("orders", "ping").unwrap();
+    assert!(matches!(
+        producer.request_reply(request).await,
+        Err(Error::Grpc { code: 11, .. })
+    ));
+
+    let consumer = GrpcStreamConsumer::open(
+        peer_with_config(response, true, smaller).await,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders")],
+        |_: Message| async { panic!("oversized delivery reached handler") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(TEST_LIMIT, consumer.join()).await.unwrap(),
+        Err(Error::Grpc { code: 11, .. })
+    ));
 }
 
 #[tokio::test]

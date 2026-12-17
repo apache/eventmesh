@@ -933,14 +933,20 @@ mod tests {
 
         #[tokio::test]
         async fn invalid_response_and_post_mutation_error_retain_the_batch() {
-            for response in [r#"{}"#, r#"{"retCode":19}"#, r#"{"retCode":999}"#] {
+            for (response, expected_code) in [
+                ("{}", None),
+                (r#"{"retCode":19}"#, Some(19)),
+                (r#"{"retCode":999}"#, Some(999)),
+            ] {
                 let (node, mut requests) = peer([Some(response.into_response())]).await;
                 let handle = registration([node]);
                 let subscribe = || handle.subscribe_all([Subscription::new("a")]);
-                assert!(matches!(
-                    subscribe().await,
-                    Err(Error::Codec(_) | Error::Server { .. })
-                ));
+                let code = match subscribe().await.unwrap_err() {
+                    Error::Protocol { .. } => None,
+                    Error::Server { code, .. } => Some(code),
+                    error => panic!("unexpected subscription error: {error}"),
+                };
+                assert_eq!(code, expected_code);
                 assert!(matches!(subscribe().await, Err(Error::Unsupported(_))));
                 handle.close().await.unwrap();
                 assert_eq!(requests.try_recv().unwrap().0, RequestCode::SUBSCRIBE);

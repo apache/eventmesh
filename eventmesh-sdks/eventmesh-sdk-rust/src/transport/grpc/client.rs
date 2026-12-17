@@ -125,12 +125,21 @@ impl GrpcChannel {
         Ok(Self::new(config, channel))
     }
 
+    fn publisher_client(&self) -> PublisherServiceClient<Channel> {
+        PublisherServiceClient::new(self.channel.clone())
+            .max_decoding_message_size(self.config.max_decoding_message_size())
+    }
+
+    fn consumer_client(&self) -> ConsumerServiceClient<Channel> {
+        ConsumerServiceClient::new(self.channel.clone())
+            .max_decoding_message_size(self.config.max_decoding_message_size())
+    }
+
     /// Publish one event with a gRPC deadline and a local timeout.
     pub(super) async fn publish(&self, event: PbCloudEvent) -> Result<PbCloudEvent> {
         let timeout = self.config.request_timeout();
         let request = unary_request(event, timeout)?;
-        let mut client = PublisherServiceClient::new(self.channel.clone());
-        Self::finish_unary(client.publish(request), timeout).await
+        Self::finish_unary(self.publisher_client().publish(request), timeout).await
     }
 
     /// Publish a batch of events with the same per-request gRPC deadline as
@@ -138,8 +147,7 @@ impl GrpcChannel {
     pub(super) async fn batch_publish(&self, events: PbCloudEventBatch) -> Result<PbCloudEvent> {
         let timeout = self.config.request_timeout();
         let request = unary_request(events, timeout)?;
-        let mut client = PublisherServiceClient::new(self.channel.clone());
-        Self::finish_unary(client.batch_publish(request), timeout).await
+        Self::finish_unary(self.publisher_client().batch_publish(request), timeout).await
     }
 
     /// Send a request and await the reply. `timeout` is applied as a gRPC
@@ -151,8 +159,7 @@ impl GrpcChannel {
         timeout: Duration,
     ) -> Result<PbCloudEvent> {
         let request = unary_request(event, timeout)?;
-        let mut client = PublisherServiceClient::new(self.channel.clone());
-        Self::finish_unary(client.request_reply(request), timeout).await
+        Self::finish_unary(self.publisher_client().request_reply(request), timeout).await
     }
 
     /// Await a unary RPC and translate deadline expirations into
@@ -191,10 +198,7 @@ impl GrpcChannel {
     /// Subscribe via webhook (server POSTs events to the URL). Returns the
     /// broker's ack CloudEvent.
     pub(super) async fn subscribe_webhook(&self, event: PbCloudEvent) -> Result<PbCloudEvent> {
-        Ok(ConsumerServiceClient::new(self.channel.clone())
-            .subscribe(event)
-            .await?
-            .into_inner())
+        Ok(self.consumer_client().subscribe(event).await?.into_inner())
     }
 
     /// Open a bidirectional stream subscription. The first message on the
@@ -215,7 +219,7 @@ impl GrpcChannel {
         tx.send(first)
             .await
             .map_err(|e| Error::ChannelClosed(format!("stream open send: {e}")))?;
-        let mut stream_client = ConsumerServiceClient::new(self.channel.clone());
+        let mut stream_client = self.consumer_client();
 
         // Bound the wait for response headers without setting a deadline on
         // the long-lived subscription stream.
@@ -230,7 +234,8 @@ impl GrpcChannel {
     }
 
     pub(super) async fn unsubscribe(&self, event: PbCloudEvent) -> Result<PbCloudEvent> {
-        Ok(ConsumerServiceClient::new(self.channel.clone())
+        Ok(self
+            .consumer_client()
             .unsubscribe(event)
             .await?
             .into_inner())
@@ -238,6 +243,7 @@ impl GrpcChannel {
 
     pub(super) async fn heartbeat(&self, event: PbCloudEvent) -> Result<PbCloudEvent> {
         Ok(HeartbeatServiceClient::new(self.channel.clone())
+            .max_decoding_message_size(self.config.max_decoding_message_size())
             .heartbeat(Request::new(event))
             .await?
             .into_inner())

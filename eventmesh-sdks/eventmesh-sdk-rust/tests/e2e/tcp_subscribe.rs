@@ -76,6 +76,10 @@ async fn tcp_unsubscribe_stops_delivery() {
         .expect("publish before unsubscribe");
     let _ = receive(&mut receiver).await;
     consumer.unsubscribe_all().await.expect("TCP unsubscribe");
+    consumer
+        .drain()
+        .await
+        .expect("finish pre-unsubscribe deliveries");
     wait_for_tcp_topic_listener(&topic, false).await;
 
     producer

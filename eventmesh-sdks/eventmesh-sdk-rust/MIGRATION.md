@@ -416,6 +416,10 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
 
 ### 当前 gRPC 流订阅限制
 
+gRPC 每条入站 protobuf 消息默认上限为 8 MiB，包含 Runtime 及存储追加的元数据。
+用 `GrpcConfig::with_max_decoding_message_size(bytes)` 调整流和一元响应的接收限制。
+发布成功的消息在投递时可能更大。超限会在调用 handler 前终止流，`join()` 报告 `Error::Grpc`，错误码为 11。
+
 以下情况在本次重构后仍然存在，迁移不能把返回成功作为订阅已生效的证据：
 
 - `open()` 建立流、`subscribe()` 入队请求，都不等待 Runtime 接受订阅。
@@ -592,8 +596,9 @@ gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文
 转发时空白、键顺序和重复键可能变化。默认配置下，`serde_json` 可能舍入高精度小数以及小于 `i64::MIN` 或大于 `u64::MAX` 的整数。
 Java Runtime 转换 JSON 时也可能舍入。大整数 ID 和精确金额请使用十进制字符串。
 CloudEvent 的 `source` 需要合法的 URI 引用，可使用 `/orders`，空格应写为 `%20`。
-gRPC 能保留无媒体类型的二进制数据。HTTP 回调解码器收到显式 Base64 且未声明媒体类型的 0.3 或 1.0 事件时，
-保留 `Data::Binary` 和缺省媒体类型。Runtime 可能在生成回调前改写正文，请通过 gRPC 传输需要逐字节保真的数据。
+gRPC 能保留无媒体类型的二进制数据。HTTP 回调解码器收到显式 Base64 的 0.3 或 1.0 事件时，
+若媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型，则保留 `Data::Binary` 和原始媒体类型。
+Runtime 可能在生成回调前改写正文，请通过 gRPC 传输需要逐字节保真的数据。
 TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents+json` 以及合法 JSON 数据。
 任意字节请约定 JSON 包装方式，或改用支持二进制的 gRPC CloudEvents。
 参见 [TCP CloudEvents 示例](examples/tcp/producer_cloud_events.rs)。
@@ -700,10 +705,15 @@ HTTP 托管回调实现 `webhook::NotificationHandler`，可直接传入参数�
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。如果反向代理改写路径，用 `with_local_path` 指定本地路由。
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
+注册和注销期间都要保持服务可用。丢弃独立 `WebhookServer` 的服务 future 会取消待完成的回调，并阻止旧连接继续分派。
+HTTP 响应 JSON 语法错误返回 `Error::Codec`，合法 JSON 缺少 `retCode` 或该字段不是有符号 32 位整数时返回 `Error::Protocol`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
 TCP 新增订阅等待确认时，已确认主题仍可投递。重复订阅只有在当前连接完成 LISTEN 和订阅恢复后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
 `unsubscribe_all()` 只清理本会话。会话已就绪且订阅为空时，重复退订在本地直接成功。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
+退订期间已经排队的消息可能在退订成功后才开始执行 handler。切换业务状态前可先退订，再调用 `consumer.drain().await?`。
+它等待当前连接在调用时已接收的消息、回复和 ACK 的本地写入，后续新推送不延长等待。取消等待不会取消处理。
+不要在同一消费者的 handler 内等待排空。排空前连接中断会使等待返回 `Error::ChannelClosed`，重连后发起的新等待只覆盖新连接。
 升级前协调所有旧实例退订，再按新配置注册完整集合。切换新消费组时应先确认消费位点和重叠期的去重策略。
 切换到同步投递后，要验证请求方确实收到回复。
 广播仅支持异步投递。订阅或退订入队后收到拒绝、超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
@@ -737,14 +747,16 @@ TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避
 SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连握手后先执行 LISTEN，再逐个重放已确认的订阅。
 生产者在 HELLO 成功后重置重试次数，消费者等到 LISTEN 和全部订阅恢复成功才重置。重放时断线仍消耗同一重试预算。禁用重试或重试耗尽时，`join()` 报告终止错误。
 重放订阅或 LISTEN 遭拒或超时会终止消费者，`join()` 返回 `Error::TcpReplay`。
-TCP 消费者在停机时立即停止重连，包括退避和正在进行的 HELLO。已开始的 handler 仍可完成，
+TCP 消费者需要排空队列时，依次执行 `unsubscribe_all().await`、`drain().await`、`shutdown()` 和 `join().await`。
+直接调用 `shutdown()` 丢弃排队消息，立即停止重连，包括退避和正在进行的 HELLO。已开始的 handler 仍可完成，
 随后 SDK 在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
 SDK 在发送前编码完整回复和 ACK。任一帧编码失败或超过 4 MiB 时，两帧都不会发出，消费者停止且 `join()` 返回原始错误。
 Runtime 计算下行未确认消息的到期时间时查找大写 `TTL`，无法识别小写 `ttl`。即使消息 TTL 更长，
-清理任务仍可能在默认的 3 秒期限后提前确认消息。慢处理失败后的重投没有保证。
+清理任务仍可能在默认的 3 秒期限后提前确认消息。计时包含在 SDK 内排队的时间，尚未执行 handler 的消息也可能已确认。
+TCP 接收队列容量为 256 帧，队列溢出会断开连接并按策略恢复。连接关闭时若有未完成的投递，日志会记录 `unfinished` 数量。
 跨重连完成的旧 handler 不会向新 session 写入 ACK/reply；实际重投由 Runtime/存储及 TTL 决定，业务仍需幂等处理。
 HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复行为推广到 gRPC 或 HTTP。
 

@@ -19,13 +19,14 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV03, EventBuilderV10};
+use cloudevents::{AttributesReader, Data, Event, EventBuilder, EventBuilderV03, EventBuilderV10};
 use eventmesh::{
     message::Message,
     subscription::Subscription,
     webhook::{NotificationHandler, WebhookOptions},
     Result,
 };
+use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::harness::{
@@ -94,20 +95,21 @@ async fn http_publish_cloud_event() {
         .extension("seqnum", " ")
         .data(
             "application/problem+json; charset=utf-8",
-            serde_json::json!({"msg": "hello from HTTP CloudEvents"}),
+            json!({"msg": "hello from HTTP CloudEvents"}),
         )
         .build()
         .unwrap();
-    let expected = serde_json::json!({"msg": "hello from HTTP CloudEvents"});
+    let expected = Data::Json(json!({"msg": "hello from HTTP CloudEvents"}));
     let mut cases = vec![
         (event.clone(), expected.clone()),
         (legacy, expected.clone()),
         (problem, expected),
     ];
     for (media, value) in [
-        ("application/merge-patch+json", serde_json::json!("42")),
-        ("application/vnd.api+json", serde_json::json!({"a": 1})),
-        ("Application/JSON", serde_json::json!("true")),
+        ("application/merge-patch+json", Data::Json(json!("42"))),
+        ("application/vnd.api+json", Data::Json(json!({"a": 1}))),
+        ("Application/JSON", Data::Json(json!("true"))),
+        ("application/json-seq", Data::Binary(b"\x1e1\n".to_vec())),
     ] {
         let current = EventBuilderV10::from(event.clone())
             .id(format!("http-ce-1-{media}"))
@@ -149,7 +151,7 @@ async fn http_publish_cloud_event() {
             received.extension("protocolversion").unwrap().to_string(),
             version.as_str()
         );
-        assert_eq!(received.data(), Some(&cloudevents::Data::Json(expected)));
+        assert_eq!(received.data(), Some(&expected));
     }
     consumer.close().await.expect("close HTTP consumer");
 }

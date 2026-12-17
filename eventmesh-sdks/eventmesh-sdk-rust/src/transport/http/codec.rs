@@ -98,7 +98,7 @@ pub mod uri {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EventMeshRetObj {
     #[serde(rename = "retCode")]
-    pub ret_code: i64,
+    pub ret_code: i32,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "retMsg")]
     pub ret_msg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "resTime")]
@@ -107,7 +107,7 @@ pub struct EventMeshRetObj {
 
 impl From<EventMeshRetObj> for PublishResponse {
     fn from(obj: EventMeshRetObj) -> Self {
-        PublishResponse::new("http", Some(obj.ret_code), obj.ret_msg, obj.res_time)
+        PublishResponse::new("http", Some(obj.ret_code.into()), obj.ret_msg, obj.res_time)
     }
 }
 
@@ -194,8 +194,9 @@ impl PushMessageRequestBody {
     /// with the same names in `extFields` remain business data.
     ///
     /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
-    /// Explicit Base64 data without a media type stays binary, including when
-    /// the bytes happen to form a valid JSON document.
+    /// Explicit Base64 data with a non-JSON media type (such as
+    /// `application/json-seq`) or no media type stays binary, even when the
+    /// bytes happen to form a valid JSON document.
     /// CloudEvents sent to a gRPC webhook return [`crate::Error::Unsupported`]
     /// even with that feature enabled. The Runtime sends only the event data
     /// and omits the original event ID, source, type and spec version.
@@ -359,28 +360,29 @@ fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
     use serde_json::Value;
 
     let mut envelope: Value = serde_json::from_str(content)?;
-    // cloudevents-sdk 0.9 defaults missing media types to JSON even for
-    // explicit Base64. That rejects arbitrary bytes in 0.3 and reinterprets
-    // JSON-looking bytes in 1.0. Override only for decoding binary envelopes.
-    let untyped_binary = envelope.get("datacontenttype").is_none_or(Value::is_null)
-        && match envelope.get("specversion").and_then(Value::as_str) {
-            Some("1.0") => envelope.get("data_base64").is_some(),
-            Some("0.3") => envelope
-                .get("datacontentencoding")
-                .and_then(Value::as_str)
-                .is_some_and(|encoding| encoding.eq_ignore_ascii_case("base64")),
-            _ => false,
-        };
-    if untyped_binary {
-        envelope["datacontenttype"] = "application/octet-stream".into();
-    }
-    // Normalize parameterized or mixed-case JSON types for the same decoder.
+    let base64 = match envelope.get("specversion").and_then(Value::as_str) {
+        Some("1.0") => envelope.get("data_base64").is_some(),
+        Some("0.3") => envelope
+            .get("datacontentencoding")
+            .and_then(Value::as_str)
+            .is_some_and(|encoding| encoding.eq_ignore_ascii_case("base64")),
+        _ => false,
+    };
+    // cloudevents-sdk 0.9 infers JSON from missing types and prefixes like
+    // application/json-seq. Use our JSON rules and preserve the original label.
+    let untyped_binary = base64 && envelope.get("datacontenttype").is_none_or(Value::is_null);
     let original = match envelope.get_mut("datacontenttype") {
         Some(Value::String(media)) if crate::transport::validation::is_json_content_type(media) => {
             Some(std::mem::replace(media, "application/json".into()))
         }
+        Some(Value::String(media)) if base64 => {
+            Some(std::mem::replace(media, "application/octet-stream".into()))
+        }
         _ => None,
     };
+    if untyped_binary {
+        envelope["datacontenttype"] = "application/octet-stream".into();
+    }
     let mut event: cloudevents::Event = serde_json::from_value(envelope)?;
     if untyped_binary {
         event.set_datacontenttype(None::<String>);
@@ -592,11 +594,24 @@ pub(super) fn encode_heartbeat<'a>(
     ]
 }
 
-/// Parse a `EventMeshRetObj` from the response body text, returning a
-/// [`PublishResponse`].
+/// Decode a Runtime response object, keeping JSON syntax errors distinct from
+/// protocol errors such as a missing or non-integer `retCode`.
 pub fn parse_response(body: &str) -> Result<PublishResponse> {
-    let obj: EventMeshRetObj = serde_json::from_str(body)?;
-    Ok(obj.into())
+    let message = match serde_json::from_str::<EventMeshRetObj>(body) {
+        // Serde also permits positional array input for a struct.
+        Ok(obj) if body.trim_start().starts_with('{') => return Ok(obj.into()),
+        Ok(_) => "expected a Runtime response object with retCode".into(),
+        Err(error) => {
+            // A field mismatch can precede a syntax error. Check only syntax
+            // on this path, without converting an oversized number again.
+            serde_json::from_str::<serde::de::IgnoredAny>(body)?;
+            format!("invalid Runtime response: {error}")
+        }
+    };
+    Err(Error::Protocol {
+        transport: "http",
+        message,
+    })
 }
 
 /// Form-encode a list of `(key, value)` pairs into a URL-encoded body string.
@@ -1064,20 +1079,54 @@ mod tests {
     }
 
     #[test]
-    fn parse_response_missing_ret_code_is_error() {
-        let body = r#"{"retMsg":"oops"}"#;
-        assert!(parse_response(body).is_err());
+    fn parse_response_requires_an_explicit_signed_integer_ret_code() {
+        for body in [
+            "{}",
+            "[0]",
+            r#"{"retMsg":"oops"}"#,
+            r#"{"retCode":null}"#,
+            r#"{"retCode":"0"}"#,
+            r#"{"retCode":true}"#,
+            r#"{"retCode":0.0}"#,
+            r#"{"retCode":0,"retCode":1}"#,
+            r#"{"retCode":2147483648}"#,
+            r#"{"retCode":-2147483649}"#,
+            r#"{"retCode":999999999999999999999}"#,
+            r#"{"retCode":1e400}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_response(body),
+                    Err(Error::Protocol {
+                        transport: "http",
+                        ..
+                    })
+                ),
+                "{body}"
+            );
+        }
     }
 
     #[test]
-    fn parse_response_empty_object_is_error() {
-        assert!(parse_response("{}").is_err());
+    fn parse_response_preserves_json_syntax_errors() {
+        for body in ["", "{", r#"{"retCode":"0""#, r#"{"retCode":0}!"#] {
+            assert!(
+                matches!(parse_response(body), Err(Error::Codec(_))),
+                "{body}"
+            );
+        }
     }
 
     #[test]
-    fn parse_response_non_numeric_ret_code_is_error() {
-        let body = r#"{"retCode":"abc"}"#;
-        assert!(parse_response(body).is_err());
+    fn parse_response_preserves_nonzero_server_codes() {
+        for code in [i32::MIN, 15, i32::MAX] {
+            let body = serde_json::json!({"retCode":code, "retMsg":"rejected"}).to_string();
+            let response = parse_response(&body).unwrap();
+            assert!(matches!(
+                response.ensure_success("fallback"),
+                Err(Error::Server { code: actual, message }) if actual == code && message == "rejected"
+            ));
+        }
     }
 
     #[test]
@@ -1103,18 +1152,27 @@ mod tests {
 
     #[cfg(feature = "cloud_events")]
     #[test]
-    fn structured_webhook_keeps_untyped_base64_binary_for_both_versions() {
+    fn structured_webhook_keeps_non_json_base64_binary_for_both_versions() {
         use cloudevents::{AttributesReader, Data};
 
         for version in ["0.3", "1.0"] {
-            for (encoded, bytes) in [
-                ("AP8=", &[0, 255][..]),
-                ("IHsiYSI6MX0g", &br#" {"a":1} "#[..]),
+            for (media, encoded, bytes) in [
+                (None, "AP8=", &[0, 255][..]),
+                (None, "IHsiYSI6MX0g", &br#" {"a":1} "#[..]),
+                (Some("application/json-seq"), "HjEK", &b"\x1e1\n"[..]),
+                (
+                    Some("application/json-seq; charset=utf-8"),
+                    "MQ==",
+                    &b"1"[..],
+                ),
             ] {
                 let mut content = serde_json::json!({
                     "specversion": version, "id": "1", "type": "created", "source": "urn:orders",
                     "subject": "orders",
                 });
+                if let Some(media) = media {
+                    content["datacontenttype"] = media.into();
+                }
                 if version == "0.3" {
                     content["datacontentencoding"] = "base64".into();
                     content["data"] = encoded.into();
@@ -1135,7 +1193,7 @@ mod tests {
                 let Message::CloudEvent(event) = message else {
                     panic!("expected a structured CloudEvent");
                 };
-                assert_eq!(event.datacontenttype(), None);
+                assert_eq!(event.datacontenttype(), media);
                 assert_eq!(event.data(), Some(&Data::Binary(bytes.to_vec())));
             }
         }

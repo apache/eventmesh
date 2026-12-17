@@ -29,6 +29,8 @@ For a CloudEvent producer, start a matching consumer with CloudEvent decoding en
 
 For notifications, run a consumer first, then its corresponding producer.
 
+On Ctrl-C, `tcp_consumer` unsubscribes and calls `drain()` before shutdown and join. This waits for the current socket's queued deliveries, including local ACK writes. The [TCP delivery guide](../README.md#tcp-delivery) explains late pushes, reconnects and expiry while queued.
+
 Run `grpc_request_reply` or `tcp_request_reply` on its own with RocketMQ. Each starts its own responder and prints `reply: pong`. Create `rust-sdk-grpc-requests` or `rust-sdk-tcp-requests` first if your broker requires explicit topic creation. These examples use separate request topics and groups so a notification consumer cannot take a request. TCP waits 45 seconds for route refresh.
 
 The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime. Both examples use the same group and Runtime node, so run one HTTP consumer example at a time.
@@ -41,7 +43,7 @@ Runtime may store and forward basic credentials with gRPC and HTTP events. Use n
 
 The two HTTP consumer examples handle Ctrl-C and call `close().await`, which drains an in-flight heartbeat, stops further scheduling, unregisters remote subscriptions, and joins local background work. Use the same shutdown pattern in long-running applications.
 
-The custom HTTP example calls `client.webhook_registration(group, webhook_url)?` once, registers the topics with `registration.subscribe_all(items).await?`, then watches `registration.join()` alongside Ctrl-C. Either Ctrl-C or a terminal heartbeat failure triggers graceful shutdown of the axum server. The example attempts `close()` even after a failure and uses `combine_cleanup_results` to preserve both errors in `Error::Cleanup` if cleanup also fails.
+The custom HTTP example drives the axum server while `registration.subscribe_all(items)` runs because Runtime can deliver callbacks before registration returns. On Ctrl-C, failed registration or terminal heartbeat failure, it keeps serving until `registration.close()` finishes its unregister attempt. It then stops accepting connections and drains in-flight callbacks. The example uses `combine_cleanup_results` to preserve both errors in `Error::Cleanup` if cleanup also fails.
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 

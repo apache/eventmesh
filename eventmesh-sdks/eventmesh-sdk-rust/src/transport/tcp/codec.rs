@@ -205,16 +205,8 @@ impl Decoder for TcpCodec {
             return Err(Error::Tcp("received frame with empty header".into()));
         };
 
-        // Read body bytes.
-        let body_bytes = if body_len > 0 {
-            let b = data.copy_to_bytes(body_len);
-            b.to_vec()
-        } else {
-            Vec::new()
-        };
-
-        // Deserialize body based on command.
-        let body = deserialize_body(&header.cmd, &body_bytes);
+        // Only the body of this frame remains after the header.
+        let body = deserialize_body(&header.cmd, &data);
 
         Ok(Some(Package { header, body }))
     }

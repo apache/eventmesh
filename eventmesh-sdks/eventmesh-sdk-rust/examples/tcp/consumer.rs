@@ -16,6 +16,7 @@
 // under the License.
 
 use eventmesh::{
+    combine_cleanup_results,
     config::{Endpoint, TcpConfig},
     message::Message,
     subscription::Subscription,
@@ -38,5 +39,16 @@ async fn main() -> eventmesh::Result<()> {
     consumer
         .subscribe(Subscription::new("test-topic-rust-sdk"))
         .await?;
-    consumer.join().await
+    let result = tokio::select! {
+        result = consumer.join() => return result,
+        signal = tokio::signal::ctrl_c() => signal,
+    };
+    let drain = async {
+        result?;
+        consumer.unsubscribe_all().await?;
+        consumer.drain().await
+    }
+    .await;
+    consumer.shutdown();
+    combine_cleanup_results(drain, consumer.join().await)
 }

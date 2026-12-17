@@ -440,6 +440,7 @@ pub enum LoadBalance {
 pub struct GrpcConfig {
     endpoint: Endpoint,
     request_timeout: Duration,
+    max_decoding_message_size: usize,
     heartbeat_interval: Duration,
     identity: Identity,
     credentials: Credentials,
@@ -456,6 +457,7 @@ impl GrpcConfig {
         Self {
             endpoint,
             request_timeout: DEFAULT_GRPC_REQUEST_TIMEOUT,
+            max_decoding_message_size: 8 * 1024 * 1024,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             identity: Identity::default(),
             credentials: Credentials::new().with_basic("username", "passwd"),
@@ -465,6 +467,18 @@ impl GrpcConfig {
     /// Set the timeout for individual requests.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Limit each incoming gRPC message in bytes (default 8 MiB).
+    ///
+    /// The limit covers the whole protobuf envelope, including metadata added
+    /// by Runtime and storage. It applies to stream deliveries and unary
+    /// responses, including business replies. An oversized response returns
+    /// gRPC OUT_OF_RANGE (code 11). An oversized delivery ends the stream
+    /// before dispatch and the consumer reports the error through `join()`.
+    pub fn with_max_decoding_message_size(mut self, bytes: usize) -> Self {
+        self.max_decoding_message_size = bytes;
         self
     }
 
@@ -498,6 +512,11 @@ impl GrpcConfig {
     /// Return the effective request timeout, including the protocol default.
     pub const fn request_timeout(&self) -> Duration {
         self.request_timeout
+    }
+
+    /// Return the maximum size in bytes of each incoming gRPC message.
+    pub const fn max_decoding_message_size(&self) -> usize {
+        self.max_decoding_message_size
     }
 
     /// Return the gRPC subscription heartbeat period.
