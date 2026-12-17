@@ -1771,6 +1771,54 @@ async fn transient_webhook_replay_failure_can_retry_on_the_next_request() {
 }
 
 #[tokio::test]
+async fn transient_webhook_replay_failure_allows_other_urls_and_preserves_terminal_errors() {
+    let other = "http://127.0.0.1:8081/other";
+    let unavailable = ControlReply::Grpc(tonic::Code::Unavailable);
+    let (consumer, mut requests) = registered_webhook([
+        Code("0"),
+        Code("0"),
+        Code("30"),
+        unavailable,
+        Code("0"),
+        Code("30"),
+        unavailable,
+        Code("17"),
+        Code("0"),
+        Code("0"),
+    ])
+    .await;
+    consumer
+        .subscribe([Subscription::new("returns")], other)
+        .await
+        .unwrap();
+    assert_eq!(requests.try_recv().unwrap().0, "subscribe");
+
+    // The first URL fails on both ticks. The second succeeds once, then
+    // returns a Runtime rejection that must take precedence over Unavailable.
+    for seconds in [10, 30] {
+        advance_heartbeat(seconds).await;
+        let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(method, "heartbeat");
+        for url in [CALLBACK, other] {
+            let (method, event) = timeout(TEST_LIMIT, requests.recv())
+                .await
+                .expect("each active URL must get a replay attempt")
+                .unwrap();
+            assert_eq!(method, "subscribe");
+            assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), url);
+        }
+    }
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(matches!(result, Err(Error::Server { code: 17, .. })));
+    consumer.close().await.unwrap();
+    for url in [CALLBACK, other] {
+        let (method, event) = requests.try_recv().unwrap();
+        assert_eq!(method, "unsubscribe");
+        assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), url);
+    }
+}
+
+#[tokio::test]
 async fn heartbeat_retries_unavailable_then_surfaces_permanent_grpc_status() {
     use tonic::Code::{PermissionDenied, Unauthenticated, Unavailable, Unimplemented};
 

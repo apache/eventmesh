@@ -32,6 +32,24 @@ impl StatusCode {
     pub const CLIENT_RESUBSCRIBE: i32 = 30;
 }
 
+/// Runtime `retCode` values used by HTTP registration and heartbeat handling.
+/// Mirrors `org.apache.eventmesh.common.protocol.http.common.EventMeshRetCode`.
+#[cfg(feature = "http-client")]
+pub(crate) struct HttpRetCode;
+#[cfg(feature = "http-client")]
+impl HttpRetCode {
+    pub const OVERLOAD: i32 = 1;
+    pub const INVALID_REQUEST_CODE: i32 = 2;
+    pub const PROTOCOL_HEADER_ERR: i32 = 6;
+    pub const PROTOCOL_BODY_ERR: i32 = 7;
+    pub const STOP: i32 = 9;
+    pub const PROCESSOR_REJECTED: i32 = 10;
+    pub const RUNTIME_ERR: i32 = 18;
+    pub const HEARTBEAT_ERR: i32 = 21;
+    pub const ACL_ERR: i32 = 22;
+    pub const SEND_OVER_LIMIT: i32 = 23;
+}
+
 /// HTTP consumer return codes (returned in the webhook response body as
 /// `{"retCode": n}`). Mirrors `ClientRetCode`.
 #[cfg(feature = "http-client")]

@@ -213,12 +213,16 @@ impl TcpConsumer {
     /// deferred pushes and the active handler. Success includes local writes
     /// of replies and ACKs. It does not confirm receipt by Runtime.
     ///
-    /// This takes a snapshot and leaves subscriptions and the connection open.
-    /// Later pushes do not extend the wait. To stop, call [`Self::unsubscribe_all`],
-    /// then `drain().await`, [`Self::shutdown`] and [`Self::join`]. Runtime can still
-    /// send a late push after the snapshot. An unready socket, shutdown or
-    /// disconnection before completion returns [`Error::ChannelClosed`].
-    /// A new call after recovery covers only the replacement socket.
+    /// The snapshot fixes which deliveries must finish and leaves subscriptions
+    /// open. A later push on a confirmed topic can run ahead of a delivery
+    /// awaiting subscription confirmation. Handlers run serially, so that
+    /// later handler can delay the drain.
+    ///
+    /// To stop, call [`Self::unsubscribe_all`], then `drain().await`, [`Self::shutdown`]
+    /// and [`Self::join`]. Runtime can still send a late push after the snapshot.
+    /// An unready socket, shutdown or disconnection before completion returns
+    /// [`Error::ChannelClosed`]. A new call after recovery covers only the
+    /// replacement socket.
     ///
     /// Cancelling the wait leaves processing running. No handler deadline is
     /// imposed. Do not await a drain inside this consumer's own handler.

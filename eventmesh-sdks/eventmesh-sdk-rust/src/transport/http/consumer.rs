@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::combine_cleanup_results;
-use crate::common::status_code::RequestCode;
+use crate::common::status_code::{HttpRetCode, RequestCode};
 use crate::config::DEFAULT_HEARTBEAT_INTERVAL;
 use crate::error::{Error, Result};
 use crate::model::EventMeshProtocolType;
@@ -98,12 +98,17 @@ impl Registration {
         codec::parse_response(&text)
             .and_then(|response| response.ensure_success("HTTP control operation failed"))
             .map_err(|error| match error {
-                // EventMeshRetCode: overload, invalid request code, header/body
-                // validation, processor rejection and ACL checks precede mutation.
-                // SubscribeProcessor can return 19 after updating the subscription,
-                // and UnSubscribeProcessor can likewise return 20 after removal.
+                // These rejections precede mutation. SubscribeProcessor can
+                // return 19 after updating a batch and UnSubscribeProcessor
+                // can return 20 after removing it.
                 Error::Server {
-                    code: 1 | 2 | 6 | 7 | 10 | 22,
+                    code:
+                        HttpRetCode::OVERLOAD
+                        | HttpRetCode::INVALID_REQUEST_CODE
+                        | HttpRetCode::PROTOCOL_HEADER_ERR
+                        | HttpRetCode::PROTOCOL_BODY_ERR
+                        | HttpRetCode::PROCESSOR_REJECTED
+                        | HttpRetCode::ACL_ERR,
                     ..
                 } => RequestFailure::Unchanged(error),
                 _ => RequestFailure::Unconfirmed(error),
@@ -388,10 +393,16 @@ fn retryable_heartbeat(error: &Error) -> bool {
         Error::Http { status, source, .. } => {
             matches!(status, 408 | 425 | 429 | 500..=599) || (*status < 300 && source.is_some())
         }
-        // Runtime overload, stopping, executor rejection, internal failure,
-        // heartbeat failure and rate limiting. Invalid requests and ACL
-        // rejections require intervention.
-        Error::Server { code, .. } => matches!(code, 1 | 9 | 10 | 18 | 21 | 23),
+        Error::Server {
+            code:
+                HttpRetCode::OVERLOAD
+                | HttpRetCode::STOP
+                | HttpRetCode::PROCESSOR_REJECTED
+                | HttpRetCode::RUNTIME_ERR
+                | HttpRetCode::HEARTBEAT_ERR
+                | HttpRetCode::SEND_OVER_LIMIT,
+            ..
+        } => true,
         _ => false,
     }
 }

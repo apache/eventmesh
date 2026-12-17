@@ -622,8 +622,8 @@ impl HttpConfig {
 
     /// Control connection reuse for HTTP publishes. Enabled by default.
     ///
-    /// Disable reuse with Runtime 1.12 standalone or other deployments that
-    /// can send duplicate publish responses. A delayed response can otherwise
+    /// Disable reuse when storage callbacks can complete synchronously, as
+    /// with Runtime 1.12.0 standalone and RabbitMQ. A duplicate response can
     /// be mistaken for the result of the next publish on the same connection.
     /// Subscriptions, unsubscriptions and heartbeats always use fresh connections.
     ///

@@ -100,7 +100,7 @@ Runtime 1.12.0 uses the stored `protocoldesc` to convert a message for delivery.
 | Published via | HTTP webhook | gRPC stream | gRPC webhook | TCP consumer |
 | --- | --- | --- | --- | --- |
 | HTTP (`http`) | Both | Unsupported | Unsupported | Unsupported |
-| gRPC (`grpc-cloud-event`) | Unsupported | Both | Native only | Unsupported |
+| gRPC (`grpc-cloud-event`) | Unsupported | Both | [Native text](#grpc-streams-and-webhooks) | Unsupported |
 | TCP (`tcp`) | Unsupported | Unsupported | Unsupported | Both |
 
 For example, Runtime can fail to convert TCP records before a gRPC stream receives them. Keep a TCP reader for the old topic until the backlog, retries and dead letters are handled. To move records, [republish through the destination transport](tests/e2e/tcp_subscribe.rs) to a new topic, preserve stable business IDs and verify them at the new consumer. Test both directions before switching or rolling back.
@@ -109,7 +109,7 @@ For example, Runtime can fail to convert TCP records before a gRPC stream receiv
 
 Producers created from the same `HttpClient` or its clones share a connection pool by default. Each HTTP subscribe, unsubscribe and heartbeat request opens a fresh connection to the registration's selected node.
 
-**With Runtime 1.12.0 and standalone storage, use `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`.** Runtime can send two responses to one publish when the storage callback completes synchronously. On a reused connection, the next publish can then appear to succeed even if Runtime rejects it. Disabling reuse opens a new connection for each publish, adding TCP and any TLS handshake costs. If you use a proxy, check its connection reuse policy toward Runtime separately.
+**For synchronous storage callbacks, use `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`.** Runtime 1.12.0 can send two responses to one publish when a callback completes before the request processor returns. This can happen with standalone storage and RabbitMQ. On a reused connection, the next publish can then appear to succeed even if Runtime rejects it. Disabling reuse opens a new connection for each publish, adding TCP and any TLS handshake costs. If you use a proxy, check its connection reuse policy toward Runtime separately.
 
 When a 2xx response includes a `code` header, it must match the request command. A mismatch returns `Error::Protocol` and leaves the outcome uncertain. This check cannot distinguish two publishes.
 
@@ -183,6 +183,8 @@ Runtime also checks `eventMesh.server.maxEventSize` in UTF-16 code units. The bu
 
 TCP prepares the entire reply and ACK before writing either frame. A zero-byte native reply, an invalid CloudEvent or a frame exceeding 4 MiB stops the consumer without sending either frame. `join()` returns the validation or encoding error. Whitespace-only native replies with at least one byte are allowed. A handler that returns `Err` still follows the configured session recovery policy.
 
+**TCP requests have two timeouts.** Runtime 1.12.0 gives the broker request 3 seconds by default. Set the message `ttl` in milliseconds to change it. The SDK waits locally for 20 seconds by default. `request_reply_with_timeout` changes only this local wait. The [request/reply example](examples/tcp/request_reply.rs) allows 15 seconds for the broker and 20 seconds locally.
+
 TCP `request_reply()` reports decoding errors directly. `Error::Protocol` indicates a missing or unsupported `protocoltype`. A CloudEvent received without the `cloud_events` feature yields `Error::Unsupported`. `Error::Codec` retains the JSON deserializer error. An unexpected body or an invalid native field such as `ttl` yields `Error::InvalidMessage`.
 
 The driver attempts to acknowledge a matched reply before body decoding. An ACK write failure closes that socket. The caller can still receive the reply within its original deadline. For consumer and publisher pushes, a decoding failure skips both the handler and the ACK and triggers session recovery. If reconnect is disabled or attempts run out, `join()` returns the original decoding error. Successful recovery clears it. A corrupt frame header remains a connection failure.
@@ -197,9 +199,11 @@ An in-flight producer push handler can continue during reconnect. Explicit shutd
 
 Coordinate delivery types across Java and Rust consumers in the same group. Runtime keeps the first subscription's settings for a topic. If the peer sends a command the consumer has no callback for, the consumer stops without an ACK or reconnect. `join()` reports `Error::Unsupported`.
 
-**To finish queued work before switching topics or stopping**, call `unsubscribe_all().await?` and then `drain().await?`. A push queued during unsubscribe can start its handler after unsubscribe returns. A drain waits for the current socket's deliveries accepted by the SDK at the time of the snapshot, including deferred pushes, the running handler and local reply and ACK writes. Later arrivals do not extend the wait. See the [TCP consumer example](examples/tcp/consumer.rs).
+**To finish queued work before switching topics or stopping**, call `unsubscribe_all().await?` and then `drain().await?`. A push queued during unsubscribe can start its handler after unsubscribe returns. A drain waits for the current socket's deliveries accepted by the SDK at the time of the snapshot, including deferred pushes, the running handler and local reply and ACK writes. See the [TCP consumer example](examples/tcp/consumer.rs).
 
-You can also drain while subscribed. A drain leaves the consumer running and imposes no handler timeout. Cancelling the wait leaves delivery running. Never await it from the same consumer's handler. An unready socket, shutdown or disconnect before the snapshot finishes returns `Error::ChannelClosed`. If the socket has already been replaced between unsubscribe and drain, the new drain covers only the replacement. Runtime can still send late pushes.
+You can also call `drain()` while subscribed. The snapshot fixes which deliveries must finish. A later push on a confirmed topic can run ahead of a delivery awaiting subscription confirmation. Because handlers run serially, that later handler can delay the drain.
+
+The SDK imposes no handler timeout. Cancelling the wait leaves delivery running. Never await it from the same consumer's handler. An unready socket, shutdown or disconnect before the snapshot finishes returns `Error::ChannelClosed`. If the socket has already been replaced between unsubscribe and drain, the new drain covers only the replacement. Runtime can still send late pushes.
 
 TCP consumer `shutdown()` discards queued work and ignores new pushes without ACKs. It interrupts reconnect backoff and stops any in-progress reconnect handshake. The consumer lets an in-flight handler finish and waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
 
@@ -254,7 +258,7 @@ When a slow handler stops a stream from reading, HTTP/2 connection flow control 
 
 See [gRPC stream behavior](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the corresponding Runtime and Java SDK paths.
 
-Each time a gRPC webhook heartbeat returns code 30 (`CLIENT_RESUBSCRIBE`), the SDK replays active subscriptions by callback URL and emits a `tracing` warning with the fields `group` and `code`. Repeated requests trigger one replay per heartbeat and leave the consumer running.
+Each time a gRPC webhook heartbeat returns code 30 (`CLIENT_RESUBSCRIBE`), the SDK replays active subscriptions by callback URL and emits a `tracing` warning with the fields `group` and `code`. The SDK tries each URL in turn. After a timeout or transient RPC error, it continues with the remaining URLs in the same round. Another replay requires a new status 30. A permanent error ends the heartbeat and reaches `join()`.
 
 Before replacing a webhook instance, close the old registration. Runtime 1.12 can retain the old IP and PID for a reused URL, causing repeated replay requests even when registration succeeds. If the warnings persist, check group ownership, remove stale registrations with `close()`, then register again and verify delivery to the whole group.
 
@@ -274,7 +278,9 @@ On gRPC, an identified CloudEvent reply marked `submessagetype=subscription_repl
 
 Before forwarding or replying with mislabeled plain text, use `cloudevents::AttributesWriter` and call `event.set_datacontenttype(Some("text/plain"))`. All outgoing gRPC CloudEvents encoded as JSON text must contain valid JSON. Invalid text produces `Error::InvalidMessage` even with the stream fallback enabled. A handler returning an invalid reply ends its stream.
 
-**gRPC CloudEvents cannot be decoded from webhook callbacks.** The Runtime sends the data without the required event attributes. The webhook decoder returns `Error::Unsupported` before the business handler runs. Use `GrpcStreamConsumer` to receive the full event. Native gRPC webhooks and HTTP-published CloudEvents delivered to HTTP webhooks remain supported.
+**gRPC CloudEvents cannot be decoded from webhook callbacks.** The Runtime sends the data without the required event attributes. The webhook decoder returns `Error::Unsupported` before the business handler runs. Use `GrpcStreamConsumer` to receive the full event. HTTP-published CloudEvents delivered to HTTP webhooks remain supported.
+
+**Use gRPC webhooks for native text.** Runtime 1.12.0 converts native Protobuf `Any` bytes to a string before posting. It can replace invalid UTF-8, so the handler may receive altered text and acknowledge it successfully. Keep a [legacy reader](MIGRATION.md#原生-protobuf-切换步骤) for 1.9 Protobuf messages. For new binary traffic, send CloudEvents and use a gRPC stream.
 
 Publish via gRPC for stream delivery. For HTTP or TCP topics, see [Changing transports with a backlog](#changing-transports-with-a-backlog).
 
@@ -317,13 +323,13 @@ For example, to return `requestid` without disclosing `tenant`, create a fresh r
 
 For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC and TCP check `seqnum` before `bizseqno`. HTTP callbacks check the form's `bizseqno`, then `extFields.bizseqno`, then `extFields.seqnum`. The TCP frame sequence is independent. On send, gRPC and HTTP generate missing or blank business sequences and unique IDs separately. TCP omits missing or blank native IDs from the frame header and body. A reply that supplies its own sequence does not inherit the other spelling from the request.
 
-CloudEvent sends drop blank sequence aliases from the outbound copy, including an unused alias alongside a valid business ID. Nonblank aliases keep their original values. Native gRPC payloads must decode as UTF-8, including the bytes of a serialized protobuf `Any`. Invalid bytes yield `Error::InvalidMessage`. Use CloudEvents for arbitrary bytes.
+CloudEvent sends drop blank sequence aliases from the outbound copy, including an unused alias alongside a valid business ID. Nonblank aliases keep their original values. Native gRPC stream payloads must decode as UTF-8, including the bytes of a serialized protobuf `Any`. Invalid bytes yield `Error::InvalidMessage`. Use CloudEvents for arbitrary bytes.
 
 `properties()` and `get_prop()` expose application-set properties and received business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer replies restore the original request's routing. TCP delivery ACKs reuse only the original sequence.
 
 For compatibility with Java TCP examples, use `.with_property("msgtype", "persistent")?` on a native message or `.extension("msgtype", "persistent")` on a CloudEvent. A received native value stays in `DeliveryContext`. Set it explicitly for a new TCP send. TCP preserves the extension on a forwarded CloudEvent, so call `event.remove_extension("msgtype")` to drop it. HTTP and gRPC omit it on new sends. Replies use the current request's value. The field alone does not guarantee persistence.
 
-Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its storage extensions. RocketMQ retry and delay-queue fields such as `retry99topic`, `origin99message99id` and `reconsume99time` also stay with the original delivery, as do `store99time` and `leave99time`. The exact key `uniq99key` is reserved. Business keys such as `keys`, `tags` and `uniq99key2` are preserved.
+Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips fields classified as storage metadata. The received CloudEvent retains its storage extensions. RocketMQ retry and delay-queue fields such as `retry99topic`, `origin99message99id` and `reconsume99time` also stay with the original delivery, as do `store99time` and `leave99time`. The exact key `uniq99key` is reserved. The SDK preserves `keys`, `tags`, `uniq99key2` and [selected RocketMQ system properties](MIGRATING_FROM_JAVA.md#7-明确元数据内容类型和连接归属) such as `pgroup` and `instance99id` for compatibility.
 
 Use nonempty lowercase ASCII letters and digits for extension names. Encoding a key such as `order_id` or `orderId` for Java Runtime returns `Error::InvalidMessage` with the offending name. Map these keys explicitly to avoid merging unrelated fields.
 

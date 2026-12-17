@@ -134,6 +134,11 @@ impl TcpProducer {
 
     /// Send a message and await its reply using the configured request timeout.
     ///
+    /// The SDK waits locally for up to 20 seconds by default. Runtime 1.12.0
+    /// uses the message's `ttl` in milliseconds for the broker request and
+    /// defaults to 3 seconds when it is absent. Set this independently with
+    /// [`crate::EventMeshMessage::with_ttl_millis`] or a CloudEvent `ttl` extension.
+    ///
     /// The returned variant follows the reply's wire protocol, independently
     /// of the request variant. CloudEvents have the same requirements as
     /// [`Self::publish`] with one exception. An integer `ttl` can use the
@@ -155,6 +160,9 @@ impl TcpProducer {
     }
 
     /// Send a message and await its reply within a per-operation timeout.
+    ///
+    /// This overrides only the local wait. The broker request still uses
+    /// the message TTL as described in [`Self::request_reply`].
     ///
     /// The reply preserves its wire dialect and payload without converting
     /// between native messages and CloudEvents. A zero timeout is rejected.

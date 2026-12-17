@@ -1,7 +1,6 @@
-# Rust SDK 迁移指南：master → refactor/rust-sdk
+# Rust SDK 迁移指南（1.9 → 2.0）
 
-本文面向已经使用 `master` 中 Rust SDK 的应用，说明迁移到当前分支需要修改的代码和行为。
-这是一次不兼容的公共 API 重构：配置、消息、生产者、消费回调和订阅 API 都需要调整。
+本文面向使用 Rust SDK 1.9 的应用。升级到 2.0 需要调整配置、消息、生产者、消费回调和订阅 API。
 
 ## 对比范围
 
@@ -16,6 +15,15 @@
 
 `2.0.0` 是源码版本声明，不表示该版本已经发布到 crates.io，也不要求 Runtime 的版本号为 2。
 在仓库根目录运行 `git diff da665d1d3 -- eventmesh-sdks/eventmesh-sdk-rust` 可对比当前工作区和旧版源码。
+
+### 先按存量数据选择迁移方式
+
+| 存量数据 | 切换前的操作 |
+| --- | --- |
+| 原生 UTF-8 文本 | [双向验证正文和 ID](#上线与回滚顺序)，混部期间保持原有格式 |
+| 1.9 原生 `application/protobuf` | 用旧读取端排空，或[转换后发到独立主题](#原生-protobuf-切换步骤) |
+| 应用保存的 1.9 消息 JSON | [检查协议标记](#原生消息模型变化)，隔离被旧消费者转成原生结构的 CloudEvent |
+| 切换传输协议的主题积压 | [保留原协议读取端](#跨协议迁移积压消息)，验证重发后的实际投递 |
 
 ### 已使用 2.0 开发版的应用
 
@@ -234,7 +242,11 @@ async fn main() -> eventmesh::Result<()> {
 请按业务约定调整。常见 RocketMQ 投递字段（如 `uniq99key`）只用于审计，旧凭据会丢弃。
 空白主题、缺失正文、字段冲突和未映射属性会触发隔离。原文可能含有 `passwd` 或 `token`，示例只记录原文索引和隔离原因。
 
-示例应输出 `1 migrated, 11 quarantined`。旧版 `application/protobuf` 正文属于 `Any.value`。
+1.9 的 gRPC 消费者也会把 CloudEvent 解码为 `EventMeshMessage`。如果记录中有 `prop.protocoltype`，
+示例只迁移标记为 `eventmeshmessage` 的记录，其余记录隔离。旧记录可能已丢失 CloudEvent 的 `id`、`source` 和 `type`，
+重放前应从原始事件或业务存档恢复。示例假定没有协议标记的记录来自应用自己的原生消息，使用前请核对持久化约定。
+
+示例应输出 `2 migrated, 12 quarantined`。旧版 `application/protobuf` 正文属于 `Any.value`。
 即使这些字节恰好能解码成完整的 `Any`，也会改变接收端读到的值。示例将此类记录全部隔离。
 如需重放，按原约定构造 `Any`，把旧正文的完整 UTF-8 字节写入 `value`，再序列化整个 `Any`。
 序列化结果无法表示为 UTF-8 时，请用支持二进制的 CloudEvent 并先验证接收端。核对时逐字节比较原值。
@@ -635,7 +647,8 @@ Runtime 会重启整个消费组。注册或退订遇到状态 17、18 或结果
 `close()` 成功清理已确认项后，仍有未确认主题时返回 `Error::UnconfirmedSubscriptions`。
 Runtime 1.12 退订可能影响同组同主题同模式的其他回调心跳。确认可以清理后，用原始参数显式 `unsubscribe`，关闭后仍允许此操作。
 退订结果不确定时，暂停心跳、重放和重新注册。未确认主题请显式重试退订，已确认主题也可用 `close()` 重试。
-gRPC webhook 的心跳每次返回状态 30（`CLIENT_RESUBSCRIBE`）时，SDK 都会记录警告，按 URL 分组重放当前活动订阅。连续收到 30 时仍按心跳周期重放。
+gRPC webhook 的心跳每次返回状态 30（`CLIENT_RESUBSCRIBE`）时，SDK 都会记录警告，按 URL 逐个重放当前活动订阅。
+某个 URL 的注册 RPC 超时或遇到临时错误时，本轮仍会尝试后续 URL。下次心跳再次收到 30 才会重放。
 gRPC 心跳或重新注册收到明确拒绝、无效业务码或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 会返回错误。网络故障或超时后，SDK 会继续尝试下一次心跳。
 滚动升级时先对旧实例调用 `close().await` 并核对注销结果。进程崩溃后若新实例换了 IP 或 PID，
 复用原 URL 可能只会刷新旧注册的时间戳，导致重放成功后心跳仍返回 30。
@@ -646,7 +659,7 @@ gRPC 心跳或重新注册收到明确拒绝、无效业务码或 `PermissionDen
 HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `DeliveryType::Sync`，整批都会在本地返回 `Error::Unsupported`。
 gRPC 发布的 CloudEvent 不支持通过 webhook 还原。Runtime 回调仅携带业务数据，缺失事件标识、来源等必填属性。
 `PushMessageRequestBody::to_message` 返回 `Error::Unsupported`。请改用 `GrpcStreamConsumer`。
-原生消息的 gRPC webhook 和 HTTP 发布的 CloudEvent 回调仍可用。
+gRPC webhook 可接收原生文本消息。原生 Protobuf 存在[有损转换风险](#原生-protobuf-切换步骤)。HTTP 发布的 CloudEvent 仍可通过 HTTP 回调接收。
 HTTP 和 TCP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递到 gRPC 流。需要流消费时请使用 gRPC 发布。
 参见 [完整 gRPC webhook 注册及清理示例](examples/grpc/webhook_consumer.rs)。
 
@@ -696,7 +709,7 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 此后即使首次请求失败或退订后重新注册，句柄也沿用该节点。心跳、退订和清理重试同样如此。
 通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
 
-HTTP 订阅、退订和心跳每次都新建连接。Runtime 1.12.0 使用 standalone 等同步完成回调的存储插件时，
+HTTP 订阅、退订和心跳每次都新建连接。Runtime 1.12.0 使用 standalone、RabbitMQ 等同步完成回调的存储插件时，
 同一次发布可能收到两份响应，导致下一次发布误报成功。建议用 `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`
 关闭发布连接复用。通过代理时还需单独检查代理到 Runtime 的连接复用策略。
 
@@ -727,7 +740,8 @@ HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把�
 TCP 新增订阅等待确认时，已确认主题仍可投递。重复订阅只有在当前连接完成 LISTEN 和订阅恢复后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
 `unsubscribe_all()` 只清理本会话。会话已就绪且订阅为空时，重复退订在本地直接成功。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
 退订期间已经排队的消息可能在退订成功后才开始执行 handler。切换业务状态前可先退订，再调用 `consumer.drain().await?`。
-它等待当前连接在调用时已接收的消息、回复和 ACK 的本地写入，后续新推送不延长等待。取消等待不会取消处理。
+排空快照固定当前连接上需要处理的消息范围，包括回复和 ACK 的本地写入。取消等待不会取消处理。
+若仍在增订主题，已确认主题的后续推送可以先于等待订阅确认的消息执行。handler 串行运行，因此后到的慢 handler 也可能延迟排空。
 不要在同一消费者的 handler 内等待排空。排空前连接中断会使等待返回 `Error::ChannelClosed`，重连后发起的新等待只覆盖新连接。
 升级前协调所有旧实例退订，再按新配置注册完整集合。切换新消费组时应先确认消费位点和重叠期的去重策略。
 切换到同步投递后，要验证请求方确实收到回复。
@@ -768,6 +782,8 @@ TCP 消费者需要排空队列时，依次执行 `unsubscribe_all().await`、`d
 随后 SDK 在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
+Runtime 1.12.0 用请求的 `ttl` 设置上行 broker 请求期限，缺省为 3 秒。`request_reply_with_timeout` 只改变调用方的本地等待时间。
+[TCP 示例](examples/tcp/request_reply.rs) 分别设置 15 秒 TTL 和 20 秒本地等待。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
 SDK 在发送前编码完整回复和 ACK。任一帧编码失败或超过 4 MiB 时，两帧都不会发出，消费者停止且 `join()` 返回原始错误。
 Runtime 计算下行未确认消息的到期时间时查找大写 `TTL`，无法识别小写 `ttl`。即使消息 TTL 更长，
@@ -788,7 +804,7 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
    CloudEvents 应同时核对 topic、标准属性、业务扩展、内容类型和实际数据。
    同时包含 `seqnum` 和 `bizseqno` 时，发送副本会移除空白别名，非空的两个值均保留。
    HTTP 的 `application/problem+json; charset=utf-8` 回调应保留原媒体类型和 JSON 值。
-   HTTP 表单百分号解码或原生 gRPC 数据遇到非法 UTF-8 时，SDK 会在分派前报错。请单独处理这类样本。
+   HTTP 表单百分号解码或原生 gRPC 流数据遇到非法 UTF-8 时，SDK 会在分派前报错。请单独处理这类样本。
 
 ### 原生 Protobuf 切换步骤
 
@@ -796,6 +812,9 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
 即使原文全是 ASCII，2.0 也可能读到不同的正文。五个 `A` 会变成 `\x12\x05AAAAA`，128 个 `A` 的长度字段
 含有非法 UTF-8 字节，消费流会在调用 handler 前停止，`join()` 返回 `Error::InvalidMessage`。
 启用 `cloud_events` 不会改变原生消息的解码方式。
+
+**不要用 gRPC webhook 验收旧版 Protobuf。** Runtime 1.12.0 会先将整个 `Any` 转成文本，再编码 HTTP 表单。
+非法 UTF-8 字节可能已经被替换。此时 SDK 可以成功解码表单，handler 也可能确认已经损坏的正文。请用原读取端处理旧消息。
 
 1. 停止旧格式写入，保留旧读取端处理积压、重试和死信。确认排空后再切换该主题的消费者。
 2. 无法排空时，将新版流量放到独立主题。转换旧记录时，用原始 UTF-8 字节填充 `Any.value`，保留旧版的空
@@ -856,7 +875,7 @@ Java peer 默认使用 Maven 发布的 `eventmesh-sdk-java:1.12.0-release`。
 - 公共入口、配置、错误：[lib.rs](src/lib.rs)、[config/client.rs](src/config/client.rs)、[error.rs](src/error.rs)。
 - 消息与上下文：[message.rs](src/message.rs)、[model/message.rs](src/model/message.rs)、[model/delivery.rs](src/model/delivery.rs)。
 - 消费与订阅：[handler.rs](src/handler.rs)、[subscription.rs](src/subscription.rs)、[grpc.rs](src/grpc.rs)。
-- 旧版对照：用 `git show master:eventmesh-sdks/eventmesh-sdk-rust/<path>` 查看
+- 旧版对照可用 `git show da665d1d386f30e03e9138f0128e815b339f5f32:eventmesh-sdks/eventmesh-sdk-rust/<path>` 查看
   `src/config/grpc_config.rs`、`src/grpc/impl/grpc_producer_impl.rs`、`src/grpc/grpc_consumer.rs`
   和 `src/common/grpc_eventmesh_message_utils.rs`。
 - 可运行程序及各自的 feature 命令：[examples/README.md](examples/README.md)。

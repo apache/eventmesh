@@ -46,7 +46,7 @@ Native messages separate business data from delivery context:
 - `EventMeshMessage` owns topic, content, business/unique IDs, TTL, content type, and business properties. `new(topic, content)` requires both fields and rejects blank topics. The `with_*` methods consume and return the message. `retarget(topic)` checks the new topic, preserves the other business fields and drops the old delivery context. Outbound encoders consume messages and strip reserved CloudEvent extensions in place, preserving the payload until encoding.
 - `DeliveryContext` in `src/model/delivery.rs` owns received protocol descriptors and known identity/routing attributes. Its public API is read-only; only SDK decoders can attach it. Native decoding removes `passwd` and `token` from both body attributes and incoming headers. Structured CloudEvents discard the same extensions. The raw request and stored message remain outside this boundary.
 - [`common::metadata::classify`](src/common/metadata.rs) assigns exact keys on business frames. The sending client or Runtime sets `Transport` attributes, `Storage` stays with the original delivery, and only the current request supplies `ReplyRoute`. The default is `Message`. It includes typed fields and application extensions. An extension used in a control RPC, such as `url`, `clienttype` or `consumergroup`, can still be ordinary message data. The HTTP resolvers write `code` and `version` into events, so both remain transport attributes.
-- Storage attributes include the broker's `messageid`, `destination`, queue positions, broker hosts and timestamps. RocketMQ maps `UNIQ_KEY` to `uniq99key` and restores it on send. Reusing that value would give a new publish the old message ID. Decoders keep it in native delivery context or received CloudEvent extensions. Other broker properties such as `keys` and `tags` can be set by applications.
+- Storage attributes include the broker's `messageid`, `destination`, `queueid` and `queueoffset`, broker hosts and timestamps. RocketMQ maps `UNIQ_KEY` to `uniq99key` and restores it on send. Reusing that value would give a new publish the old message ID. Decoders keep it in native delivery context or received CloudEvent extensions. The SDK deliberately preserves application-set properties such as `keys`, `tags`, `pgroup` and `inner99multi99queue99offset` for [Java compatibility](MIGRATING_FROM_JAVA.md#7-明确元数据内容类型和连接归属). Reserving every key in RocketMQ's `MessageConst.STRING_HASH_SET` would silently drop existing application data.
 - `decode_native_message` in `src/transport/metadata.rs` separates wire attributes for every native decoder. The same module owns private extraction and reply-context methods. HTTP form fields take precedence over duplicated IDs in `extFields`. Protocol-specific wire representations remain private.
 - All three codecs share the descriptor keys from `common::ProtocolKey` and the `protocoltype` values from `model::EventMeshProtocolType`. Each codec decides which descriptors are required on its own frames.
 - The RocketMQ plugin restores `delay`, `tran99msg` and `wait` as `DELAY`, `TRAN_MSG` and `WAIT`. The last flag affects storage confirmation. They have the same inbound and outbound ownership as other storage attributes. Only exact names are reserved. Application-defined names such as `orderdelayms` remain available.
@@ -145,10 +145,14 @@ under its own lock. `Control` shares RPC construction and deadlines.
 The default period is 30 seconds, matching Java’s `EventMeshCommon.HEARTBEAT`.
 The first tick occurs after the shorter of ten seconds and one period. On
 `CLIENT_RESUBSCRIBE`, replay uses the same submit path as an explicit registration.
-Each webhook heartbeat with status 30 triggers one replay of the active topics
+Each webhook heartbeat with status 30 triggers a serial replay of the active topics
 grouped by URL. The SDK logs a warning and keeps the heartbeat schedule
 even if the previous replay succeeded. Runtime can refresh a URL while retaining
 the previous client's identity, so a successful replay can still lead to another 30.
+After a retryable RPC failure, the driver tries the remaining URLs in the same round.
+It reports the first transient error to the scheduler after the round. A permanent
+error takes precedence and ends replay immediately. Each URL has its own deadline,
+so several slow registrations can delay `close()` while it waits for the lock.
 An invalid or rejected control response stops the consumer and reaches `join()`.
 Permanent gRPC status failures stop the task. Transport failures, timeouts and retryable gRPC statuses allow another tick. Enqueueing a stream request
 does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control
@@ -208,6 +212,8 @@ The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/
 
 Each SUBSCRIBE, UNSUBSCRIBE and HEARTBEAT request uses a fresh connection to the pinned endpoint. In Runtime 1.12.0, a processor can schedule a response through `AsyncContext.onComplete` and mark the operation complete before `AbstractHTTPServer` checks it. The dispatcher then sends a second response, which a client could attribute to the next request on that connection. This can also happen when a publish callback completes early. Successive publishes share the same HTTP `code` header.
 
+Publishing reuses connections by default to avoid a TCP and possible TLS handshake per message. With synchronous callbacks such as standalone or RabbitMQ, disable reuse to isolate each publish.
+
 The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
 can replace invalid bytes. For structured HTTP CloudEvents the decoder temporarily
 maps declared media types to `application/json` or `application/octet-stream`
@@ -221,6 +227,8 @@ in the delivery context. The same names in the body remain business data.
 The managed `HttpConsumer` binds its axum callback server before registration, then owns registration, heartbeat, and shutdown. Applications that host their own endpoint use `WebhookRegistration` and the public codec helpers `parse_push_body`, `PushMessageRequestBody::to_message`, and `WebhookReply`. `to_message` resolves the dialect from the HTTP headers and `extFields`; the built-in handler calls the same decoder. `WebhookHandler` and `WebhookState` in `src/transport/http/webhook.rs` are internal implementation details.
 
 HTTP and gRPC webhook registration validate the whole batch and reject synchronous delivery. Runtime `WebhookPushRequest` puts only the CloudEvent data in `content`. Its `extFields` omit the protobuf top-level ID, source, type and spec version. For a gRPC CloudEvent, the decoder returns `Error::Unsupported` even if the payload happens to be another valid event. HTTP-origin callbacks carry structured CloudEvents JSON in `content` and use the regular decoder.
+
+For native gRPC Protobuf, Runtime 1.12.0 converts serialized `Any` bytes to UTF-8 text before creating the form. The webhook decoder receives that text verbatim. It cannot recover replaced bytes or reliably detect a conversion by looking for `U+FFFD`, which can also occur in valid input.
 
 The consumer owns the spawned server and heartbeat before awaiting registration, so dropping the startup future runs the same local cleanup as dropping an active consumer. The server holds a bound listener. A child cancellation token stops heartbeats during close while keeping the callback available until remote unregister finishes.
 
@@ -269,7 +277,7 @@ can retry a failed unregister. Shutdown and close block new subscriptions.
 
 The socket driver numbers consumer pushes in receive order within each generation. Once consumer shutdown cancels `stop_reconnect`, the driver skips new pushes before numbering or queueing them. This keeps the inbox from overflowing while the active handler finishes. Control frames and writes still use the original socket.
 
-`TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
+`TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. The snapshot fixes the target position. It leaves scheduling unchanged so a pending subscription cannot stall confirmed topics. A later handler can therefore delay completion of an earlier deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
 
 Runtime retains the first subscription for a topic. The first subscription also determines delivery for other sessions in the same group. Changing modes requires every session to leave the topic. The consumer handles exact repeats and empty `unsubscribe_all` calls locally only when the current generation is ready. On reconnect LISTEN precedes the first SUBSCRIBE so Runtime can select the session before it starts consuming the topic. User subscription mutations cannot run on a socket that has completed only HELLO. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation. `Error::TcpReplay` records `TcpReplayOperation::Subscribe { topic }` or `TcpReplayOperation::Listen` and a boxed SDK error. When both the driver and the connection fail, `Error::Cleanup` preserves both results.
 

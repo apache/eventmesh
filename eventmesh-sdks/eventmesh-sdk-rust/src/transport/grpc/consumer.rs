@@ -414,6 +414,9 @@ impl GrpcWebhookConsumer {
     ///
     /// The gRPC webhook sends only the data of a CloudEvent. To receive the
     /// original event and its attributes, use [`GrpcStreamConsumer`].
+    /// For native Protobuf, Runtime 1.12.0 converts the serialized `Any` to
+    /// text before posting. Invalid UTF-8 bytes are lost before the callback
+    /// can check them. Keep legacy Protobuf traffic on its original reader.
     pub async fn subscribe(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
@@ -469,10 +472,11 @@ impl GrpcWebhookConsumer {
     ///
     /// A Runtime refusal, permanent gRPC status (such as permission denied)
     /// or invalid response during heartbeat or replay ends the task.
-    /// Each heartbeat with status 30 logs a warning and replays the active
-    /// subscriptions once per URL. Repeated requests keep the task running.
-    /// If they persist, check for an old client identity on the same callback URL.
-    /// Transient transport failures and timeouts retry on the next tick.
+    /// Each heartbeat with status 30 logs a warning and replays active
+    /// subscriptions one URL at a time. After a transient failure or timeout,
+    /// the SDK continues with the remaining URLs and keeps the heartbeat
+    /// running. Another replay requires another status 30. If warnings
+    /// persist, check for an old client identity on the same callback URL.
     ///
     /// Only the first completed `join()`, including the one inside [`Self::close`],
     /// receives the task result. Other concurrent or later `join()` calls return

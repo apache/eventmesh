@@ -193,6 +193,10 @@ impl PushMessageRequestBody {
     /// [delivery context](EventMeshMessage::delivery_context). Properties
     /// with the same names in `extFields` remain business data.
     ///
+    /// For native gRPC Protobuf callbacks, Runtime 1.12.0 converts the
+    /// serialized `Any` to text before form encoding. Decoding the form
+    /// successfully cannot establish that the original bytes survived.
+    ///
     /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
     /// For a non-JSON media type such as `application/json-seq`, a plain
     /// `data` string stays text and explicit Base64 data stays binary.

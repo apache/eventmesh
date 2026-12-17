@@ -70,7 +70,7 @@ impl HttpClient {
     ///
     /// Configure the final Runtime endpoints. HTTP redirects return
     /// [`Error::Http`] so that a POST cannot be replayed at a different node.
-    /// See [`HttpConfig::with_publish_connection_reuse`] for standalone storage.
+    /// See [`HttpConfig::with_publish_connection_reuse`] for synchronous storage callbacks.
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
         let scheme = if config.tls_enabled() {

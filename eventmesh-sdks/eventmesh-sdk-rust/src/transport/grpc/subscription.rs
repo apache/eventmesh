@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex as SyncMutex};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use super::{codec, GrpcChannel};
+use super::{codec, heartbeat, GrpcChannel};
 use crate::common::status_code::StatusCode;
 use crate::error::{Error, Result};
 use crate::proto_gen::PbCloudEvent;
@@ -607,11 +607,24 @@ impl WebhookSubscriptions {
                 code = StatusCode::CLIENT_RESUBSCRIBE,
                 "Runtime requested gRPC webhook replay. If this persists, verify the group, callback URL and client identity"
             );
+            // Replay visits URLs in the same order on every tick. A transient
+            // failure on one URL must not starve the remaining registrations.
+            let mut first_error = None;
             for (url, batch) in &*batches {
                 let active: Vec<_> = batch.active().cloned().collect();
-                if !active.is_empty() {
-                    self.submit(url, &active).await?;
+                if active.is_empty() {
+                    continue;
                 }
+                match self.submit(url, &active).await {
+                    Ok(()) => {}
+                    Err(error) if heartbeat::retryable(&error) => {
+                        first_error.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
         Ok(())

@@ -42,8 +42,11 @@ async fn main() -> eventmesh::Result<()> {
     // The stock EventMesh runtime refreshes TCP subscription routes
     // periodically, so wait for the first refresh before sending a request.
     tokio::time::sleep(Duration::from_secs(45)).await;
+
+    // Give the broker request 15 seconds and allow extra time locally for network delays.
+    let request = EventMeshMessage::new(TOPIC, "ping")?.with_ttl_millis(15_000);
     let reply = producer
-        .request_reply(EventMeshMessage::new(TOPIC, "ping")?)
+        .request_reply_with_timeout(request, Duration::from_secs(20))
         .await?;
     println!("reply: {}", reply.into_event_mesh()?.content());
 

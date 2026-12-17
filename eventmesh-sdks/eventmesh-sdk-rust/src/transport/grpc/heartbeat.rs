@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 
 const MAX_INITIAL_DELAY: Duration = Duration::from_secs(10);
 
-fn retryable(error: &Error) -> bool {
+pub(super) fn retryable(error: &Error) -> bool {
     match error {
         Error::Timeout(_) | Error::GrpcTransport(_) | Error::Io(_) => true,
         // Tonic can also report a reset HTTP/2 stream as Cancelled, Internal

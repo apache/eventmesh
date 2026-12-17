@@ -69,6 +69,13 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         mut prop,
         create_time,
     } = serde_json::from_str(json)?;
+    // A flattened CloudEvent needs its original envelope to be replayed.
+    if prop
+        .get("protocoltype")
+        .is_some_and(|value| value != "eventmeshmessage")
+    {
+        return Err("non-native record needs an explicit protocol conversion".into());
+    }
     let topic = merge(topic, &mut prop, &["subject", "topic"])?.ok_or("missing topic")?;
     let mut message = EventMeshMessage::new(topic, content.ok_or("missing content")?)?;
     if let Some(seq) = merge(biz_seq_no, &mut prop, &["seqnum", "bizseqno"])? {
@@ -171,6 +178,14 @@ fn main() {
         // were the value, so successful decoding would silently change the data.
         r#"{"topic":"orders","content":"\u0012\u0001A","prop":{"datacontenttype":"application/protobuf"},"createTime":11}"#,
         r#"{"topic":"orders","content":"hello","prop":{"datacontenttype":"application/protobuf"},"createTime":12}"#,
+        // The 1.9 listener also saved CloudEvents as EventMeshMessage.
+        r#"{
+          "topic":"orders", "content":"created", "createTime":13,
+          "prop":{"protocoltype":"cloudevents", "protocoldesc":"grpc-cloud-event",
+                  "subject":"orders", "datacontenttype":"text/plain", "uniqueid":"u1", "seqnum":"s1"}
+        }"#,
+        // This application's own unmarked records are native messages.
+        r#"{"topic":"orders","content":"shipped","prop":{},"createTime":14}"#,
     ];
     let mut migrated = Vec::new();
     let mut quarantine = Vec::new();
@@ -186,10 +201,12 @@ fn main() {
         migrated.len(),
         quarantine.len()
     );
-    assert_eq!(quarantine.len(), 11);
-    assert_eq!(migrated.len(), 1);
+    assert_eq!(quarantine.len(), 12);
+    assert_eq!(migrated.len(), 2);
+    assert_eq!(migrated[1].message.content(), "shipped");
     let row = &migrated[0];
     assert_eq!(row.original_create_time_ms, 1_700_000_000_123);
+    assert_eq!(row.delivery_metadata["protocoltype"], "eventmeshmessage");
     assert_eq!(row.delivery_metadata["queueoffset"], "8");
     assert_eq!(row.delivery_metadata["uniq99key"], "old-broker-id");
     for credential in ["username", "passwd", "token"] {

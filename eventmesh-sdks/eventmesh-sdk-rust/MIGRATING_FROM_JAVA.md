@@ -142,6 +142,8 @@ gRPC 流建立另有等待响应头的 15 秒限制，不限制已建立流的�
 Rust 的 gRPC 接收上限默认为每条 protobuf 消息 8 MiB。通过 `GrpcConfig::with_max_decoding_message_size(bytes)` 修改时，
 请为 Runtime 追加的元数据留出空间。流投递超限会在调用 handler 前终止消费流，`join()` 返回 gRPC 错误码 11。
 业务消息 TTL 与请求超时是两个不同参数，不能互相替代。
+对于 TCP，Java 和 Rust 的请求超时都限制本地等待。Runtime 1.12.0 另用消息的 `ttl` 设置上行 broker 请求期限，缺省为 3 秒。
+参见[设置两个时限的 TCP 示例](examples/tcp/request_reply.rs)。
 
 Rust 与 Java SDK 使用相同的默认心跳周期。首次调度从心跳任务启动时算起。
 
@@ -158,7 +160,7 @@ HTTP 的 HTTPS 使用 `HttpConfig::with_tls()`。Java 的 JKS 配置及连接池
 Rust HTTP 默认不读取环境代理，需通过 `with_proxy_from_env(true)` 显式启用。
 
 Java SDK 1.12 按消息类型分别创建 HTTP 生产者客户端。Rust 中从同一个 `HttpClient` 及其克隆创建的生产者默认共享发布连接池。
-Runtime 1.12.0 使用 standalone 等同步完成回调的存储插件时，一次发布可能收到两份响应，下一次发布就可能误用上一次的结果。
+Runtime 1.12.0 使用 standalone、RabbitMQ 等同步完成回调的存储插件时，一次发布可能收到两份响应，下一次发布就可能误用上一次的结果。
 这类部署建议在 `HttpConfig` 上调用 `with_publish_connection_reuse(false)`。代理到 Runtime 的连接复用需另行配置。
 
 ## 4. 迁移消息构造和发布
@@ -565,7 +567,9 @@ gRPC 支持 0.3 和 1.0。请求的 `ttl` 扩展只接受 `1..=i32::MAX` 毫秒�
 **向现有 Java gRPC 原生消费者发送 JSON 时，请使用 `application/json`。** Java SDK 1.12 的原生解码器只读取
 `text_data`。`application/json; charset=utf-8` 和 `application/octet-stream` 会选用 `binary_data`，
 这两种消息均可能在发布成功后被 Java 读成空字符串。传递任意字节时，请让收发双方使用支持二进制的 CloudEvent。
-Rust 原生 gRPC 会校验二进制字段及序列化后的 `Any`。无法无损解码为 UTF-8 时返回 `Error::InvalidMessage`。
+Rust 原生 gRPC 流会校验二进制字段及序列化后的 `Any`。无法无损解码为 UTF-8 时返回 `Error::InvalidMessage`。
+gRPC webhook 由 Runtime 1.12.0 先将 `Any` 转成文本再投递。无论回调服务使用 Java 还是 Rust，收到的文本都可能已经丢失字节。
+需要保留二进制内容时，请用 CloudEvent 和 gRPC 流。
 
 gRPC handler 应声明真实的内容类型：文本用 `text/plain`，JSON 提供合法 JSON 数据与对应类型。
 Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。有投递 ID 且带
@@ -624,7 +628,8 @@ gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回
 同一个 `GrpcChannel` 及其克隆会拒绝第二条流占用同组同主题，改变模式也会返回 `Error::Unsupported`。
 不同连接请显式区分 IP 和 PID 的组合，否则 Runtime 可能覆盖原有流。流和 webhook 也应分组。
 与 Java SDK 一样，Rust 在每次 gRPC webhook 心跳返回 30（`CLIENT_RESUBSCRIBE`）时按 URL 分组重放订阅。
-Rust 会记录警告，只重放当前活动订阅。连续收到 30 时仍按心跳周期重放。
+Rust 会记录警告，只重放当前活动订阅。某个 URL 的注册 RPC 遇到临时错误或超时时，Rust 会继续尝试本轮剩余 URL。
+下一轮重放仍由心跳返回 30 触发。
 更换 webhook 实例前应注销旧地址。Runtime 1.12 可能保留该地址关联的旧 IP 和 PID，导致重放成功后心跳仍返回 30。
 若警告持续出现，请检查消费组归属，调用 `close()` 清理残留注册，重建角色并验证实际投递。
 gRPC 心跳或重订阅遇到拒绝、无效响应或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。

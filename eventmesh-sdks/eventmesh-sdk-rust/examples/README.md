@@ -4,7 +4,7 @@ Start a compatible Runtime on the default EventMesh ports before running the net
 
 | Transport | Example | What it demonstrates | Command |
 | --- | --- | --- | --- |
-| Local | `migrate_v1` | Convert persisted 1.9 messages and quarantine invalid records without a Runtime | `cargo run --example migrate_v1` |
+| Local | `migrate_v1` | Convert stored 1.9 native messages and isolate records that need manual conversion | `cargo run --example migrate_v1` |
 | gRPC | `grpc_producer` | Publish a native EventMesh message | `cargo run --example grpc_producer --features grpc` |
 | gRPC | `grpc_consumer` | Stream consumption with `NotificationHandler` | `cargo run --example grpc_consumer --features grpc` |
 | gRPC | `grpc_webhook_consumer` | Register an application-owned webhook and explicitly unregister it on exit | `cargo run --example grpc_webhook_consumer --features grpc` |
@@ -19,7 +19,7 @@ Start a compatible Runtime on the default EventMesh ports before running the net
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |
 | TCP | `tcp_producer_cloud_events` | Publish a CloudEvent over TCP | `cargo run --example tcp_producer_cloud_events --features tcp,cloud_events` |
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
-| TCP | `tcp_request_reply` | Pass a typed request closure and match the bundled Runtime content limit with `with_max_event_size(1000)` | `cargo run --example tcp_request_reply --features tcp` |
+| TCP | `tcp_request_reply` | Set a 15-second message TTL and a 20-second local wait with a typed request handler | `cargo run --example tcp_request_reply --features tcp` |
 
 For notifications, create the topic for your transport if your broker requires it. Start a consumer, then run a producer for the same transport. Each consumer example uses its own group so it can receive notifications independently.
 
@@ -41,7 +41,7 @@ Run `grpc_request_reply` or `tcp_request_reply` on its own with RocketMQ. Each s
 
 The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime. If you also run `grpc_webhook_consumer`, set `EVENTMESH_WEBHOOK_URL` to a separate callback endpoint because its default URL uses port 8080.
 
-The offline `migrate_v1` example prints `1 migrated, 11 quarantined`. It keeps both valid-looking and malformed legacy `application/protobuf` records for manual conversion. See the [migration guide](../MIGRATION.md) before replaying any stored data.
+The offline `migrate_v1` example prints `2 migrated, 12 quarantined`. It accepts a native delivery and an unmarked record that the application knows is native. It isolates a CloudEvent stored by the 1.9 listener and both valid-looking and malformed legacy `application/protobuf` records. See the [migration guide](../MIGRATION.md) before replaying stored data.
 
 The built-in server listens on the advertised URL path unless `with_local_path` sets a different proxy target.
 
