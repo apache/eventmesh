@@ -178,10 +178,11 @@ Rust 所有传输统一使用公共 `EventMeshMessage`，由传输层负责 wire
 | `getProp("ttl")`；TCP properties 的 `ttl` | `ttl_millis()` / `with_ttl_millis(i64)` |
 | `getProp("datacontenttype")`；TCP headers 的同名键 | `data_content_type()` / `with_data_content_type(...)` |
 | 业务 `prop` / properties | `properties()`、`get_prop(...)`、`with_property(...)?`、`set_prop(...)?` |
-| RocketMQ 的 `queueid`、`queueoffset`、`messageid`、`destination`、`uniq99key` | `delivery_context().and_then(\|ctx\| ctx.attribute("uniq99key"))` 等只读访问 |
+| EventMesh 的 `queueid`、`queueoffset`、`messageid`、`destination` | `delivery_context().and_then(\|ctx\| ctx.attribute("queueoffset"))` 等只读访问 |
+| RocketMQ 的 `uniq99key` 等存储插件属性 | `get_prop("uniq99key")`，由应用决定是否转发 |
 | 收到的协议描述、身份、内部路由属性 | `delivery_context()`，再读取 `protocol_description()` / `attribute(...)` |
 
-存储位置、Broker 消息 ID 和存储时间只描述原始投递。SDK 在重新发布和回复时过滤这些字段。
+EventMesh 的队列位置、`messageid` 和 `storetimestamp` 只描述原始投递。SDK 在重新发布和回复时过滤这些字段。
 原生消息的业务 ID 请继续使用 `unique_id()` 和 `biz_seq_no()`。
 
 Java TCP 示例中的 `keys` 用 `get_prop("keys")` 读取。Java Runtime 只从原生消息 headers 中提取
@@ -241,7 +242,7 @@ async fn main() -> eventmesh::Result<()> {
 
 Rust 的发布、广播和请求方法直接接收 `EventMeshMessage`、`Message` 或启用 `cloud_events` 后的 `cloudevents::Event`。
 回调和请求方通过 `Message` 枚举区分收到的消息类型。对 CloudEvent 调用 `into_event_mesh()` 会返回错误。
-转发原生消息时用 `message.retarget(topic)?` 修改目标主题并清除旧的投递上下文。正文、业务属性、ID、TTL 和媒体类型保持不变。
+转发原生消息时用 `message.retarget(topic)?` 修改目标主题并清除旧的投递上下文。正文、属性（含插件扩展）、ID、TTL 和媒体类型保持不变。
 如业务使用消息 ID 去重，显式保留旧 ID；不要依赖两种 SDK 自动生成 ID 的格式相同。
 
 还有三处需要调整：
@@ -525,24 +526,22 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 例如业务属性 `requestid` 不会因为以 `req` 开头而被删除。
 业务消息里的 `url`、`clienttype` 和 `consumergroup` 可按普通属性读写，不改变订阅或心跳设置。
 HTTP Runtime 会把命令头 `code` 和 `version` 写进事件，这两个键在三种协议上都保留。
-RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检查原始投递，转发和回复会去掉它。
-RocketMQ 的 `msg99type`、`arrive99time` 和 `push99reply99time` 也只属于原投递。请勿用 `msg99type` 指定 TCP 的 `msgtype`。
-如有同名自定义字段，请在发送前改名。其他键如 `keys`、`tag`、`tags`、`uniq99key2` 仍作为业务属性保留。
 
-**迁移前检查 RocketMQ 控制字段。** Java 原生 gRPC、TCP 及三种协议的 CloudEvent 构包均可带出
-`delay`、`tran99msg` 和 `wait`。Java 原生 HTTP 的固定表单不透传这些自定义属性。RocketMQ 分别将它们还原为
-`DELAY`、`TRAN_MSG` 和 `WAIT`，可能延迟或阻止普通消费，或改变是否等待存储确认。`wait=500` 可能关闭该等待。
-Rust 原生消息在接收时将值放入 `DeliveryContext`，拒绝把这三个键设为业务属性。CloudEvent 接收时保留，出站时移除。业务同名字段请按真实含义改名，
-例如 `orderdelayms`。依赖存储插件延时或事务功能的应用需要单独验证发布路径。
+**应用决定哪些插件属性随消息转发。** Rust 原生消息的 `properties()` 和 CloudEvent 的扩展会保留这些字段。
+转发原生消息时可用 `message.retain_properties(|key, _| matches!(key, "tenant" | "orderid"))` 只保留指定属性。
+移除单个属性用 `message.remove_prop("uniq99key")`，CloudEvent 用 `event.remove_extension("uniq99key")`。
+gRPC 和 TCP 回复仍自动继承当前请求的 `correlation99id` 和 `reply99to99client`。Runtime 还会读取
+`store99time`、`leave99time` 和 `arrive99time` 计算 TCP 重试时限，这些字段只属于原投递。
 
-下列名称仍按普通扩展透传，RocketMQ 也为它们定义了系统属性。升级时请按业务用途和实际后端核对，
-避免把它们分配给无关的新字段。Java SDK 能把值写进上行消息，不能保证存储和下游读取时仍保留原值。
+使用 RocketMQ 时，以下插件扩展可能改变目标端行为。Java 原生 HTTP 的固定表单不传递这些自定义属性，
+迁到 Rust 后它们会进入 `extFields`。Java 原生 gRPC、TCP 和 CloudEvent 也可以携带这些属性。
 
-| 兼容性检查 | 线上扩展名 |
+| 插件扩展 | 迁移时核对的行为 |
 | --- | --- |
-| 应用常用的消息键和标签 | `keys`、`tags` |
-| 实例、分组、地域和追踪 | `instance99id`、`pgroup`、`msg99region`、`trace99on` |
-| 其他 RocketMQ 系统属性 | `buyer99id`、`correction99flag`、`inner99multi99queue99offset`、`mq299flag`、`transfer99flag` |
+| `uniq99key` | 映射为 `UNIQ_KEY`。直接转发可能复用旧的 RocketMQ 客户端消息 ID，与业务 `unique_id()` 相互独立 |
+| `delay`、`tran99msg`、`wait` | 控制延时级别、事务标志和是否等待存储确认。业务含义不同的同名字段请改名，例如 `orderdelayms` |
+| `msg99type` | 可能覆盖 RocketMQ 回复标记。与 TCP 的 `msgtype` 用途不同 |
+| `retry99topic`、`origin99message99id`、`reconsume99time` | 可能携带原来的重试信息。按目标主题的需要筛选 |
 
 Java HTTP 消费者注册应用自己的回调地址，接收端自行决定保留哪些头。Rust 原生 HTTP 回调会在
 `DeliveryContext::attribute` 中保留 `eventmeshcluster`、`eventmeship`、`eventmeshenv`、`eventmeshidc`。
@@ -602,7 +601,7 @@ HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP �
 CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。
 Rust 默认的 `serde_json` 和 Java Runtime 在转换 JSON 时都可能舍入数字。大整数 ID 和精确金额请使用十进制字符串。
 对于 0.3 和 1.0 结构化 HTTP 回调，显式 Base64 在媒体类型缺省或使用 `application/json-seq` 等非单个 JSON 文档类型时按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
-RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
+RocketMQ 可将布尔和整数扩展转成字符串。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
 Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/plain` 不能替代此值。

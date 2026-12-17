@@ -63,7 +63,7 @@ async fn http_publish_single() {
     assert_eq!(delivery.unique_id(), Some("business-id"));
     assert_eq!(delivery.get_prop("tenant"), Some("sales"));
     assert_eq!(delivery.get_prop("url"), Some("/orders"));
-    assert_eq!(delivery.get_prop("uniq99key"), None);
+    assert!(delivery.get_prop("uniq99key").is_some());
     // Runtime 1.12 forwards only extensions for native callbacks. A Runtime
     // that includes the standard media type must preserve its value.
     if let Some(media_type) = delivery.data_content_type() {

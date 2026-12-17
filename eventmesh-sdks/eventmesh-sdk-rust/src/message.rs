@@ -22,10 +22,11 @@
 //! original dialect. Each transport maps [`EventMeshMessage`] to a private
 //! protobuf, HTTP form or TCP JSON representation.
 //!
-//! Native messages expose business properties separately from their read-only
+//! Native messages expose extension properties separately from their read-only
 //! [`DeliveryContext`]. Publishers ignore that context; consumers use the
 //! original request context to correlate replies automatically. CloudEvents
-//! keep their standard attributes and business extensions. Decoders discard `passwd` and `token`.
+//! keep their standard attributes and extensions. Both formats pass through storage
+//! plugin properties. Decoders discard `passwd` and `token`.
 
 #[cfg(feature = "cloud_events")]
 use crate::error::Error;
@@ -60,11 +61,10 @@ pub enum Message {
     EventMesh(EventMeshMessage),
     /// A native CloudEvent.
     ///
-    /// Incoming events omit `passwd` and `token`. A new operation removes
-    /// transport and storage metadata, including the RocketMQ controls
-    /// `delay`, `tran99msg` and `wait`, even on locally built events. Blank
-    /// `seqnum` and `bizseqno` aliases are omitted from the outgoing copy.
-    /// Replies restore routing from the current request.
+    /// Incoming events omit `passwd` and `token`. Sends strip EventMesh transport
+    /// and delivery metadata and blank `seqnum` and `bizseqno` aliases. Replies
+    /// restore routing from the current request. Storage plugin extensions pass
+    /// through. Use `event.remove_extension(key)` before forwarding to omit one.
     #[cfg(feature = "cloud_events")]
     CloudEvent(cloudevents::Event),
 }

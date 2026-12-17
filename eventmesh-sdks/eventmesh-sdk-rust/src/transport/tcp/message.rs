@@ -782,6 +782,8 @@ mod tests {
         let original = EventMeshMessage::new("orders", "payload")
             .unwrap()
             .with_property("msgtype", "persistent")
+            .unwrap()
+            .with_property("msg99type", "custom")
             .unwrap();
         let sent = build_message_package(original, Command::RequestToServer).unwrap();
         let mut received = parse_message(&sent.body).unwrap();
@@ -792,9 +794,9 @@ mod tests {
         assert_eq!(received.get_prop("msgtype"), None);
         let sent_type = |message: &EventMeshMessage, command| {
             let package = build_message_package(message.clone(), command).unwrap();
-            parse_message(&package.body)
-                .unwrap()
-                .delivery_context()
+            let sent = parse_message(&package.body).unwrap();
+            assert_eq!(sent.get_prop("msg99type"), Some("custom"));
+            sent.delivery_context()
                 .unwrap()
                 .attribute(MSG_TYPE)
                 .map(str::to_owned)
@@ -809,7 +811,6 @@ mod tests {
             sent_type(&received, Command::ResponseToServer).as_deref(),
             Some("persistent")
         );
-        assert!(received.set_prop("msg99type", "blocked").is_err());
     }
 
     #[test]

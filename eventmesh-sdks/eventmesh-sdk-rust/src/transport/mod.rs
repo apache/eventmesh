@@ -72,21 +72,31 @@ mod forwarding_tests {
     }
 
     #[test]
-    fn native_storage_attributes_belong_only_to_the_received_delivery() {
-        let storage = [
+    fn native_forwarding_separates_eventmesh_delivery_fields_from_plugin_properties() {
+        let delivery = [
             ("queueid", "3"),
             ("queueoffset", "42"),
             ("destination", "old"),
             ("messageid", "broker-id"),
+            ("bornhost", "producer"),
+            ("borntimestamp", "10"),
+            ("storehost", "broker"),
+            ("storetimestamp", "50"),
+            ("store99time", "100"),
+            ("leave99time", "200"),
+            ("arrive99time", "300"),
+            ("eventmeshsendbacktimes", "3"),
+            ("eventmeshsendbackip", "10.0.0.2"),
+        ];
+        let extensions = [
+            ("tenant", "sales"),
+            ("keys", "business-keys"),
+            ("tags", "business-tags"),
             ("uniq99key", "rocketmq-client-id"),
             ("delay", "2"),
             ("tran99msg", "true"),
             ("wait", "500"),
-            ("storehost", "broker"),
             ("storetime", "100"),
-            ("store99time", "100"),
-            ("leave99time", "200"),
-            ("arrive99time", "300"),
             ("push99reply99time", "400"),
             ("msg99type", "reply"),
             ("min99offset", "0"),
@@ -98,14 +108,9 @@ mod forwarding_tests {
             ("max99reconsume99times", "16"),
             ("real99topic", "broker-topic"),
             ("real99qid", "2"),
-            ("eventmeshsendbacktimes", "3"),
-            ("eventmeshsendbackip", "10.0.0.2"),
         ];
-        let mut attributes = HashMap::from(storage);
-        attributes.insert("tenant", "sales");
-        attributes.insert("keys", "business-keys");
-        attributes.insert("tags", "business-tags");
-        attributes.insert("uniq99key2", "custom");
+        let mut attributes = HashMap::from(delivery);
+        attributes.extend(extensions);
         attributes.insert("correlation99id", "route");
         let form = serde_urlencoded::to_string([
             ("topic", "orders"),
@@ -132,13 +137,23 @@ mod forwarding_tests {
         };
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(response["properties"]["correlation99id"], "route");
-        assert_eq!(attr_as_str(&forwarded.attributes["tenant"]), "sales");
-        for key in ["keys", "tags", "uniq99key2"] {
-            assert_eq!(message.get_prop(key), Some(attributes[key]));
-            assert_eq!(attr_as_str(&forwarded.attributes[key]), attributes[key]);
-            assert_eq!(response["properties"][key], attributes[key]);
+        let http: HashMap<_, _> = http::codec::encode_publish(message.clone(), "group")
+            .into_iter()
+            .collect();
+        let fields: HashMap<String, String> = serde_json::from_str(&http["extFields"]).unwrap();
+        assert_eq!(&fields, message.properties());
+        assert_eq!(fields.len(), extensions.len());
+        for (key, value) in extensions {
+            assert_eq!(message.get_prop(key), Some(value));
+            assert_eq!(message.delivery_context().unwrap().attribute(key), None);
+            assert_eq!(attr_as_str(&forwarded.attributes[key]), value);
+            assert_eq!(response["properties"][key], value);
+            assert!(EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_property(key, value)
+                .is_ok());
         }
-        for (key, value) in storage {
+        for (key, value) in delivery {
             assert_eq!(
                 message.delivery_context().unwrap().attribute(key),
                 Some(value),

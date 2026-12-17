@@ -126,7 +126,7 @@ fn tcp_msgtype_survives_new_sends_only_on_tcp() {
         let package = build_cloud_event_package(&event, command).unwrap();
         let sent = parse_cloud_event(&package.body).unwrap();
         assert_eq!(sent.extension("msgtype").unwrap().to_string(), "persistent");
-        assert!(sent.extension("msg99type").is_none());
+        assert_eq!(sent.extension("msg99type"), event.extension("msg99type"));
         assert!(sent.extension("cluster").is_none());
     }
     assert!(http_event(&event).unwrap().extension("msgtype").is_none());
@@ -441,9 +441,12 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     assert!(decoded.extension("statuscode").is_none());
     assert!(decoded.extension("queueid").is_none());
     assert!(decoded.extension("queueoffset").is_none());
-    assert!(decoded.extension("uniq99key").is_none());
+    assert_eq!(
+        decoded.extension("uniq99key").unwrap().to_string(),
+        "foreign-id"
+    );
     assert!(decoded.extension("delay").is_none());
-    assert!(decoded.extension("tran99msg").is_none());
+    assert_eq!(decoded.extension("tran99msg").unwrap().to_string(), "true");
 }
 
 #[test]
@@ -562,21 +565,17 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         assert!(outbound.extension("queueoffset").is_none());
         assert!(outbound.extension("messageid").is_none());
         assert!(outbound.extension("timeout").is_none());
-        assert!(outbound.extension("uniq99key").is_none());
+        for key in ["store99time", "leave99time", "eventmeshsendbacktimes"] {
+            assert!(outbound.extension(key).is_none(), "{key}");
+        }
         for key in [
+            "uniq99key",
             "delay",
             "tran99msg",
             "wait",
             "retry99topic",
             "reconsume99time",
-            "store99time",
-            "leave99time",
             "origin99message99id",
-            "eventmeshsendbacktimes",
-        ] {
-            assert!(outbound.extension(key).is_none(), "{key}");
-        }
-        for key in [
             "keys",
             "tags",
             "uniq99key2",
@@ -668,10 +667,16 @@ fn cloud_event_reply_uses_current_request_routing() {
     .unwrap();
     assert!(!result.attributes.contains_key("queueid"));
     assert!(!result.attributes.contains_key("queueoffset"));
-    assert!(!result.attributes.contains_key("origin99message99id"));
+    assert_eq!(
+        crate::proto_gen::attr_as_str(&result.attributes["origin99message99id"]),
+        "old-id"
+    );
     assert!(!result.attributes.contains_key("retry99topic"));
     assert!(!result.attributes.contains_key("tran99msg"));
-    assert!(!result.attributes.contains_key("delay"));
+    assert_eq!(
+        crate::proto_gen::attr_as_str(&result.attributes["delay"]),
+        "2"
+    );
     assert_eq!(
         crate::proto_gen::attr_as_str(&result.attributes["correlation99id"]),
         "current-request"

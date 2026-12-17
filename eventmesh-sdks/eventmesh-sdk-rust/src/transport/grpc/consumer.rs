@@ -904,7 +904,8 @@ mod tests {
             .unwrap()
             .into_event_mesh()
             .unwrap();
-        assert!(decoded.properties().is_empty());
+        assert_eq!(decoded.properties().len(), 1);
+        assert_eq!(decoded.get_prop("msg99type"), Some("stale"));
         for key in ["token", "passwd"] {
             assert!(decoded.delivery_context().unwrap().attribute(key).is_none());
         }

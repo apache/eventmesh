@@ -36,8 +36,8 @@ pub(crate) fn is_sensitive(key: &str) -> bool {
 pub(crate) enum WireAttribute {
     /// Rebuilt by the sending client or Runtime.
     Transport,
-    /// Belongs to one broker delivery. Never replay on send or reply.
-    Storage,
+    /// EventMesh records these fields for a single delivery.
+    Delivery,
     /// Restored only from the current request, including its tracing context.
     ReplyRoute,
     /// Standard fields and application extensions travel with the message
@@ -67,43 +67,21 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         // The gRPC responder sets its own subscription_reply marker.
         | "submessagetype" => WireAttribute::Transport,
         _ if is_sensitive(key) => WireAttribute::Transport,
+        // EventMesh Common delivery fields and Runtime send-back state.
         "queueid"
         | "queueoffset"
         | "destination"
         | "messageid"
-        // RocketMQ maps UNIQ_KEY to this exact name and restores it on send.
-        // Other broker properties such as keys and tags are application-owned.
-        | "uniq99key"
-        // The RocketMQ plugin restores DELAY and TRAN_MSG on send. Replaying
-        // them can postpone delivery or start a transaction without a commit.
-        | "delay"
-        | "tran99msg"
-        // WAIT controls whether RocketMQ waits for storage confirmation.
-        | "wait"
         | "bornhost"
         | "borntimestamp"
         | "storehost"
         | "storetimestamp"
-        | "storetime"
+        | "eventmeshsendbacktimes"
+        | "eventmeshsendbackip"
+        // Runtime uses these timestamps to expire TCP retries.
         | "store99time"
         | "leave99time"
-        | "arrive99time"
-        | "push99reply99time"
-        // RocketMQ's supplySysProp runs after the plugin sets MSG_TYPE=reply.
-        // Restoring an old value here can turn a reply into a normal send.
-        | "msg99type"
-        | "min99offset"
-        | "max99offset"
-        | "consume99start99time"
-        // RocketMQ retry and delay-queue context belongs to the old delivery.
-        | "retry99topic"
-        | "origin99message99id"
-        | "reconsume99time"
-        | "max99reconsume99times"
-        | "real99topic"
-        | "real99qid"
-        | "eventmeshsendbacktimes"
-        | "eventmeshsendbackip" => WireAttribute::Storage,
+        | "arrive99time" => WireAttribute::Delivery,
         "cluster"
         | MSG_TYPE
         | "req0sys"
@@ -126,9 +104,10 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "reqsendeventmeship"
         | "reqreceiveeventmeship"
         | "rspsendeventmeship"
-        | "rspreceiveeventmeship"
-        | "correlation99id"
-        | "reply99to99client" => WireAttribute::ReplyRoute,
+        | "rspreceiveeventmeship" => WireAttribute::ReplyRoute,
+        // Runtime 1.12 needs both RocketMQ correlation fields on gRPC and TCP
+        // replies. All other plugin extensions travel at the caller's discretion.
+        "correlation99id" | "reply99to99client" => WireAttribute::ReplyRoute,
         _ => WireAttribute::Message,
     }
 }

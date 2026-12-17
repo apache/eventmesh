@@ -90,7 +90,6 @@ async fn grpc_publish_cloud_event() {
         .subject(&topic)
         .extension("seqnum", "grpc-order-1")
         .extension("bizseqno", " ")
-        .extension("tran99msg", "true")
         .extension("tenant", "west")
         .data(
             "application/json",
@@ -111,7 +110,6 @@ async fn grpc_publish_cloud_event() {
         "grpc-order-1"
     );
     assert_eq!(received.extension("tenant").unwrap().to_string(), "west");
-    assert!(received.extension("tran99msg").is_none());
     assert_eq!(
         received.data(),
         Some(&Data::Json(
@@ -271,6 +269,9 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
     assert_eq!(received.subject(), Some(source_topic.as_str()));
     received.set_subject(Some(destination_topic.clone()));
     received.set_id("after-forwarding");
+    let original_client_message_id = received
+        .remove_extension("uniq99key")
+        .expect("RocketMQ client message ID");
     http_producer()
         .publish(received)
         .await
@@ -290,6 +291,10 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
         .await
         .expect("close HTTP forwarding destination consumer");
     assert_eq!(forwarded.id(), "after-forwarding");
+    assert_ne!(
+        forwarded.extension("uniq99key").unwrap(),
+        &original_client_message_id
+    );
     assert_eq!(forwarded.subject(), Some(destination_topic.as_str()));
     assert_eq!(
         forwarded.data(),

@@ -51,7 +51,9 @@ async fn tcp_subscribe_and_receive() {
             EventMeshMessage::new(&topic, "delivered-via-tcp")
                 .unwrap()
                 .with_biz_seq_no("order-42")
-                .with_unique_id("created-42"),
+                .with_unique_id("created-42")
+                .with_property("tenant", "west")
+                .unwrap(),
         )
         .await
         .expect("TCP publish");
@@ -69,9 +71,11 @@ async fn tcp_subscribe_and_receive() {
     let destination = unique_topic("grpc-from-tcp");
     ensure_topic(&destination).await;
     let (stream, mut forwarded) = warm_topic(&destination).await;
+    let mut outgoing = received.retarget(&destination).unwrap();
+    outgoing.retain_properties(|key, _| key == "tenant");
     grpc_producer()
         .await
-        .publish(received.retarget(&destination).unwrap())
+        .publish(outgoing)
         .await
         .expect("republish the TCP delivery over gRPC");
     let migrated = receive(&mut forwarded).await;
@@ -79,6 +83,7 @@ async fn tcp_subscribe_and_receive() {
     assert_eq!(migrated.content(), "delivered-via-tcp");
     assert_eq!(migrated.biz_seq_no(), Some("order-42"));
     assert_eq!(migrated.unique_id(), Some("created-42"));
+    assert_eq!(migrated.get_prop("tenant"), Some("west"));
     stream.shutdown();
     stream.join().await.expect("join gRPC consumer");
 }

@@ -111,8 +111,8 @@ impl DeliveryContext {
     }
 }
 
-/// Decode native wire attributes into their owning fields. Business properties
-/// are the remainder; protocol/routing context can never be published as props.
+/// Decode native wire attributes into their owning fields. The remaining
+/// properties include storage plugin extensions and are controlled by the caller.
 pub(crate) fn decode_native_message(
     mut message: crate::EventMeshMessage,
     mut attributes: HashMap<String, String>,
@@ -214,7 +214,7 @@ pub(crate) fn outbound_cloud_event(
     let mut discarded = Vec::new();
     for (key, value) in event.iter_extensions() {
         let remove = match classify(key) {
-            WireAttribute::Transport | WireAttribute::Storage => true,
+            WireAttribute::Transport | WireAttribute::Delivery => true,
             WireAttribute::ReplyRoute => !keep_route(key),
             WireAttribute::Message => is_blank_sequence(key, value),
         };

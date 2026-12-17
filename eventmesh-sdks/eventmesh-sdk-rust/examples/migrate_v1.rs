@@ -100,9 +100,9 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         message = message.with_data_content_type(media_type);
     }
 
-    // Adapt this mapping to your schema. Quarantine unknown names until
-    // their owner confirms how to handle them. RocketMQ interprets "delay"
-    // as a level, "tran99msg" as a transaction flag and "wait" as a storage setting.
+    // This application's import policy keeps only known business properties.
+    // The SDK passes plugin fields through, so review unknowns before replay.
+    // RocketMQ can interpret delay, tran99msg and wait as broker settings.
     let mut delivery_metadata = HashMap::new();
     for (key, value) in prop {
         let target = match key.as_str() {

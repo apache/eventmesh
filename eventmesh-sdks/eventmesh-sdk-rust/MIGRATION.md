@@ -27,6 +27,10 @@
 
 ### 已使用 2.0 开发版的应用
 
+**检查直接转发和原样回复。** SDK 现在透传存储插件扩展。以前从 `delivery_context()` 读取的
+`uniq99key` 等插件字段改用 `get_prop`。原生消息允许显式设置 `delay`、`tran99msg` 和 `wait`，
+CloudEvent 发送时也会保留它们。依赖先前自动过滤行为的应用需要[显式选择转发的属性](#原生消息模型变化)。
+
 | 原调用 | 现在的写法 |
 | --- | --- |
 | `EventMeshMessageBuilder`、`EventMeshMessage::builder()` | `EventMeshMessage::new(topic, content)?`，再调用 `with_biz_seq_no`、`with_unique_id`、`with_ttl_millis` 和 `with_data_content_type` |
@@ -239,7 +243,7 @@ async fn main() -> eventmesh::Result<()> {
 在 SDK 根目录运行 `cargo run --example migrate_v1`，无需启用传输 feature 或启动 Runtime。
 [迁移示例](examples/migrate_v1.rs) 用应用 DTO 读取 1.9 原生消息 JSON，核对顶层和 `prop` 中的 ID，
 提取 TTL 和内容类型，单独保存旧 `createTime` 和投递信息。示例将 `order_id` 映射为 `orderid`，
-请按业务约定调整。常见 RocketMQ 投递字段（如 `uniq99key`）只用于审计，旧凭据会丢弃。
+请按业务约定调整。示例自行选择将 `uniq99key` 等旧投递字段留作审计，并丢弃旧凭据。
 空白主题、缺失正文、字段冲突和未映射属性会触发隔离。原文可能含有 `passwd` 或 `token`，示例只记录原文索引和隔离原因。
 
 1.9 的 gRPC 消费者也会把 CloudEvent 解码为 `EventMeshMessage`。如果记录中有 `prop.protocoltype`，
@@ -257,7 +261,16 @@ HTTP 表单可以编码空字符串，但 RocketMQ 会拒绝零长度正文。�
 回复有独立的校验规则。TCP 原生回复拒绝零字节正文，允许非零长度的纯空白正文。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
 `datacontenttype`，此时 `data_content_type()` 返回 `None`。需要传递媒体类型时可选用 gRPC，或与消费方明确约定业务字段。
 
-转发原生消息时，`let forwarded = message.retarget("orders.v2")?;` 会校验新主题并清除旧投递上下文。正文、业务属性、业务序号、唯一 ID、TTL 和媒体类型都会随消息移动。要生成新事件时，请按业务需要重设 ID。
+转发原生消息时，`retarget` 校验新主题并清除旧的 EventMesh 投递上下文，保留正文、所有属性、业务序号、唯一 ID、TTL 和媒体类型。
+存储插件添加的属性也会一起转发。需要筛选时，可在发送前只保留业务需要的属性。
+
+```rust
+let mut forwarded = message.retarget("orders.v2")?;
+forwarded.retain_properties(|key, _| matches!(key, "tenant" | "orderid"));
+producer.publish(forwarded).await?;
+```
+
+若只需去掉一个键，使用 `message.remove_prop("uniq99key")`。要生成新事件时，请按业务需要重设 ID。
 
 Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的小写 ASCII 字母和数字组合。
 发送 `order_id`、`orderId` 或 `order-id` 会在本地得到包含键名的 `Error::InvalidMessage`。
@@ -269,15 +282,13 @@ RocketMQ 拒绝空白属性值，遇到 `U+0002` 可能截断属性值。TCP 回
 
 升级前扫描历史 `prop` 和 CloudEvent 扩展中的 `delay`、`tran99msg` 和 `wait`。RocketMQ 插件会将它们解释为
 延时级别、事务标志和存储确认开关。`wait=500` 可能关闭等待存储确认，且接收方取不到原值。
-新版原生消息在接收时将它们存入 `DeliveryContext`，用作业务属性时会报错。
-CloudEvent 在接收时保留这些扩展，在发送副本和回复中移除。
-如果 `delay` 表示订单等待毫秒数，确认单位后改名为 `orderdelayms`。真实依赖 RocketMQ 延时或事务语义的
-生产者应先保留原发布路径，验证替代方案后再切换。`wait` 表示等待毫秒数时可以改成 `orderwaitms`。迁移示例会隔离这三类记录。
+SDK 允许应用设置并转发这三个键。业务属性与目标插件的控制字段同名时，请按实际含义改名，例如 `orderdelayms`。
+[迁移示例](examples/migrate_v1.rs) 选择隔离这三类记录。依赖存储插件行为的应用请先在目标环境核对投递结果。
 
 ### TTL、内容类型和投递上下文分开处理
 
 旧 gRPC 解码会把收到的协议属性一起放入 `prop`，编码又允许属性覆盖配置字段。
-新版 `properties()` 只保存业务扩展，迁移时按下面的归属拆分：
+新版 `properties()` 保存应用和存储插件的扩展。迁移时可按下表拆分。
 
 | 旧属性访问 | 新访问 / 设置方式 |
 | --- | --- |
@@ -287,7 +298,7 @@ CloudEvent 在接收时保留这些扩展，在发送副本和回复中移除。
 | `get_prop("datacontenttype")` | `data_content_type()` / `with_data_content_type(...)` |
 | `get_prop("protocoldesc")` | `delivery_context().and_then(|c| c.protocol_description())` |
 | 收到的 `cluster`、`req0*` / `rsp0*` 等已知路由字段 | `delivery_context().and_then(|c| c.attribute("cluster"))` 等只读访问 |
-| `get_prop("queueoffset")` 等存储属性 | `delivery_context().and_then(|c| c.attribute("queueoffset"))` |
+| `get_prop("queueoffset")` 等 EventMesh 投递字段 | `delivery_context().and_then(|c| c.attribute("queueoffset"))` |
 | 每条消息设置 `sys`、`username`、`passwd` | 在目标客户端的 `Identity` / `Credentials` 中配置，gRPC 不支持 token |
 
 HTTP 和 gRPC 发送时会为缺失或全为空白的业务流水号和 `uniqueid` 分别生成新值。
@@ -297,17 +308,16 @@ Java TCP 的 `msgtype` 允许显式设置，例如 `.with_property("msgtype", "p
 新发送时需重新设置。转发 CloudEvent 到 TCP 会保留 `msgtype` 扩展，HTTP 和 gRPC 新发送时会移除它。
 
 对于其他保留字段，`set_prop` 和 `with_property` 立即返回 `Error::InvalidArgument`，调用处需要处理 `Result`。
-`queueid`、`queueoffset`、`messageid`、`destination` 以及已知存储时间和位置字段只描述本次投递。
-转发和回复都会移除这类字段。需要持久保留的业务标识请使用独立业务键。
-RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` 读取，转发时不继承。
-业务 `unique_id()` 与此键相互独立。`keys`、`tags`、`requestid` 和 `uniq99key2` 等仍保留。
+`queueid`、`queueoffset`、`messageid`、`destination` 等 EventMesh 投递字段只描述本次投递，转发和回复时会被移除。
+RocketMQ 的 `uniq99key` 可用 `message.get_prop("uniq99key")` 读取。保留它可能复用旧的 RocketMQ 客户端消息 ID。
+业务 `unique_id()` 与此键相互独立。
 业务消息中的 `url`、`clienttype`、`consumergroup` 按普通属性处理。HTTP Runtime 会将命令头写入事件，`code` 和 `version` 仍是保留键。
 完整保留名称分类见 [common/metadata.rs](src/common/metadata.rs)。
 
 本地构造的消息没有 `DeliveryContext`。重新发布收到的原生消息时，SDK 忽略该上下文，
 使用目标客户端身份和认证重建协议属性。gRPC 和 TCP 回复自动使用当前请求的路由。
 业务属性以 handler 返回的消息为准。新建回复时，按需显式复制 `requestid` 等关联字段。
-直接返回请求会保留其业务属性，已用 `remove_prop` 删除的键不会被补回。
+直接返回请求会保留其余属性，包括插件字段。已通过 `remove_prop` 或 `retain_properties` 去掉的普通属性不会被补回。
 
 原生消息 TTL 的单位是毫秒。接收时保留能解析为 `i64` 的数值。新发布、广播和请求显式设置 TTL 时必须为正数。
 只有 gRPC 请求应答要求它不超过 `i32::MAX`。未设置时，gRPC/HTTP 使用 4000 ms，TCP 交由 Runtime 决定。
@@ -597,7 +607,9 @@ gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 re
 
 `subject` 提供目标 topic。SDK 按接收帧解析 CloudEvent 标准属性、业务扩展和数据类型。
 经过 RocketMQ 后，整数和布尔扩展可能变成字符串。请按业务约定解析，迁移时验证真实存储链路。
-新发布会从发送副本过滤已知传输和投递扩展，包括 RocketMQ 的 `retry99topic`、`origin99message99id`、`reconsume99time` 等重试信息，以及 `store99time`、`leave99time`。身份和认证来自目标客户端。
+新发布会过滤 EventMesh 传输和投递扩展，包括 Runtime 用于计算 TCP 重试时限的 `store99time`、`leave99time`、`arrive99time`。身份和认证来自目标客户端。
+应用决定是否转发插件扩展，如 `retry99topic`、`origin99message99id`、`reconsume99time`。用 `event.remove_extension("uniq99key")` 移除不需要的扩展。
+注意 RocketMQ 的 `msg99type` 可能覆盖回复标记。新建回复时只复制业务需要的扩展。
 回复的已知路由属性来自当前请求，业务扩展和内容类型由回复决定。请求中独有的业务扩展不会自动加入新回复。
 gRPC 和 TCP 都可从请求补齐缺失的 `subject`。TCP 还会补齐缺失的业务流水号、唯一 ID 和 TTL。gRPC 为缺失的 ID 生成新值，TTL 默认 4000 毫秒。
 新建 gRPC 回复时请显式设置属于回复的 `statuscode`、`responsemessage`、`time` 和 `dataschema`。
@@ -832,7 +844,7 @@ Runtime 1.12.0 按存储记录中的 `protocoldesc` 选择投递格式。原生�
 
 1. 保留原协议消费者，处理旧主题的积压、重试和死信。能排空时，停止旧格式写入并确认排空后再切换。
 2. 无法排空时，为目标协议创建新主题，先启动新消费者。用原协议读取旧记录，再通过目标协议发布。
-   原生消息用 `retarget` 更换主题，CloudEvent 用 `set_subject` 更换主题并核对数据类型。保留业务流水号和去重键。
+   原生消息用 `retarget` 更换主题，CloudEvent 用 `set_subject` 更换主题并核对数据类型。按目标后端筛选扩展，保留业务流水号和去重键。
 3. 在新消费者核对正文、主题和两个 ID，重发时按相同业务键去重。回滚期间保持新旧主题隔离。参见 [TCP 消费后通过 gRPC 重发的测试](tests/e2e/tcp_subscribe.rs)。
 
 ### 上线与回滚顺序

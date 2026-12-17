@@ -24,7 +24,7 @@ use super::delivery::DeliveryContext;
 use crate::common::metadata::{is_reserved_property, MSG_TYPE};
 use crate::error::{Error, Result};
 
-/// A native EventMesh message with dedicated business fields, business
+/// A native EventMesh message with dedicated business fields, extension
 /// properties, and an optional read-only delivery context.
 ///
 /// This maps directly to `org.apache.eventmesh.common.EventMeshMessage` on the
@@ -91,7 +91,8 @@ impl EventMeshMessage {
 
     /// Forward this message to a nonblank topic, discarding the old delivery context.
     ///
-    /// Preserves the IDs, payload, media type, TTL and business properties.
+    /// Preserves the IDs, payload, media type, TTL and all properties. Use
+    /// [`Self::retain_properties`] to select which extensions to forward.
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -175,8 +176,8 @@ impl EventMeshMessage {
         self.delivery_context.as_deref()
     }
 
-    /// Return application-set properties and received business extensions.
-    /// Received protocol metadata stays in [`Self::delivery_context`].
+    /// Return application properties and received extensions, including fields
+    /// supplied by storage plugins. EventMesh metadata stays in [`Self::delivery_context`].
     pub fn properties(&self) -> &HashMap<String, String> {
         &self.props
     }
@@ -189,12 +190,11 @@ impl EventMeshMessage {
         self.ttl
     }
 
-    /// Insert or overwrite a business extension property.
+    /// Insert or overwrite an extension property.
     ///
-    /// Reserved names such as `ttl`, `cluster`, and the RocketMQ controls
-    /// `delay`, `tran99msg` and `wait` return
-    /// [`crate::Error::InvalidArgument`]. Use dedicated message fields for
-    /// business metadata and client configuration for transport settings.
+    /// Reserved EventMesh names such as `ttl` and `cluster` return
+    /// [`crate::Error::InvalidArgument`]. The SDK passes storage plugin properties
+    /// through. Their meaning depends on the destination.
     /// The Java TCP property `msgtype` may be set explicitly for a new TCP
     /// send. A received value stays in the delivery context. HTTP and gRPC
     /// omit this property on new sends.
@@ -216,7 +216,7 @@ impl EventMeshMessage {
         self.props.get(key).map(|s| s.as_str())
     }
 
-    /// Remove a business property, returning its previous value if present.
+    /// Remove a property, returning its previous value if present.
     ///
     /// Dedicated fields such as TTL and the received delivery context are unchanged.
     ///
@@ -233,7 +233,27 @@ impl EventMeshMessage {
         self.props.remove(key)
     }
 
-    /// Insert or overwrite a business property and return this message.
+    /// Keep only properties for which `keep` returns true.
+    ///
+    /// Use this before forwarding a received message or returning it as a reply.
+    /// Dedicated fields and the delivery context are unchanged.
+    ///
+    /// ```
+    /// use eventmesh::EventMeshMessage;
+    ///
+    /// let mut message = EventMeshMessage::new("orders", "created")?
+    ///     .with_property("tenant", "west")?
+    ///     .with_property("internal", "local")?;
+    /// message.retain_properties(|key, _| key == "tenant");
+    /// assert_eq!(message.get_prop("tenant"), Some("west"));
+    /// assert_eq!(message.get_prop("internal"), None);
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn retain_properties(&mut self, mut keep: impl FnMut(&str, &str) -> bool) {
+        self.props.retain(|key, value| keep(key, value));
+    }
+
+    /// Insert or overwrite a property and return this message.
     ///
     /// Reserved names return [`crate::Error::InvalidArgument`], as with
     /// [`Self::set_prop`].
@@ -288,6 +308,23 @@ mod tests {
     }
 
     #[test]
+    fn retaining_properties_only_filters_extensions() {
+        let mut message = EventMeshMessage::new("orders", "created")
+            .unwrap()
+            .with_unique_id("id")
+            .with_ttl_millis(5000)
+            .with_property("tenant", "west")
+            .unwrap();
+        message.delivery_context = Some(Box::default());
+        let expected = message.clone();
+        message.set_prop("local", "west").unwrap();
+        message.set_prop("region", "internal").unwrap();
+
+        message.retain_properties(|key, value| key != "local" && value != "internal");
+        assert_eq!(message, expected);
+    }
+
+    #[test]
     fn consuming_methods_set_business_fields() {
         let m = EventMeshMessage::new("t", "c")
             .unwrap()
@@ -319,7 +356,7 @@ mod tests {
         for key in [
             "ttl",
             "timeout",
-            "wait",
+            "queueoffset",
             "protocoldesc",
             "sys",
             "passwd",
@@ -328,6 +365,7 @@ mod tests {
             "cluster",
             "req0sys",
             "correlation99id",
+            "reply99to99client",
         ] {
             let mut message = EventMeshMessage::new("t", "c").unwrap();
             assert!(message.set_prop(key, "value").is_err());

@@ -1053,7 +1053,8 @@ mod tests {
             assert_eq!(context.attribute(key), None);
             assert_eq!(message.get_prop(key), None);
         }
-        assert_eq!(context.attribute("wait"), Some("500"));
+        assert_eq!(context.attribute("wait"), None);
+        assert_eq!(message.get_prop("wait"), Some("500"));
         assert_eq!(message.get_prop("tenant"), Some("sales"));
     }
 

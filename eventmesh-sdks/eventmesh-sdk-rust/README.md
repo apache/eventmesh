@@ -311,9 +311,9 @@ CloudEvents retain their standard attributes and business extensions on receive.
 
 #### Which properties travel with a message?
 
-The SDK recognizes [exact reserved names](src/common/metadata.rs). Other extensions belong to the application. For example, `url`, `clienttype` and `consumergroup` are ordinary properties on business messages. Setting them does not change subscriptions or heartbeat settings. The HTTP Runtime copies `code` and `version` from command headers into events, so both names stay reserved across transports.
+The SDK recognizes [exact EventMesh reserved names](src/common/metadata.rs). **Your application chooses which other extensions to forward**, including any supplied by a storage plugin. For example, `url`, `clienttype` and `consumergroup` are ordinary properties on business messages. Setting them does not change subscriptions or heartbeat settings. The HTTP Runtime copies `code` and `version` from command headers into events, so both names stay reserved across transports.
 
-| Operation | Business properties and CloudEvent extensions | Routing |
+| Operation | Properties and CloudEvent extensions | Routing |
 | --- | --- | --- |
 | Publish or forward | Keep the properties on the supplied message | Drop the old route and use the destination client |
 | Return a new gRPC or TCP reply | Include only properties set on the reply | Restore the current request's route |
@@ -325,11 +325,13 @@ For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC an
 
 CloudEvent sends drop blank sequence aliases from the outbound copy, including an unused alias alongside a valid business ID. Nonblank aliases keep their original values. Native gRPC stream payloads must decode as UTF-8, including the bytes of a serialized protobuf `Any`. Invalid bytes yield `Error::InvalidMessage`. Use CloudEvents for arbitrary bytes.
 
-`properties()` and `get_prop()` expose application-set properties and received business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer replies restore the original request's routing. TCP delivery ACKs reuse only the original sequence.
+`properties()` and `get_prop()` expose application properties and received extensions, including storage plugin fields. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer replies restore the original request's routing. TCP delivery ACKs reuse only the original sequence.
 
 For compatibility with Java TCP examples, use `.with_property("msgtype", "persistent")?` on a native message or `.extension("msgtype", "persistent")` on a CloudEvent. A received native value stays in `DeliveryContext`. Set it explicitly for a new TCP send. TCP preserves the extension on a forwarded CloudEvent, so call `event.remove_extension("msgtype")` to drop it. HTTP and gRPC omit it on new sends. Replies use the current request's value. The field alone does not guarantee persistence.
 
-Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips fields classified as storage metadata. The received CloudEvent retains its storage extensions. RocketMQ retry and delay-queue fields such as `retry99topic`, `origin99message99id` and `reconsume99time` also stay with the original delivery, as do `store99time` and `leave99time`. The exact key `uniq99key` is reserved. The SDK preserves `keys`, `tags`, `uniq99key2` and [selected RocketMQ system properties](MIGRATING_FROM_JAVA.md#7-明确元数据内容类型和连接归属) such as `pgroup` and `instance99id` for compatibility.
+EventMesh delivery fields such as `queueid`, `queueoffset` and `messageid` stay in the native message's `DeliveryContext`. The SDK strips these fields from outgoing CloudEvents too. For gRPC and TCP replies it restores `correlation99id` and `reply99to99client` from the current request when present.
+
+Use `message.retain_properties(|key, _| matches!(key, "tenant" | "orderid"))` to forward selected native properties, or `message.remove_prop("uniq99key")` to drop one. For a CloudEvent use `event.remove_extension("uniq99key")`. A fresh reply only carries the extensions you put on it.
 
 Use nonempty lowercase ASCII letters and digits for extension names. Encoding a key such as `order_id` or `orderId` for Java Runtime returns `Error::InvalidMessage` with the offending name. Map these keys explicitly to avoid merging unrelated fields.
 
@@ -337,7 +339,7 @@ Use nonempty lowercase ASCII letters and digits for extension names. Encoding a 
 
 CloudEvent extensions must not shadow standard attributes or payload fields such as `subject`, `data` and `data_base64`. Outbound encoding rejects these conflicts with `Error::InvalidMessage`. The exact key `timeout` controls Runtime push timing. Native messages reserve it for delivery context, and outgoing CloudEvents omit it. Use a distinct business key such as `ordertimeout`.
 
-RocketMQ treats `delay` as a delay level, `tran99msg` as a transaction flag and `wait` as the storage confirmation setting `WAIT`. All three are reserved. Native messages expose received values through `DeliveryContext`. CloudEvents keep them on receipt and strip them on outbound operations, even for locally constructed events. Use a distinctive business name such as `orderdelayms` for application data. The SDK does not implement RocketMQ transactional or delayed publishing.
+**Check the destination before reusing a received message.** RocketMQ can reuse an existing `uniq99key` as its client message ID, independently of the business `unique_id()`. It interprets `delay`, `tran99msg` and `wait` as delay level, transaction flag and storage confirmation settings. A supplied `msg99type` can override its reply marker. These and other plugin fields pass through the SDK on both native messages and CloudEvents. See the [RocketMQ migration notes](MIGRATING_FROM_JAVA.md#7-明确元数据内容类型和连接归属).
 
 The TCP `msgtype` option is the sole exception to reserved property validation. `set_prop` and `with_property` immediately return `Error::InvalidArgument` for reserved keys.
 
@@ -352,16 +354,19 @@ fn main() -> eventmesh::Result<()> {
         .with_data_content_type("application/json")
         .with_property("tenant", "store-a")?;
     message.set_prop("tenant", "store-b")?;
-    assert_eq!(message.remove_prop("tenant").as_deref(), Some("store-b"));
+    message.set_prop("internal", "local")?;
+    message.retain_properties(|key, _| key == "tenant");
     assert!(message.set_prop("protocoldesc", "tcp").is_err());
 
     let forwarded = message.retarget("orders.v2")?;
     assert_eq!(forwarded.unique_id(), Some("event-42"));
+    assert_eq!(forwarded.get_prop("tenant"), Some("store-b"));
+    assert_eq!(forwarded.get_prop("internal"), None);
     Ok(())
 }
 ```
 
-`retarget` consumes the message, checks that the new topic is nonblank and clears the previous delivery context. The payload, business properties, IDs, TTL and media type move with the message. Set new IDs explicitly if the new publish represents a different event.
+`retarget` consumes the message, checks that the new topic is nonblank and clears the previous delivery context. The payload, all remaining properties, IDs, TTL and media type move with the message. Set new IDs explicitly if the new publish represents a different event.
 
 For upgrades from 1.9, drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Choose `open`, `open_requests` or `open_mixed` for the gRPC consumer before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
 

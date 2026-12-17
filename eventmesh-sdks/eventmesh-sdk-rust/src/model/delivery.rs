@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-/// Protocol, routing and storage metadata for a received native message.
+/// EventMesh protocol, routing and delivery metadata for a received native message.
 ///
 /// Created only by SDK decoders and available through
 /// [`crate::EventMeshMessage::delivery_context`]. Producers never publish this
@@ -53,8 +53,8 @@ impl DeliveryContext {
     /// Inspect a received identity, routing, or other known protocol attribute.
     ///
     /// Values are an inbound snapshot, not configuration for a future publish.
-    /// Broker attributes such as `queueid`, `queueoffset`, `messageid`,
-    /// `uniq99key`, `delay`, `tran99msg` and `wait` are available when supplied by Runtime.
+    /// Runtime may supply `queueid`, `queueoffset` and `messageid`. Storage plugin
+    /// extensions are available through [`crate::EventMeshMessage::properties`].
     /// Decoding discards `passwd` and `token` before exposing a message.
     /// Native HTTP callbacks also expose the Runtime headers `eventmeshcluster`,
     /// `eventmeship`, `eventmeshenv` and `eventmeshidc`. Same-named properties
