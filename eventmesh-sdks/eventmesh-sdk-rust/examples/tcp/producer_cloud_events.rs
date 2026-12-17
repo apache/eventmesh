@@ -31,7 +31,7 @@ async fn main() -> eventmesh::Result<()> {
         .id("rust-example-1")
         .source("urn:eventmesh:rust-example")
         .ty("com.example.created")
-        .subject("test-topic-rust-sdk")
+        .subject("rust-sdk-tcp-events")
         .data(
             "application/cloudevents+json",
             serde_json::json!({"message": "hello"}),
@@ -40,7 +40,7 @@ async fn main() -> eventmesh::Result<()> {
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
 
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let producer = client.producer("test-producerGroup").await?;
+    let producer = client.producer("rust-sdk-tcp-producer").await?;
     println!("published: {:?}", producer.publish(event).await?);
     producer.shutdown();
     producer.join().await

@@ -393,7 +393,9 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
   注册期间可能已有回调进入。注册失败时，SDK 会先取消正在执行的 handler，并在连接可用时回复 RETRY。
 
 托管服务检查回调表单的 `extFields.rsp0group`。组名与注册组不一致时直接返回 RETRY，缺少该字段时仍检查主题。
-外层表单表示本次投递目标，内层 CloudEvent 可能带有上次投递的组名。这项检查只用于路由。独立服务器由应用负责筛选。
+外层表单表示本次投递目标，内层 CloudEvent 可能带有上次投递的组名。这项检查只用于路由。
+独立 `WebhookServer` 不检查注册的主题或组，请为每个注册使用专用 URL。其 CloudEvent handler 看不到外层表单。
+如需自行筛选，请自建回调端点，在 `to_message` 前检查 `parse_push_body` 返回的 `topic` 和 `extfields` JSON 里的 `rsp0group`。
 
 托管注册和补偿退订都失败时，`HttpClient::consumer` 返回 `Error::Cleanup`，调用方拿不到句柄。
 如需保留重试清理的能力，可[单独绑定 `WebhookServer`](src/transport/http/server.rs)，将 `server.url()` 传给
@@ -440,8 +442,7 @@ gRPC webhook 注册同样需要一个 HTTP 回调服务。仅启用 `grpc` 不�
 若使用 SDK 的 `webhook::WebhookServer`，还需启用 `http-server`。
 **不支持用 gRPC webhook 接收完整 CloudEvent。** 1.12.0 和上游 `da665d1d3` 的回调都只保留数据，
 缺少顶层事件属性。Rust 解码时返回 `Error::Unsupported`，应用应改用 `GrpcStreamConsumer`。
-HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。HTTP 发布的原生消息和 CloudEvent 都可能无法投递到 gRPC 流，
-即使 HTTP 发布返回成功也可能收不到消息。需要 gRPC 流时请使用 gRPC 发布。
+HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。即使 HTTP 或 TCP 发布成功，原生消息和 CloudEvent 也可能无法投递到 gRPC 流。需要 gRPC 流时请使用 gRPC 发布。
 
 ### TCP：由角色创建完成握手和接收准备
 
@@ -646,12 +647,14 @@ Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败
 请重试整批退订或用 `close()` 清理。退订成功后，之前延迟的注册请求仍有可能到达。
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
-可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
+可以再次等待。请指定一个任务收集终止结果。首次完成的 `join()`（包括 `close()` 内部的等待）取走该结果，
+其他并发或后续 `join()` 均返回 `Ok(())`。对于提供 `close()` 的角色，用 `combine_cleanup_results(result, handle.close().await)`
+保留首次结果和本次清理错误。drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
 gRPC 流关闭时停止分派新消息，等待已开始的 handler，每条回复入队受请求超时限制。若该流有过回复入队，SDK 随后关闭发送端，
 最多再等一次请求超时，让 Runtime 结束响应流。超时或拒绝由 `join()` 报告。
 若等待期间读到了业务帧，驱动会跳过这些帧并汇总输出一条 WARN，包含 `group` 和 `skipped_deliveries`。
 未读取的消息不计入统计。Runtime 可能已推进消费进度，`join()` 成功也无法保证所有在途消息都已处理。
-TCP consumer 直接停机时丢弃排队消息，等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
+TCP consumer 直接停机时丢弃排队消息并忽略新增业务推送，均不发 ACK。SDK 等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
 退订成功后仍可能开始处理已接收的推送。切换业务状态前可调用 `drain().await` 等待当前连接已接收的消息和本地写入。
 之后的推送不延长等待。排空之前断线会中断等待，重连后调用只覆盖新连接。Runtime 的过期计时包含 SDK 内的排队时间。
 TCP producer 的推送 handler 可在重连期间继续执行，显式关闭或连接最终终止会取消它。
@@ -666,8 +669,8 @@ TCP 发布、广播和请求编码后的完整帧（含两个长度字段）若�
 其他请求和连接继续工作。TCP 省略缺失或空白的原生业务流水号和去重键，协议序号由 SDK 单独生成。
 SDK 发送前会编码完整回复和 ACK。任一帧无效时消费者停止，不发回复或 ACK，`join()` 返回原始错误。
 服务端重定向会产生 `Error::TcpRedirect { ip, port }`，由应用决定是否连接。
-如果重连最后一次连接或 HELLO 失败且没有更早保留的投递或心跳错误，
-`join()` 通过 `Error::TcpReconnect { attempts, source }` 报告次数和具体原因。
+如果最后一次连接或 HELLO 失败，`join()` 通过 `Error::TcpReconnect { attempts, source }` 报告次数和具体原因。
+已建立的连接在没有剩余重试次数时发生 I/O、帧解码或写入超时错误，`join()` 会保留原始错误。更早保留的投递或心跳错误在两种情况下均优先返回。
 
 Rust 网络操作返回结构化 `Error`：区分 `Config` / `InvalidArgument`、`InvalidMessage`、`Timeout`、
 `Server { code, message }`、`ChannelClosed` 和传输错误。发布成功返回 `PublishReceipt`，不表示消费者业务已完成。
@@ -686,7 +689,7 @@ Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响�
 - **同组退订可能结束其他流。** Runtime 1.12.0 会影响同组、同主题、同模式的其他实例。Java 1.12 的完成回调只写日志，Rust 的 `join()` 对意外 EOF 返回 `Error::ChannelClosed`。请显式重建流并重新订阅。
 - **gRPC 流不支持部分退订。** Java Runtime 会在退订任一主题时结束共享流。
   需要独立控制时分开建流，或调用 `unsubscribe_all().await?` 和 `join().await?` 后再建立新流。
-- **切换协议前先验证积压消息。** HTTP 消息可能无法直接转成 gRPC 流事件，原生 HTTP 消息也可能无法直接转成 TCP 帧。可以先在应用中消费并按新协议重新发布。
+- **切换协议前先验证积压消息。** Runtime 1.12.0 按记录里的 `protocoldesc` 转换投递格式。TCP 或 HTTP 发布的原生消息和 CloudEvent 可能无法直接投递到 gRPC 流或 gRPC webhook。请保留原协议读取端，必要时用稳定业务 ID 重发到新主题。见[直接投递兼容表](README.md#changing-transports-with-a-backlog)和[迁移步骤](MIGRATION.md#跨协议迁移积压消息)。
 - **TCP 不支持用长 TTL 保证慢处理失败后重投。** Runtime 下行清理器读取大写 `TTL` 而非消息中的 `ttl`，
   可能在默认 3 秒期限后确认仍在处理的消息。需要可靠恢复时请另行持久化处理进度。
 - **恢复连接不等于保证重投或恰好处理一次。** TCP 未 ACK 的消息是否重投取决于 Runtime、存储、

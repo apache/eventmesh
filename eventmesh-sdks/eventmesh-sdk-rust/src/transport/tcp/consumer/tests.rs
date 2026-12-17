@@ -164,9 +164,15 @@ async fn confirm_request(
     package
 }
 
-async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command>) {
+async fn shutdown_during_request(
+    reply_body: String,
+    late_pushes: usize,
+) -> (Result<()>, Vec<Command>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (stopping, wait_for_stop) = tokio::sync::oneshot::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finish_request = Arc::clone(&release);
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = Framed::new(stream, TcpCodec::new());
@@ -183,7 +189,28 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
         )
         .unwrap();
         let seq = request.header.seq.clone();
-        socket.send(request).await.unwrap();
+        socket.send(request.clone()).await.unwrap();
+        wait_for_stop.await.unwrap();
+        if late_pushes > 0 {
+            for i in 0..late_pushes {
+                let mut push = request.clone();
+                push.header.seq = Some(format!("late-{i}"));
+                socket.feed(push).await.unwrap();
+            }
+            // Control frames bypass business dispatch. The response proves the
+            // driver has read all late pushes while the first handler is blocked.
+            socket
+                .send(message::package(Command::ServerGoodbyeRequest))
+                .await
+                .unwrap();
+            let response = socket
+                .next()
+                .await
+                .expect("late pushes closed the active socket")
+                .unwrap();
+            assert_eq!(response.header.cmd, Command::ServerGoodbyeResponse);
+        }
+        finish_request.notify_one();
         let mut commands = Vec::new();
         while let Some(frame) = socket.next().await {
             let header = frame.unwrap().header;
@@ -197,10 +224,8 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
         commands
     });
     let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
     let handler = {
         let started = Arc::clone(&started);
-        let release = Arc::clone(&release);
         move |_: Message| {
             started.notify_one();
             let release = Arc::clone(&release);
@@ -235,7 +260,7 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
             .unwrap(),
         Err(Error::ChannelClosed(_))
     ));
-    release.notify_one();
+    stopping.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         (consumer.join().await, server.await.unwrap())
     })
@@ -245,7 +270,7 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
 
 #[tokio::test]
 async fn shutdown_flushes_in_flight_reply_before_ack() {
-    let (result, commands) = shutdown_during_request("reply".into()).await;
+    let (result, commands) = shutdown_during_request("reply".into(), 0).await;
     result.unwrap();
     assert_eq!(
         commands,
@@ -256,9 +281,20 @@ async fn shutdown_flushes_in_flight_reply_before_ack() {
 #[tokio::test]
 async fn shutdown_reports_in_flight_reply_write_failure() {
     // An oversized reply fails encoding before either frame enters the queue.
-    let (result, commands) = shutdown_during_request("x".repeat(4 * 1024 * 1024)).await;
+    let (result, commands) = shutdown_during_request("x".repeat(4 * 1024 * 1024), 0).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
     assert!(commands.is_empty(), "failed reply must not be ACKed");
+}
+
+#[tokio::test]
+async fn shutdown_ignores_late_pushes_while_flushing_an_active_request() {
+    let count = crate::transport::tcp::connection::CHANNEL_CAPACITY + 1;
+    let (result, commands) = shutdown_during_request("reply".into(), count).await;
+    result.unwrap();
+    assert_eq!(
+        commands,
+        [Command::ResponseToServer, Command::RequestToClientAck]
+    );
 }
 
 async fn assert_handler_failure_recovers(failure: HandlerFailure) {

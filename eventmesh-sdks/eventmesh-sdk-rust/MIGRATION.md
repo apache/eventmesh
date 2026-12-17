@@ -642,10 +642,13 @@ HTTP 和 gRPC webhook 仅支持异步订阅。批次中只要有一项 `Delivery
 gRPC 发布的 CloudEvent 不支持通过 webhook 还原。Runtime 回调仅携带业务数据，缺失事件标识、来源等必填属性。
 `PushMessageRequestBody::to_message` 返回 `Error::Unsupported`。请改用 `GrpcStreamConsumer`。
 原生消息的 gRPC webhook 和 HTTP 发布的 CloudEvent 回调仍可用。
-HTTP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递到 gRPC 流。需要流消费时请使用 gRPC 发布。
+HTTP 和 TCP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递到 gRPC 流。需要流消费时请使用 gRPC 发布。
 参见 [完整 gRPC webhook 注册及清理示例](examples/grpc/webhook_consumer.rs)。
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
+由一个任务负责收集终止结果。只有首次完成的 `join()` 能取到该结果，包括 `close()` 内部的等待。
+其他并发或后续的 `join()` 即使在任务失败后也会返回 `Ok(())`。对于提供 `close()` 的角色，请保留首次 `join()` 的返回值并用
+`combine_cleanup_results(result, handle.close().await)` 合并本次清理结果。
 对于 HTTP 和 gRPC webhook，`shutdown()` 只停止本地任务，`join()` 等待任务结束，`close()` 还会清理远端注册。
 托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。正常关闭和启动失败清理都可能等待未读完的请求体，出站请求超时不限制这段等待。
 直接 drop 会通知 SDK 取消回调 future，无法撤回已产生的副作用，也无法停止应用自行启动的任务。
@@ -653,7 +656,10 @@ HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
 HTTP 托管消费者从提交订阅开始接收对应主题。注册失败时，SDK 会先取消仍在执行的回调，在连接可用时返回 RETRY，
 再尝试清理可能生效的注册。取消无法撤销已执行的业务操作。成功退订后，旧主题的新回调会返回 RETRY，
 已经进入 handler 的请求可以继续完成。回调表单中 `extFields.rsp0group` 与注册组不一致时，托管服务会直接返回 RETRY，
-缺少该字段时仍按主题判断。独立 `WebhookServer` 由应用自行筛选主题和消费组。
+缺少该字段时仍按主题判断。
+独立 `WebhookServer` 不做这些检查，请为每个注册使用专用 URL。收到 CloudEvent 时，handler 看不到外层表单的主题和组名，
+事件内的 `rsp0group` 可能来自上次投递。需要自动检查时用托管消费者。自建回调端点可在调用 `to_message` 前，
+检查 `parse_push_body` 返回的 `topic` 及 `extfields` JSON 中的 `rsp0group`。
 HTTP 心跳遇到 ACL 拒绝等永久错误时，托管服务器也会停止。`join()` 返回原始错误，随后还需调用 `close()` 清理远端。
 网络故障、超时或过载会等下一次心跳再尝试。
 
@@ -727,7 +733,8 @@ TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 M
 迟到的错误响应会被忽略，不影响同一连接上的其他请求。
 若服务器发送重定向，SDK 通过 `Error::TcpRedirect { ip, port }` 报告目标，应用决定如何建立新连接。
 重连次数耗尽时，若最后一次连接或 HELLO 失败，`Error::TcpReconnect { attempts, source }` 保存具体原因。
-若已保留更早的投递或心跳错误，`join()` 优先返回该错误。
+已建立的连接在没有剩余重试次数时发生 I/O、帧解码或写入超时错误，`join()` 会保留原始错误。
+以上两种情况下，若已保留更早的投递或心跳错误，`join()` 优先返回该错误。
 TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知时返回 `Error::Protocol`，
 未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
 JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
@@ -748,7 +755,7 @@ SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连握手后�
 生产者在 HELLO 成功后重置重试次数，消费者等到 LISTEN 和全部订阅恢复成功才重置。重放时断线仍消耗同一重试预算。禁用重试或重试耗尽时，`join()` 报告终止错误。
 重放订阅或 LISTEN 遭拒或超时会终止消费者，`join()` 返回 `Error::TcpReplay`。
 TCP 消费者需要排空队列时，依次执行 `unsubscribe_all().await`、`drain().await`、`shutdown()` 和 `join().await`。
-直接调用 `shutdown()` 丢弃排队消息，立即停止重连，包括退避和正在进行的 HELLO。已开始的 handler 仍可完成，
+直接调用 `shutdown()` 会丢弃排队消息并忽略后续业务推送，均不发送 ACK，同时停止重连退避或正在进行的 HELLO。已开始的 handler 仍可完成，
 随后 SDK 在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
@@ -788,11 +795,23 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
 3. 在新主题解码完整 `Any`，逐字节核对 `value` 与原文，同时核对两个 ID。回滚时保持主题隔离，
    避免把新版二进制消息交给 1.9。可参考[转换与投递测试](interop/rust-1.9/upgrade.rs)。
 
+### 跨协议迁移积压消息
+
+Runtime 1.12.0 按存储记录中的 `protocoldesc` 选择投递格式。原生消息和 CloudEvent 都受影响。
+例如，TCP 写入的记录保留 `tcp`，协议适配器将其还原为 TCP 帧。gRPC 流和 gRPC 注册的 webhook 都需要 gRPC 消息，
+因此可能在调用 Rust handler 前就转换失败。HTTP → gRPC、HTTP → TCP 和反向切换也有风险。
+见[各协议直接投递兼容表](README.md#changing-transports-with-a-backlog)。
+
+1. 保留原协议消费者，处理旧主题的积压、重试和死信。能排空时，停止旧格式写入并确认排空后再切换。
+2. 无法排空时，为目标协议创建新主题，先启动新消费者。用原协议读取旧记录，再通过目标协议发布。
+   原生消息用 `retarget` 更换主题，CloudEvent 用 `set_subject` 更换主题并核对数据类型。保留业务流水号和去重键。
+3. 在新消费者核对正文、主题和两个 ID，重发时按相同业务键去重。回滚期间保持新旧主题隔离。参见 [TCP 消费后通过 gRPC 重发的测试](tests/e2e/tcp_subscribe.rs)。
+
 ### 上线与回滚顺序
 
 1. 固定消费组、客户端身份、去重键和业务流水号。先用旧版生产者与新版消费者，再反向用新版生产者与旧版消费者验证原生 UTF-8 文本。收件端要核对正文与 ID。
 2. 对已排除旧版原生 Protobuf 的文本主题，先部署能处理 `cloud_events` 的新版消费者。1.9 的 gRPC 消费路径假定字节符合 UTF-8，混部期间保持原有文本格式。所有读取端升级并通过验证后再开启二进制生产。
-3. 切换协议前用积压消息实测。HTTP 消息直接投递到 gRPC 流可能失败，保留 `protocoldesc=http` 的原生消息也可能无法转换成 TCP 帧。必要时由应用按原协议消费后重新发布到新主题。
+3. 切换协议时，按[跨协议迁移积压消息](#跨协议迁移积压消息)验证旧消息在新消费者上的实际投递结果。
 4. 回滚时先停止新版格式的生产，处理完相关积压、重试和死信后再回退消费者。无法排空时保留兼容读取端。
 
 在应用目录先运行 `cargo check`、应用自己的测试及实际选择的 feature 组合。

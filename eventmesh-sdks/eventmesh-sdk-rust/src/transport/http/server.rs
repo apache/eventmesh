@@ -58,10 +58,17 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 ///
 /// # Keeping the registration after a failed subscription
 ///
-/// Bind a dedicated callback URL and keep the [`WebhookRegistration`](crate::http::WebhookRegistration)
+/// Keep the [`WebhookRegistration`](crate::http::WebhookRegistration)
 /// outside the subscription future. If the request fails or is cancelled,
 /// the same handle can unregister the original batch on the selected node.
-/// A standalone server leaves topic and group filtering to the application.
+///
+/// Use a dedicated URL for each registration. A standalone server passes only
+/// the decoded [`Message`](crate::Message) to the handler. For CloudEvents,
+/// the outer form's topic and delivery group are unavailable there. A group
+/// inside the event may refer to an earlier delivery. For automatic checks
+/// use [`HttpClient::consumer`](crate::http::HttpClient::consumer). To check
+/// the form yourself, host an endpoint and inspect the fields returned by
+/// [`parse_push_body`](crate::http::codec::parse_push_body) before conversion.
 ///
 /// ```no_run
 /// use std::future::{Future, IntoFuture};

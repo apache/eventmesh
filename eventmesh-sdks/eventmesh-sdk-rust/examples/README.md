@@ -1,6 +1,6 @@
 # Rust SDK examples
 
-Start a compatible Runtime on the default EventMesh ports before running the network examples. Notification examples use `test-topic-rust-sdk`.
+Start a compatible Runtime on the default EventMesh ports before running the network examples.
 
 | Transport | Example | What it demonstrates | Command |
 | --- | --- | --- | --- |
@@ -21,19 +21,25 @@ Start a compatible Runtime on the default EventMesh ports before running the net
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
 | TCP | `tcp_request_reply` | Pass a typed request closure and match the bundled Runtime content limit with `with_max_event_size(1000)` | `cargo run --example tcp_request_reply --features tcp` |
 
+For notifications, create the topic for your transport if your broker requires it. Start a consumer, then run a producer for the same transport. Each consumer example uses its own group so it can receive notifications independently.
+
+| Transport | Notification topic | Producer group | Consumer groups |
+| --- | --- | --- | --- |
+| gRPC | `rust-sdk-grpc-events` | `rust-sdk-grpc-producer` | `rust-sdk-grpc-stream`, `rust-sdk-grpc-webhook` |
+| HTTP | `rust-sdk-http-events` | `rust-sdk-http-producer` | `rust-sdk-http-managed`, `rust-sdk-http-custom` |
+| TCP | `rust-sdk-tcp-events` | `rust-sdk-tcp-producer` | `rust-sdk-tcp-consumer` |
+
 For a CloudEvent producer, start a matching consumer with CloudEvent decoding enabled.
 
 - gRPC uses `cargo run --example grpc_consumer --features grpc,cloud_events`.
 - TCP uses `cargo run --example tcp_consumer --features tcp,cloud_events`.
 - Managed HTTP uses `cargo run --example http_consumer_server --features http-server,cloud_events`.
 
-For notifications, run a consumer first, then its corresponding producer.
-
 On Ctrl-C, `tcp_consumer` unsubscribes and calls `drain()` before shutdown and join. This waits for the current socket's queued deliveries, including local ACK writes. The [TCP delivery guide](../README.md#tcp-delivery) explains late pushes, reconnects and expiry while queued.
 
 Run `grpc_request_reply` or `tcp_request_reply` on its own with RocketMQ. Each starts its own responder and prints `reply: pong`. Create `rust-sdk-grpc-requests` or `rust-sdk-tcp-requests` first if your broker requires explicit topic creation. These examples use separate request topics and groups so a notification consumer cannot take a request. TCP waits 45 seconds for route refresh.
 
-The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime. Both examples use the same group and Runtime node, so run one HTTP consumer example at a time.
+The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime. If you also run `grpc_webhook_consumer`, set `EVENTMESH_WEBHOOK_URL` to a separate callback endpoint because its default URL uses port 8080.
 
 The offline `migrate_v1` example prints `1 migrated, 11 quarantined`. It keeps both valid-looking and malformed legacy `application/protobuf` records for manual conversion. See the [migration guide](../MIGRATION.md) before replaying any stored data.
 
@@ -47,7 +53,7 @@ The custom HTTP example drives the axum server while `registration.subscribe_all
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 
-To keep a handle for cleanup retries while using the built-in server, follow the [standalone `WebhookServer` example](../src/transport/http/server.rs). It binds the callback first and keeps the registration alive if the subscription fails or is cancelled. Use a dedicated URL or handle routing yourself. Only the managed consumer checks the registered topics and the callback form's `extFields.rsp0group`.
+To keep a handle for cleanup retries while using the built-in server, follow the [standalone `WebhookServer` example](../src/transport/http/server.rs). It binds the callback first and keeps the registration alive if the subscription fails or is cancelled. Use a dedicated URL per registration. For CloudEvents, its handler cannot see the outer form's topic or delivery group. Use the managed consumer for automatic routing checks, or adapt the custom endpoint to inspect `push.topic` and the `rsp0group` field in `push.extfields` before calling `to_message`.
 
 Start your own HTTP callback endpoint before running `grpc_webhook_consumer`. This example registers the URL and maintains the heartbeat. It uses `http://host.docker.internal:8080/eventmesh/callback` for the bundled Docker Runtime. Set `EVENTMESH_WEBHOOK_URL` to an address reachable from your Runtime for other deployments. Inside a container, `127.0.0.1` points to the container itself. Use a gRPC stream for CloudEvents because Runtime omits CloudEvent attributes in gRPC webhook callbacks.
 

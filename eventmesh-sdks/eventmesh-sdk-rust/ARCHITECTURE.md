@@ -111,6 +111,8 @@ HTTP and gRPC use the CloudEvent version for `protocolversion`. The HTTP command
 
 Consumers and TCP producers signal cancellation synchronously with `shutdown()`. Their lifecycle waits keep task ownership in `transport::task::BackgroundTask`. Waiting borrows the `JoinHandle`; completed results stay in the owner until the remaining cleanup has finished. Cancelling `join()` therefore preserves both unfinished tasks and pending failures for a later wait. Dropping the owner aborts any unfinished task.
 
+The first completed join takes the stored results after the last await. Subsequent joins return success. This lets `close()` report a pending task failure once and retry a failed unregister without reporting the same task failure again.
+
 ## gRPC subscription control
 
 gRPC encoders consume each message, including replies and batch entries. Native text and binary data move into the protobuf oneof. `Event::take_data` yields the content type, schema and payload together. The encoder validates the envelope and preserves the schema under the version-specific key.
@@ -234,7 +236,7 @@ Axum runs connections and graceful shutdown signals on separate tasks. The servi
 
 Managed HTTP handlers observe a separate cancellation token for owner drop and failed startup. Axum may already have dispatched them on connection tasks. A failed registration cancels handlers before unregistering and joining the server, since a handler can depend on startup returning. Normal graceful shutdown lets these handlers finish. Axum extracts the body before the handler observes cancellation. Both shutdown paths can wait for unfinished body reads.
 
-The built-in server enforces the byte limit on the encoded form during body extraction. An oversized request receives HTTP 413 without invoking the handler. The decoder parses `extFields` once for group validation, dialect selection and native metadata. Runtime's `AsyncHTTPPushRequest` writes the destination group to the outer form's `extFields.rsp0group`. An explicit mismatch requests redelivery. Missing values remain compatible. A nested CloudEvent may retain a previous delivery's group.
+The built-in server enforces the byte limit on the encoded form during body extraction. An oversized request receives HTTP 413 without invoking the handler. The decoder parses `extFields` once for group validation, dialect selection and native metadata. Runtime's `AsyncHTTPPushRequest` writes the destination group to the outer form's `extFields.rsp0group`. The managed server requests redelivery on an explicit mismatch and accepts a missing group. CloudEvent decoding discards the outer form. A nested CloudEvent may retain a previous delivery's group.
 
 Explicit `resubscribe` uses the original endpoint, callback URL and complete topic/mode set. The caller must know the registration has been lost. A heartbeat can succeed after a restart even when no subscription exists. If a recovery request definitively failed before applying the change, `NeedsResubscribe` permits another explicit recovery attempt. An uncertain outcome requires cleanup. Only confirmed batches receive heartbeats.
 
@@ -259,7 +261,9 @@ can retry a failed unregister. Shutdown and close block new subscriptions.
 
 ## TCP connection lifecycle
 
-The socket driver numbers consumer pushes in receive order within each generation. `TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
+The socket driver numbers consumer pushes in receive order within each generation. Once consumer shutdown cancels `stop_reconnect`, the driver skips new pushes before numbering or queueing them. This keeps the inbox from overflowing while the active handler finishes. Control frames and writes still use the original socket.
+
+`TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
 
 Runtime retains the first subscription for a topic. The first subscription also determines delivery for other sessions in the same group. Changing modes requires every session to leave the topic. The consumer handles exact repeats and empty `unsubscribe_all` calls locally only when the current generation is ready. On reconnect LISTEN precedes the first SUBSCRIBE so Runtime can select the session before it starts consuming the topic. User subscription mutations cannot run on a socket that has completed only HELLO. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation. `Error::TcpReplay` records `TcpReplayOperation::Subscribe { topic }` or `TcpReplayOperation::Listen` and a boxed SDK error. When both the driver and the connection fail, `Error::Cleanup` preserves both results.
 
@@ -317,6 +321,6 @@ Broadcasts use a driver completion channel to await `Framed::send`, including it
 
 Each socket tracks one heartbeat by sequence number. Its control timeout starts after the write. A matched success clears the missed count. A matched rejection or two consecutive timeouts retire the socket. Late or unrelated responses are ignored. If reconnect is disabled or exhausted, `join()` reports the original heartbeat failure.
 
-If connect or HELLO fails on the last retry, `Error::TcpReconnect` retains that error as its source unless an earlier delivery or heartbeat failure takes precedence. The SDK uses `Error::TcpReplay` for a rejected or timed-out LISTEN or SUBSCRIBE after HELLO.
+On the last socket, `IoExitReason::IoError` carries the original I/O, framing or write timeout error into `join()`. A queued write also reports the error to its sender, preserving the OS code when available. The supervisor discards this socket error when starting another attempt. If connect or HELLO fails on the last retry, `Error::TcpReconnect` retains that error as its source. Earlier delivery or heartbeat failures take precedence in both cases. The SDK uses `Error::TcpReplay` for a rejected or timed-out LISTEN or SUBSCRIBE after HELLO.
 
 The driver checks socket cancellation before each iteration. It polls the outbound queue, incoming frames, pending cancellations and heartbeat fairly so a continuous stream of writes cannot monopolize the loop.

@@ -293,6 +293,9 @@ impl WebhookRegistration {
     /// A permanent rejection, such as an ACL failure, ends the task and returns
     /// the underlying error. Call [`Self::close`] to unregister the tracked batch.
     ///
+    /// Only the first completed `join()`, including the one inside [`Self::close`],
+    /// receives the task result. Other concurrent or later `join()` calls return
+    /// `Ok(())` even if the heartbeat failed.
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the registration to abort its task.
     pub async fn join(&self) -> Result<()> {
@@ -322,6 +325,10 @@ impl WebhookRegistration {
     /// Cleanup includes an unconfirmed batch. Failed removals can be retried
     /// with another `close()`. A delayed registration can still arrive after
     /// a successful removal.
+    ///
+    /// This calls [`Self::join`] and reports any heartbeat failure still pending.
+    /// Cancelling the wait leaves the task result available. After a completed
+    /// join, `close()` reports only the outcome of this cleanup attempt.
     pub async fn close(&self) -> Result<()> {
         let unregister_result = self.stop_and_unregister().await;
         let join_result = self.join().await;
@@ -1066,13 +1073,13 @@ mod tests {
                 assert_eq!(items[0].topic, "orders");
                 assert_eq!(items[0].url, url);
             }
+            let joined = failed.join().await;
+            let result = crate::combine_cleanup_results(joined, failed.close().await);
             assert!(matches!(
-                failed.join().await,
-                Err(Error::Server { code: 22, .. })
-            ));
-            assert!(matches!(
-                failed.close().await,
-                Err(Error::Server { code: 20, .. })
+                result,
+                Err(Error::Cleanup { operation, shutdown })
+                    if matches!(*operation, Error::Server { code: 22, .. })
+                    && matches!(*shutdown, Error::Server { code: 20, .. })
             ));
             failed.close().await.unwrap();
             for _ in 0..2 {

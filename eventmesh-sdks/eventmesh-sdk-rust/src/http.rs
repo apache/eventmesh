@@ -246,6 +246,9 @@ impl HttpConsumer {
     /// A permanent heartbeat rejection stops the server and reports the
     /// original error here. Call [`Self::close`] to unregister remotely.
     ///
+    /// Only the first completed `join()`, including the one inside [`Self::close`],
+    /// receives the task results. Other concurrent or later `join()` calls return
+    /// `Ok(())` even if the server or heartbeat failed.
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
     pub async fn join(&self) -> Result<()> {
@@ -264,6 +267,10 @@ impl HttpConsumer {
     ///
     /// Subscription changes are rejected once closing begins. Failed remote
     /// unregisters remain tracked and can be retried by calling `close` again.
+    ///
+    /// This calls [`Self::join`] and reports any server or heartbeat failure still
+    /// pending. Cancelling the wait leaves the task results available. After a
+    /// completed join, `close()` reports only the outcome of this cleanup attempt.
     pub async fn close(&self) -> Result<()> {
         let unregister_result = self.registration.stop_and_unregister().await;
         self.shutdown();

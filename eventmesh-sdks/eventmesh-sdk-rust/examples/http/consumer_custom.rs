@@ -59,7 +59,7 @@ async fn main() -> eventmesh::Result<()> {
     let config = HttpConfig::new(endpoint)
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
-    let registration = client.webhook_registration("test-consumerGroup", webhook_url)?;
+    let registration = client.webhook_registration("rust-sdk-http-custom", webhook_url)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut server = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -75,7 +75,7 @@ async fn main() -> eventmesh::Result<()> {
         signal = tokio::signal::ctrl_c() => signal.map_err(Error::from),
         result = async {
             registration
-                .subscribe_all([Subscription::new("test-topic-rust-sdk")])
+                .subscribe_all([Subscription::new("rust-sdk-http-events")])
                 .await?;
             registration.join().await
         } => result,

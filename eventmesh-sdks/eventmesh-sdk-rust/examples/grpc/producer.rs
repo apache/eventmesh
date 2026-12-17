@@ -24,10 +24,10 @@ use eventmesh::{
 async fn main() -> eventmesh::Result<()> {
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let producer = GrpcProducer::new(channel, "test-producerGroup")?;
+    let producer = GrpcProducer::new(channel, "rust-sdk-grpc-producer")?;
     let receipt = producer
         .publish(EventMeshMessage::new(
-            "test-topic-rust-sdk",
+            "rust-sdk-grpc-events",
             "hello from rust",
         )?)
         .await?;

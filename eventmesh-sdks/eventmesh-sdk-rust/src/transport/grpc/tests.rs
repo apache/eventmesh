@@ -1650,10 +1650,26 @@ async fn webhook_repeated_replay_request_stops_heartbeat() {
     advance_heartbeat(30).await;
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Server { code: 30, .. })));
-    consumer.close().await.unwrap();
+    let result = crate::combine_cleanup_results(result, consumer.close().await);
+    assert!(matches!(result, Err(Error::Server { code: 30, .. })));
     for method in ["heartbeat", "unsubscribe"] {
         assert_eq!(requests.try_recv().unwrap().0, method);
     }
+}
+
+#[tokio::test]
+async fn webhook_close_consumes_an_unobserved_heartbeat_failure_once() {
+    let (consumer, mut requests) = registered_webhook([Code("0"), Code("17"), Code("0")]).await;
+    advance_heartbeat(10).await;
+    expect_webhook_request(&mut requests, "heartbeat", &[Subscription::new("orders")]).await;
+    assert!(matches!(
+        consumer.close().await,
+        Err(Error::Server { code: 17, .. })
+    ));
+    expect_webhook_request(&mut requests, "unsubscribe", &[Subscription::new("orders")]).await;
+    consumer.join().await.unwrap();
+    consumer.close().await.unwrap();
+    assert!(requests.try_recv().is_err());
 }
 
 #[tokio::test]

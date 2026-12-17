@@ -235,7 +235,8 @@ impl TcpConsumer {
 
     /// Stop reconnecting and signal the receive-loop driver to stop.
     ///
-    /// Queued deliveries are discarded. Call [`Self::drain`] first to finish them.
+    /// Queued deliveries and new pushes are discarded without an ACK.
+    /// Call [`Self::drain`] first to finish queued work.
     /// An active handler can finish. The driver waits up to one control
     /// timeout for its reply and ACK to flush locally on the original socket.
     /// [`Self::join`] reports a failure to finish that delivery.
@@ -250,6 +251,8 @@ impl TcpConsumer {
     /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
     /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
     /// preserves the last error unless a delivery or heartbeat failure takes precedence.
+    /// If an established socket fails with no retries left, this returns the original
+    /// I/O, frame decoding or write timeout error under the same precedence rule.
     /// If reconnect is disabled or exhausted, this returns the original
     /// [`Error::Server`] for a rejected push or the decoding error for a
     /// malformed push. A delivery with no matching handler returns
@@ -266,6 +269,9 @@ impl TcpConsumer {
     /// A rejected heartbeat or two consecutive missing heartbeat responses
     /// trigger recovery. If recovery is disabled or exhausted, this returns
     /// [`Error::Server`] or [`Error::Timeout`] respectively.
+    ///
+    /// Only the first completed `join()` receives the terminal result. Other
+    /// concurrent or later calls return `Ok(())` even if the consumer failed.
     /// Cancelling this wait preserves task ownership and pending failures.
     /// Call `join()` again to finish waiting, or drop the consumer to abort.
     pub async fn join(&self) -> Result<()> {

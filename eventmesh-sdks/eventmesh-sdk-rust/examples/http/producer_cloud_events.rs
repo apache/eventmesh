@@ -27,7 +27,7 @@ async fn main() -> eventmesh::Result<()> {
         .id("rust-http-example-1")
         .source("urn:eventmesh:rust-http-example")
         .ty("com.example.created")
-        .subject("test-topic-rust-sdk")
+        .subject("rust-sdk-http-events")
         .data("application/json", serde_json::json!({"message": "hello"}))
         .build()
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
@@ -37,7 +37,7 @@ async fn main() -> eventmesh::Result<()> {
             // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh")),
     )?
-    .producer("test-producerGroup")?;
+    .producer("rust-sdk-http-producer")?;
 
     println!("published: {:?}", producer.publish(event).await?);
     Ok(())

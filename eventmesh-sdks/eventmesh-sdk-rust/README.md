@@ -93,6 +93,18 @@ See the runnable transport-specific consumer programs in [examples/README.md](ex
 | HTTP | `HttpClient` | `consumer` binds and runs an axum callback server; `webhook_registration` supports application-owned endpoints | publish, weighted endpoint selection |
 | TCP | `TcpClient` | `TcpConsumer` dispatches by frame command | broadcast, request/reply, automatic reconnect |
 
+### Changing transports with a backlog
+
+Runtime 1.12.0 uses the stored `protocoldesc` to convert a message for delivery. A successful publish does not guarantee that a consumer on another transport can read it. The table covers direct delivery of native messages and CloudEvents that meet the destination's [payload requirements](#message-types-and-metadata). The two webhook columns refer to the protocol used to register the callback.
+
+| Published via | HTTP webhook | gRPC stream | gRPC webhook | TCP consumer |
+| --- | --- | --- | --- | --- |
+| HTTP (`http`) | Both | Unsupported | Unsupported | Unsupported |
+| gRPC (`grpc-cloud-event`) | Unsupported | Both | Native only | Unsupported |
+| TCP (`tcp`) | Unsupported | Unsupported | Unsupported | Both |
+
+For example, Runtime can fail to convert TCP records before a gRPC stream receives them. Keep a TCP reader for the old topic until the backlog, retries and dead letters are handled. To move records, [republish through the destination transport](tests/e2e/tcp_subscribe.rs) to a new topic, preserve stable business IDs and verify them at the new consumer. Test both directions before switching or rolling back.
+
 ### HTTP publishing
 
 Runtime responses must contain an integer `retCode` in the signed 32-bit range. Invalid JSON returns `Error::Codec`. A valid JSON response with an invalid envelope or status returns `Error::Protocol`. An explicit nonzero status returns `Error::Server`.
@@ -133,7 +145,9 @@ Register all topics in one batch. The same operations apply to `HttpConsumer` an
 - If a registration or removal times out, is cancelled in flight, or receives an ambiguous response, the handle keeps the batch and pauses heartbeats. Registration attempts return `Error::Unsupported` until cleanup. Retry `unsubscribe_all().await` or call `close().await`. The Runtime may still process a delayed registration after acknowledging the removal.
 - Call `close().await` on each handle to unregister and stop local tasks, including after a failed registration attempt. Retry failed unregisters with another `close()`.
 
-A managed consumer accepts callbacks for the requested topics as soon as registration starts. Before invoking the handler it returns RETRY for an unsubscribed topic, a mismatch between the form topic and CloudEvent subject, or an explicit `extFields.rsp0group` in the callback form that differs from the registered group. A missing group is accepted for compatibility. The group check is a routing check and provides no authentication. Applications using a standalone `WebhookServer` manage their own topic and group routing.
+A managed consumer accepts callbacks for the requested topics as soon as registration starts. Before invoking the handler it returns RETRY for an unsubscribed topic, a mismatch between the form topic and CloudEvent subject, or an explicit `extFields.rsp0group` in the callback form that differs from the registered group. A missing group is accepted for compatibility. The group check is a routing check and provides no authentication.
+
+Give each standalone `WebhookServer` registration a dedicated URL. The server skips these checks and passes only `Message` to the handler. For CloudEvents the outer form's topic and group are lost, and the event's own `rsp0group` can refer to a previous delivery. For automatic checks use `HttpClient::consumer`. To implement your own checks, host the endpoint, call `parse_push_body` and inspect `push.topic` and `rsp0group` in the JSON string `push.extfields` before calling `push.to_message(&headers)`.
 
 If registration fails, the SDK cancels pending handlers before cleanup and returns RETRY where the connection allows it. Successful unsubscribe lets already dispatched handlers finish.
 
@@ -181,7 +195,7 @@ Coordinate delivery types across Java and Rust consumers in the same group. Runt
 
 You can also drain while subscribed. A drain leaves the consumer running and imposes no handler timeout. Cancelling the wait leaves delivery running. Never await it from the same consumer's handler. An unready socket, shutdown or disconnect before the snapshot finishes returns `Error::ChannelClosed`. If the socket has already been replaced between unsubscribe and drain, the new drain covers only the replacement. Runtime can still send late pushes.
 
-TCP consumer `shutdown()` discards queued work, interrupts reconnect backoff and stops any in-progress reconnect handshake. The consumer lets an in-flight handler finish and waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
+TCP consumer `shutdown()` discards queued work and ignores new pushes without ACKs. It interrupts reconnect backoff and stops any in-progress reconnect handshake. The consumer lets an in-flight handler finish and waits for the reply (if any) and ACK to be written to the original socket. Both writes share the control timeout. A failure during shutdown surfaces through `join()`. Successful local writes do not establish remote receipt. On an idle socket the driver allows up to 100 ms (or the shorter control timeout) to write GOODBYE during shutdown. It does not wait for a GOODBYE response.
 
 TCP consumers and publisher push handlers treat unwinding handler panics and returned errors alike: they log the failure, send no reply or ACK for that delivery, and close its failed session. With reconnect enabled, they reconnect using the configured backoff and retry limit. Consumers re-issue LISTEN and restore confirmed subscriptions. Every delivery is bound to its socket generation. Buffered old deliveries and results of handlers that outlive that socket cannot send ACKs or replies on a replacement session; late failures also leave a healthy replacement session intact. Disabled or exhausted reconnect stops the role; a rejected subscription replay or LISTEN stops the consumer. `TcpProducer::join()` reports terminal socket/handler failures, including after `shutdown()`. Redelivery depends on the Runtime and storage backend, including subscription mode, available sessions, and TTL. The SDK does not restore handler-owned state after a panic, and `panic = "abort"` cannot be caught.
 
@@ -191,7 +205,11 @@ TCP consumers and publisher push handlers treat unwinding handler panics and ret
 
 Keep the returned handle alive for as long as the role should run. The compiler warns if you discard a consumer, webhook registration, webhook server or TCP producer immediately after creation.
 
-All consumers and `TcpProducer` use the same local lifecycle contract. `shutdown()` only signals background work to stop, while `join().await` waits for it and reports task or transport failures. Cancelling a `join()` wait preserves task ownership and pending failures: call `join()` again to finish waiting, or drop the consumer to abort its tasks. Managed HTTP consumers and both HTTP and gRPC webhook registrations additionally provide `close().await`, which drains a submitted heartbeat, stops further scheduling, attempts remote cleanup, and joins local work. Retry failed unregisters with another `close()`. After shutdown, only explicit removal of an unconfirmed gRPC webhook remains available. Use `combine_cleanup_results(result, handle.close().await)` to retain both failures as `Error::Cleanup` if an operation and its cleanup both fail.
+All consumers and `TcpProducer` use the same local lifecycle contract. `shutdown()` signals background work to stop. `join().await` waits for it and reports task or transport failures. Cancelling the wait keeps pending results available for another `join()`. Dropping the handle aborts unfinished tasks.
+
+**Choose one task to collect the result.** Only the first completed `join()` receives the terminal result, including a join inside `close()`. Other concurrent or later joins return `Ok(())` even if that first call reported a failure.
+
+Managed HTTP consumers and both HTTP and gRPC webhook registrations provide `close().await`, which drains a submitted heartbeat, stops further scheduling, attempts remote cleanup and joins local work. After a completed `join()`, `close()` reports only its cleanup result. Preserve the earlier result with `combine_cleanup_results(result, handle.close().await)`. Retry failed unregisters with another `close()`. Remove any remaining unconfirmed gRPC webhook registrations explicitly with `unsubscribe`.
 
 ### gRPC streams and webhooks
 
@@ -250,9 +268,7 @@ Before forwarding or replying with mislabeled plain text, use `cloudevents::Attr
 
 **gRPC CloudEvents cannot be decoded from webhook callbacks.** The Runtime sends the data without the required event attributes. The webhook decoder returns `Error::Unsupported` before the business handler runs. Use `GrpcStreamConsumer` to receive the full event. Native gRPC webhooks and HTTP-published CloudEvents delivered to HTTP webhooks remain supported.
 
-**HTTP publish → gRPC stream is also unsupported.** Both native messages and CloudEvents can receive a successful HTTP receipt and fail during conversion for the stream. Use an HTTP webhook for HTTP-origin events or publish via gRPC for stream delivery.
-
-The native HTTP → TCP conversion can also fail when the stored message retains `protocoldesc=http`. For a protocol migration, verify backlog delivery first. An application can consume on the original transport and republish to a new topic with a stable business ID.
+Publish via gRPC for stream delivery. For HTTP or TCP topics, see [Changing transports with a backlog](#changing-transports-with-a-backlog).
 
 ### gRPC publishing
 
@@ -352,7 +368,7 @@ Match `eventmesh::Error` by variant and use `..` to ignore diagnostic fields. Th
 
 - `Error::Grpc { code: 14, .. }` indicates gRPC UNAVAILABLE. `Error::GrpcTransport(_)` reports a channel failure. `Error::Server` carries a separate EventMesh error code whose meaning depends on the protocol and operation.
 - `Error::Http { status: 503, .. }` identifies a response. A request that fails before receiving a response yields `Error::HttpTransport(_)`. SDK timeouts use `Error::Timeout(duration)`.
-- `Error::TcpReconnect { attempts, source }` reports the last connect or HELLO failure when retries run out. A retained delivery or heartbeat error takes precedence.
+- If an established TCP socket fails with no retries left, `join()` preserves the original I/O, frame decoding or write timeout error. A final connect or HELLO failure yields `Error::TcpReconnect { attempts, source }`. A retained delivery or heartbeat error takes precedence in both cases.
 - `Error::TcpReplay { operation, source }` retains the underlying SDK error, so a caller can match `source.as_ref()` against `Error::Server { code, .. }` or `Error::Timeout(_)`.
 
 Use `.map_err(eventmesh::Error::handler)?` to retain an application error as the source of `Error::Handler`. For delivery logs, prefer `message.kind()`. `Message` and `PushMessageRequestBody` omit payloads and extension values from `Debug`. Avoid logging the underlying CloudEvent or callback body directly.

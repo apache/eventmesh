@@ -28,10 +28,10 @@ async fn main() -> eventmesh::Result<()> {
             // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh")),
     )?;
-    let producer = client.producer("test-producerGroup")?;
+    let producer = client.producer("rust-sdk-http-producer")?;
     let receipt = producer
         .publish(EventMeshMessage::new(
-            "test-topic-rust-sdk",
+            "rust-sdk-http-events",
             "hello from rust",
         )?)
         .await?;

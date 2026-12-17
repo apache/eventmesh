@@ -1062,6 +1062,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_flush_reports_the_socket_error_to_both_sender_and_supervisor() {
+        use super::dispatcher::RpcDispatcher;
+        use super::driver::{IoExitReason, SocketDriver};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+        socket.shutdown().await.unwrap();
+
+        let (connection, _) = blocked_test_connection();
+        let (outbound, outbound_rx) = mpsc::channel(1);
+        let (_cancel, pending_cancel_rx) = mpsc::unbounded_channel();
+        let (command, completion) = queued_broadcast();
+        outbound.try_send(command).unwrap();
+        let driver = SocketDriver {
+            framed: Framed::new(socket, TcpCodec::new()),
+            generation: 0,
+            cancel: CancellationToken::new(),
+            shutdown: &connection.cancel,
+            stop_reconnect: &connection.stop_reconnect,
+            state: &connection.state,
+            config: &TcpConfig::new(Endpoint::new("127.0.0.1", addr.port()).unwrap()),
+            channels: &mut DriverChannels {
+                outbound_rx,
+                pending_cancel_rx,
+                inbound_tx: mpsc::channel(1).0,
+            },
+            dispatcher: &mut RpcDispatcher::new(),
+            is_producer: true,
+        };
+        let IoExitReason::IoError(Error::Io(original)) = driver.run().await else {
+            panic!("driver lost the I/O error");
+        };
+        let Err(Error::Io(reported)) = completion.await.unwrap() else {
+            panic!("sender lost the I/O error");
+        };
+        assert_eq!(reported.kind(), original.kind());
+        assert_eq!(reported.raw_os_error(), original.raw_os_error());
+    }
+
+    #[tokio::test]
     async fn ready_ack_and_heartbeat_make_progress_with_a_full_write_queue() {
         use super::dispatcher::RpcDispatcher;
         use super::driver::{IoExitReason, SocketDriver};
@@ -1091,6 +1135,7 @@ mod tests {
             generation: 0,
             cancel: CancellationToken::new(),
             shutdown: &connection.cancel,
+            stop_reconnect: &connection.stop_reconnect,
             state: &connection.state,
             config: &config,
             channels: &mut channels,
@@ -1506,6 +1551,33 @@ mod tests {
             .await
             .unwrap();
         socket
+    }
+
+    #[tokio::test]
+    async fn producer_join_preserves_frame_errors_after_hello() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn join_after(frame: &[u8]) -> Error {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = TcpConfig::new(Endpoint::new("127.0.0.1", addr.port()).unwrap())
+                .with_reconnect(ReconnectPolicy::default().with_max_retries(0));
+            let client = crate::TcpClient::new(config).unwrap();
+            let (producer, mut peer) = tokio::join!(client.producer("g"), accept_hello(&listener));
+            peer.get_mut().write_all(frame).await.unwrap();
+            peer.get_mut().shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), producer.unwrap().join())
+                .await
+                .expect("a bad frame must stop the connection")
+                .unwrap_err()
+        }
+
+        // A complete frame with a one-byte, invalid JSON header.
+        let frame = b"EventMesh0000\0\0\0\x0e\0\0\0\x01{";
+        assert!(matches!(join_after(frame).await, Error::Codec(error) if error.is_eof()));
+        // EOF before the header is an I/O failure from the framed stream.
+        let truncated = &frame[..frame.len() - 1];
+        assert!(matches!(join_after(truncated).await, Error::Io(_)));
     }
 
     #[tokio::test]

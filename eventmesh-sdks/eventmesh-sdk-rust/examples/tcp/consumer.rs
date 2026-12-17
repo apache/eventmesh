@@ -35,9 +35,11 @@ impl NotificationHandler for PrintHandler {
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let consumer = client.consumer("test-consumerGroup", PrintHandler).await?;
+    let consumer = client
+        .consumer("rust-sdk-tcp-consumer", PrintHandler)
+        .await?;
     consumer
-        .subscribe(Subscription::new("test-topic-rust-sdk"))
+        .subscribe(Subscription::new("rust-sdk-tcp-events"))
         .await?;
     let result = tokio::select! {
         result = consumer.join() => return result,

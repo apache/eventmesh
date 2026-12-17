@@ -304,6 +304,8 @@ impl GrpcStreamConsumer {
     /// precedence over a late rejection or timeout. This does not bound
     /// handler time or confirm broker delivery.
     ///
+    /// Only the first completed `join()` receives the terminal result. Other
+    /// concurrent or later calls return `Ok(())` even if the stream failed.
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
     pub async fn join(&self) -> Result<()> {
@@ -449,6 +451,10 @@ impl GrpcWebhookConsumer {
     /// reports registrations whose original request may have taken effect.
     /// They are not removed automatically. Use [`unsubscribe`](Self::unsubscribe)
     /// with the original parameters to attempt explicit cleanup.
+    ///
+    /// This calls [`Self::join`] and reports any heartbeat failure still pending.
+    /// Cancelling the wait leaves the task result available. After a completed
+    /// join, `close()` reports only the outcome of this cleanup attempt.
     pub async fn close(&self) -> Result<()> {
         let unregister = self.subscriptions.close().await;
         combine_cleanup_results(unregister, self.join().await)
@@ -468,6 +474,9 @@ impl GrpcWebhookConsumer {
     /// with code 30. Verify group ownership before cleaning up with [`Self::close`].
     /// Transient transport failures and timeouts retry on the next tick.
     ///
+    /// Only the first completed `join()`, including the one inside [`Self::close`],
+    /// receives the task result. Other concurrent or later `join()` calls return
+    /// `Ok(())` even if the heartbeat failed.
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
     pub async fn join(&self) -> Result<()> {
@@ -974,6 +983,20 @@ mod tests {
                 if matches!(*operation, Error::Server { code: 20, .. })
                 && matches!(*shutdown, Error::Timeout(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_stream_joins_report_a_terminal_failure_only_once() {
+        let consumer = consumer_with_tasks(
+            tokio::spawn(async { Err(Error::Timeout(Duration::from_secs(1))) }),
+            tokio::spawn(async { Ok(()) }),
+        );
+        let results = tokio::join!(consumer.join(), consumer.join());
+        assert!(matches!(
+            results,
+            (Err(Error::Timeout(_)), Ok(())) | (Ok(()), Err(Error::Timeout(_)))
+        ));
+        consumer.join().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

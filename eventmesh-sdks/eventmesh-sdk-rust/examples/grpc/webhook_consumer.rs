@@ -21,7 +21,7 @@ use eventmesh::{
     GrpcChannel, GrpcWebhookConsumer, Subscription,
 };
 
-const TOPIC: &str = "test-topic-rust-sdk";
+const TOPIC: &str = "rust-sdk-grpc-events";
 const DEFAULT_WEBHOOK_URL: &str = "http://host.docker.internal:8080/eventmesh/callback";
 
 #[tokio::main]
@@ -32,7 +32,7 @@ async fn main() -> eventmesh::Result<()> {
         std::env::var("EVENTMESH_WEBHOOK_URL").unwrap_or_else(|_| DEFAULT_WEBHOOK_URL.to_owned());
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let consumer = GrpcWebhookConsumer::new(channel, "test-consumerGroup")?;
+    let consumer = GrpcWebhookConsumer::new(channel, "rust-sdk-grpc-webhook")?;
 
     let result: eventmesh::Result<()> = async {
         consumer

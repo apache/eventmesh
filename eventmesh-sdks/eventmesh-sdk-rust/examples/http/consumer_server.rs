@@ -35,12 +35,12 @@ async fn main() -> eventmesh::Result<()> {
     )?;
     let consumer = client
         .consumer(
-            "test-consumerGroup",
+            "rust-sdk-http-managed",
             WebhookOptions::new("0.0.0.0:8080".parse().unwrap())
                 // Allow up to 4 MiB for the whole percent-encoded form.
                 .with_max_body_bytes(4 * 1024 * 1024)
                 .with_advertise_url("http://host.docker.internal:8080/eventmesh/callback"),
-            [Subscription::new("test-topic-rust-sdk")],
+            [Subscription::new("rust-sdk-http-events")],
             |message: Message| async move {
                 println!("received {:?}", message.kind());
                 Ok(())

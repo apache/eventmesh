@@ -22,8 +22,8 @@ use std::time::Duration;
 use eventmesh::EventMeshMessage;
 
 use crate::harness::{
-    ensure_topic, serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic,
-    wait_for_tcp_topic_listener,
+    ensure_topic, grpc_producer, serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic,
+    wait_for_tcp_topic_listener, warm_topic,
 };
 use crate::require_runtime;
 
@@ -32,7 +32,7 @@ async fn receive(
 ) -> EventMeshMessage {
     tokio::time::timeout(Duration::from_secs(10), receiver.recv())
         .await
-        .expect("timed out waiting for TCP delivery")
+        .expect("timed out waiting for delivery")
         .expect("handler channel closed")
 }
 
@@ -47,7 +47,12 @@ async fn tcp_subscribe_and_receive() {
     wait_for_tcp_topic_listener(&topic, true).await;
 
     producer
-        .publish(EventMeshMessage::new(&topic, "delivered-via-tcp").unwrap())
+        .publish(
+            EventMeshMessage::new(&topic, "delivered-via-tcp")
+                .unwrap()
+                .with_biz_seq_no("order-42")
+                .with_unique_id("created-42"),
+        )
         .await
         .expect("TCP publish");
     let received = receive(&mut receiver).await;
@@ -58,6 +63,24 @@ async fn tcp_subscribe_and_receive() {
     producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
+
+    // Migrate a TCP record through the application. Runtime uses the stored
+    // protocol descriptor when converting a record for direct delivery.
+    let destination = unique_topic("grpc-from-tcp");
+    ensure_topic(&destination).await;
+    let (stream, mut forwarded) = warm_topic(&destination).await;
+    grpc_producer()
+        .await
+        .publish(received.retarget(&destination).unwrap())
+        .await
+        .expect("republish the TCP delivery over gRPC");
+    let migrated = receive(&mut forwarded).await;
+    assert_eq!(migrated.topic(), destination);
+    assert_eq!(migrated.content(), "delivered-via-tcp");
+    assert_eq!(migrated.biz_seq_no(), Some("order-42"));
+    assert_eq!(migrated.unique_id(), Some("created-42"));
+    stream.shutdown();
+    stream.join().await.expect("join gRPC consumer");
 }
 
 #[tokio::test(flavor = "multi_thread")]

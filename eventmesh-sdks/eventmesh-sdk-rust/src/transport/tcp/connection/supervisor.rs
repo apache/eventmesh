@@ -114,7 +114,7 @@ fn on_socket_exit(
     max_retries: usize,
     stopping: bool,
 ) -> ExitDecision {
-    let heartbeat = match reason {
+    let (heartbeat, socket_error) = match reason {
         IoExitReason::Terminal(error) => return ExitDecision::Stop(Err(error)),
         IoExitReason::AllSendersDropped => return ExitDecision::Stop(Ok(())),
         // Only an interrupted socket is a clean stop. EOF or I/O failure on
@@ -122,11 +122,11 @@ fn on_socket_exit(
         IoExitReason::Cancelled if stopping && delivery.is_none() => {
             return ExitDecision::Stop(Ok(()));
         }
-        IoExitReason::HeartbeatFailed(error) => Some(error),
-        IoExitReason::Cancelled
-        | IoExitReason::IoError
-        | IoExitReason::ServerClosed
-        | IoExitReason::SlowConsumer => None,
+        IoExitReason::HeartbeatFailed(error) => (Some(error), None),
+        IoExitReason::IoError(error) => (None, Some(error)),
+        IoExitReason::Cancelled | IoExitReason::ServerClosed | IoExitReason::SlowConsumer => {
+            (None, None)
+        }
     };
     let failure = match delivery {
         Some(error) if max_retries == 0 => {
@@ -145,7 +145,9 @@ fn on_socket_exit(
             ExitDecision::Reconnect(failure)
         };
     }
-    let error = failure.unwrap_or_else(|| {
+    // Only the last socket's I/O error matters. Retaining an earlier one
+    // across retries would mask the final connect or HELLO failure.
+    let error = failure.or(socket_error).unwrap_or_else(|| {
         if max_retries == 0 {
             Error::ChannelClosed("TCP session ended with reconnect disabled".into())
         } else {
@@ -220,6 +222,7 @@ impl ConnectionSupervisor {
                 generation,
                 cancel: socket_cancel,
                 shutdown: &self.cancel,
+                stop_reconnect: &self.stop_reconnect,
                 state: &self.state,
                 config: &self.config,
                 channels: &mut self.channels,
@@ -332,6 +335,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_terminal_write_timeout_reaches_join() {
+        let timeout = std::time::Duration::from_secs(2);
+        let exit = |attempt, retries| {
+            on_socket_exit(
+                IoExitReason::IoError(Error::Timeout(timeout)),
+                None,
+                None,
+                attempt,
+                retries,
+                false,
+            )
+        };
+        assert!(matches!(exit(0, 1), ExitDecision::Reconnect(None)));
+        for retries in [0, 1] {
+            assert!(matches!(
+                exit(retries, retries),
+                ExitDecision::Stop(Err(Error::Timeout(duration))) if duration == timeout
+            ));
+        }
+    }
+
+    #[test]
     fn shutdown_distinguishes_terminal_delivery_failures_from_interrupted_recovery() {
         let failed = || {
             Some(DeliveryFailure::Processing(Error::handler(
@@ -359,7 +384,7 @@ mod tests {
         ));
         for reason in [
             IoExitReason::ServerClosed,
-            IoExitReason::IoError,
+            IoExitReason::IoError(Error::Io(std::io::Error::other("connection lost"))),
             IoExitReason::SlowConsumer,
         ] {
             assert!(matches!(

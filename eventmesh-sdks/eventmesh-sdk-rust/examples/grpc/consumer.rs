@@ -37,8 +37,8 @@ async fn main() -> eventmesh::Result<()> {
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let consumer = GrpcStreamConsumer::open(
         channel,
-        GrpcConsumerOptions::new("test-consumerGroup"),
-        [Subscription::new("test-topic-rust-sdk")],
+        GrpcConsumerOptions::new("rust-sdk-grpc-stream"),
+        [Subscription::new("rust-sdk-grpc-events")],
         PrintHandler,
     )
     .await?;

@@ -27,14 +27,14 @@ async fn main() -> eventmesh::Result<()> {
         .id("rust-example-1")
         .source("urn:eventmesh:rust-example")
         .ty("com.example.created")
-        .subject("test-topic-rust-sdk")
+        .subject("rust-sdk-grpc-events")
         .data("application/json", serde_json::json!({"message": "hello"}))
         .build()
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
 
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let producer = GrpcProducer::new(channel, "test-producerGroup")?;
+    let producer = GrpcProducer::new(channel, "rust-sdk-grpc-producer")?;
     println!("published: {:?}", producer.publish(event).await?);
     Ok(())
 }

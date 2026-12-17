@@ -23,10 +23,10 @@ use eventmesh::{
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let producer = client.producer("test-producerGroup").await?;
+    let producer = client.producer("rust-sdk-tcp-producer").await?;
     let receipt = producer
         .publish(EventMeshMessage::new(
-            "test-topic-rust-sdk",
+            "rust-sdk-tcp-events",
             "hello from rust",
         )?)
         .await?;

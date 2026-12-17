@@ -40,11 +40,27 @@ use super::InboundPackage;
 pub(super) enum IoExitReason {
     Cancelled,
     AllSendersDropped,
-    IoError,
+    IoError(Error),
     ServerClosed,
     SlowConsumer,
     HeartbeatFailed(Error),
     Terminal(Error),
+}
+
+impl IoExitReason {
+    /// A queued frame is already encoded. Its sender can observe a write
+    /// timeout or socket error as well as join(), which keeps the original.
+    fn flush_error(&self) -> Error {
+        match self {
+            Self::IoError(Error::Timeout(timeout)) => Error::Timeout(*timeout),
+            Self::IoError(Error::Io(error)) => Error::Io(match error.raw_os_error() {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::new(error.kind(), error.to_string()),
+            }),
+            Self::IoError(error) => Error::Tcp(error.to_string()),
+            _ => Error::ChannelClosed("TCP socket write cancelled".into()),
+        }
+    }
 }
 
 /// The supervisor retains these channels across socket generations.
@@ -61,6 +77,7 @@ pub(super) struct SocketDriver<'a> {
     pub(super) generation: u64,
     pub(super) cancel: CancellationToken,
     pub(super) shutdown: &'a CancellationToken,
+    pub(super) stop_reconnect: &'a CancellationToken,
     pub(super) state: &'a Mutex<ConnectionState>,
     pub(super) config: &'a TcpConfig,
     pub(super) channels: &'a mut DriverChannels,
@@ -106,8 +123,8 @@ impl SocketDriver<'_> {
                                 Ok(()) => {
                                     let _ = completion_tx.send(Ok(()));
                                 }
-                                Err((reason, error)) => {
-                                    let _ = completion_tx.send(Err(error));
+                                Err(reason) => {
+                                    let _ = completion_tx.send(Err(reason.flush_error()));
                                     return reason;
                                 }
                             }
@@ -116,7 +133,7 @@ impl SocketDriver<'_> {
                             if !self.dispatcher.register(key, response_tx) {
                                 continue;
                             }
-                            if let Err((reason, _)) = self.write_frame(frame).await {
+                            if let Err(reason) = self.write_frame(frame).await {
                                 // Let the supervisor retire the generation before
                                 // it wakes pending RPCs, including a replay.
                                 return reason;
@@ -152,7 +169,7 @@ impl SocketDriver<'_> {
                         }
                         Some(Err(error)) => {
                             warn!(%error, "read error, connection lost");
-                            return IoExitReason::IoError;
+                            return IoExitReason::IoError(error);
                         }
                         None => {
                             info!("connection closed by server");
@@ -164,7 +181,7 @@ impl SocketDriver<'_> {
                 _ = heartbeat.tick(), if heartbeat_seq.is_none() => {
                     let probe = message::heartbeat();
                     heartbeat_seq = probe.header.seq.clone();
-                    if let Err((reason, _)) = self.write_frame(probe).await {
+                    if let Err(reason) = self.write_frame(probe).await {
                         return reason;
                     }
                     match super::deadline_after(timeout) {
@@ -204,17 +221,13 @@ impl SocketDriver<'_> {
                     Some(error) => IoExitReason::Terminal(error),
                     None => {
                         warn!("invalid TCP redirect");
-                        IoExitReason::IoError
+                        IoExitReason::IoError(Error::Tcp("invalid TCP redirect".into()))
                     }
                 });
             }
             Command::ServerGoodbyeRequest => {
                 let response = message::echo_response(Command::ServerGoodbyeResponse, package);
-                return self
-                    .write_frame(response)
-                    .await
-                    .err()
-                    .map(|(reason, _)| reason);
+                return self.write_frame(response).await.err();
             }
             _ => {}
         }
@@ -248,7 +261,7 @@ impl SocketDriver<'_> {
                 // queue, so awaiting a queued ACK here would deadlock.
                 let ack =
                     message::delivery_ack(Command::ResponseToClientAck, package.header.seq.clone());
-                if let Err((reason, _)) = self.write_frame(ack).await {
+                if let Err(reason) = self.write_frame(ack).await {
                     // Retire the socket, but keep the reply we already received.
                     let _ = response_tx.send(Ok(package));
                     return Some(reason);
@@ -278,6 +291,11 @@ impl SocketDriver<'_> {
             0
         } else {
             let mut state = self.state.lock().await;
+            // The consumer stops draining the inbox at shutdown. Let its
+            // active handler flush the reply and ACK on this socket.
+            if self.stop_reconnect.is_cancelled() {
+                return None;
+            }
             state.deliveries.received += 1;
             state.deliveries.received
         };
@@ -301,26 +319,23 @@ impl SocketDriver<'_> {
         }
     }
 
-    async fn write_frame<T>(&mut self, frame: T) -> std::result::Result<(), (IoExitReason, Error)>
+    async fn write_frame<T>(&mut self, frame: T) -> Result<(), IoExitReason>
     where
         TcpCodec: Encoder<T, Error = Error>,
     {
         let timeout = self.config.control_timeout();
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => Err((
-                IoExitReason::Cancelled,
-                Error::ChannelClosed("TCP socket write cancelled".into()),
-            )),
+            _ = self.cancel.cancelled() => Err(IoExitReason::Cancelled),
             result = tokio::time::timeout(timeout, self.framed.send(frame)) => match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => {
                     warn!(%error, "TCP write failed; connection lost");
-                    Err((IoExitReason::IoError, error))
+                    Err(IoExitReason::IoError(error))
                 }
                 Err(_) => {
                     warn!(?timeout, "TCP write timed out; connection lost");
-                    Err((IoExitReason::IoError, Error::Timeout(timeout)))
+                    Err(IoExitReason::IoError(Error::Timeout(timeout)))
                 }
             },
         }
@@ -358,6 +373,7 @@ mod tests {
             generation: 1,
             cancel: cancel.clone(),
             shutdown: &CancellationToken::new(),
+            stop_reconnect: &CancellationToken::new(),
             state: &Mutex::new(ConnectionState {
                 generation: 1,
                 phase: SocketPhase::Ready,
@@ -379,7 +395,7 @@ mod tests {
             body: PackageBody::Text("pong".into()),
         };
         let exit = driver.handle_inbound(reply).await;
-        assert!(matches!(exit, Some(IoExitReason::IoError)));
+        assert!(matches!(exit, Some(IoExitReason::IoError(Error::Io(_)))));
         let received = rx.try_recv().unwrap().unwrap();
         assert!(matches!(received.body, PackageBody::Text(body) if body == "pong"));
     }

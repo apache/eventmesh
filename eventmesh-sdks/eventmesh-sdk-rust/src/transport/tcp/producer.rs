@@ -187,12 +187,17 @@ impl TcpProducer {
         self.conn.shutdown();
     }
 
-    /// Wait for the connection and optional push handler to stop. Cancelling
-    /// this wait preserves any pending failures for the next call to `join()`.
+    /// Wait for the connection and optional push handler to stop.
+    ///
+    /// Only the first completed `join()` receives the terminal result. Other
+    /// concurrent or later calls return `Ok(())` even if the producer failed.
+    /// Cancelling this wait preserves any pending failures for the next `join()`.
     ///
     /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
     /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
     /// preserves the last error unless a delivery or heartbeat failure takes precedence.
+    /// If an established socket fails with no retries left, this returns the original
+    /// I/O, frame decoding or write timeout error under the same precedence rule.
     /// If a pushed response cannot be decoded and reconnect is disabled or
     /// exhausted, this returns the original decoding error. Application
     /// failures wrapped with [`Error::handler`] also retain their source.
