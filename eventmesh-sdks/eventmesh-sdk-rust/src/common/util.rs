@@ -43,20 +43,4 @@ pub(crate) fn generate_business_id() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(any(feature = "grpc", feature = "http-client"))]
-    #[test]
-    fn business_id_is_thirty_digits() {
-        let s = generate_business_id();
-        assert_eq!(s.len(), 30);
-        assert!(s.chars().all(|c| c.is_ascii_digit()));
-    }
-
-    #[test]
-    fn local_ip_returns_something() {
-        let ip = local_ip_v4();
-        assert!(!ip.is_empty());
-    }
-}
+mod tests;

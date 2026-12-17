@@ -171,24 +171,4 @@ impl FromStr for DeliveryType {
 }
 
 #[cfg(all(test, any(feature = "grpc", feature = "http-client", feature = "tcp")))]
-mod tests {
-    use super::{DeliveryMode, DeliveryType, Subscription};
-
-    #[test]
-    fn blank_topics_are_rejected() {
-        assert!(Subscription::new("").validate().is_err());
-        assert!(Subscription::new(" \t").validate().is_err());
-        assert!(Subscription::new("topic").validate().is_ok());
-    }
-
-    #[test]
-    fn subscription_uses_eventmesh_wire_names() {
-        let subscription = Subscription::new("t")
-            .with_delivery_mode(DeliveryMode::Cluster)
-            .with_delivery_type(DeliveryType::Async);
-        let json = serde_json::to_string(&subscription).unwrap();
-        assert_eq!(json, r#"{"topic":"t","mode":"CLUSTERING","type":"ASYNC"}"#);
-        let decoded: Subscription = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, subscription);
-    }
-}
+mod tests;

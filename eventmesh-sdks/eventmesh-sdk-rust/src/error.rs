@@ -258,46 +258,4 @@ impl From<tonic::transport::Error> for Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cleanup_result_preserves_one_or_both_failures() {
-        assert_eq!(combine_cleanup_results(Ok("done"), Ok(())).unwrap(), "done");
-
-        let operation_only: Result<()> =
-            combine_cleanup_results(Err(Error::InvalidArgument("unregister".into())), Ok(()));
-        assert!(matches!(
-            operation_only,
-            Err(Error::InvalidArgument(message)) if message == "unregister"
-        ));
-
-        let shutdown_only =
-            combine_cleanup_results(Ok(()), Err(Error::ChannelClosed("join".into())));
-        assert!(matches!(
-            shutdown_only,
-            Err(Error::ChannelClosed(message)) if message == "join"
-        ));
-
-        let both: Result<()> = combine_cleanup_results(
-            Err(Error::InvalidArgument("unregister".into())),
-            Err(Error::ChannelClosed("join".into())),
-        );
-        match both {
-            Err(Error::Cleanup {
-                operation,
-                shutdown,
-            }) => {
-                assert!(matches!(
-                    *operation,
-                    Error::InvalidArgument(ref message) if message == "unregister"
-                ));
-                assert!(matches!(
-                    *shutdown,
-                    Error::ChannelClosed(ref message) if message == "join"
-                ));
-            }
-            other => panic!("expected combined cleanup error, got {other:?}"),
-        }
-    }
-}
+mod tests;

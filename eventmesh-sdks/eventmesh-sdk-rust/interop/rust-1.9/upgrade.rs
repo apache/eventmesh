@@ -40,7 +40,7 @@ use tokio::{sync::mpsc, time::timeout};
 #[path = "../../tests/e2e/harness.rs"]
 mod harness;
 #[allow(dead_code)]
-#[path = "../../tests/e2e/runtime.rs"]
+#[path = "../../tests/e2e/runtime/mod.rs"]
 mod runtime;
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);

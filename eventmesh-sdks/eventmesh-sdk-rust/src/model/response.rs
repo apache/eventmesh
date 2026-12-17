@@ -84,18 +84,4 @@ impl std::fmt::Display for PublishResponse {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn success_only_when_explicit_zero() {
-        assert!(PublishResponse::new("grpc", Some(0), None, None).is_success());
-        assert!(!PublishResponse::new("grpc", Some(1), None, None).is_success());
-    }
-
-    #[test]
-    fn missing_code_is_not_success() {
-        assert!(!PublishResponse::new("grpc", None, None, None).is_success());
-        assert!(!PublishResponse::default().is_success());
-    }
-}
+mod tests;
