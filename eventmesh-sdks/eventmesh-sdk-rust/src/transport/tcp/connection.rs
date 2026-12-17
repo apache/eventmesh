@@ -142,7 +142,9 @@ pub struct TcpConnection {
     state: Arc<Mutex<ConnectionState>>,
     /// Optional per-producer lock held until the publish response arrives.
     publish_lock: Option<Mutex<()>>,
-    /// Shutdown signal shared with the background task.
+    /// Only an explicit shutdown cancels a producer's submitted operations.
+    shutdown: CancellationToken,
+    /// Background tasks can stop I/O without invalidating delivered results.
     cancel: CancellationToken,
     /// A consumer can stop recovery while draining a delivery on its socket.
     stop_reconnect: CancellationToken,
@@ -181,7 +183,8 @@ impl TcpConnection {
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = InboundQueue::channel(CHANNEL_CAPACITY);
         let (reconnect_tx, reconnect_rx) = watch::channel(0);
-        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.child_token();
         let stop_reconnect = cancel.child_token();
         let state = Arc::new(Mutex::new(ConnectionState {
             generation: 0,
@@ -216,6 +219,7 @@ impl TcpConnection {
             pending_cancel_tx,
             state,
             publish_lock,
+            shutdown,
             cancel,
             stop_reconnect,
             reconnect_enabled,
@@ -322,7 +326,7 @@ impl TcpConnection {
         let _publish_guard = match (&self.publish_lock, response_cmd) {
             (Some(lock), Command::AsyncMessageToServerAck) => Some(tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Err(Self::inactive_error()),
+                _ = self.cancelled() => return Err(Self::inactive_error()),
                 _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout(timeout)),
                 guard = lock.lock() => guard,
             }),
@@ -356,9 +360,15 @@ impl TcpConnection {
         // Wait for the response using the same deadline that bounded queue
         // reservation, so backpressure consumes the caller's timeout budget
         // instead of starting a fresh timer after enqueue.
+        // Once submitted, the dispatcher owns the result. On disconnect it
+        // drops unresolved senders and leaves completed replies available.
+        let cancel = match response_cmd {
+            Command::AsyncMessageToServerAck | Command::ResponseToClient => &self.shutdown,
+            _ => &self.cancel,
+        };
         let response = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => Err(Self::inactive_error()),
+            _ = cancel.cancelled() => Err(Self::inactive_error()),
             _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout(timeout)),
             response = rx => match response {
                 Ok(response) => response,
@@ -486,9 +496,15 @@ impl TcpConnection {
         )
         .await?;
 
+        // A broadcast can have finished flushing before the connection ends.
+        let cancel = if generation.is_none() {
+            &self.shutdown
+        } else {
+            &self.cancel
+        };
         tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => Err(Self::inactive_error()),
+            _ = cancel.cancelled() => Err(Self::inactive_error()),
             _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout(timeout)),
             result = completion_rx => result.map_err(|_| Error::ChannelClosed(
                 "connection task exited before completing the socket write".into(),
@@ -566,7 +582,7 @@ impl TcpConnection {
         Ok(state.generation.wrapping_add(1))
     }
 
-    /// Producer push handlers stop with the connection, even mid-callback.
+    /// Wake queued publishers and interrupt push handlers on a terminal exit.
     /// The supervisor keeps the outbound receiver across reconnects and drops
     /// it on every terminal exit, including those without explicit shutdown.
     pub(super) async fn cancelled(&self) {
@@ -579,6 +595,11 @@ impl TcpConnection {
     /// Stop the supervisor and producer pushes without waiting for their tasks.
     /// The driver can flush a best-effort CLIENT_GOODBYE on an idle socket.
     pub(super) fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    // Internal cleanup must leave the parent token untouched.
+    pub(super) fn stop_io(&self) {
         self.cancel.cancel();
     }
 
@@ -587,7 +608,7 @@ impl TcpConnection {
     /// results until the final await so cancellation cannot lose a failure.
     pub(super) async fn join_driver(&self, driver: &mut BackgroundTask<Result<()>>) -> Result<()> {
         driver.wait().await;
-        self.shutdown();
+        self.stop_io();
         let connection_result = self.wait_for_shutdown().await;
         let driver_result = driver
             .take_result()
@@ -645,7 +666,8 @@ mod tests {
         let (outbound_tx, outbound_rx) = mpsc::channel(1);
         outbound_tx.try_send(queued_broadcast().0).unwrap();
         let (pending_cancel_tx, _pending_cancel_rx) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.child_token();
 
         let connection = TcpConnection {
             outbound_tx,
@@ -660,6 +682,7 @@ mod tests {
             })),
             stop_reconnect: cancel.child_token(),
             reconnect_enabled: true,
+            shutdown,
             cancel,
             control_timeout,
             max_event_size: None,
@@ -1267,6 +1290,163 @@ mod tests {
             conn.request_reconnect(generation, failure).await,
             Err(Error::Handler(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn terminal_eof_preserves_completed_producer_operations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config =
+            TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_max_retries(0));
+        let client = crate::TcpClient::new(config).unwrap();
+        let (producer, mut socket) = tokio::join!(
+            client.producer_with_handler("orders", |_| async { Ok(()) }),
+            accept_hello(&listener)
+        );
+        let producer = producer.unwrap();
+        let msg = || EventMeshMessage::new("orders", "ping").unwrap();
+
+        // Enqueue each operation, then let the supervisor and push task finish
+        // before polling any caller again. No explicit shutdown is requested.
+        let mut broadcast = std::pin::pin!(producer.broadcast(msg()));
+        let mut publish = std::pin::pin!(producer.publish(msg()));
+        let mut request = std::pin::pin!(producer.request_reply(msg()));
+        assert!(futures_util::poll!(&mut broadcast).is_pending());
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        assert!(futures_util::poll!(&mut request).is_pending());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let sent = socket.next().await.unwrap().unwrap();
+            assert_eq!(sent.header.cmd, Command::BroadcastMessageToServer);
+            let sent = socket.next().await.unwrap().unwrap();
+            assert_eq!(sent.header.cmd, Command::AsyncMessageToServer);
+            socket
+                .send(Package::new(Header::new(
+                    Command::AsyncMessageToServerAck,
+                    sent.header.seq.unwrap(),
+                )))
+                .await
+                .unwrap();
+
+            let sent = socket.next().await.unwrap().unwrap();
+            assert_eq!(sent.header.cmd, Command::RequestToServer);
+            let mut reply = message::build_message_package(
+                EventMeshMessage::new("orders", "pong").unwrap(),
+                Command::ResponseToClient,
+            )
+            .unwrap();
+            reply.header.seq = sent.header.seq.clone();
+            socket.send(reply).await.unwrap();
+            let ack = socket.next().await.unwrap().unwrap();
+            assert_eq!(ack.header.cmd, Command::ResponseToClientAck);
+            assert_eq!(ack.header.seq, sent.header.seq);
+            drop(socket);
+
+            assert!(matches!(
+                producer.join().await,
+                Err(Error::ChannelClosed(_))
+            ));
+            publish.await.expect("matched publish ACK");
+            let reply = request
+                .await
+                .expect("matched reply")
+                .into_event_mesh()
+                .unwrap();
+            assert_eq!(reply.content(), "pong");
+            broadcast.await.expect("completed local write");
+        })
+        .await
+        .expect("terminal EOF must finish the push task and outstanding operations");
+    }
+
+    #[tokio::test]
+    async fn explicit_shutdown_still_preempts_a_ready_response() {
+        let (conn, mut outbound) = blocked_test_connection();
+        let _occupied = outbound.recv().await.unwrap();
+        let package = message::package(Command::AsyncMessageToServer);
+        let mut pending = std::pin::pin!(conn.io(package, Duration::from_secs(5)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let OutboundCommand::Request { response_tx, .. } = outbound.recv().await.unwrap() else {
+            panic!("expected a publish");
+        };
+        response_tx
+            .send(Ok(message::package(Command::AsyncMessageToServerAck)))
+            .unwrap();
+        conn.shutdown();
+        assert!(matches!(pending.await, Err(Error::ChannelClosed(_))));
+    }
+
+    #[tokio::test]
+    async fn join_stops_a_live_supervisor_after_a_receive_task_panic() {
+        let (connection, _outbound) = blocked_test_connection();
+        let stop = connection.cancel.clone();
+        *connection.join.lock().await = BackgroundTask::new(tokio::spawn(async move {
+            stop.cancelled().await;
+            Ok(())
+        }));
+        let mut driver = BackgroundTask::new(tokio::spawn(async { panic!("receive task failed") }));
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), connection.join_driver(&mut driver))
+                .await
+                .expect("a failed receive task must stop its supervisor");
+        assert!(matches!(result, Err(Error::Tcp(_))));
+    }
+
+    #[tokio::test]
+    async fn retiring_a_push_during_teardown_preserves_a_matched_publish() {
+        let (mut connection, mut outbound) = blocked_test_connection();
+        Arc::get_mut(&mut connection).unwrap().reconnect_enabled = false;
+        let _occupied = outbound.recv().await.unwrap();
+        let package = message::package(Command::AsyncMessageToServer);
+        let mut publish = std::pin::pin!(connection.io(package, Duration::from_secs(5)));
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        let OutboundCommand::Request { response_tx, .. } = outbound.try_recv().unwrap() else {
+            panic!("expected a publish");
+        };
+        response_tx
+            .send(Ok(message::package(Command::AsyncMessageToServerAck)))
+            .unwrap();
+
+        // The supervisor has retired the socket but still owns outbound_rx.
+        simulate_teardown(&connection, &mut outbound).await;
+        let failure = DeliveryFailure::Processing(Error::handler("late push failure"));
+        assert!(connection.request_reconnect(0, failure).await.is_err());
+        connection.stop_io();
+        assert!(!connection.outbound_tx.is_closed());
+        assert_eq!(
+            publish.await.unwrap().header.cmd,
+            Command::AsyncMessageToServerAck
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_close_wakes_a_serialized_publish_before_the_first_caller_resumes() {
+        let (mut connection, mut outbound) = blocked_test_connection();
+        Arc::get_mut(&mut connection).unwrap().publish_lock = Some(Mutex::new(()));
+        let _occupied = outbound.recv().await.unwrap();
+        let publish = || {
+            connection.io(
+                message::package(Command::AsyncMessageToServer),
+                Duration::from_secs(5),
+            )
+        };
+        let mut first = std::pin::pin!(publish());
+        let mut queued = std::pin::pin!(publish());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let OutboundCommand::Request { response_tx, .. } = outbound.try_recv().unwrap() else {
+            panic!("expected a publish");
+        };
+        response_tx
+            .send(Ok(message::package(Command::AsyncMessageToServerAck)))
+            .unwrap();
+        simulate_teardown(&connection, &mut outbound).await;
+        drop(outbound);
+
+        assert!(matches!(queued.await, Err(Error::ChannelClosed(_))));
+        first
+            .await
+            .expect("the first publish was already acknowledged");
     }
 
     #[tokio::test]

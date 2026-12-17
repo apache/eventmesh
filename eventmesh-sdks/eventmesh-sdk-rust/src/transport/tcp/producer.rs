@@ -255,7 +255,7 @@ fn spawn_response_driver(
                 }
             }
         };
-        connection.shutdown();
+        connection.stop_io();
         result
     }))
 }
