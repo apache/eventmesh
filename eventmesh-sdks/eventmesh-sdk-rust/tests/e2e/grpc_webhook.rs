@@ -31,14 +31,14 @@ use eventmesh::{
 use tokio::{net::TcpListener, sync::mpsc};
 
 use crate::harness::{
-    consumer_options, ensure_topic, grpc_channel, grpc_producer, let_stream_settle,
+    consumer_group, ensure_topic, grpc_channel, grpc_producer, let_stream_settle,
     start_webhook_server, unique_topic,
 };
 use crate::require_runtime;
 use crate::runtime::webhook_host;
 
 async fn register_webhook(topic: &str, url: &str) -> GrpcWebhookConsumer {
-    let webhook = GrpcWebhookConsumer::new(grpc_channel().await, consumer_options())
+    let webhook = GrpcWebhookConsumer::new(grpc_channel().await, consumer_group())
         .expect("build gRPC webhook consumer");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

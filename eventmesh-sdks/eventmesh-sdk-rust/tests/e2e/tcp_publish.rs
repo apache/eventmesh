@@ -25,8 +25,8 @@ use eventmesh::{
 };
 
 use crate::harness::{
-    consumer_options, ensure_topic, let_tcp_subscription_settle, producer_options,
-    serialize_tcp_e2e, tcp_client, tcp_producer, tcp_warm_topic, unique_topic, CollectingListener,
+    consumer_group, ensure_topic, let_tcp_subscription_settle, producer_group, serialize_tcp_e2e,
+    tcp_client, tcp_producer, tcp_warm_topic, unique_topic, CollectingListener,
 };
 use crate::require_runtime;
 use crate::runtime::{host, TCP_PORT};
@@ -69,7 +69,8 @@ async fn tcp_publish_single() {
         received.delivery_context().unwrap().attribute("msgtype"),
         Some("persistent")
     );
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +86,7 @@ async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
             .with_serialized_publish(true),
     )
     .unwrap();
-    let producer = Arc::new(client.producer(producer_options()).await.unwrap());
+    let producer = Arc::new(client.producer(producer_group()).await.unwrap());
     let mut pending = tokio::task::JoinSet::new();
     let expected: BTreeSet<_> = (0..8).map(|i| format!("order-{i}")).collect();
     for id in &expected {
@@ -101,7 +102,7 @@ async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
         delivered.insert(receive(&mut receiver).await.content().to_owned());
     }
     assert_eq!(delivered, expected);
-    producer.shutdown().await;
+    producer.shutdown();
     producer.join().await.unwrap();
     consumer.shutdown();
     consumer.join().await.unwrap();
@@ -120,7 +121,7 @@ async fn tcp_broadcast_300() {
     )
     .unwrap();
     let producer = client
-        .producer(producer_options())
+        .producer(producer_group())
         .await
         .expect("open TCP producer without reconnect");
     let message = EventMeshMessage::new(topic, "broadcast").unwrap();
@@ -138,7 +139,7 @@ async fn tcp_broadcast_300() {
         .publish(message.into())
         .await
         .expect("publish after 300 broadcasts");
-    producer.shutdown().await;
+    producer.shutdown();
     producer.join().await.expect("join TCP producer");
 }
 
@@ -158,7 +159,7 @@ async fn tcp_broadcast() {
 
     let (listener, mut receiver) = CollectingListener::new();
     let consumer = tcp_client()
-        .consumer(consumer_options(), listener)
+        .consumer(consumer_group(), listener)
         .await
         .expect("open TCP broadcast consumer");
     consumer
@@ -181,7 +182,8 @@ async fn tcp_broadcast() {
             .content(),
         "broadcast from rust TCP e2e"
     );
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }

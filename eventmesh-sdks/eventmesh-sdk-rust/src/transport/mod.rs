@@ -58,7 +58,7 @@ mod forwarding_tests {
             .unwrap();
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
         let grpc = grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
-        let http: HashMap<_, _> = http::codec::encode_publish(&message, "group")
+        let http: HashMap<_, _> = http::codec::encode_publish(message, "group")
             .into_iter()
             .collect();
         for id in [
@@ -121,9 +121,11 @@ mod forwarding_tests {
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
         let forwarded =
             grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
-        let tcp =
-            tcp::message::build_message_package(&message, tcp::frame::Command::ResponseToServer)
-                .unwrap();
+        let tcp = tcp::message::build_message_package(
+            message.clone(),
+            tcp::frame::Command::ResponseToServer,
+        )
+        .unwrap();
         let tcp::frame::PackageBody::Text(body) = tcp.body else {
             panic!("TCP text body")
         };
@@ -200,7 +202,7 @@ mod forwarding_tests {
         .map(|(key, value)| (key.to_string(), value))
         .collect();
         let http_fields: HashMap<_, _> =
-            http::codec::encode_publish(&received, "destination-group")
+            http::codec::encode_publish(received.clone(), "destination-group")
                 .into_iter()
                 .collect();
         // Java's resolver applies extFields after the request's own metadata.
@@ -220,7 +222,7 @@ mod forwarding_tests {
         assert_eq!(http_attributes["custom"], "business-value");
 
         let tcp_forwarded = tcp::message::build_message_package(
-            &received,
+            received.clone(),
             tcp::frame::Command::AsyncMessageToServer,
         )
         .unwrap();
@@ -285,7 +287,8 @@ mod forwarding_tests {
                 Command::RequestToServer,
                 Command::ResponseToServer,
             ] {
-                let forwarded = tcp::message::build_message_package(&received, command).unwrap();
+                let forwarded =
+                    tcp::message::build_message_package(received.clone(), command).unwrap();
                 let PackageBody::Text(body) = forwarded.body else {
                     panic!("TCP text body")
                 };
@@ -390,7 +393,7 @@ mod ttl_tests {
 
     fn assert_outbound_ttl(message: &EventMeshMessage) {
         let expected = message.ttl_millis().unwrap_or(4000).to_string();
-        let http_fields: HashMap<_, _> = http::codec::encode_publish(message, "group")
+        let http_fields: HashMap<_, _> = http::codec::encode_publish(message.clone(), "group")
             .into_iter()
             .collect();
         assert_eq!(http_fields.get("ttl"), Some(&expected));
@@ -401,9 +404,11 @@ mod ttl_tests {
             grpc::codec::from_event_mesh_message(message.clone(), &config(), "group").unwrap();
         assert_eq!(attr_as_str(&grpc_wire.attributes["ttl"]), expected);
 
-        let tcp_wire =
-            tcp::message::build_message_package(message, tcp::frame::Command::AsyncMessageToServer)
-                .unwrap();
+        let tcp_wire = tcp::message::build_message_package(
+            message.clone(),
+            tcp::frame::Command::AsyncMessageToServer,
+        )
+        .unwrap();
         let expected_tcp = message.ttl_millis().map(|ttl| ttl.to_string());
         assert_eq!(
             tcp_wire.header.get_string_property("ttl"),

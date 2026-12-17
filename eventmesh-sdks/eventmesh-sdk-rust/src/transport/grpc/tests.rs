@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use super::codec;
 use crate::common::ProtocolKey;
-use crate::config::{ConsumerOptions, Endpoint, GrpcConfig, GrpcConsumerOptions, ProducerOptions};
+use crate::config::{Endpoint, GrpcConfig, GrpcConsumerOptions};
 use crate::proto_gen::{attr_as_str, attr_str, PbCloudEvent};
 use crate::{
     DeliveryMode, DeliveryType, Error, EventMeshMessage, GrpcChannel, GrpcProducer,
@@ -94,11 +94,7 @@ async fn peer(deliveries: Vec<u8>, finish: bool) -> GrpcChannel {
 
 #[tokio::test]
 async fn unary_deadline_includes_waiting_for_the_body_after_headers() {
-    let producer = GrpcProducer::new(
-        peer(Vec::new(), false).await,
-        ProducerOptions::new("producer"),
-    )
-    .unwrap();
+    let producer = GrpcProducer::new(peer(Vec::new(), false).await, "producer").unwrap();
     let operation = producer.publish(EventMeshMessage::new("orders", "order").unwrap().into());
     let result = timeout(TEST_LIMIT, operation).await.unwrap();
     assert!(matches!(result, Err(Error::Timeout(value)) if value == DEADLINE));
@@ -155,7 +151,7 @@ async fn unencodable_grpc_deadlines_fail_locally() {
 
         let producer = GrpcProducer::new(
             GrpcChannel::connect_lazy(config.clone()).unwrap(),
-            ProducerOptions::new("producer"),
+            "producer",
         )
         .unwrap();
         let message = EventMeshMessage::new("orders", "order").unwrap();
@@ -179,11 +175,8 @@ async fn native_request_ttl_limit_does_not_apply_to_publish_or_batch() {
             .unwrap()
     };
     let max = i64::from(i32::MAX);
-    let producer = GrpcProducer::new(
-        peer(delivery("receipt", true), true).await,
-        ProducerOptions::new("producer"),
-    )
-    .unwrap();
+    let producer =
+        GrpcProducer::new(peer(delivery("receipt", true), true).await, "producer").unwrap();
     for ttl in [-1, 0, max + 1] {
         assert!(matches!(
             producer.request_reply(message(ttl).into()).await,
@@ -200,11 +193,7 @@ async fn native_request_ttl_limit_does_not_apply_to_publish_or_batch() {
     ack.attributes
         .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
     for batch in [false, true] {
-        let producer = GrpcProducer::new(
-            peer(frame(&ack), true).await,
-            ProducerOptions::new("producer"),
-        )
-        .unwrap();
+        let producer = GrpcProducer::new(peer(frame(&ack), true).await, "producer").unwrap();
         let event = message(max + 1).into();
         if batch {
             producer.publish_batch(vec![event]).await.unwrap();
@@ -231,8 +220,7 @@ async fn only_cloud_event_requests_require_a_positive_int32_ttl() {
             .unwrap()
     };
     let reply = delivery("receipt", true);
-    let producer =
-        GrpcProducer::new(peer(reply, true).await, ProducerOptions::new("producer")).unwrap();
+    let producer = GrpcProducer::new(peer(reply, true).await, "producer").unwrap();
     for ttl in [
         ExtensionValue::Integer(0),
         ExtensionValue::Integer(i64::from(i32::MAX) + 1),
@@ -265,8 +253,7 @@ async fn request_reply_distinguishes_missing_invalid_and_rejected_status() {
                 crate::proto_gen::attr_str(value),
             );
         }
-        let producer =
-            GrpcProducer::new(peer(frame(&reply), true).await, ProducerOptions::new("p")).unwrap();
+        let producer = GrpcProducer::new(peer(frame(&reply), true).await, "p").unwrap();
         let result = producer.request_reply(message.clone().into()).await;
         match status {
             None | Some("0") => assert_eq!(
@@ -302,8 +289,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
     codec::mark_as_reply(&mut wire);
     wire.attributes
         .insert("datacontenttype".into(), attr_str("application/json"));
-    let producer =
-        GrpcProducer::new(peer(frame(&wire), true).await, ProducerOptions::new("p")).unwrap();
+    let producer = GrpcProducer::new(peer(frame(&wire), true).await, "p").unwrap();
     let reply = producer
         .request_reply(EventMeshMessage::new("orders", "ping").unwrap().into())
         .await
@@ -320,7 +306,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
     );
     // New publishes drop the reply marker. Ordinary consumers require valid JSON.
     let (channel, mut requests) = control_peer([Code("0")]).await;
-    let forwarder = GrpcProducer::new(channel, ProducerOptions::new("forwarder")).unwrap();
+    let forwarder = GrpcProducer::new(channel, "forwarder").unwrap();
     let result = forwarder.publish(Message::CloudEvent(reply)).await;
     assert!(
         matches!(result, Err(Error::InvalidMessage(_))),
@@ -625,10 +611,49 @@ async fn shutdown_bounds_the_wait_for_reply_stream_completion() {
 }
 
 #[tokio::test]
+async fn group_validation_only_requires_a_reply_group_for_request_handlers() {
+    let channel = GrpcChannel::connect_lazy(config(10205)).unwrap();
+    assert!(matches!(
+        GrpcProducer::new(channel.clone(), " "),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        GrpcWebhookConsumer::new(channel.clone(), " "),
+        Err(Error::Config(_))
+    ));
+    let options = GrpcConsumerOptions::new("orders").with_reply_producer_group(" ");
+    let orders = [Subscription::new("orders")];
+    let reply = |message: Message| async move { Ok(message) };
+    let notify = |_: Message| async { Ok(()) };
+    assert!(matches!(
+        GrpcStreamConsumer::open_requests(channel.clone(), options.clone(), orders.clone(), reply)
+            .await,
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        GrpcStreamConsumer::open_mixed(
+            channel,
+            options.clone(),
+            orders.clone(),
+            |_| DeliveryType::Async,
+            notify,
+            reply
+        )
+        .await,
+        Err(Error::Config(_))
+    ));
+    let consumer = GrpcStreamConsumer::open(peer(Vec::new(), false).await, options, orders, notify)
+        .await
+        .unwrap();
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn webhook_rejects_sync_before_opening_a_registration_rpc() {
     let consumer = GrpcWebhookConsumer::new(
         GrpcChannel::connect_lazy(config(10205)).unwrap(),
-        ConsumerOptions::new("consumer"),
+        "consumer",
     )
     .unwrap();
     let items = [
@@ -653,7 +678,7 @@ fn webhook_constructor_without_tokio_returns_a_configuration_error() {
         let _guard = runtime.enter();
         GrpcChannel::connect_lazy(config(10205)).unwrap()
     };
-    let result = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer"));
+    let result = GrpcWebhookConsumer::new(channel, "consumer");
     assert!(matches!(result, Err(Error::Config(message)) if message.contains("Tokio")));
 }
 
@@ -664,13 +689,20 @@ async fn stream_unregisters_every_topic_in_one_rpc() {
     let consumer = GrpcStreamConsumer::open(
         channel,
         GrpcConsumerOptions::new("consumer"),
-        items.clone(),
+        [items[0].clone()],
         |_: Message| async { Ok(()) },
     )
     .await
     .unwrap();
-    let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(method, "subscribeStream");
+    // Repeating a subscription queues it again without duplicating the
+    // topic in the set tracked for unsubscribe and heartbeat replay.
+    for item in &items {
+        consumer.subscribe(item.clone()).await.unwrap();
+    }
+    for _ in 0..3 {
+        let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(method, "subscribeStream");
+    }
     consumer.unsubscribe_all().await.unwrap();
     let (method, event) = requests.try_recv().unwrap();
     assert_eq!(method, "unsubscribe");
@@ -786,7 +818,7 @@ async fn registered_webhook<const N: usize>(
     replies: [ControlReply; N],
 ) -> (GrpcWebhookConsumer, ControlRequests) {
     let (channel, mut requests) = control_peer(replies).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     consumer
         .subscribe([Subscription::new("orders")], CALLBACK)
         .await
@@ -1022,7 +1054,7 @@ async fn webhook_restart_failure_requires_explicit_removal_before_retry() {
         Code("0"),
     ])
     .await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let subscribe = || consumer.subscribe([Subscription::new("orders")], CALLBACK);
     assert!(matches!(
         subscribe().await,
@@ -1057,7 +1089,7 @@ async fn webhook_restart_failure_requires_explicit_removal_before_retry() {
 #[tokio::test]
 async fn webhook_restart_failure_blocks_an_earlier_unconfirmed_registration() {
     let (channel, mut requests) = control_peer([Pending, Code("17"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let orders = [Subscription::new("orders")];
     let subscribe = || consumer.subscribe(orders.clone(), CALLBACK);
     assert!(matches!(subscribe().await, Err(Error::Timeout(_))));
@@ -1104,7 +1136,7 @@ async fn webhook_heartbeat_rejects_invalid_or_nonzero_status() {
 #[tokio::test]
 async fn conflicting_subscriptions_leave_the_original_registration_intact() {
     let (channel, mut requests) = control_peer([Code("0"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let orders = Subscription::new("orders");
     let changed = orders.clone().with_delivery_mode(DeliveryMode::Broadcast);
     assert!(matches!(
@@ -1236,7 +1268,7 @@ async fn webhook_close_retries_only_failed_urls_and_reuses_the_original_modes() 
         Code("0"),
     ])
     .await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let orders = Subscription::new("orders").with_delivery_mode(DeliveryMode::Broadcast);
     let returns = Subscription::new("returns");
     let payments = Subscription::new("payments");
@@ -1285,7 +1317,7 @@ async fn webhook_close_retries_only_failed_urls_and_reuses_the_original_modes() 
 #[tokio::test]
 async fn webhook_close_drains_replay_before_unregistering() {
     let (channel, mut requests) = control_peer([Code("0"), Code("30"), Code("0"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let orders = Subscription::new("orders").with_delivery_mode(DeliveryMode::Broadcast);
     consumer
         .subscribe([orders.clone()], CALLBACK)
@@ -1496,7 +1528,7 @@ async fn cancelled_webhook_close_preserves_in_flight_unregister_for_retry() {
 #[tokio::test]
 async fn lost_webhook_confirmation_reserves_topic_until_cleanup() {
     let (channel, mut requests) = control_peer([Pending, Code("0"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let item = Subscription::new("orders");
     let result = consumer.subscribe([item.clone()], CALLBACK).await;
     assert!(matches!(result, Err(Error::Timeout(_))));
@@ -1518,7 +1550,7 @@ async fn lost_webhook_confirmation_reserves_topic_until_cleanup() {
 #[tokio::test]
 async fn cancelled_webhook_registration_blocks_conflicting_url() {
     let (channel, mut requests) = control_peer([Pending, Code("0"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let item = Subscription::new("orders");
     tokio::select! {
         result = consumer.subscribe([item.clone()], CALLBACK) => {
@@ -1643,7 +1675,7 @@ async fn webhook_validation_rejection_releases_only_new_reservations() {
         Code("0"),
     ])
     .await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let orders = [Subscription::new("orders")];
     let mixed = [orders[0].clone(), Subscription::new("payments")];
     assert!(matches!(
@@ -1690,7 +1722,7 @@ async fn webhook_replay_cannot_revive_timed_out_or_cancelled_removals() {
         Code("0"),
     ])
     .await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let first = Subscription::new("a");
     let second = Subscription::new("b");
     let keep = Subscription::new("c");
@@ -1738,7 +1770,7 @@ async fn uncertain_webhook_removal_blocks_retry_even_if_registration_was_unconfi
         Code("0"),
     ])
     .await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let topics = ["a", "b", "c"].map(Subscription::new);
     assert!(matches!(
         consumer.subscribe(topics.clone(), CALLBACK).await,
@@ -1796,7 +1828,7 @@ async fn uncertain_webhook_removal_blocks_retry_even_if_registration_was_unconfi
 async fn webhook_validation_rejection_restores_only_previously_active_topics() {
     let (channel, mut requests) =
         control_peer([Code("0"), Code("18"), Code("7"), Code("0"), Code("0")]).await;
-    let consumer = GrpcWebhookConsumer::new(channel, ConsumerOptions::new("consumer")).unwrap();
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
     let topics = [Subscription::new("a"), Subscription::new("b")];
     consumer.subscribe(topics.clone(), CALLBACK).await.unwrap();
     expect_webhook_request(&mut requests, "subscribe", &topics).await;

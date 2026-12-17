@@ -26,7 +26,7 @@ use eventmesh::{message::Message, DeliveryType, Error, NotificationHandler, Resu
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    consumer_options, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
+    consumer_group, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
     tcp_producer, unique_topic,
 };
 use crate::require_runtime;
@@ -52,7 +52,7 @@ async fn tcp_publish_cloud_event() {
     ensure_topic(&topic).await;
     let (tx, mut receiver) = mpsc::unbounded_channel();
     let consumer = tcp_client()
-        .consumer(consumer_options(), CloudEventListener { tx })
+        .consumer(consumer_group(), CloudEventListener { tx })
         .await
         .expect("open TCP CloudEvent consumer");
     consumer
@@ -107,7 +107,8 @@ async fn tcp_publish_cloud_event() {
         ))
     );
 
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }
@@ -119,7 +120,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
     let topic = unique_topic("tcp-ce-request-ttl");
     ensure_topic(&topic).await;
     let consumer = tcp_client()
-        .request_consumer(consumer_options(), |message: Message| async move {
+        .request_consumer(consumer_group(), |message: Message| async move {
             if let Message::CloudEvent(event) = &message {
                 if event.id() == "fresh-reply" {
                     // A fresh reply has no subject. The encoder must recover
@@ -190,7 +191,8 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
         }
     }
 
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }

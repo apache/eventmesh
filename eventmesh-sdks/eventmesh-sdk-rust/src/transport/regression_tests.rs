@@ -23,7 +23,7 @@ use crate::transport::{
     },
 };
 use crate::{
-    config::{ConsumerOptions, Endpoint, GrpcConfig, ReconnectPolicy, TcpConfig},
+    config::{Endpoint, GrpcConfig, ReconnectPolicy, TcpConfig},
     DeliveryType, Message, NotificationHandler, RequestHandler, Result, Subscription, TcpClient,
 };
 use cloudevents::{EventBuilder, EventBuilderV10};
@@ -70,7 +70,7 @@ fn structured_event(data: impl Into<cloudevents::Data>) -> cloudevents::Event {
 }
 
 fn http_event(event: &cloudevents::Event) -> Result<cloudevents::Event> {
-    let fields = super::http::codec::encode_cloud_event(event, "group")?;
+    let fields = super::http::codec::encode_cloud_event(event.clone(), "group")?;
     let (_, body) = fields.iter().find(|(key, _)| key == "content").unwrap();
     Ok(serde_json::from_str(body)?)
 }
@@ -432,7 +432,7 @@ fn cloud_event_extensions_cannot_shadow_envelope_fields() {
     ] {
         event.set_extension(key, "changed");
         for err in [
-            http::codec::encode_cloud_event(&event, "group").unwrap_err(),
+            http::codec::encode_cloud_event(event.clone(), "group").unwrap_err(),
             tcp::message::build_cloud_event_package(&event, Command::RequestToServer).unwrap_err(),
             codec::from_cloudevent(event.clone(), &config(), "group").unwrap_err(),
         ] {
@@ -448,7 +448,7 @@ fn cloud_event_extensions_cannot_shadow_envelope_fields() {
     for key in ["schemaurl", "datacontentencoding"] {
         legacy.set_extension(key, "changed");
         assert!(matches!(
-            http::codec::encode_cloud_event(&legacy, "group"),
+            http::codec::encode_cloud_event(legacy.clone(), "group"),
             Err(crate::Error::InvalidMessage(reason)) if reason.contains(key)
         ));
         legacy.remove_extension(key);
@@ -750,15 +750,14 @@ async fn late_delivery_keeps_its_session(command: Command) {
                 .with_initial_backoff(Duration::from_millis(10)),
         );
     let client = TcpClient::new(config).unwrap();
-    let options = ConsumerOptions::new("group");
     let (consumer, kind) = if command == Command::RequestToClient {
         (
-            client.request_consumer(options, handler).await.unwrap(),
+            client.request_consumer("group", handler).await.unwrap(),
             DeliveryType::Sync,
         )
     } else {
         (
-            client.consumer(options, handler).await.unwrap(),
+            client.consumer("group", handler).await.unwrap(),
             DeliveryType::Async,
         )
     };
@@ -857,7 +856,7 @@ async fn subscription_replay_control(shutdown_during_replay: bool) {
                 ),
         )
         .unwrap()
-        .consumer(ConsumerOptions::new("group"), |_: Message| async { Ok(()) })
+        .consumer("group", |_: Message| async { Ok(()) })
         .await
         .unwrap(),
     );
@@ -926,10 +925,7 @@ async fn http_lifecycle_request(
 
 #[tokio::test]
 async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
-    use crate::{
-        config::{EndpointSet, HttpConfig},
-        HttpClient,
-    };
+    use crate::{config::HttpConfig, HttpClient};
     use std::sync::atomic::Ordering;
     let state = Arc::new(MockHttpRuntime::default());
     let app = axum::Router::new()
@@ -942,18 +938,12 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = HttpClient::new(HttpConfig::new(
-        EndpointSet::new([Endpoint::new("127.0.0.1", port).unwrap()]).unwrap(),
-    ))
-    .unwrap();
-    let registration = Arc::new(
-        client
-            .webhook_registration(ConsumerOptions::new("group"))
-            .unwrap(),
-    );
+    let client =
+        HttpClient::new(HttpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())).unwrap();
+    let registration = Arc::new(client.webhook_registration("group").unwrap());
     registration
-        .subscribe(
-            Subscription::new("orders"),
+        .subscribe_all(
+            [Subscription::new("orders")],
             "http://127.0.0.1:8080/callback",
         )
         .await
@@ -979,8 +969,8 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
     close.await.unwrap().unwrap();
     assert!(matches!(
         registration
-            .subscribe(
-                Subscription::new("orders"),
+            .subscribe_all(
+                [Subscription::new("orders")],
                 "http://127.0.0.1:8080/callback"
             )
             .await,
@@ -1031,14 +1021,11 @@ async fn publisher_handler_panic_closes_its_failed_session() {
     )
     .unwrap();
     let producer = client
-        .producer_with_handler(
-            crate::config::ProducerOptions::new("group"),
-            PanickingPublisherHandler,
-        )
+        .producer_with_handler("group", PanickingPublisherHandler)
         .await
         .unwrap();
     let closed = server.await.unwrap();
-    producer.shutdown().await;
+    producer.shutdown();
     let error = producer.join().await.unwrap_err();
     assert!(error.to_string().contains("publisher handler failed"));
     assert!(closed, "panicked dispatch task left its connection and heartbeat running; no public wait reports the panic");
@@ -1100,7 +1087,7 @@ async fn publisher_handler_recovers_and_join_can_be_cancelled() {
     )
     .unwrap()
     .producer_with_handler(
-        crate::config::ProducerOptions::new("group"),
+        "group",
         FailOncePublisherHandler(std::sync::atomic::AtomicBool::new(false)),
     )
     .await
@@ -1115,7 +1102,7 @@ async fn publisher_handler_recovers_and_join_can_be_cancelled() {
         .await
         .unwrap()
         .unwrap();
-    producer.shutdown().await;
+    producer.shutdown();
     tokio::time::timeout(Duration::from_secs(3), producer.join())
         .await
         .expect("shutdown must stop both publisher tasks")
@@ -1125,10 +1112,7 @@ async fn publisher_handler_recovers_and_join_can_be_cancelled() {
 
 #[tokio::test]
 async fn http_roles_and_clones_reuse_one_connection_pool() {
-    use crate::{
-        config::{EndpointSet, HttpConfig, ProducerOptions},
-        HttpClient,
-    };
+    use crate::{config::HttpConfig, HttpClient};
     use axum::{
         extract::{ConnectInfo, State},
         routing::post,
@@ -1158,10 +1142,10 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
         .await
         .unwrap();
     });
-    let client = HttpClient::new(HttpConfig::new(EndpointSet::new([endpoint]).unwrap())).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
     for role in [
-        client.producer(ProducerOptions::new("a")).unwrap(),
-        client.clone().producer(ProducerOptions::new("b")).unwrap(),
+        client.producer("a").unwrap(),
+        client.clone().producer("b").unwrap(),
     ] {
         role.publish(
             crate::EventMeshMessage::new("orders", "payload")
@@ -1171,12 +1155,10 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
         .await
         .unwrap();
     }
-    let registration = client
-        .webhook_registration(ConsumerOptions::new("group"))
-        .unwrap();
+    let registration = client.webhook_registration("group").unwrap();
     registration
-        .subscribe(
-            Subscription::new("orders"),
+        .subscribe_all(
+            [Subscription::new("orders")],
             "http://127.0.0.1:8080/callback",
         )
         .await
@@ -1197,7 +1179,7 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
 #[tokio::test]
 async fn http_roles_share_weighted_round_robin_sequence() {
     use crate::{
-        config::{EndpointSet, HttpConfig, LoadBalance, ProducerOptions},
+        config::{EndpointSet, HttpConfig, LoadBalance},
         HttpClient,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1229,7 +1211,7 @@ async fn http_roles_share_weighted_round_robin_sequence() {
     for index in 0..4 {
         client
             .clone()
-            .producer(ProducerOptions::new(format!("group-{index}")))
+            .producer(format!("group-{index}"))
             .unwrap()
             .publish(
                 crate::EventMeshMessage::new("orders", "payload")

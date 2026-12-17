@@ -21,7 +21,7 @@
 use cloudevents::AttributesReader;
 
 use crate::common::status_code::RequestCode;
-use crate::config::ProducerOptions;
+use crate::config::validate_group;
 use crate::error::Result;
 use crate::message::{Message, PublishReceipt};
 use crate::model::EventMeshProtocolType;
@@ -31,13 +31,13 @@ use crate::transport::http::codec::{self, uri};
 /// HTTP publishing capability created by [`HttpClient::producer`].
 pub struct HttpProducer {
     client: HttpClient,
-    options: ProducerOptions,
+    group: String,
 }
 
 impl HttpProducer {
-    pub(crate) fn new(client: HttpClient, options: ProducerOptions) -> Result<Self> {
-        options.validate()?;
-        Ok(Self { client, options })
+    pub(crate) fn new(client: HttpClient, group: String) -> Result<Self> {
+        validate_group("producer", &group)?;
+        Ok(Self { client, group })
     }
 
     /// Publish one native EventMesh message or CloudEvent and await acceptance.
@@ -71,7 +71,7 @@ impl HttpProducer {
                     crate::transport::validate_extension_name(key)?;
                 }
                 (
-                    codec::encode_publish(&message, self.options.group()),
+                    codec::encode_publish(message, &self.group),
                     headers_for(
                         EventMeshProtocolType::EventMeshMessage,
                         codec::NATIVE_PROTOCOL_VERSION,
@@ -79,13 +79,13 @@ impl HttpProducer {
                 )
             }
             #[cfg(feature = "cloud_events")]
-            Message::CloudEvent(event) => (
-                codec::encode_cloud_event(&event, self.options.group())?,
-                headers_for(
+            Message::CloudEvent(event) => {
+                let headers = headers_for(
                     EventMeshProtocolType::CloudEvents,
                     event.specversion().as_str(),
-                ),
-            ),
+                );
+                (codec::encode_cloud_event(event, &self.group)?, headers)
+            }
         };
         let text = self
             .client

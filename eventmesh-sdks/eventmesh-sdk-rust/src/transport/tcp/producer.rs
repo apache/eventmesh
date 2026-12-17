@@ -23,7 +23,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::config::{ProducerOptions, TcpConfig};
+use crate::config::TcpConfig;
 use crate::error::{Error, Result};
 use crate::handler::Handlers;
 use crate::message::{Message, PublishReceipt};
@@ -64,11 +64,12 @@ impl TcpProducer {
     /// after I/O failures (enabled by default).
     pub(crate) async fn connect(
         config: TcpConfig,
-        options: &ProducerOptions,
+        group: impl Into<String>,
         handler: Option<impl NotificationHandler>,
     ) -> Result<Self> {
-        options.validate()?;
-        let user_agent = UserAgent::from_role(&config, options.group(), "pub")?;
+        let group = group.into();
+        crate::config::validate_group("producer", &group)?;
+        let user_agent = UserAgent::from_role(&config, group, "pub")?;
         let request_timeout = config.request_timeout();
         let (conn, inbound, _) = TcpConnection::connect(config, user_agent).await?;
         let responses = handler
@@ -84,11 +85,12 @@ impl TcpProducer {
     ///
     /// [`TcpConfig::with_serialized_publish`] can limit this producer to one
     /// outstanding publish. Waiting for a turn counts against the request
-    /// timeout. When a success ACK echoes an event ID, the SDK checks it
-    /// against the native frame sequence or the CloudEvent's own ID. A
-    /// mismatch returns [`Error::Protocol`]. ACKs without a usable event ID
-    /// rely on the frame sequence alone. A mismatch or a timeout after sending
-    /// leaves the outcome uncertain. The SDK never retries automatically.
+    /// timeout. For both success and failure ACKs, the SDK checks the
+    /// echoed event ID against the native frame sequence or the CloudEvent's
+    /// ID. It also checks a CloudEvent's source when present. ACKs without
+    /// these fields rely on the frame sequence alone. Mismatched or duplicate
+    /// identity fields return [`Error::Protocol`]. In either case, or on a
+    /// timeout after sending, the outcome is uncertain. The SDK never retries automatically.
     ///
     /// To match the Java TCP examples, set `msgtype` to `persistent` as a
     /// native property or CloudEvent extension. A forwarded CloudEvent keeps
@@ -101,37 +103,18 @@ impl TcpProducer {
     /// extensions must fit in `i32`. Use decimal strings for wider values.
     /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
     pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
+        let expected = message::PublishIdentity::from(&message);
         let package = message::encode_outbound(
-            &message,
+            message,
             Command::AsyncMessageToServer,
             self.conn.max_event_size(),
         )?;
-        let expected_id = match &message {
-            Message::EventMesh(_) => package.header.seq.clone(),
-            #[cfg(feature = "cloud_events")]
-            Message::CloudEvent(event) => {
-                use cloudevents::AttributesReader;
-                Some(event.id().to_owned())
-            }
-        };
-        drop(message);
         let response = self.conn.io(package, self.request_timeout).await?;
-        let receipt = PublishReceipt::from_response(
+        expected.check_ack(&response)?;
+        PublishReceipt::from_response(
             message::response_from_pkg(&response),
             "TCP operation failed",
-        )?;
-        // Concurrent Java Runtime callbacks can use another publish's
-        // sequence in the header while preserving the original event body.
-        if expected_id
-            .zip(message::publish_ack_id(&response))
-            .is_some_and(|(expected, echoed)| expected != echoed)
-        {
-            return Err(Error::Protocol {
-                transport: "tcp",
-                message: "publish ACK event ID mismatch, delivery outcome is uncertain".into(),
-            });
-        }
-        Ok(receipt)
+        )
     }
 
     /// Broadcast a message, waiting for its local socket write without a server ACK.
@@ -141,7 +124,7 @@ impl TcpProducer {
     /// CloudEvents have the same requirements as [`Self::publish`].
     pub async fn broadcast(&self, message: Message) -> Result<()> {
         let package = message::encode_outbound(
-            &message,
+            message,
             Command::BroadcastMessageToServer,
             self.conn.max_event_size(),
         )?;
@@ -182,7 +165,7 @@ impl TcpProducer {
             ));
         }
         let package = message::encode_outbound(
-            &message,
+            message,
             Command::RequestToServer,
             self.conn.max_event_size(),
         )?;
@@ -190,17 +173,17 @@ impl TcpProducer {
         message::decode_message(&response)
     }
 
-    /// Stop local response handling and await the socket and handler tasks.
+    /// Signal the connection to stop and cancel any in-flight push handler.
+    /// Await [`Self::join`] to finish shutdown and observe terminal errors.
     /// An idle socket gets up to 100 ms or the control timeout, whichever
     /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
-    pub async fn shutdown(&self) {
-        self.conn.shutdown().await;
-        if let Some(driver) = &self.responses {
-            driver.lock().await.wait().await;
-        }
+    pub fn shutdown(&self) {
+        self.conn.shutdown();
     }
 
-    /// Await terminal transport/handler errors without losing them on cancellation.
+    /// Wait for the connection and optional push handler to stop. Cancelling
+    /// this wait preserves any pending failures for the next call to `join()`.
+    ///
     /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
     /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
     /// preserves the last error unless a delivery or heartbeat failure takes precedence.
@@ -234,25 +217,24 @@ fn spawn_response_driver(
                     None => break Ok(()),
                 },
             };
+            let generation = delivery.generation;
             let handled = tokio::select! {
                 biased;
                 _ = connection.cancelled() => break Ok(()),
-                result = dispatch(&delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
+                result = dispatch(delivery, &connection, &handlers, Command::ResponseToClientAck) => result,
             };
             if let Err(error) = handled {
                 if let DeliveryFailure::Permanent(error) = error {
-                    if connection.is_generation_active(delivery.generation).await {
+                    if connection.is_generation_active(generation).await {
                         break Err(error);
                     }
                     continue;
                 }
                 warn!(%error, "publisher push delivery failed, recovering without ACK");
-                connection
-                    .request_reconnect(delivery.generation, error)
-                    .await;
+                connection.request_reconnect(generation, error).await;
             }
         };
-        connection.shutdown().await;
+        connection.shutdown();
         result
     }))
 }

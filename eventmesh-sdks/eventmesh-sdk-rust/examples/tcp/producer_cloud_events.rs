@@ -17,7 +17,7 @@
 
 use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
-    config::{Endpoint, ProducerOptions, TcpConfig},
+    config::{Endpoint, TcpConfig},
     message::Message,
     Error, TcpClient,
 };
@@ -41,12 +41,11 @@ async fn main() -> eventmesh::Result<()> {
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
 
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let producer = client
-        .producer(ProducerOptions::new("test-producerGroup"))
-        .await?;
+    let producer = client.producer("test-producerGroup").await?;
     println!(
         "published: {:?}",
         producer.publish(Message::from(event)).await?
     );
-    Ok(())
+    producer.shutdown();
+    producer.join().await
 }

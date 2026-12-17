@@ -34,9 +34,8 @@ pub(super) const BIZSEQNO_FIRST: [&str; 2] = ["bizseqno", "seqnum"];
 /// HTTP and gRPC need a nonblank value for each business ID. TCP leaves
 /// absent IDs unset and correlates requests with a separate frame sequence.
 #[cfg(any(feature = "grpc", feature = "http-client"))]
-pub(super) fn id_or_generate(value: Option<impl ToString>) -> String {
+pub(super) fn id_or_generate(value: Option<String>) -> String {
     value
-        .map(|id| id.to_string())
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(crate::common::util::generate_business_id)
 }
@@ -100,6 +99,13 @@ impl DeliveryContext {
     pub(crate) fn reply_attributes(&self) -> impl Iterator<Item = (&String, &String)> {
         self.attributes
             .iter()
+            .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
+    }
+
+    #[cfg(feature = "tcp")]
+    pub(crate) fn into_reply_attributes(self) -> impl Iterator<Item = (String, String)> {
+        self.attributes
+            .into_iter()
             .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
     }
 }
@@ -192,17 +198,19 @@ pub(super) fn sanitize_cloud_event(mut event: cloudevents::Event) -> cloudevents
     event
 }
 
-/// Copy a CloudEvent for a new operation without carrying an earlier client's
+/// Prepare an owned CloudEvent for a new operation without carrying an earlier client's
 /// authentication, identity, or delivery route onto the destination transport.
 #[cfg(all(
     feature = "cloud_events",
     any(feature = "http-client", feature = "tcp")
 ))]
 pub(crate) fn outbound_cloud_event(
-    event: &cloudevents::Event,
+    mut event: cloudevents::Event,
     keep_route: impl Fn(&str) -> bool,
 ) -> crate::Result<cloudevents::Event> {
-    let mut outbound = event.clone();
+    // The extension iterator borrows the event. Only copy keys to remove,
+    // leaving the payload and retained values in place.
+    let mut discarded = Vec::new();
     for (key, value) in event.iter_extensions() {
         let remove = match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => true,
@@ -210,10 +218,13 @@ pub(crate) fn outbound_cloud_event(
             WireAttribute::Other => is_blank_sequence(key, value),
         };
         if remove {
-            outbound.remove_extension(key);
+            discarded.push(key.to_owned());
         } else {
-            super::validation::validate_cloud_event_extension(event, key)?;
+            super::validation::validate_cloud_event_extension(&event, key)?;
         }
     }
-    Ok(outbound)
+    for key in discarded {
+        event.remove_extension(&key);
+    }
+    Ok(event)
 }

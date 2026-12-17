@@ -23,7 +23,7 @@ use eventmesh::{
 };
 
 use crate::harness::{
-    consumer_options, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
+    consumer_group, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
     tcp_producer, unique_topic, wait_for_tcp_session_count, CollectingListener, ReplyingListener,
 };
 use crate::require_runtime;
@@ -37,7 +37,7 @@ async fn tcp_request_reply_roundtrip() {
     // Exercise a group migration without another broker rebalance wait.
     // An individual unsubscribe leaves the group's original delivery type
     // in effect until the last async session leaves the topic.
-    let group = consumer_options();
+    let group = consumer_group();
     let mut old_sessions = Vec::new();
     for count in 1..=2 {
         let (listener, _receiver) = CollectingListener::new();
@@ -92,7 +92,7 @@ async fn tcp_request_reply_roundtrip() {
         .request_reply(request.into())
         .await
         .expect("TCP request/reply");
-    producer.shutdown().await;
+    producer.shutdown();
     producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");

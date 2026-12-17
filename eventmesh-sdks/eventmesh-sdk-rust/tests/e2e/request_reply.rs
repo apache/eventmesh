@@ -29,7 +29,7 @@ use eventmesh::{
 
 use crate::harness::{
     ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer, let_stream_settle,
-    producer_options, unique_topic, CollectingListener, ReplyingListener,
+    producer_group, unique_topic, CollectingListener, ReplyingListener,
 };
 use crate::require_runtime;
 
@@ -63,8 +63,8 @@ async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
     // published first can have a cached topic route but no reply channel at
     // the broker yet. A separate producer group initializes its own route.
     let channel = grpc_channel().await;
-    let producer = GrpcProducer::new(channel.clone(), producer_options()).unwrap();
-    let requester = GrpcProducer::new(channel, producer_options()).unwrap();
+    let producer = GrpcProducer::new(channel.clone(), producer_group()).unwrap();
+    let requester = GrpcProducer::new(channel, producer_group()).unwrap();
     producer
         .publish(EventMeshMessage::new(&topic, "notice").unwrap().into())
         .await

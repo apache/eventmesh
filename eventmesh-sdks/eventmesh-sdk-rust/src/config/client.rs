@@ -131,6 +131,12 @@ impl Endpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointSet(Arc<[Endpoint]>);
 
+impl From<Endpoint> for EndpointSet {
+    fn from(endpoint: Endpoint) -> Self {
+        Self(Arc::new([endpoint]))
+    }
+}
+
 impl EndpointSet {
     /// Construct a non-empty endpoint set.
     pub fn new(endpoints: impl IntoIterator<Item = Endpoint>) -> Result<Self> {
@@ -305,67 +311,13 @@ impl Identity {
     }
 }
 
-/// Options for a producer role.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProducerOptions {
-    group: String,
-}
-
-impl ProducerOptions {
-    /// Create options for `group`.
-    pub fn new(group: impl Into<String>) -> Self {
-        Self {
-            group: group.into(),
-        }
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn group(&self) -> &str {
-        &self.group
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn validate(&self) -> Result<()> {
-        validate_group("producer", &self.group)
-    }
-}
-
-/// Options for a consumer role.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsumerOptions {
-    group: String,
-}
-
-impl ConsumerOptions {
-    /// Create options for `group`.
-    ///
-    /// Delivery concurrency is transport-specific. HTTP webhook requests may
-    /// run concurrently, TCP delivery is serial, and gRPC stream consumers use
-    /// [`GrpcConsumerOptions`] to configure handler concurrency.
-    pub fn new(group: impl Into<String>) -> Self {
-        Self {
-            group: group.into(),
-        }
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn group(&self) -> &str {
-        &self.group
-    }
-
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn validate(&self) -> Result<()> {
-        validate_group("consumer", &self.group)
-    }
-}
-
 /// Options for a gRPC stream consumer role.
 ///
 /// Unlike HTTP webhook delivery and the serial TCP receive loop, gRPC stream
 /// delivery supports an explicit bound on concurrently running handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcConsumerOptions {
-    consumer: ConsumerOptions,
+    group: String,
     reply_producer_group: String,
     json_text_fallback: bool,
     max_concurrent_handlers: usize,
@@ -375,7 +327,7 @@ impl GrpcConsumerOptions {
     /// Create options for `group` with serial handler execution by default.
     pub fn new(group: impl Into<String>) -> Self {
         Self {
-            consumer: ConsumerOptions::new(group),
+            group: group.into(),
             reply_producer_group: "DefaultProducerGroup".into(),
             json_text_fallback: false,
             max_concurrent_handlers: 1,
@@ -384,6 +336,7 @@ impl GrpcConsumerOptions {
 
     /// Set the producer group used when this stream sends a business reply.
     /// Defaults to Java's `DefaultProducerGroup`, independently of the request.
+    /// Notification-only streams ignore this setting.
     pub fn with_reply_producer_group(mut self, group: impl Into<String>) -> Self {
         self.reply_producer_group = group.into();
         self
@@ -418,8 +371,8 @@ impl GrpcConsumerOptions {
     }
 
     #[cfg(feature = "grpc")]
-    pub(crate) const fn consumer(&self) -> &ConsumerOptions {
-        &self.consumer
+    pub(crate) fn group(&self) -> &str {
+        &self.group
     }
 
     #[cfg(feature = "grpc")]
@@ -428,9 +381,11 @@ impl GrpcConsumerOptions {
     }
 
     #[cfg(feature = "grpc")]
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.consumer.validate()?;
-        validate_group("reply producer", &self.reply_producer_group)?;
+    pub(crate) fn validate(&self, replies: bool) -> Result<()> {
+        validate_group("consumer", &self.group)?;
+        if replies {
+            validate_group("reply producer", &self.reply_producer_group)?;
+        }
         if self.max_concurrent_handlers == 0 {
             return Err(Error::Config(
                 "gRPC max concurrent handlers must be greater than zero".into(),
@@ -545,10 +500,10 @@ pub struct HttpConfig {
 }
 
 impl HttpConfig {
-    /// Build an HTTP configuration for a non-empty endpoint set.
-    pub fn new(endpoints: EndpointSet) -> Self {
+    /// Use one [`Endpoint`] or a non-empty [`EndpointSet`] for load balancing.
+    pub fn new(endpoints: impl Into<EndpointSet>) -> Self {
         Self {
-            endpoints,
+            endpoints: endpoints.into(),
             load_balance: LoadBalance::Random,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             identity: Identity::default(),
@@ -659,7 +614,8 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Set the reconnect attempt limit. Zero disables reconnection.
+    /// Set the reconnect attempt limit. Zero disables reconnection and
+    /// ignores both backoff settings.
     /// The default is `usize::MAX` (keep retrying).
     ///
     /// A successful HELLO resets the count and backoff for a producer.
@@ -700,6 +656,9 @@ impl ReconnectPolicy {
 
     #[cfg(feature = "tcp")]
     fn validate(&self) -> Result<()> {
+        if self.max_retries == 0 {
+            return Ok(());
+        }
         validate_non_zero_duration("TCP reconnect initial backoff", self.initial_backoff)?;
         validate_non_zero_duration("TCP reconnect maximum backoff", self.max_backoff)?;
         if self.initial_backoff > self.max_backoff {
@@ -891,7 +850,7 @@ fn validate_non_zero_duration(name: &str, value: Duration) -> Result<()> {
 }
 
 #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-fn validate_group(role: &str, group: &str) -> Result<()> {
+pub(crate) fn validate_group(role: &str, group: &str) -> Result<()> {
     if group.trim().is_empty() {
         return Err(Error::Config(format!("{role} group must not be empty")));
     }
@@ -915,7 +874,7 @@ mod tests {
             .credentials()
             .username()
             .is_empty());
-        assert!(HttpConfig::new(EndpointSet::new([endpoint]).unwrap())
+        assert!(HttpConfig::new(endpoint)
             .credentials()
             .username()
             .is_empty());
@@ -971,18 +930,24 @@ mod tests {
     #[test]
     fn grpc_stream_options_own_handler_concurrency() {
         let options = GrpcConsumerOptions::new("orders").with_max_concurrent_handlers(8);
-        assert_eq!(options.consumer().group(), "orders");
+        assert_eq!(options.group(), "orders");
         assert_eq!(options.max_concurrent_handlers(), 8);
     }
 
     #[cfg(feature = "http-client")]
     #[test]
     fn http_proxy_from_env_is_explicit() {
-        let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", 10_105).unwrap()]).unwrap();
-        assert!(!HttpConfig::new(endpoints.clone()).proxy_from_env());
-        assert!(HttpConfig::new(endpoints)
-            .with_proxy_from_env(true)
-            .proxy_from_env());
+        let config = HttpConfig::new(Endpoint::new("127.0.0.1", 10_105).unwrap());
+        assert!(!config.proxy_from_env());
+        assert!(config.with_proxy_from_env(true).proxy_from_env());
+    }
+
+    #[test]
+    fn http_accepts_one_endpoint_or_a_nonempty_set() {
+        let endpoint = Endpoint::new("localhost", 10_105).unwrap();
+        let single = HttpConfig::new(endpoint.clone());
+        let set = HttpConfig::new(EndpointSet::new([endpoint]).unwrap());
+        assert_eq!(single.endpoints(), set.endpoints());
     }
 
     #[test]
@@ -1005,9 +970,8 @@ mod tests {
             GrpcConfig::new(endpoint.clone()).request_timeout(),
             DEFAULT_GRPC_REQUEST_TIMEOUT
         );
-        let endpoints = EndpointSet::new([endpoint.clone()]).unwrap();
         assert_eq!(
-            HttpConfig::new(endpoints).request_timeout(),
+            HttpConfig::new(endpoint.clone()).request_timeout(),
             DEFAULT_HTTP_REQUEST_TIMEOUT
         );
         assert_eq!(
@@ -1038,7 +1002,6 @@ mod tests {
     #[test]
     fn request_timeouts_are_set_on_each_transport() {
         let endpoint = Endpoint::new("localhost", 10_105).unwrap();
-        let endpoints = EndpointSet::new([endpoint.clone()]).unwrap();
         let timeout = Duration::from_secs(7);
         assert_eq!(
             GrpcConfig::new(endpoint.clone())
@@ -1047,7 +1010,7 @@ mod tests {
             timeout
         );
         assert_eq!(
-            HttpConfig::new(endpoints)
+            HttpConfig::new(endpoint.clone())
                 .with_request_timeout(timeout)
                 .request_timeout(),
             timeout
@@ -1078,6 +1041,14 @@ mod tests {
             config.with_max_event_size(1000).max_event_size(),
             Some(1000)
         );
+    }
+
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn disabled_reconnect_ignores_unused_backoff_settings() {
+        let policy = ReconnectPolicy::default().with_max_backoff(Duration::ZERO);
+        assert!(policy.validate().is_err());
+        policy.with_max_retries(0).validate().unwrap();
     }
 
     #[cfg(feature = "tcp")]
@@ -1113,8 +1084,7 @@ mod tests {
         let configs = |pid: &str| {
             let identity = Identity::default().with_process_id(pid);
             let grpc = GrpcConfig::new(endpoint.clone()).with_identity(identity.clone());
-            let http = HttpConfig::new(EndpointSet::new([endpoint.clone()]).unwrap())
-                .with_identity(identity);
+            let http = HttpConfig::new(endpoint.clone()).with_identity(identity);
             (grpc, http)
         };
         for pid in ["", " ", "worker-42", "-1", "+42", "42 "] {
@@ -1140,8 +1110,8 @@ mod tests {
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
     #[test]
     fn role_groups_must_not_be_blank() {
-        assert!(ProducerOptions::new("  ").validate().is_err());
-        assert!(ConsumerOptions::new("").validate().is_err());
+        assert!(validate_group("producer", "  ").is_err());
+        assert!(validate_group("consumer", "").is_err());
     }
 
     #[cfg(feature = "grpc")]
@@ -1149,7 +1119,10 @@ mod tests {
     fn grpc_reply_producer_has_an_independent_nonblank_group() {
         let options = GrpcConsumerOptions::new("orders");
         assert_eq!(options.reply_producer_group(), "DefaultProducerGroup");
-        assert!(options.with_reply_producer_group(" ").validate().is_err());
+        let options = options.with_reply_producer_group(" ");
+        assert!(options.validate(true).is_err());
+        options.validate(false).unwrap();
+        assert!(GrpcConsumerOptions::new(" ").validate(false).is_err());
     }
 
     #[cfg(feature = "grpc")]
@@ -1157,7 +1130,7 @@ mod tests {
     fn grpc_handler_concurrency_must_not_be_zero() {
         assert!(GrpcConsumerOptions::new("orders")
             .with_max_concurrent_handlers(0)
-            .validate()
+            .validate(false)
             .is_err());
     }
 }

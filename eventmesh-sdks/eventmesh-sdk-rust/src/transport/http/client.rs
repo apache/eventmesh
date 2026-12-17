@@ -234,9 +234,7 @@ mod tests {
 
     #[test]
     fn http_rejects_ambiguous_numeric_hosts() {
-        let config = |host: &str| {
-            HttpConfig::new(EndpointSet::new([Endpoint::new(host, 10105).unwrap()]).unwrap())
-        };
+        let config = |host: &str| HttpConfig::new(Endpoint::new(host, 10105).unwrap());
         for host in ["127.1", "0177.0.0.1", "0x7f000001"] {
             assert!(matches!(
                 HttpClient::new(config(host)),
@@ -351,8 +349,8 @@ mod tests {
                     .await
                     .unwrap();
             });
-            let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", port).unwrap()]).unwrap();
-            let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+            let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+            let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
             let error = client
                 .post_form("/", &[], &[], Duration::from_secs(2))
                 .await
@@ -385,8 +383,8 @@ mod tests {
             let _connection = listener.accept().await.unwrap();
             std::future::pending::<()>().await;
         });
-        let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", port).unwrap()]).unwrap();
-        let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", port).unwrap();
+        let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
         let timeout = Duration::from_millis(25);
 
         let error = client.post_form("/", &[], &[], timeout).await.unwrap_err();

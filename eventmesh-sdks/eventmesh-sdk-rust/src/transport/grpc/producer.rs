@@ -22,7 +22,7 @@ use std::time::Duration;
 use tracing::debug;
 
 use super::{codec, GrpcChannel};
-use crate::config::ProducerOptions;
+use crate::config::validate_group;
 use crate::error::{Error, Result};
 use crate::message::{Message, PublishReceipt};
 use crate::proto_gen::{PbCloudEvent, PbCloudEventBatch};
@@ -40,14 +40,15 @@ use crate::transport::validation::validate_nonempty_publish;
 /// reply with mislabeled text, set its content type to `text/plain` first.
 pub struct GrpcProducer {
     channel: GrpcChannel,
-    options: ProducerOptions,
+    group: String,
 }
 
 impl GrpcProducer {
-    /// Create a publishing role over `channel`.
-    pub fn new(channel: GrpcChannel, options: ProducerOptions) -> Result<Self> {
-        options.validate()?;
-        Ok(Self { channel, options })
+    /// Create a publishing role for a nonblank producer group over `channel`.
+    pub fn new(channel: GrpcChannel, group: impl Into<String>) -> Result<Self> {
+        let group = group.into();
+        validate_group("producer", &group)?;
+        Ok(Self { channel, group })
     }
 
     /// Publish one event and wait for the EventMesh acknowledgement.
@@ -131,11 +132,11 @@ impl GrpcProducer {
         match message {
             Message::EventMesh(message) => {
                 validate_nonempty_publish(&message)?;
-                codec::from_event_mesh_message(message, &self.channel.config, self.options.group())
+                codec::from_event_mesh_message(message, &self.channel.config, &self.group)
             }
             #[cfg(feature = "cloud_events")]
             Message::CloudEvent(event) => {
-                codec::from_cloudevent(event, &self.channel.config, self.options.group())
+                codec::from_cloudevent(event, &self.channel.config, &self.group)
             }
         }
     }
@@ -192,7 +193,7 @@ mod tests {
         .with_request_timeout(Duration::from_millis(10));
         let producer = GrpcProducer::new(
             GrpcChannel::connect_lazy(config).unwrap(),
-            ProducerOptions::new("validation-test"),
+            "validation-test",
         )
         .unwrap();
         for message in [

@@ -73,6 +73,32 @@ impl EventMeshMessage {
         EventMeshMessageBuilder::default()
     }
 
+    /// Move the business fields into a builder, discarding the received delivery context.
+    ///
+    /// For example, forward a message to another topic while keeping its IDs,
+    /// payload, media type, TTL and business properties.
+    ///
+    /// ```
+    /// use eventmesh::EventMeshMessage;
+    ///
+    /// let message = EventMeshMessage::new("orders", "created")?;
+    /// let forwarded = message.into_builder().topic("orders.v2").build()?;
+    /// assert_eq!(forwarded.topic(), "orders.v2");
+    /// assert_eq!(forwarded.content(), "created");
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn into_builder(self) -> EventMeshMessageBuilder {
+        EventMeshMessageBuilder {
+            biz_seq_no: self.biz_seq_no,
+            unique_id: self.unique_id,
+            topic: Some(self.topic),
+            content: Some(self.content),
+            props: self.props,
+            ttl: self.ttl,
+            data_content_type: self.data_content_type,
+        }
+    }
+
     /// Return the destination topic.
     pub fn topic(&self) -> &str {
         &self.topic
@@ -279,6 +305,28 @@ impl EventMeshMessageBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_moves_business_fields_and_drops_the_delivery_context() {
+        let mut message = EventMeshMessage::builder()
+            .topic("orders")
+            .content("created")
+            .biz_seq_no("seq")
+            .unique_id("id")
+            .prop("tenant", "west")
+            .ttl_millis(5000)
+            .data_content_type("text/plain")
+            .build()
+            .unwrap();
+        let mut expected = message.clone();
+        expected.topic = "orders.v2".into();
+        message.delivery_context = Some(Box::default());
+        let payload = message.content().as_ptr();
+        let forwarded = message.into_builder().topic("orders.v2").build().unwrap();
+        assert_eq!(forwarded, expected);
+        assert_eq!(forwarded.content().as_ptr(), payload);
+        assert!(forwarded.into_builder().topic(" ").build().is_err());
+    }
 
     #[test]
     fn builder_round_trip() {

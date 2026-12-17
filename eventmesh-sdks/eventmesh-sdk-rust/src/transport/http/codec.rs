@@ -423,35 +423,29 @@ pub fn build_headers(
 /// [`build_headers`]. Only the message-specific fields (`producergroup`,
 /// `topic`, `content`, `ttl`, `bizseqno`, `uniqueid`) go in the body, matching
 /// `SendMessageRequestBody` on the Java side.
-pub fn encode_publish(msg: &EventMeshMessage, producer_group: &str) -> Vec<(String, String)> {
-    let mut fields: Vec<(String, String)> = Vec::new();
-    fields.push(("producergroup".into(), producer_group.to_string()));
-    fields.push(("topic".into(), msg.topic.clone()));
-    fields.push(("content".into(), msg.content.clone()));
+pub fn encode_publish(msg: EventMeshMessage, producer_group: &str) -> Vec<(String, String)> {
     // Use the same outbound TTL default as the Rust gRPC codec. The Java
     // HTTP SDK leaves an absent TTL blank and relies on Runtime defaulting.
-    let ttl = msg
-        .ttl
-        .map(|t| t.to_string())
-        .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
-    fields.push(("ttl".into(), ttl));
+    let ttl = msg.ttl.unwrap_or(i64::from(DEFAULT_MESSAGE_TTL));
     // The runtime's code-header publish processors (MSG_SEND_ASYNC /
     // MSG_SEND_SYNC) require non-blank `bizseqno` and `uniqueid` and reject
     // with EVENTMESH_PROTOCOL_BODY_ERR when either is missing. Mirror the gRPC
     // codec and the Java CloudEventProducer by auto-generating them when the
     // caller did not supply values.
-    fields.push(("bizseqno".into(), id_or_generate(msg.biz_seq_no())));
-    fields.push(("uniqueid".into(), id_or_generate(msg.unique_id())));
+    let mut fields = vec![
+        ("producergroup".into(), producer_group.to_owned()),
+        ("topic".into(), msg.topic),
+        ("content".into(), msg.content),
+        ("ttl".into(), ttl.to_string()),
+        ("bizseqno".into(), id_or_generate(msg.biz_seq_no)),
+        ("uniqueid".into(), id_or_generate(msg.unique_id)),
+    ];
     // Only business extensions and explicitly mapped payload metadata enter
     // extFields. Java merges this map after the current request's headers.
-    let mut extensions: HashMap<&str, &str> = msg
-        .props
-        .iter()
-        .filter(|(key, _)| !crate::common::metadata::is_reserved_property(key))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    if let Some(content_type) = msg.data_content_type() {
-        extensions.insert("datacontenttype", content_type);
+    let mut extensions = msg.props;
+    extensions.retain(|key, _| !crate::common::metadata::is_reserved_property(key));
+    if let Some(content_type) = msg.data_content_type {
+        extensions.insert("datacontenttype".into(), content_type);
     }
     if !extensions.is_empty() {
         fields.push((
@@ -483,7 +477,7 @@ fn jackson_reads_json(media: &str) -> bool {
 /// Native-message form fields would supply a second, unused set of IDs and TTL.
 #[cfg(feature = "cloud_events")]
 pub(crate) fn encode_cloud_event(
-    event: &cloudevents::Event,
+    event: cloudevents::Event,
     producer_group: &str,
 ) -> Result<Vec<(String, String)>> {
     use cloudevents::AttributesReader;
@@ -498,10 +492,10 @@ pub(crate) fn encode_cloud_event(
         .extension("bizseqno")
         .is_none_or(|value| value.to_string().trim().is_empty())
     {
-        let sequence = id_or_generate(crate::transport::metadata::cloud_event_sequence(
-            &event,
-            BIZSEQNO_FIRST,
-        ));
+        let sequence = id_or_generate(
+            crate::transport::metadata::cloud_event_sequence(&event, BIZSEQNO_FIRST)
+                .map(ToString::to_string),
+        );
         event.set_extension("bizseqno", sequence);
     }
     if event
@@ -641,7 +635,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            encode_cloud_event(&event, "group"),
+            encode_cloud_event(event, "group"),
             Err(Error::InvalidMessage(message)) if message.contains("order_id")
         ));
     }
@@ -671,7 +665,7 @@ mod tests {
                     .unwrap();
                 let legacy = EventBuilderV03::from(event.clone()).build().unwrap();
                 for original in [event, legacy] {
-                    let fields: HashMap<_, _> = encode_cloud_event(&original, "group")
+                    let fields: HashMap<_, _> = encode_cloud_event(original, "group")
                         .unwrap()
                         .into_iter()
                         .collect();
@@ -691,7 +685,7 @@ mod tests {
     #[cfg(feature = "cloud_events")]
     #[test]
     fn cloud_event_form_keeps_message_metadata_in_the_event() {
-        use cloudevents::{AttributesReader, Event, EventBuilder, EventBuilderV10};
+        use cloudevents::{AttributesReader, Data, Event, EventBuilder, EventBuilderV10};
 
         let mut event = EventBuilderV10::new()
             .id("event-id")
@@ -708,7 +702,7 @@ mod tests {
         event.set_extension("username", "old-user");
         event.set_extension("rsp0group", "old-group");
 
-        let fields: HashMap<_, _> = encode_cloud_event(&event, "destination-group")
+        let fields: HashMap<_, _> = encode_cloud_event(event, "destination-group")
             .unwrap()
             .into_iter()
             .collect();
@@ -716,7 +710,7 @@ mod tests {
         assert_eq!(fields["producergroup"], "destination-group");
         let decoded: Event = serde_json::from_str(&fields["content"]).unwrap();
         assert_eq!(decoded.subject(), Some("orders"));
-        assert_eq!(decoded.data(), event.data());
+        assert_eq!(decoded.data(), Some(&Data::Binary(vec![0, 255, 1])));
         assert_eq!(decoded.datacontenttype(), Some("application/octet-stream"));
         for (key, expected) in [
             ("bizseqno", "business-id"),
@@ -728,7 +722,6 @@ mod tests {
         }
         assert!(decoded.extension("username").is_none());
         assert!(decoded.extension("rsp0group").is_none());
-        assert!(event.extension("username").is_some());
     }
 
     #[cfg(feature = "cloud_events")]
@@ -745,7 +738,7 @@ mod tests {
             .unwrap();
         event.set_extension("bizseqno", " ");
         event.set_extension("ttl", "");
-        let fields: HashMap<_, _> = encode_cloud_event(&event, "group")
+        let fields: HashMap<_, _> = encode_cloud_event(event, "group")
             .unwrap()
             .into_iter()
             .collect();
@@ -765,7 +758,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            encode_cloud_event(&blank, "group"),
+            encode_cloud_event(blank, "group"),
             Err(Error::InvalidMessage(_))
         ));
     }
@@ -778,7 +771,7 @@ mod tests {
             .biz_seq_no("seq-1")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let encoded = form_encode(&fields);
         assert!(encoded.contains("topic=test-topic"));
         assert!(encoded.contains("bizseqno=seq-1"));
@@ -795,7 +788,7 @@ mod tests {
             .content("c")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let biz = map
             .get("bizseqno")
@@ -818,7 +811,7 @@ mod tests {
             .unique_id("my-uid")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("bizseqno"), Some(&"my-seq".to_string()));
         assert_eq!(map.get("uniqueid"), Some(&"my-uid".to_string()));
@@ -831,7 +824,7 @@ mod tests {
             .content("c")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let encoded = form_encode(&fields);
         // Identity must be in headers, not body.
         assert!(!encoded.contains("env="));
@@ -849,7 +842,7 @@ mod tests {
             .prop("key2", "val2")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let ext = map.get("extFields").expect("extFields should be present");
         let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
@@ -876,7 +869,7 @@ mod tests {
             Some("2147483648")
         );
         assert_eq!(message.ttl_millis(), None);
-        assert!(!encode_publish(&message, "group")
+        assert!(!encode_publish(message, "group")
             .iter()
             .any(|(k, _)| k == "extFields"));
     }
@@ -900,7 +893,7 @@ mod tests {
         msg.props.insert("content".into(), "stale-content".into());
         msg.props
             .insert("producergroup".into(), "stale-group".into());
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let ext = map.get("extFields").expect("extFields should be present");
         let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
@@ -926,7 +919,7 @@ mod tests {
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert("ttl".into(), "99000".into());
         msg.props.insert("bizseqno".into(), "stale".into());
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         // All props were reserved keys → no extFields field should be emitted.
         assert!(!fields.iter().any(|(k, _)| k == "extFields"));
     }
@@ -938,7 +931,7 @@ mod tests {
             .content("c")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         assert!(!fields.iter().any(|(k, _)| k == "extFields"));
     }
 
@@ -951,7 +944,7 @@ mod tests {
             .content("c")
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let ttl = map.get("ttl").expect("ttl should always be present");
         assert_eq!(ttl, &DEFAULT_MESSAGE_TTL.to_string());
@@ -965,7 +958,7 @@ mod tests {
             .ttl_millis(30_000)
             .build()
             .unwrap();
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("ttl"), Some(&"30000".to_string()));
     }
@@ -980,7 +973,7 @@ mod tests {
             .unwrap();
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("ttl"), Some(&DEFAULT_MESSAGE_TTL.to_string()));
     }
@@ -995,7 +988,7 @@ mod tests {
             .unwrap();
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
-        let fields = encode_publish(&msg, "DefaultProducerGroup");
+        let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("ttl"), Some(&"7000".to_string()));
     }

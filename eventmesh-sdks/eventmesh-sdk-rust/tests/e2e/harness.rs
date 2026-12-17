@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 
 use eventmesh::{
     config::{
-        ConsumerOptions, Credentials, Endpoint, EndpointSet, GrpcConfig, GrpcConsumerOptions,
-        HttpConfig, Identity, ProducerOptions, TcpConfig,
+        Credentials, Endpoint, GrpcConfig, GrpcConsumerOptions, HttpConfig, Identity, TcpConfig,
     },
     grpc::{GrpcChannel, GrpcProducer, GrpcStreamConsumer},
     http::{HttpClient, HttpConsumer},
@@ -82,12 +81,12 @@ fn credentials() -> Credentials {
     Credentials::new().with_basic("eventmesh", "eventmesh")
 }
 
-pub(crate) fn producer_options() -> ProducerOptions {
-    ProducerOptions::new(unique_topic("producer-group"))
+pub(crate) fn producer_group() -> String {
+    unique_topic("producer-group")
 }
 
-pub(crate) fn consumer_options() -> ConsumerOptions {
-    ConsumerOptions::new(unique_topic("consumer-group"))
+pub(crate) fn consumer_group() -> String {
+    unique_topic("consumer-group")
 }
 
 pub(crate) fn grpc_consumer_options() -> GrpcConsumerOptions {
@@ -106,13 +105,13 @@ pub(crate) async fn grpc_channel() -> GrpcChannel {
 }
 
 pub(crate) async fn grpc_producer() -> GrpcProducer {
-    GrpcProducer::new(grpc_channel().await, producer_options()).expect("build gRPC producer")
+    GrpcProducer::new(grpc_channel().await, producer_group()).expect("build gRPC producer")
 }
 
 pub(crate) fn http_client() -> HttpClient {
     let endpoint = Endpoint::new(host(), HTTP_PORT).expect("valid HTTP endpoint");
     HttpClient::new(
-        HttpConfig::new(EndpointSet::new([endpoint]).expect("non-empty endpoints"))
+        HttpConfig::new(endpoint)
             .with_identity(identity())
             .with_credentials(credentials()),
     )
@@ -121,7 +120,7 @@ pub(crate) fn http_client() -> HttpClient {
 
 pub(crate) fn http_producer() -> eventmesh::http::HttpProducer {
     http_client()
-        .producer(producer_options())
+        .producer(producer_group())
         .expect("build HTTP producer")
 }
 
@@ -141,7 +140,7 @@ pub(crate) fn tcp_client_with_system(system: &str) -> TcpClient {
 
 pub(crate) async fn tcp_producer() -> TcpProducer {
     tcp_client()
-        .producer(producer_options())
+        .producer(producer_group())
         .await
         .expect("build TCP producer")
 }
@@ -441,7 +440,7 @@ pub(crate) async fn http_warm_topic_as(
     let url = format!("http://{}:{port}/eventmesh/callback", webhook_host());
     let consumer = http_client()
         .consumer(
-            ConsumerOptions::new(consumer_group),
+            consumer_group,
             WebhookOptions::new(bind_address).with_advertise_url(url),
             [Subscription::new(topic)],
             listener,
@@ -459,7 +458,7 @@ pub(crate) async fn tcp_warm_topic(
     assert!(ensure_runtime(), "ensure_runtime() must be called first");
     let (listener, receiver) = CollectingListener::new();
     let consumer = tcp_client()
-        .consumer(consumer_options(), listener)
+        .consumer(consumer_group(), listener)
         .await
         .expect("open TCP consumer");
     consumer

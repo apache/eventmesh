@@ -183,7 +183,7 @@ fn native_reply_attributes(
 /// Dispatch one delivery without acknowledging or replying on another socket.
 /// Both future construction and polling are covered by the unwind boundary.
 pub(super) async fn dispatch(
-    delivery: &InboundPackage,
+    delivery: InboundPackage,
     connection: &TcpConnection,
     handlers: &Handlers<impl NotificationHandler, impl RequestHandler>,
     ack: Command,
@@ -234,7 +234,7 @@ pub(super) async fn dispatch(
         Some((mut reply, request)) => {
             inherit_request_metadata(&mut reply, request).map_err(DeliveryFailure::Permanent)?;
             let frame = message::encode_outbound(
-                &reply,
+                reply,
                 Command::ResponseToServer,
                 connection.max_event_size(),
             )
@@ -244,7 +244,7 @@ pub(super) async fn dispatch(
         }
         None => None,
     };
-    let ack = EncodedFrame::new(message::ack(ack, &delivery.package))
+    let ack = EncodedFrame::new(message::ack(ack, delivery.package))
         .map_err(DeliveryFailure::Permanent)?;
     connection
         .finish_delivery(delivery.generation, reply, ack)
@@ -284,7 +284,7 @@ mod tests {
         ] {
             let mut reply = Message::CloudEvent(event.clone());
             inherit_request_metadata(&mut reply, (&original).into()).unwrap();
-            let wire = message::encode_outbound(&reply, Command::ResponseToServer, None).unwrap();
+            let wire = message::encode_outbound(reply, Command::ResponseToServer, None).unwrap();
             let decoded = message::parse_cloud_event(&wire.body).unwrap();
             assert_eq!(decoded.subject(), Some("orders"));
             assert_eq!(decoded.data(), event.data());
@@ -371,15 +371,12 @@ mod tests {
         let mut reply = Message::EventMesh(native);
 
         inherit_request_metadata(&mut reply, (&Message::CloudEvent(request)).into()).unwrap();
-        let wire = message::encode_outbound(&reply, Command::ResponseToServer, None).unwrap();
-        let decoded = message::parse_message(&wire.body).unwrap();
+        let wire = message::encode_outbound(reply, Command::ResponseToServer, None).unwrap();
+        let reply = message::parse_message(&wire.body).unwrap();
         assert_eq!(
-            decoded.delivery_context().unwrap().attribute("msgtype"),
+            reply.delivery_context().unwrap().attribute("msgtype"),
             Some("persistent")
         );
-        let Message::EventMesh(reply) = reply else {
-            panic!("reply dialect changed")
-        };
         assert_eq!(reply.content(), "reply payload");
         assert_eq!(reply.data_content_type(), Some("text/plain"));
         assert_eq!(reply.ttl_millis(), Some(5000));

@@ -18,14 +18,17 @@
 //! Public client configuration.
 //!
 //! Every transport consumes these types directly: pass the matching config to
-//! a transport handle (`HttpClient`, `TcpClient`, `GrpcChannel`) together
-//! with role options when creating producers and consumers.
+//! a transport handle (`HttpClient`, `TcpClient`, `GrpcChannel`) and pass the
+//! group name when creating each role. gRPC streams take [`GrpcConsumerOptions`].
 
 mod client;
 
+#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
+pub(crate) use client::validate_group;
+
 pub use client::{
-    ConsumerOptions, Credentials, Endpoint, EndpointSet, GrpcConfig, GrpcConsumerOptions,
-    HttpConfig, Identity, LoadBalance, ProducerOptions, ReconnectPolicy, TcpConfig,
-    DEFAULT_GRPC_REQUEST_TIMEOUT, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_TCP_CONNECT_TIMEOUT,
-    DEFAULT_TCP_CONTROL_TIMEOUT, DEFAULT_TCP_REQUEST_TIMEOUT,
+    Credentials, Endpoint, EndpointSet, GrpcConfig, GrpcConsumerOptions, HttpConfig, Identity,
+    LoadBalance, ReconnectPolicy, TcpConfig, DEFAULT_GRPC_REQUEST_TIMEOUT,
+    DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_TCP_CONNECT_TIMEOUT, DEFAULT_TCP_CONTROL_TIMEOUT,
+    DEFAULT_TCP_REQUEST_TIMEOUT,
 };

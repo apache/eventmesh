@@ -205,6 +205,23 @@ pub enum Error {
 /// Convenience `Result` alias used throughout the SDK.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Combine the result of an operation with the result of its cleanup.
+///
+/// Pass both results after running cleanup, even when the operation failed.
+/// Successful cleanup preserves the operation's value or error. If both
+/// fail, [`Error::Cleanup`] retains the operation as its source and the
+/// cleanup failure as `shutdown`.
+pub fn combine_cleanup_results<T>(operation: Result<T>, shutdown: Result<()>) -> Result<T> {
+    match (operation, shutdown) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(operation), Err(shutdown)) => Err(Error::Cleanup {
+            operation: Box::new(operation),
+            shutdown: Box::new(shutdown),
+        }),
+    }
+}
+
 impl Error {
     /// Wrap a business failure without classifying it as a transport failure.
     ///
@@ -235,5 +252,50 @@ impl From<tonic::Status> for Error {
 impl From<tonic::transport::Error> for Error {
     fn from(err: tonic::transport::Error) -> Self {
         Self::GrpcTransport(Box::new(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_result_preserves_one_or_both_failures() {
+        assert_eq!(combine_cleanup_results(Ok("done"), Ok(())).unwrap(), "done");
+
+        let operation_only: Result<()> =
+            combine_cleanup_results(Err(Error::InvalidArgument("unregister".into())), Ok(()));
+        assert!(matches!(
+            operation_only,
+            Err(Error::InvalidArgument(message)) if message == "unregister"
+        ));
+
+        let shutdown_only =
+            combine_cleanup_results(Ok(()), Err(Error::ChannelClosed("join".into())));
+        assert!(matches!(
+            shutdown_only,
+            Err(Error::ChannelClosed(message)) if message == "join"
+        ));
+
+        let both: Result<()> = combine_cleanup_results(
+            Err(Error::InvalidArgument("unregister".into())),
+            Err(Error::ChannelClosed("join".into())),
+        );
+        match both {
+            Err(Error::Cleanup {
+                operation,
+                shutdown,
+            }) => {
+                assert!(matches!(
+                    *operation,
+                    Error::InvalidArgument(ref message) if message == "unregister"
+                ));
+                assert!(matches!(
+                    *shutdown,
+                    Error::ChannelClosed(ref message) if message == "join"
+                ));
+            }
+            other => panic!("expected combined cleanup error, got {other:?}"),
+        }
     }
 }

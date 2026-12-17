@@ -18,7 +18,7 @@
 //! Semantic HTTP webhook acknowledgement helpers.
 
 #[cfg(feature = "http-server")]
-pub use crate::{notification_handler, NotificationHandler};
+pub use crate::NotificationHandler;
 
 #[cfg(feature = "http-server")]
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;

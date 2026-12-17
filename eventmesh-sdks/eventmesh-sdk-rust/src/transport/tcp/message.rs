@@ -61,33 +61,39 @@ struct TcpWireMessage {
     body: Option<String>,
 }
 
-impl From<&EventMeshMessage> for TcpWireMessage {
-    fn from(msg: &EventMeshMessage) -> Self {
-        let mut properties: HashMap<_, _> = msg
-            .props
-            .iter()
-            .filter(|(key, _)| !crate::common::metadata::is_reserved_property(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+impl TcpWireMessage {
+    fn from_native(msg: EventMeshMessage, cmd: Command) -> Self {
+        let mut properties = msg.props;
+        // A new operation keeps only an explicit msgtype. Replies use
+        // the current request's routing metadata, including its msgtype.
+        properties.retain(|key, _| {
+            !crate::common::metadata::is_reserved_property(key)
+                || (cmd != Command::ResponseToServer && key == MSG_TYPE)
+        });
+        if cmd == Command::ResponseToServer {
+            if let Some(context) = msg.delivery_context {
+                properties.extend(context.into_reply_attributes());
+            }
+        }
         if let Some(ttl) = msg.ttl {
             properties.insert("ttl".into(), ttl.to_string());
         }
         // RocketMQ rejects blank user properties. Omit absent IDs in both
         // wire locations without trimming a caller's nonblank identifier.
-        for (key, id) in [("seqnum", msg.biz_seq_no()), ("uniqueid", msg.unique_id())] {
+        for (key, id) in [("seqnum", msg.biz_seq_no), ("uniqueid", msg.unique_id)] {
             if let Some(id) = id.filter(|value| !value.trim().is_empty()) {
-                properties.insert(key.into(), id.to_owned());
+                properties.insert(key.into(), id);
             }
         }
         let mut headers = HashMap::new();
-        if let Some(content_type) = &msg.data_content_type {
-            headers.insert("datacontenttype".into(), content_type.clone());
+        if let Some(content_type) = msg.data_content_type {
+            headers.insert("datacontenttype".into(), content_type);
         }
         Self {
-            topic: Some(msg.topic.clone()),
+            topic: Some(msg.topic),
             properties,
             headers,
-            body: Some(msg.content.clone()),
+            body: Some(msg.content),
         }
     }
 }
@@ -121,24 +127,13 @@ pub fn package(cmd: Command) -> Package {
     Package::new(Header::new(cmd, uuid::Uuid::new_v4().to_string()))
 }
 
-/// Build an ACK package for an inbound `in_pkg`, copying its seq and body.
-/// Mirrors Java `MessageUtils.getPackage(command, in)`.
-///
-/// The seq is copied verbatim (including `None`): server-initiated frames such
-/// as `SERVER_GOODBYE_REQUEST` arrive without a seq, and the ACK must echo that
-/// shape rather than synthesizing one.
-pub fn ack(cmd: Command, in_pkg: &Package) -> Package {
-    let header = Header {
-        cmd,
-        code: in_pkg.header.code,
-        desc: None,
-        seq: in_pkg.header.seq.clone(),
-        properties: in_pkg.header.properties.clone(),
-    };
-    Package {
-        header,
-        body: in_pkg.body.clone(),
-    }
+/// Reuse the inbound frame for the ACK, mirroring Java `MessageUtils.getPackage`.
+/// Preserve its body, properties, code and exact sequence, including a missing
+/// sequence on server-initiated frames such as `SERVER_GOODBYE_REQUEST`.
+pub fn ack(cmd: Command, mut package: Package) -> Package {
+    package.header.cmd = cmd;
+    package.header.desc = None;
+    package
 }
 
 // ---------------------------------------------------------------------------
@@ -190,21 +185,13 @@ pub fn unsubscribe() -> Package {
 }
 
 // ---------------------------------------------------------------------------
-// ACK builders
-// ---------------------------------------------------------------------------
-
-pub fn response_to_client_ack(in_pkg: &Package) -> Package {
-    ack(Command::ResponseToClientAck, in_pkg)
-}
-
-// ---------------------------------------------------------------------------
 // User-message builders
 // ---------------------------------------------------------------------------
 
 /// All business writes, including handler replies, share the content limit.
 /// Control frames and ACKs echoing a delivery are not checked by Runtime.
 pub(super) fn encode_outbound(
-    message: &Message,
+    message: Message,
     cmd: Command,
     max_event_size: Option<usize>,
 ) -> Result<Package> {
@@ -219,7 +206,7 @@ pub(super) fn encode_outbound(
                     ));
                 }
             } else {
-                crate::transport::validation::validate_nonempty_publish(native)?;
+                crate::transport::validation::validate_nonempty_publish(&native)?;
             }
             if let Some(limit) = max_event_size {
                 check_content_size(native.content(), limit)?;
@@ -251,7 +238,7 @@ fn check_content_size(content: &str, limit: usize) -> Result<()> {
 /// serialized — never silently sends an empty body.
 /// Producer-only validation belongs at the publishing operation: this encoder
 /// also handles replies, which preserve callback content and request metadata.
-pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Package> {
+pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Package> {
     let mut pkg = package(cmd);
     pkg.header
         .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
@@ -262,27 +249,16 @@ pub fn build_message_package(msg: &EventMeshMessage, cmd: Command) -> Result<Pac
     // Serialize the message body using the TCP wire format
     // (`org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`), which uses
     // `body`/`properties` — NOT the SDK's `content`/`props` field names.
-    let mut wire = TcpWireMessage::from(msg);
-    if cmd == Command::ResponseToServer {
-        if let Some(context) = msg.delivery_context() {
-            for (key, value) in context.reply_attributes() {
-                wire.properties.insert(key.clone(), value.clone());
-            }
-        }
-    } else if let Some(value) = msg.get_prop(MSG_TYPE) {
-        // A received msgtype lives in the context. Only an explicit native
-        // property should cross into a new TCP operation.
-        wire.properties.insert(MSG_TYPE.into(), value.to_owned());
-    }
+    let mut wire = TcpWireMessage::from_native(msg, cmd);
     for key in wire.properties.keys() {
         crate::transport::validate_extension_name(key)?;
     }
     let json = serde_json::to_string(&wire)?;
     pkg.body = PackageBody::Text(json);
 
-    // Copy seqnum/uniqueid/ttl into header properties for routing.
+    // After serialization, move the routing fields into the frame header.
     for key in ["seqnum", "uniqueid", "ttl"] {
-        if let Some(value) = wire.properties.get(key) {
+        if let Some(value) = wire.properties.remove(key) {
             pkg.header.set_property(key, value);
         }
     }
@@ -308,25 +284,88 @@ pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
     )
 }
 
-/// Runtime may echo its CloudEvent in a publish ACK, including for a native
-/// message. Jackson's event representation is not a structured CloudEvent.
-/// Read just its top-level ID and tolerate older peers without that evidence.
-pub(super) fn publish_ack_id(pkg: &Package) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Echo {
+/// Identity retained while a publish is in flight. The dispatcher already
+/// matches the ACK header sequence, which is also the native event ID.
+pub(super) enum PublishIdentity {
+    Native,
+    #[cfg(feature = "cloud_events")]
+    CloudEvent {
+        source: String,
         id: String,
-    }
+    },
+}
 
-    // The frame decoder delivers UTF-8 ACK bodies as text. Serde also
-    // accepts a positional array for a struct, which is not an event.
-    let PackageBody::Text(body) = &pkg.body else {
-        return None;
-    };
-    if !body.trim_start().starts_with('{') {
-        return None;
+impl From<&Message> for PublishIdentity {
+    fn from(message: &Message) -> Self {
+        match message {
+            Message::EventMesh(_) => Self::Native,
+            #[cfg(feature = "cloud_events")]
+            Message::CloudEvent(event) => {
+                use cloudevents::AttributesReader;
+                Self::CloudEvent {
+                    source: event.source().to_owned(),
+                    id: event.id().to_owned(),
+                }
+            }
+        }
     }
-    let Echo { id } = serde_json::from_str(body).ok()?;
-    (!id.trim().is_empty()).then_some(id)
+}
+
+impl PublishIdentity {
+    /// Concurrent Java callbacks can pair one publish's header with another
+    /// event. Check whichever fields Jackson echoed, even on a rejection.
+    pub(super) fn check_ack(&self, pkg: &Package) -> Result<()> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Echo {
+            id: serde_json::Value,
+            #[cfg(feature = "cloud_events")]
+            source: serde_json::Value,
+        }
+
+        fn nonblank(value: &serde_json::Value) -> Option<&str> {
+            value.as_str().filter(|s| !s.trim().is_empty())
+        }
+
+        // Older peers may omit the event. Serde also accepts positional
+        // arrays for structs, so explicitly require a JSON object.
+        let PackageBody::Text(body) = &pkg.body else {
+            return Ok(());
+        };
+        if !body.trim_start().starts_with('{') {
+            return Ok(());
+        }
+        let echo: Echo = match serde_json::from_str(body) {
+            Ok(echo) => echo,
+            // Duplicate identity fields are ambiguous. Treating them as an
+            // absent echo would also hide a mismatch in the other field.
+            Err(error) if error.is_data() => {
+                return Err(Error::Protocol {
+                    transport: "tcp",
+                    message: "ambiguous publish ACK identity, delivery outcome is uncertain".into(),
+                });
+            }
+            Err(_) => return Ok(()),
+        };
+        let mismatch = match self {
+            Self::Native => {
+                nonblank(&echo.id).is_some_and(|id| Some(id) != pkg.header.seq.as_deref())
+            }
+            #[cfg(feature = "cloud_events")]
+            Self::CloudEvent { source, id } => {
+                nonblank(&echo.id).is_some_and(|value| value != id)
+                    || nonblank(&echo.source).is_some_and(|value| value != source)
+            }
+        };
+        if mismatch {
+            return Err(Error::Protocol {
+                transport: "tcp",
+                message: "publish ACK event identity mismatch, delivery outcome is uncertain"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// During a subscription change, inspect only the routing field. Keep the
@@ -446,13 +485,13 @@ pub fn is_cloudevents(pkg: &Package) -> bool {
 /// JSON encoding.
 #[cfg(feature = "cloud_events")]
 fn encode_cloud_event(
-    event: &cloudevents::Event,
+    event: cloudevents::Event,
     cmd: Command,
     max_event_size: Option<usize>,
 ) -> Result<Package> {
     use cloudevents::AttributesReader;
 
-    validate_cloud_event(event)?;
+    validate_cloud_event(&event)?;
     let mut pkg = package(cmd);
     pkg.header
         .set_property(PROTOCOL_TYPE_KEY, CLOUD_EVENTS_PROTOCOL);
@@ -475,7 +514,7 @@ fn encode_cloud_event(
     if cmd == Command::RequestToServer {
         use cloudevents::event::ExtensionValue;
 
-        match event.extension("ttl") {
+        match outbound.extension("ttl") {
             None => {}
             Some(ExtensionValue::Integer(ttl)) => {
                 outbound.set_extension("ttl", ttl.to_string());
@@ -505,7 +544,7 @@ pub(crate) fn build_cloud_event_package(
     event: &cloudevents::Event,
     cmd: Command,
 ) -> Result<Package> {
-    encode_cloud_event(event, cmd, None)
+    encode_cloud_event(event.clone(), cmd, None)
 }
 
 #[cfg(feature = "cloud_events")]
@@ -574,7 +613,7 @@ mod tests {
     #[test]
     fn native_blank_ids_are_absent_from_body_and_header() {
         for (sequence, unique_id) in [("", " \t"), (" order-1 ", ""), (" ", "u1")] {
-            let message = EventMeshMessage::builder()
+            let message: Message = EventMeshMessage::builder()
                 .topic("orders")
                 .content("payload")
                 .biz_seq_no(sequence)
@@ -584,7 +623,7 @@ mod tests {
                 .unwrap()
                 .into();
             for cmd in [Command::AsyncMessageToServer, Command::ResponseToServer] {
-                let frame = encode_outbound(&message, cmd, None).unwrap();
+                let frame = encode_outbound(message.clone(), cmd, None).unwrap();
                 let PackageBody::Text(json) = frame.body else {
                     panic!("expected native TCP body");
                 };
@@ -605,7 +644,7 @@ mod tests {
     #[test]
     fn native_send_preserves_whitespace_and_long_ttl() {
         let ttl = i64::from(i32::MAX) + 1;
-        let message = EventMeshMessage::builder()
+        let message: Message = EventMeshMessage::builder()
             .topic("orders")
             .content(" \t\n")
             .ttl_millis(ttl)
@@ -617,7 +656,7 @@ mod tests {
             Command::BroadcastMessageToServer,
             Command::RequestToServer,
         ] {
-            let package = encode_outbound(&message, cmd, Some(3)).unwrap();
+            let package = encode_outbound(message.clone(), cmd, Some(3)).unwrap();
             let decoded = decode_message(&package).unwrap().into_event_mesh().unwrap();
             assert_eq!(decoded.content(), " \t\n");
             assert_eq!(decoded.ttl_millis(), Some(ttl));
@@ -626,11 +665,11 @@ mod tests {
 
     #[test]
     fn native_content_limit_counts_utf16_units_only() {
-        let message = EventMeshMessage::new("orders", "小🦀").unwrap().into();
+        let message: Message = EventMeshMessage::new("orders", "小🦀").unwrap().into();
         let cmd = Command::ResponseToServer;
-        encode_outbound(&message, cmd, Some(3)).unwrap();
+        encode_outbound(message.clone(), cmd, Some(3)).unwrap();
         assert!(matches!(
-            encode_outbound(&message, cmd, Some(2)),
+            encode_outbound(message, cmd, Some(2)),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -669,7 +708,7 @@ mod tests {
             Data::String("  \"🦀\"  ".into()),
             Data::Binary("  \"🦀\"  ".as_bytes().to_vec()),
         ] {
-            let message = EventBuilderV10::new()
+            let message: Message = EventBuilderV10::new()
                 .id("1")
                 .source("urn:test")
                 .ty("test")
@@ -679,9 +718,9 @@ mod tests {
                 .unwrap()
                 .into();
             for cmd in [Command::AsyncMessageToServer, Command::ResponseToServer] {
-                encode_outbound(&message, cmd, Some(4)).unwrap();
+                encode_outbound(message.clone(), cmd, Some(4)).unwrap();
                 assert!(matches!(
-                    encode_outbound(&message, cmd, Some(3)),
+                    encode_outbound(message.clone(), cmd, Some(3)),
                     Err(Error::InvalidArgument(_))
                 ));
             }
@@ -737,7 +776,7 @@ mod tests {
             let message = parse_message(&body).unwrap();
             assert_eq!(message.biz_seq_no(), Some(expected));
             assert!(message.properties().is_empty());
-            let frame = build_message_package(&message, Command::AsyncMessageToServer).unwrap();
+            let frame = build_message_package(message, Command::AsyncMessageToServer).unwrap();
             assert_eq!(frame.header.get_string_property("seqnum"), Some(expected));
             assert_ne!(frame.header.seq.as_deref(), Some(expected));
         }
@@ -751,7 +790,7 @@ mod tests {
             .prop("msgtype", "persistent")
             .build()
             .unwrap();
-        let sent = build_message_package(&original, Command::RequestToServer).unwrap();
+        let sent = build_message_package(original, Command::RequestToServer).unwrap();
         let mut received = parse_message(&sent.body).unwrap();
         assert_eq!(
             received.delivery_context().unwrap().attribute("msgtype"),
@@ -759,7 +798,7 @@ mod tests {
         );
         assert_eq!(received.get_prop("msgtype"), None);
         let sent_type = |message: &EventMeshMessage, command| {
-            let package = build_message_package(message, command).unwrap();
+            let package = build_message_package(message.clone(), command).unwrap();
             parse_message(&package.body)
                 .unwrap()
                 .delivery_context()
@@ -791,8 +830,8 @@ mod tests {
     #[test]
     fn ack_preserves_seq() {
         let pkg = Package::new(Header::new(Command::AsyncMessageToClient, "000123"));
-        let ack_pkg = ack(Command::AsyncMessageToClientAck, &pkg);
-        assert_eq!(ack_pkg.header.seq, pkg.header.seq);
+        let ack_pkg = ack(Command::AsyncMessageToClientAck, pkg);
+        assert_eq!(ack_pkg.header.seq.as_deref(), Some("000123"));
         assert_eq!(ack_pkg.header.cmd, Command::AsyncMessageToClientAck);
     }
 
@@ -805,7 +844,7 @@ mod tests {
         assert_eq!(message.get_prop("invalid-key"), Some("value"));
         for command in [Command::AsyncMessageToServer, Command::ResponseToServer] {
             assert!(matches!(
-                build_message_package(&message, command),
+                build_message_package(message.clone(), command),
                 Err(Error::InvalidMessage(reason)) if reason.contains("invalid-key")
             ));
         }
@@ -818,7 +857,7 @@ mod tests {
             .content("hello")
             .build()
             .unwrap();
-        let pkg = build_message_package(&msg, Command::AsyncMessageToServer).expect("build pkg");
+        let pkg = build_message_package(msg, Command::AsyncMessageToServer).expect("build pkg");
         assert_eq!(
             pkg.header.get_string_property(PROTOCOL_TYPE_KEY),
             Some(EM_MESSAGE_PROTOCOL)
@@ -829,7 +868,7 @@ mod tests {
     #[test]
     fn publish_ack_without_a_verifiable_event_id_uses_header_correlation() {
         let mut ack = package(Command::AsyncMessageToServerAck);
-        assert_eq!(publish_ack_id(&ack), None);
+        PublishIdentity::Native.check_ack(&ack).unwrap();
         for body in [
             "OK",
             r#"["other"]"#,
@@ -839,7 +878,7 @@ mod tests {
             r#"{"id":"  "}"#,
         ] {
             ack.body = PackageBody::Text(body.into());
-            assert_eq!(publish_ack_id(&ack), None);
+            PublishIdentity::Native.check_ack(&ack).unwrap();
         }
     }
 
@@ -877,7 +916,7 @@ mod tests {
             .ttl_millis(4000)
             .build()
             .unwrap();
-        let pkg = build_message_package(&msg, Command::AsyncMessageToServer).expect("build pkg");
+        let pkg = build_message_package(msg, Command::AsyncMessageToServer).expect("build pkg");
         let json = match &pkg.body {
             PackageBody::Text(s) => s.as_str(),
             other => panic!("expected Text body, got {other:?}"),
@@ -943,8 +982,8 @@ mod tests {
             .prop("key", "val")
             .build()
             .unwrap();
-        let pkg =
-            build_message_package(&original, Command::AsyncMessageToServer).expect("build pkg");
+        let pkg = build_message_package(original.clone(), Command::AsyncMessageToServer)
+            .expect("build pkg");
         let parsed = parse_message(&pkg.body).expect("parse");
         assert_eq!(parsed.topic, original.topic);
         assert_eq!(parsed.content, original.content);

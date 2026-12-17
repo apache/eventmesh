@@ -26,7 +26,7 @@ use eventmesh::message::{EventMeshMessage, Message};
 use tokio::sync::{mpsc, Notify};
 
 use crate::harness::{
-    consumer_options, ensure_topic, let_tcp_subscription_settle, producer_options,
+    consumer_group, ensure_topic, let_tcp_subscription_settle, producer_group,
     reject_tcp_subsystem, serialize_tcp_e2e, tcp_client_with_system, unique_topic,
     wait_for_tcp_session_count, CollectingListener,
 };
@@ -47,13 +47,13 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     ensure_topic(&topic).await;
     ensure_topic(&other_topic).await;
     let client = tcp_client_with_system(&unique_topic("tcp-handler-subsystem"));
-    let options = consumer_options();
+    let group = consumer_group();
     let release = Arc::new(Notify::new());
     let first = Arc::new(AtomicBool::new(true));
     let (failed_tx, mut failed_rx) = mpsc::unbounded_channel();
     let (recovered_tx, mut recovered_rx) = mpsc::unbounded_channel();
     let consumer = client
-        .consumer(options.clone(), {
+        .consumer(group.clone(), {
             let release = Arc::clone(&release);
             move |message: Message| {
                 let release = Arc::clone(&release);
@@ -88,7 +88,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
             .expect("subscribe failing TCP consumer");
     }
     let producer = client
-        .producer(producer_options())
+        .producer(producer_group())
         .await
         .expect("open handler failure test producer");
     let_tcp_subscription_settle().await;
@@ -115,7 +115,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     // so the failure is deterministic while Runtime still has a retry target.
     let (listener, mut redelivered_rx) = CollectingListener::new();
     let peer = client
-        .consumer(options, listener)
+        .consumer(group, listener)
         .await
         .expect("open redelivery target");
     peer.subscribe(eventmesh::Subscription::new(&topic))
@@ -162,7 +162,8 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
         topics.insert(delivered.topic().to_owned());
     }
     assert_eq!(topics, [topic, other_topic].into_iter().collect());
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join recovered TCP consumer");
 }
@@ -197,7 +198,7 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
     let client = tcp_client_with_system(&subsystem);
     let (listener, mut receiver) = CollectingListener::new();
     let consumer = client
-        .consumer(consumer_options(), listener)
+        .consumer(consumer_group(), listener)
         .await
         .expect("open reconnect test consumer");
     consumer
@@ -205,7 +206,7 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
         .await
         .expect("subscribe reconnect test consumer");
     let producer = client
-        .producer(producer_options())
+        .producer(producer_group())
         .await
         .expect("open reconnect test producer");
     let_tcp_subscription_settle().await;
@@ -239,7 +240,8 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
         .expect("timed out waiting for replayed TCP subscription")
         .expect("TCP handler channel closed");
     assert_eq!(delivered.content(), "after-real-reconnect");
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }

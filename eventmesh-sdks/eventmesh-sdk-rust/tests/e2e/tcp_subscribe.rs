@@ -56,7 +56,8 @@ async fn tcp_subscribe_and_receive() {
     assert_eq!(received.content(), "delivered-via-tcp");
     assert_eq!(received.topic(), topic.as_str());
 
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }
@@ -95,7 +96,8 @@ async fn tcp_unsubscribe_stops_delivery() {
         "TCP delivery leaked after unsubscribe"
     );
 
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 }

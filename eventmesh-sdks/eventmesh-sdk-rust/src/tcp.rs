@@ -17,7 +17,7 @@
 
 //! Native TCP client API.
 
-use crate::config::{ConsumerOptions, ProducerOptions, TcpConfig};
+use crate::config::TcpConfig;
 use crate::error::Result;
 use crate::handler::{Handlers, NoHandler};
 use crate::{NotificationHandler, RequestHandler};
@@ -25,6 +25,9 @@ use crate::{NotificationHandler, RequestHandler};
 pub use crate::transport::tcp::{TcpConsumer, TcpProducer};
 
 /// A configured EventMesh TCP client.
+///
+/// Each role requires a nonblank group name. An empty or whitespace-only
+/// group returns [`crate::Error::Config`] before the connection opens.
 ///
 /// A redirect during HELLO or the consumer's initial LISTEN returns
 /// [`crate::Error::TcpRedirect`] from the role factory. Later redirects end
@@ -43,8 +46,8 @@ impl TcpClient {
     }
 
     /// Connect a producer role to the TCP endpoint.
-    pub async fn producer(&self, options: ProducerOptions) -> Result<TcpProducer> {
-        TcpProducer::connect(self.config.clone(), &options, None::<NoHandler>).await
+    pub async fn producer(&self, group: impl Into<String>) -> Result<TcpProducer> {
+        TcpProducer::connect(self.config.clone(), group, None::<NoHandler>).await
     }
 
     /// Connect a producer that handles unmatched server response pushes.
@@ -53,21 +56,21 @@ impl TcpClient {
     /// This corresponds to Java TCP's `registerPubBusiHandler`.
     pub async fn producer_with_handler(
         &self,
-        options: ProducerOptions,
+        group: impl Into<String>,
         notifications: impl NotificationHandler,
     ) -> Result<TcpProducer> {
-        TcpProducer::connect(self.config.clone(), &options, Some(notifications)).await
+        TcpProducer::connect(self.config.clone(), group, Some(notifications)).await
     }
 
     /// Connect a consumer for asynchronous deliveries and broadcasts.
     pub async fn consumer(
         &self,
-        options: ConsumerOptions,
+        group: impl Into<String>,
         notifications: impl NotificationHandler,
     ) -> Result<TcpConsumer> {
         TcpConsumer::connect(
             self.config.clone(),
-            &options,
+            group,
             Handlers::notifications(notifications),
         )
         .await
@@ -82,10 +85,10 @@ impl TcpClient {
     /// [`TcpConfig::with_max_event_size`] or the 4 MiB frame limit.
     pub async fn request_consumer(
         &self,
-        options: ConsumerOptions,
+        group: impl Into<String>,
         requests: impl RequestHandler,
     ) -> Result<TcpConsumer> {
-        TcpConsumer::connect(self.config.clone(), &options, Handlers::requests(requests)).await
+        TcpConsumer::connect(self.config.clone(), group, Handlers::requests(requests)).await
     }
 
     /// Connect a consumer for both notifications and synchronous requests.
@@ -96,13 +99,13 @@ impl TcpClient {
     /// and failure behavior as [`Self::request_consumer`] apply.
     pub async fn consumer_with_requests(
         &self,
-        options: ConsumerOptions,
+        group: impl Into<String>,
         notifications: impl NotificationHandler,
         requests: impl RequestHandler,
     ) -> Result<TcpConsumer> {
         TcpConsumer::connect(
             self.config.clone(),
-            &options,
+            group,
             Handlers::both(notifications, requests),
         )
         .await
@@ -114,7 +117,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{Endpoint, ProducerOptions, TcpConfig};
+    use crate::config::{Endpoint, TcpConfig};
     use crate::transport::tcp::codec::TcpCodec;
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody};
     use crate::transport::tcp::message::decode_message;
@@ -149,6 +152,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_roles_validate_the_group_before_connecting() {
+        let endpoint = Endpoint::new("127.0.0.1", 1).unwrap();
+        let client = TcpClient::new(TcpConfig::new(endpoint)).unwrap();
+        assert!(matches!(
+            client.producer(String::new()).await,
+            Err(Error::Config(reason)) if reason.contains("producer group")
+        ));
+        assert!(matches!(
+            client.consumer("  ", |_: Message| async { Ok(()) }).await,
+            Err(Error::Config(reason)) if reason.contains("consumer group")
+        ));
+    }
+
+    #[tokio::test]
     async fn publishing_operations_reject_invalid_payloads_before_sending() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -176,7 +193,7 @@ mod tests {
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()).with_max_event_size(3),
         )
         .unwrap()
-        .producer(ProducerOptions::new("validation-test"))
+        .producer("validation-test")
         .await
         .unwrap();
         for message in [
@@ -220,7 +237,8 @@ mod tests {
             assert!(matches!(result, Err(Error::InvalidArgument(reason))
                 if reason.contains("maxEventSize")));
         }
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
         server.await.unwrap();
     }
 
@@ -303,7 +321,7 @@ mod tests {
                     .unwrap();
             }
             let request = message::build_message_package(
-                &EventMeshMessage::new("orders", "ping").unwrap(),
+                EventMeshMessage::new("orders", "ping").unwrap(),
                 Command::RequestToClient,
             )
             .unwrap();
@@ -318,7 +336,7 @@ mod tests {
         }
         let consumer = TcpClient::new(config)
             .unwrap()
-            .request_consumer(ConsumerOptions::new("invalid-reply"), move |_: Message| {
+            .request_consumer("invalid-reply", move |_: Message| {
                 std::future::ready(Ok(reply.clone()))
             })
             .await
@@ -348,23 +366,25 @@ mod tests {
                 .await
                 .unwrap();
             // No broadcast ACK: the caller must only wait for its local write.
-            framed.next().await
+            let broadcast = framed.next().await;
+            while let Some(frame) = framed.next().await {
+                assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+            }
+            broadcast
         });
         let client = TcpClient::new(
             TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
                 .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
         )
         .unwrap();
-        let producer = client
-            .producer(ProducerOptions::new("broadcast-test"))
-            .await
-            .unwrap();
+        let producer = client.producer("broadcast-test").await.unwrap();
 
         tokio::time::timeout(Duration::from_secs(2), producer.broadcast(message))
             .await
             .expect("broadcast must not wait for a server ACK")
             .unwrap();
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
 
         let package = tokio::time::timeout(Duration::from_secs(2), server)
             .await
@@ -450,10 +470,7 @@ mod tests {
                 .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
         )
         .unwrap();
-        let producer = client
-            .producer(ProducerOptions::new("encoding-test"))
-            .await
-            .unwrap();
+        let producer = client.producer("encoding-test").await.unwrap();
         let send = |content| {
             crate::EventMeshMessage::new("orders", content)
                 .unwrap()
@@ -482,7 +499,7 @@ mod tests {
         .await
         .unwrap();
         pending.unwrap();
-        producer.shutdown().await;
+        producer.shutdown();
         producer.join().await.unwrap();
         server.await.unwrap();
     }
@@ -520,15 +537,15 @@ mod tests {
                     .with_reconnect(crate::config::ReconnectPolicy::default().with_max_retries(0)),
             )
             .unwrap();
-            let options = ProducerOptions::new("publisher");
+            let group = "publisher";
             let producer = if with_handler {
                 let (tx, _rx) = mpsc::unbounded_channel();
                 client
-                    .producer_with_handler(options, ResponseHandler(tx))
+                    .producer_with_handler(group, ResponseHandler(tx))
                     .await
                     .unwrap()
             } else {
-                client.producer(options).await.unwrap()
+                client.producer(group).await.unwrap()
             };
             server.await.unwrap();
             let error = tokio::time::timeout(Duration::from_secs(2), producer.join())
@@ -583,7 +600,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let producer = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
             .unwrap()
-            .producer_with_handler(ProducerOptions::new("publisher"), ResponseHandler(tx))
+            .producer_with_handler("publisher", ResponseHandler(tx))
             .await
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(3), producer.join())
@@ -632,13 +649,14 @@ mod tests {
                 .and_then(std::result::Result::ok)
                 .filter(|package| package.header.cmd == Command::ResponseToClientAck);
             let _ = ack_tx.send(ack);
+            while framed.next().await.is_some() {}
         });
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client =
             TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())).unwrap();
         let producer = client
-            .producer_with_handler(ProducerOptions::new("handler-test"), ResponseHandler(tx))
+            .producer_with_handler("handler-test", ResponseHandler(tx))
             .await
             .unwrap();
         let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -653,7 +671,8 @@ mod tests {
             ack_rx.await.unwrap().unwrap().header.seq.as_deref(),
             Some("server-push")
         );
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
     }
 
     async fn request_with_reply(request: Message, mut response: Package) -> Result<Message> {
@@ -680,11 +699,12 @@ mod tests {
         });
         let producer = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()))
             .unwrap()
-            .producer(ProducerOptions::new("reply-dialect"))
+            .producer("reply-dialect")
             .await
             .unwrap();
         let result = producer.request_reply(request).await;
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
         server.await.unwrap();
         result
     }
@@ -764,7 +784,7 @@ mod tests {
                 Message::CloudEvent(event.clone())
             };
             let response = if cloud_request {
-                message::build_message_package(&native, Command::ResponseToClient).unwrap()
+                message::build_message_package(native, Command::ResponseToClient).unwrap()
             } else {
                 // A peer can still supply a valid data_base64 frame. Do not
                 // use the outbound Java compatibility validator for the peer.

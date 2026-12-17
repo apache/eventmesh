@@ -16,8 +16,8 @@
 // under the License.
 
 use eventmesh::{
-    config::{ConsumerOptions, Endpoint, ProducerOptions, TcpConfig},
-    request_handler, DeliveryType, EventMeshMessage, Message, Subscription, TcpClient,
+    config::{Endpoint, TcpConfig},
+    DeliveryType, EventMeshMessage, Message, Subscription, TcpClient,
 };
 use std::time::Duration;
 
@@ -29,20 +29,15 @@ async fn main() -> eventmesh::Result<()> {
     let config = TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?).with_max_event_size(1000);
     let client = TcpClient::new(config)?;
     let consumer = client
-        .request_consumer(
-            ConsumerOptions::new("rust-sdk-tcp-responders"),
-            request_handler(|request| async move {
-                let request = request.into_event_mesh()?;
-                Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
-            }),
-        )
+        .request_consumer("rust-sdk-tcp-responders", |request: Message| async move {
+            let request = request.into_event_mesh()?;
+            Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+        })
         .await?;
     consumer
         .subscribe(Subscription::new(TOPIC).with_delivery_type(DeliveryType::Sync))
         .await?;
-    let producer = client
-        .producer(ProducerOptions::new("rust-sdk-tcp-requesters"))
-        .await?;
+    let producer = client.producer("rust-sdk-tcp-requesters").await?;
 
     // The stock EventMesh runtime refreshes TCP subscription routes
     // periodically, so wait for the first refresh before sending a request.
@@ -52,7 +47,7 @@ async fn main() -> eventmesh::Result<()> {
         .await?;
     println!("reply: {}", reply.into_event_mesh()?.content());
 
-    producer.shutdown().await;
+    producer.shutdown();
     producer.join().await?;
     consumer.shutdown();
     consumer.join().await

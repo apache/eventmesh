@@ -16,7 +16,7 @@
 // under the License.
 
 use eventmesh::{
-    config::{ConsumerOptions, Endpoint, TcpConfig},
+    config::{Endpoint, TcpConfig},
     message::Message,
     subscription::Subscription,
     NotificationHandler, TcpClient,
@@ -34,9 +34,7 @@ impl NotificationHandler for PrintHandler {
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let consumer = client
-        .consumer(ConsumerOptions::new("test-consumerGroup"), PrintHandler)
-        .await?;
+    let consumer = client.consumer("test-consumerGroup", PrintHandler).await?;
     consumer
         .subscribe(Subscription::new("test-topic-rust-sdk"))
         .await?;

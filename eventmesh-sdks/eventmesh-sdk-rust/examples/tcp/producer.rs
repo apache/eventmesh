@@ -16,7 +16,7 @@
 // under the License.
 
 use eventmesh::{
-    config::{Endpoint, ProducerOptions, TcpConfig},
+    config::{Endpoint, TcpConfig},
     message::{EventMeshMessage, Message},
     TcpClient,
 };
@@ -24,9 +24,7 @@ use eventmesh::{
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let producer = client
-        .producer(ProducerOptions::new("test-producerGroup"))
-        .await?;
+    let producer = client.producer("test-producerGroup").await?;
     let receipt = producer
         .publish(Message::from(EventMeshMessage::new(
             "test-topic-rust-sdk",
@@ -34,5 +32,6 @@ async fn main() -> eventmesh::Result<()> {
         )?))
         .await?;
     println!("published: {receipt:?}");
-    Ok(())
+    producer.shutdown();
+    producer.join().await
 }

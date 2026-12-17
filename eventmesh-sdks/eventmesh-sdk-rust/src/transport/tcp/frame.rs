@@ -222,7 +222,7 @@ impl UserAgent {
     /// value here corrupts tracing/metadata.
     pub fn from_role(
         config: &crate::config::TcpConfig,
-        group: &str,
+        group: impl Into<String>,
         purpose: &str,
     ) -> crate::Result<Self> {
         let identity = config.identity();
@@ -239,7 +239,7 @@ impl UserAgent {
             password: credentials.password().to_string(),
             token: credentials.token().unwrap_or_default().to_string(),
             idc: identity.idc().to_string(),
-            group: group.to_string(),
+            group: group.into(),
             purpose: purpose.to_string(),
             unack: 0,
         })

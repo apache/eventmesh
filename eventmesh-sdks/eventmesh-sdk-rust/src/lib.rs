@@ -45,11 +45,11 @@
 //! [`NotificationHandler`] returns `Result<()>`. [`RequestHandler`] returns
 //! `Result<Message>`. Both accept asynchronous closures. HTTP webhooks and
 //! unmatched TCP producer responses support notifications only.
-//! Long-lived consumers use a two-step
-//! lifecycle: `shutdown` only signals cancellation, while `join` waits for
-//! background work and reports failures. Managed HTTP consumers and both HTTP
-//! and gRPC webhook registrations additionally expose `close` to drain in-flight
-//! heartbeats, stop further scheduling, attempt remote cleanup, and join local work.
+//! Consumers and TCP producers use `shutdown` to signal cancellation.
+//! `join` waits for background work and reports failures. Managed HTTP consumers
+//! and both HTTP and gRPC webhook registrations additionally expose `close` to
+//! drain in-flight heartbeats, stop further scheduling, attempt remote cleanup,
+//! and join local work.
 //! Unconfirmed gRPC webhook registrations require explicit removal.
 
 #![deny(missing_docs, unsafe_code)]
@@ -83,8 +83,8 @@ pub mod tcp;
 
 #[cfg(feature = "tcp")]
 pub use error::TcpReplayOperation;
-pub use error::{Error, Result};
-pub use handler::{notification_handler, request_handler, NotificationHandler, RequestHandler};
+pub use error::{combine_cleanup_results, Error, Result};
+pub use handler::{NotificationHandler, RequestHandler};
 pub use message::{
     DeliveryContext, EventMeshMessage, EventMeshMessageBuilder, Message, MessageKind,
     PublishReceipt,

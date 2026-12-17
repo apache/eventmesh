@@ -131,8 +131,8 @@ pub(crate) fn from_event_mesh_message(
         .ttl
         .map(|t| t.to_string())
         .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
-    let seq_num = id_or_generate(message.biz_seq_no());
-    let unique_id = id_or_generate(message.unique_id());
+    let seq_num = id_or_generate(message.biz_seq_no);
+    let unique_id = id_or_generate(message.unique_id);
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
     attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(seq_num));
@@ -418,14 +418,18 @@ pub(crate) fn from_cloudevent(
         .extension(ProtocolKey::TTL)
         .map(|v| v.to_string())
         .unwrap_or_else(|| DEFAULT_MESSAGE_TTL.to_string());
-    let seq_num = id_or_generate(crate::transport::metadata::cloud_event_sequence(
-        &event,
-        SEQNUM_FIRST,
-    ));
+    let seq_num = id_or_generate(
+        crate::transport::metadata::cloud_event_sequence(&event, SEQNUM_FIRST)
+            .map(ToString::to_string),
+    );
     // UNIQUE_ID: preserve an existing extension, otherwise generate one.
     // Do NOT clobber it with the CE id — the CE id travels in the top-level
     // `id` field (see below) and cross-language consumers dedup on that.
-    let unique_id = id_or_generate(event.extension(ProtocolKey::UNIQUE_ID));
+    let unique_id = id_or_generate(
+        event
+            .extension(ProtocolKey::UNIQUE_ID)
+            .map(ToString::to_string),
+    );
 
     attrs.insert(ProtocolKey::TTL.into(), attr_str(ttl));
     attrs.insert(ProtocolKey::SEQ_NUM.into(), attr_str(seq_num));

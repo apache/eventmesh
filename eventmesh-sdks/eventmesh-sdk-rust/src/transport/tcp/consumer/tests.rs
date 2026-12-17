@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use tokio_util::codec::Framed;
 
 use super::TcpConsumer;
-use crate::config::{ConsumerOptions, Endpoint, ReconnectPolicy, TcpConfig};
+use crate::config::{Endpoint, ReconnectPolicy, TcpConfig};
 use crate::error::{Error, Result, TcpReplayOperation};
 use crate::handler::Handlers;
 use crate::message::Message;
@@ -72,7 +72,7 @@ async fn cancelled_join_preserves_tcp_driver_failure() {
     let consumer = TcpConsumer::connect(
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
             .with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
-        &ConsumerOptions::new("consumer"),
+        "consumer",
         Handlers::notifications(NoopListener),
     )
     .await
@@ -178,7 +178,7 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
             confirm_request(&mut socket, request, response).await;
         }
         let request = message::build_message_package(
-            &EventMeshMessage::new("orders", "request").unwrap(),
+            EventMeshMessage::new("orders", "request").unwrap(),
             Command::RequestToClient,
         )
         .unwrap();
@@ -214,7 +214,7 @@ async fn shutdown_during_request(reply_body: String) -> (Result<()>, Vec<Command
     let consumer = TcpConsumer::connect(
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
             .with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
-        &ConsumerOptions::new("consumer"),
+        "consumer",
         Handlers::requests(handler),
     )
     .await
@@ -283,13 +283,13 @@ async fn assert_handler_failure_recovers(failure: HandlerFailure) {
         deliver_rx.await.unwrap();
 
         let mut delivery = message::build_message_package(
-            &EventMeshMessage::new("orders", "failed delivery").unwrap(),
+            EventMeshMessage::new("orders", "failed delivery").unwrap(),
             Command::RequestToClient,
         )
         .unwrap();
         delivery.header.seq = Some("failed".into());
         let mut stale = message::build_message_package(
-            &EventMeshMessage::new("orders", "old session delivery").unwrap(),
+            EventMeshMessage::new("orders", "old session delivery").unwrap(),
             Command::AsyncMessageToClient,
         )
         .unwrap();
@@ -329,7 +329,7 @@ async fn assert_handler_failure_recovers(failure: HandlerFailure) {
         assert_eq!(ack.header.seq.as_deref(), Some("failed"));
 
         let mut next = message::build_message_package(
-            &EventMeshMessage::new("audit", "new delivery").unwrap(),
+            EventMeshMessage::new("audit", "new delivery").unwrap(),
             Command::AsyncMessageToClient,
         )
         .unwrap();
@@ -352,7 +352,7 @@ async fn assert_handler_failure_recovers(failure: HandlerFailure) {
             )
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60)),
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::both(
             {
                 let calls = Arc::clone(&calls);
@@ -457,7 +457,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         )
         .await;
         let delivery = message::build_message_package(
-            &EventMeshMessage::new("orders", "payload").unwrap(),
+            EventMeshMessage::new("orders", "payload").unwrap(),
             Command::AsyncMessageToClient,
         )
         .unwrap();
@@ -490,7 +490,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         fresh.header.seq = Some("fresh".into());
         second.feed(fresh.clone()).await.unwrap();
         second
-            .send(message::ack(Command::ListenResponse, &listen))
+            .send(message::ack(Command::ListenResponse, listen))
             .await
             .unwrap();
         confirm_request(
@@ -514,7 +514,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
             )
             .with_control_timeout(Duration::from_secs(3))
             .with_heartbeat_interval(Duration::from_secs(60)),
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::notifications(BlockedFailure {
             calls: Arc::clone(&calls),
             started: Mutex::new(Some(started_tx)),
@@ -616,7 +616,7 @@ fn public_message_preserves_cloud_event_protocol() {
 
 async fn failing_handler_consumer(reconnect: ReconnectPolicy) -> (TcpConsumer, TcpListener) {
     let delivery = message::build_message_package(
-        &EventMeshMessage::new("topic", "payload").unwrap(),
+        EventMeshMessage::new("topic", "payload").unwrap(),
         Command::AsyncMessageToClient,
     )
     .unwrap();
@@ -679,13 +679,9 @@ async fn consume_failed_delivery(
         .with_reconnect(reconnect)
         .with_control_timeout(Duration::from_secs(3))
         .with_heartbeat_interval(Duration::from_secs(60));
-    let consumer = TcpConsumer::connect(
-        config,
-        &ConsumerOptions::new("g"),
-        Handlers::notifications(FailingListener),
-    )
-    .await
-    .expect("connect");
+    let consumer = TcpConsumer::connect(config, "g", Handlers::notifications(FailingListener))
+        .await
+        .expect("connect");
 
     let listener = tokio::time::timeout(Duration::from_secs(5), server)
         .await
@@ -763,10 +759,9 @@ async fn heartbeat_session(
         .with_reconnect(policy)
         .with_control_timeout(HEARTBEAT_TIMEOUT)
         .with_heartbeat_interval(Duration::from_millis(20));
-    let options = ConsumerOptions::new("g");
     let (consumer, socket) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(
-            TcpConsumer::connect(config, &options, Handlers::notifications(NoopListener)),
+            TcpConsumer::connect(config, "g", Handlers::notifications(NoopListener)),
             async {
                 let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
                 confirm_request(&mut socket, Command::HelloRequest, Command::HelloResponse).await;
@@ -970,6 +965,11 @@ async fn shutdown_interrupts_heartbeat_recovery_after_a_lost_replay() {
         let mut third = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
         let hello = third.next().await.unwrap().unwrap();
         assert_eq!(hello.header.cmd, Command::HelloRequest);
+        // Even an empty subscription list requires a ready connection.
+        assert!(matches!(
+            consumer.unsubscribe_all().await,
+            Err(Error::ChannelClosed(_))
+        ));
         consumer.shutdown();
         consumer.join().await.unwrap();
         assert!(third.next().await.is_none());
@@ -1217,7 +1217,7 @@ async fn reply_encoding_error_closes_tcp_connection_without_ack() {
         .with_heartbeat_interval(Duration::from_secs(60));
     let consumer = TcpConsumer::connect(
         config,
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::requests(ReplyEncodingFailingListener),
     )
     .await
@@ -1265,15 +1265,11 @@ async fn single_handler_rejects_incompatible_subscriptions_and_never_acks_mismat
             ),
         ] {
             let connect = async {
-                let options = ConsumerOptions::new("g");
                 match kind {
-                    DeliveryType::Async => client.consumer(options, NoopListener).await,
+                    DeliveryType::Async => client.consumer("g", NoopListener).await,
                     DeliveryType::Sync => {
                         client
-                            .request_consumer(
-                                options,
-                                |request: Message| async move { Ok(request) },
-                            )
+                            .request_consumer("g", |request: Message| async move { Ok(request) })
                             .await
                     }
                 }
@@ -1300,7 +1296,7 @@ async fn single_handler_rejects_incompatible_subscriptions_and_never_acks_mismat
             };
             assert_eq!(batch.topic_list, [valid]);
             let push = message::build_message_package(
-                &EventMeshMessage::new("orders", "unexpected").unwrap(),
+                EventMeshMessage::new("orders", "unexpected").unwrap(),
                 cmd,
             )
             .unwrap();
@@ -1339,7 +1335,7 @@ async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         let (consumer, mut socket) = tokio::join!(
-            client.consumer_with_requests(ConsumerOptions::new("g"), notify, reply),
+            client.consumer_with_requests("g", notify, reply),
             accept_consumer(&listener)
         );
         let consumer = consumer.unwrap();
@@ -1365,7 +1361,7 @@ async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
             ),
         ] {
             let push = message::build_message_package(
-                &EventMeshMessage::new("orders", "notification").unwrap(),
+                EventMeshMessage::new("orders", "notification").unwrap(),
                 cmd,
             )
             .unwrap();
@@ -1486,7 +1482,7 @@ async fn native_handler_reply(content: &'static str, ttl: i64) {
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
             .with_reconnect(ReconnectPolicy::default().with_max_retries(0))
             .with_heartbeat_interval(Duration::from_secs(60)),
-        &ConsumerOptions::new("reply-test"),
+        "reply-test",
         Handlers::requests(Reply(content)),
     )
     .await
@@ -1530,7 +1526,7 @@ fn request_reply_inherits_routing_properties_without_overwriting_reply() {
     let mut reply = Message::from(reply);
     inherit_request_metadata(&mut reply, (&Message::from(request)).into()).unwrap();
     let pkg =
-        message::encode_outbound(&reply, Command::ResponseToServer, None).expect("encode reply");
+        message::encode_outbound(reply, Command::ResponseToServer, None).expect("encode reply");
     let encoded = message::parse_message(&pkg.body).expect("decode reply");
 
     assert_eq!(encoded.ttl_millis(), Some(4000));
@@ -1596,16 +1592,14 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
     };
     let push = |topic, content| {
         message::build_message_package(
-            &EventMeshMessage::new(topic, content).unwrap(),
+            EventMeshMessage::new(topic, content).unwrap(),
             Command::AsyncMessageToClient,
         )
         .unwrap()
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (consumer, mut socket) = tokio::join!(
-            client.consumer(ConsumerOptions::new("g"), notify),
-            accept_consumer(&listener),
-        );
+        let (consumer, mut socket) =
+            tokio::join!(client.consumer("g", notify), accept_consumer(&listener),);
         let consumer = consumer.unwrap();
         for replay in [false, true] {
             if replay {
@@ -1639,7 +1633,7 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
                 assert_eq!(deliveries.try_recv().unwrap(), "active");
                 assert!(deliveries.try_recv().is_err());
                 socket
-                    .feed(message::ack(Command::SubscribeResponse, &pending))
+                    .feed(message::ack(Command::SubscribeResponse, pending))
                     .await
                     .unwrap();
                 socket.send(next.clone()).await.unwrap();
@@ -1724,7 +1718,7 @@ async fn uncertain_subscription(
         // The peer can start sending before confirming the mutation.
         let push = |topic, content| {
             message::build_message_package(
-                &EventMeshMessage::new(topic, content).unwrap(),
+                EventMeshMessage::new(topic, content).unwrap(),
                 Command::AsyncMessageToClient,
             )
             .unwrap()
@@ -1793,7 +1787,7 @@ async fn uncertain_subscription(
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
             .with_control_timeout(Duration::from_millis(500))
             .with_reconnect(policy),
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::notifications(move |message: Message| {
             handled
                 .send(message.into_event_mesh().unwrap().content().to_owned())
@@ -1900,8 +1894,10 @@ async fn unsubscribe_clears_all_local_state() {
         ));
         framed.send(resp).await.unwrap();
 
-        // Keep the connection alive until the client drops it.
-        let _ = SinkExt::<Package>::close(&mut framed).await;
+        // Repeating unsubscribe on the empty session is a local no-op.
+        while let Some(frame) = framed.next().await {
+            assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+        }
     });
 
     let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -1910,11 +1906,13 @@ async fn unsubscribe_clears_all_local_state() {
 
     let consumer = TcpConsumer::connect(
         config,
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::both(NoopListener, |request: Message| async move { Ok(request) }),
     )
     .await
     .expect("connect");
+
+    consumer.unsubscribe_all().await.expect("initially empty");
 
     // Subscribe to two topics. Each call records into `self.subscriptions`.
     let item_a = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
@@ -1956,9 +1954,14 @@ async fn unsubscribe_clears_all_local_state() {
         );
     }
 
+    consumer.unsubscribe_all().await.expect("already empty");
     consumer.shutdown();
-    let _ = consumer.join().await;
-    let _ = server.await;
+    assert!(matches!(
+        consumer.unsubscribe_all().await,
+        Err(Error::ChannelClosed(_))
+    ));
+    consumer.join().await.unwrap();
+    server.await.unwrap();
 }
 
 /// When the server returns a non-zero code for UNSUBSCRIBE_REQUEST, the
@@ -2026,7 +2029,7 @@ async fn unsubscribe_nonzero_returns_err() {
 
     let consumer = TcpConsumer::connect(
         config,
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::requests(|request: Message| async move { Ok(request) }),
     )
     .await
@@ -2078,10 +2081,8 @@ async fn shutdown_preserves_replay_rejection_while_an_active_handler_finishes() 
         }
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (consumer, mut first) = tokio::join!(
-            client.consumer(ConsumerOptions::new("g"), notify),
-            accept_consumer(&listener),
-        );
+        let (consumer, mut first) =
+            tokio::join!(client.consumer("g", notify), accept_consumer(&listener),);
         let consumer = consumer.unwrap();
         for topic in ["active", "pending"] {
             let (result, _) = tokio::join!(
@@ -2106,13 +2107,13 @@ async fn shutdown_preserves_replay_rejection_while_an_active_handler_finishes() 
         let pending = second.next().await.unwrap().unwrap();
         assert_eq!(pending.header.cmd, Command::SubscribeRequest);
         let push = message::build_message_package(
-            &EventMeshMessage::new("active", "payload").unwrap(),
+            EventMeshMessage::new("active", "payload").unwrap(),
             Command::AsyncMessageToClient,
         )
         .unwrap();
         second.send(push).await.unwrap();
         started.notified().await;
-        let mut rejection = message::ack(Command::SubscribeResponse, &pending);
+        let mut rejection = message::ack(Command::SubscribeResponse, pending);
         rejection.header.code = 17;
         second.send(rejection).await.unwrap();
         // The replay owns this lock until it has observed the rejection.
@@ -2185,13 +2186,9 @@ async fn rejected_reconnect_replay_stops_the_consumer() {
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
             .with_control_timeout(Duration::from_secs(3))
             .with_reconnect(short_reconnect_policy());
-        let consumer = TcpConsumer::connect(
-            config,
-            &ConsumerOptions::new("g"),
-            Handlers::notifications(NoopListener),
-        )
-        .await
-        .unwrap();
+        let consumer = TcpConsumer::connect(config, "g", Handlers::notifications(NoopListener))
+            .await
+            .unwrap();
         consumer
             .subscribe(Subscription::new("orders"))
             .await
@@ -2239,7 +2236,7 @@ async fn session_control_bypasses_a_busy_consumer_and_survives_cancelled_join() 
             socket
                 .send(
                     message::build_message_package(
-                        &EventMeshMessage::new("orders", "in flight").unwrap(),
+                        EventMeshMessage::new("orders", "in flight").unwrap(),
                         Command::AsyncMessageToClient,
                     )
                     .unwrap(),
@@ -2270,7 +2267,7 @@ async fn session_control_bypasses_a_busy_consumer_and_survives_cancelled_join() 
         });
     let consumer = TcpConsumer::connect(
         TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap()),
-        &ConsumerOptions::new("g"),
+        "g",
         Handlers::notifications(handler),
     )
     .await
@@ -2315,10 +2312,7 @@ async fn interrupt_initial_listen(target: Option<RedirectInfo>) -> Result<TcpCon
         }
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(
-            client.consumer(ConsumerOptions::new("g"), NoopListener),
-            server
-        )
+        tokio::join!(client.consumer("g", NoopListener), server)
     })
     .await
     .expect("initial LISTEN failure must not wait through reconnect backoff");
@@ -2379,13 +2373,9 @@ async fn assert_redirect(reconnect: ReconnectPolicy) {
         .with_control_timeout(Duration::from_secs(3))
         .with_heartbeat_interval(Duration::from_secs(60));
 
-    let consumer = TcpConsumer::connect(
-        config,
-        &ConsumerOptions::new("g"),
-        Handlers::notifications(NoopListener),
-    )
-    .await
-    .expect("connect");
+    let consumer = TcpConsumer::connect(config, "g", Handlers::notifications(NoopListener))
+        .await
+        .expect("connect");
 
     // The redirect frame should make the driver exit on its own.
     // join must return promptly with the redirect reason.

@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 use tracing::warn;
 
-use super::subscription::Subscriptions;
+use super::subscription::{StreamSubscriptions, WebhookSubscriptions};
 use crate::error::{Error, Result};
 
 const HEARTBEAT_INITIAL_DELAY: Duration = Duration::from_secs(10);
@@ -49,14 +49,35 @@ fn retryable(error: &Error) -> bool {
     }
 }
 
-pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> Result<JoinHandle<Result<()>>> {
-    let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-        Error::Config("gRPC consumer construction requires an active Tokio runtime".into())
-    })?;
-    let first_tick = tokio::time::Instant::now() + HEARTBEAT_INITIAL_DELAY;
-    Ok(runtime.spawn(async move {
+// Only scheduling and retry policy are shared. Each consumer owns the
+// subscription state and replay operations appropriate to its transport.
+pub(super) enum Subscriptions {
+    Stream(Arc<StreamSubscriptions>),
+    Webhook(Arc<WebhookSubscriptions>),
+}
+
+impl Subscriptions {
+    async fn heartbeat(&self) -> Result<()> {
+        match self {
+            Self::Stream(stream) => stream.heartbeat().await,
+            Self::Webhook(webhooks) => webhooks.heartbeat().await,
+        }
+    }
+
+    pub(super) fn spawn(self) -> Result<JoinHandle<Result<()>>> {
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            Error::Config("gRPC consumer construction requires an active Tokio runtime".into())
+        })?;
+        let first_tick = tokio::time::Instant::now() + HEARTBEAT_INITIAL_DELAY;
+        Ok(runtime.spawn(self.run(first_tick)))
+    }
+
+    async fn run(self, first_tick: tokio::time::Instant) -> Result<()> {
         // A terminal error must also stop a stream driver waiting on input.
-        let shutdown = &subscriptions.shutdown;
+        let shutdown = match &self {
+            Self::Stream(stream) => &stream.control.shutdown,
+            Self::Webhook(webhooks) => &webhooks.control.shutdown,
+        };
         let _stop_driver = shutdown.clone().drop_guard();
         let mut interval = tokio::time::interval_at(first_tick, HEARTBEAT_INTERVAL);
         loop {
@@ -70,7 +91,7 @@ pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> Result<JoinHandle<Resu
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
-                result = subscriptions.heartbeat() => result,
+                result = self.heartbeat() => result,
             };
             match result {
                 Ok(()) => {}
@@ -80,5 +101,5 @@ pub(super) fn spawn(subscriptions: Arc<Subscriptions>) -> Result<JoinHandle<Resu
                 Err(error) => return Err(error),
             }
         }
-    }))
+    }
 }

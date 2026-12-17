@@ -21,6 +21,11 @@
 
 | 原调用 | 现在的写法 |
 | --- | --- |
+| `ProducerOptions::new(group)`、`ConsumerOptions::new(group)` | 直接向角色构造函数传 `group`。gRPC 流保留 `GrpcConsumerOptions::new(group)` |
+| `notification_handler(...)`、`request_handler(...)` | 直接传异步函数或标注参数类型的闭包，例如 `\|message: Message\| async move { log(message).await }` |
+| HTTP `consumer.subscribe(item)`、`consumer.unsubscribe(item)` | `consumer.subscribe_all([item])`、`consumer.unsubscribe_all()`，整批退订后保留回调服务 |
+| HTTP `registration.subscribe(item, url)`、`registration.unsubscribe(item, url)` | `registration.subscribe_all([item], url)`、`registration.unsubscribe_all(url)`，按 URL 管理整个批次 |
+| TCP `producer.shutdown().await` | `producer.shutdown(); producer.join().await?;` |
 | `config.with_options(ClientOptions::default().with_request_timeout(d))` | `config.with_request_timeout(d)`，用 `config.request_timeout()` 读取 |
 | `policy.with_enabled(false)` | `policy.with_max_retries(0)`，用 `policy.max_retries() > 0` 判断是否启用 |
 | `receipt.code == 0` | 直接处理 `publish(...).await?` 的结果，拒绝码在 `Error::Server` 中 |
@@ -99,15 +104,15 @@ HTTP 客户端拒绝 `127.1` 等会被 URL 解析器转换成其他写法的数�
 
 - `GrpcConfig`：端点、身份、认证、请求选项。
 - `GrpcChannel`：在当前 Tokio runtime 内异步建立的连接。
-- `ProducerOptions`、`ConsumerOptions`、`GrpcConsumerOptions`：对应角色的组及消费选项。
+- 生产者和 webhook 直接接收组名。流消费者用 `GrpcConsumerOptions::new(group)` 配置组名、处理并发度和回复选项。纯通知流不校验回复生产组。
 
 | 旧配置调用 | 新配置调用 |
 | --- | --- |
 | `set_server_addr(host)` + `set_server_port(port)` | `Endpoint::new(host, port)?`，端口类型由 `u32` 改为 `u16` |
 | `set_env` / `set_idc` / `set_sys` | `Identity::default().with_env(...).with_idc(...).with_system(...)`，再传给 `with_identity` |
 | `set_user_name` / `set_password` | `Credentials::new().with_basic(user, password)`，再传给 `with_credentials` |
-| `set_producer_group` | `ProducerOptions::new(group)` |
-| `set_consumer_group` | 流消费用 `GrpcConsumerOptions::new(group)`；webhook 用 `ConsumerOptions::new(group)` |
+| `set_producer_group` | `GrpcProducer::new(channel, group)?` |
+| `set_consumer_group` | 流消费用 `GrpcConsumerOptions::new(group)`；webhook 用 `GrpcWebhookConsumer::new(channel, group)?` |
 | `set_time_out(milliseconds)` | `config.with_request_timeout(Duration::from_millis(milliseconds))` |
 | `set_use_tls` | 无 gRPC 对应项；当前 `GrpcChannel` 使用明文 HTTP/2 |
 | `set_language` | 无公开 setter；新版身份默认语言为 `RUST` |
@@ -125,7 +130,7 @@ HTTP 客户端拒绝 `127.1` 等会被 URL 解析器转换成其他写法的数�
 | IDC | `default` | `default` |
 | 语言 | `Rust` | `RUST` |
 | gRPC 用户名 / 密码 | `username` / `password` | `username` / `passwd` |
-| 生产组 / 消费组 | `DefaultProducerGroup` / `DefaultConsumerGroup` | 必须通过对应角色 options 显式传入 |
+| 生产组 / 消费组 | `DefaultProducerGroup` / `DefaultConsumerGroup` | 创建角色时显式传入 |
 | gRPC 发布请求超时 | 配置存有 `5000` ms，但旧 publish/batch 路径没有应用它 | publish/batch/request-reply 默认实际使用 5 秒 |
 
 如果部署依赖旧环境、系统、分组或密码，迁移时显式填入原值。`with_credentials` 会替换整个认证对象，
@@ -165,7 +170,7 @@ let response = producer.publish(message).await?;
 use std::time::Duration;
 
 use eventmesh::{
-    config::{Credentials, Endpoint, GrpcConfig, Identity, ProducerOptions},
+    config::{Credentials, Endpoint, GrpcConfig, Identity},
     EventMeshMessage, GrpcChannel, GrpcProducer, Message,
 };
 
@@ -176,7 +181,7 @@ async fn main() -> eventmesh::Result<()> {
         .with_credentials(Credentials::new().with_basic("username", "password"))
         .with_request_timeout(Duration::from_secs(5));
     let channel = GrpcChannel::connect(config).await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("orders-producer"))?;
+    let producer = GrpcProducer::new(channel, "orders-producer")?;
     let message = EventMeshMessage::builder()
         .topic("orders.created")
         .content(r#"{"id":42}"#)
@@ -228,6 +233,8 @@ topic 不能为空白，builder 必须提供 content，但构造阶段允许空�
 HTTP 表单可以编码空字符串，但 RocketMQ 会拒绝零长度正文。应用应处理 `Error::Server`。
 回复有独立的校验规则。TCP 原生回复拒绝零字节正文，允许非零长度的纯空白正文。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
 `datacontenttype`，此时 `data_content_type()` 返回 `None`。需要传递媒体类型时可选用 gRPC，或与消费方明确约定业务字段。
+
+转发原生消息时，`message.into_builder().topic("orders.v2").build()?` 会移动正文和业务属性，保留原有业务序号、唯一 ID、TTL 与媒体类型，并清除投递上下文。要生成新事件时，请按业务需要重设 ID。
 
 Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的小写 ASCII 字母和数字组合。
 发送 `order_id`、`orderId` 或 `order-id` 会在本地得到包含键名的 `Error::InvalidMessage`。
@@ -559,9 +566,11 @@ TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents
 | `GrpcWebhookConsumer` | `close().await` | 按 URL 注销已确认订阅并等待心跳任务结束。可再次 close 重试失败项 |
 | `HttpConsumer` / `WebhookRegistration` | 需要远端清理时 `close().await` | 等待已提交心跳，停止调度，取消已跟踪注册，再等待本地任务；失败的取消可再次 close 重试 |
 | `TcpConsumer` | `shutdown()`，然后 `join().await` | 需要先取消全部订阅时调用 `unsubscribe_all().await` |
-| `TcpProducer` | `shutdown().await`，然后 `join().await` | shutdown 本身是异步方法，join 仍用于观察终止失败 |
+| `TcpProducer` | `shutdown()`，然后 `join().await` | 同步发出停止信号，等待时报告连接和推送处理错误 |
 
-迁移旧 `subscribe_webhook(items, url)` 时，在 Tokio 运行时内同步调用 `GrpcWebhookConsumer::new(channel, ConsumerOptions::new(group))?`，
+用 `eventmesh::combine_cleanup_results(result, consumer.close().await)` 合并操作与清理结果。清理成功时保留操作的返回值，两步都失败时由 `Error::Cleanup` 保留两个错误。
+
+迁移旧 `subscribe_webhook(items, url)` 时，在 Tokio 运行时内同步调用 `GrpcWebhookConsumer::new(channel, group)?`，
 再调用 `subscribe(items, url).await?`。同一批次的主题必须唯一。活动主题不能直接变更模式或投递类型。
 同一句柄为同一主题注册第二个 URL 会返回 `Error::Unsupported`。独立回调请使用不同的消费组。
 注册超时、请求发出后被取消或结果不确定时，新主题保留原地址、模式和类型，暂停心跳。关闭前通常可用原参数重试。
@@ -602,7 +611,7 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 ## 9. HTTP、TCP 是新增选择，先确认能力差异
 
 从旧 `master` 迁移的 gRPC 应用可以继续使用 gRPC，不需要同时切换传输。
-需要新增协议时，复用 `Message`、`Subscription` 和角色 options，连接及生命周期仍按协议分别管理：
+需要新增协议时，复用 `Message`、`Subscription` 和业务处理函数，连接及生命周期仍按协议分别管理：
 
 | 能力 | gRPC | HTTP | TCP |
 | --- | --- | --- | --- |
@@ -614,30 +623,32 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 | broadcast 操作 | 无公开方法 | 无公开方法 | 支持；等待本地 socket 写完，不等待 Runtime ACK |
 | 默认业务请求超时 | 5 秒 | 15 秒 | 20 秒；另有连接 1 秒、控制操作 20 秒 |
 | 连接与重连 | channel 克隆共享连接；流结束不自动重建消费 | client 克隆及角色共享连接池和端点选择器 | 每个角色建立独立 session；自动重连并重放已确认订阅 |
-| 取消订阅 | 流只支持整体退订 | 同一节点上的批量订阅用 `close()` 整体注销 | 会话级 `unsubscribe_all()` |
+| 取消订阅 | 流只支持整体退订 | 托管服务用 `unsubscribe_all()`，外部回调用 `unsubscribe_all(url)` | 会话级 `unsubscribe_all()` |
 
-HTTP 使用非空 `EndpointSet`，支持权重、TLS 和代理配置。
+`HttpConfig::new` 可接收单个 `Endpoint` 或非空 `EndpointSet`，支持权重、TLS 和代理配置。
 用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 一次注册一个回调的所有主题。
 同一节点上分次注册可能使已有消费者停止收消息，部分退订可能删除整个组。
-已确认的相同订阅在本地直接成功。同一消费组在不同节点订阅不同主题会造成漏投。
-即使有空闲端点，分次追加主题、变更模式、部分退订同一批次也会返回 `Error::Unsupported`。
+已确认的批次按主题和模式比较，顺序不影响结果。重复提交相同批次在本地直接成功。同一消费组在不同节点订阅不同主题会造成漏投。
+同一 URL 上用 `subscribe_all` 追加主题、提交子集或变更模式都会返回 `Error::Unsupported`。
+更换订阅时先调用 `unsubscribe_all`，再用 `subscribe_all` 提交完整批次。托管服务会保持监听，两次操作之间可能中断投递。
+外部回调的退订仅清理指定 URL。最终用 `close()` 清理剩余注册并停止本地任务。
 第二个回调 URL 需要空闲节点和完全相同的主题及模式集合。使用独立消费组管理需要分别增删的主题。
 心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
 注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
-同一句柄再次注册受影响主题会返回 `Error::Unsupported`。请调用 `close().await` 尝试清理，避免重复注册。
-HTTP 托管回调实现 `webhook::NotificationHandler`，也可用 `webhook::notification_handler` 包装返回 `Result<()>` 的异步闭包。
+清理前，同一句柄再次注册会返回 `Error::Unsupported`。请重试整批退订或调用 `close().await`。
+HTTP 托管回调实现 `webhook::NotificationHandler`，可直接传入参数类型为 `Message`、返回 `Result<()>` 的异步闭包。
 `RequestHandler` 只用于 gRPC 流或 TCP。HTTP 和 gRPC 注册地址必须包含明确主机，显式端口范围为 1–65535。
 内置回调服务按表单编码后的请求体计算大小，默认上限 2 MiB。可用 `WebhookOptions::with_max_body_bytes`
 或独立服务器的 `WebhookServer::with_max_body_bytes` 调整。超限返回 HTTP 413，不调用 handler。
 确认节点重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
-在原节点恢复整个批次。心跳和重复调用普通 `subscribe` 都无法恢复。请勿定期向健康节点重放订阅。
+在原节点恢复整个批次。心跳和重复调用 `subscribe_all` 都无法恢复。请勿定期向健康节点重放订阅。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。如果反向代理改写路径，用 `with_local_path` 指定本地路由。
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 HTTP 发布/订阅使用 `/` 上的 code-header 路由与 form body，不应把原生业务消息直接序列化成旧 JSON DTO 发送。
 
 TCP 新增订阅等待确认时，已确认主题仍可投递。重复订阅只有在当前连接完成 LISTEN 和订阅恢复后才可本地幂等成功。重连已握手但尚未开始重放时，调用方可能收到 `Error::ChannelClosed`。
-修改主题模式或类型时，`unsubscribe_all()` 只清理本会话。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
+`unsubscribe_all()` 只清理本会话。会话已就绪且订阅为空时，重复退订在本地直接成功。Runtime 会保留组内首个订阅配置，直至最后一个会话退出该主题。
 升级前协调所有旧实例退订，再按新配置注册完整集合。切换新消费组时应先确认消费位点和重叠期的去重策略。
 切换到同步投递后，要验证请求方确实收到回复。
 广播仅支持异步投递。订阅或退订入队后收到拒绝、超时或取消，SDK 会关闭结果不确定的会话，按重连策略恢复上次确认的订阅。
@@ -660,8 +671,9 @@ JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或�
 TCP producer 的推送 handler 在重连期间可以继续执行。显式关闭或连接最终终止会取消尚未完成的 handler，不发送 ACK。
 通过 `join()` 获取重定向或重试耗尽等终止错误。
 
-Runtime 1.12.0 上的并发 TCP 发布可能超时或收到其他消息的 ACK。成功 ACK 中可核验的事件 ID 不匹配时，
-`publish()` 返回 `Error::Protocol`。没有可核验 ID 时仍按帧序号关联。按需启用 `TcpConfig::with_serialized_publish(true)`，
+Runtime 1.12.0 上的并发 TCP 发布可能超时或收到其他消息的 ACK。`publish()` 在处理成功或拒绝状态前核对 ACK 中可用的身份字段。
+原生消息用帧序号核对事件 ID，CloudEvent 逐项核对回显的 `source` 和 `id`。字段不匹配或重复时返回 `Error::Protocol`。
+没有可核验字段时仍按帧序号关联。按需启用 `TcpConfig::with_serialized_publish(true)`，
 同一 producer 的 `publish` 会串行等待确认，排队和等待回执共用请求超时。默认仍允许并发。
 该选项无法隔离其他连接或已超时的请求。超时或 ACK 错配后先查证投递结果，避免盲目重发。
 

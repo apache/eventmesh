@@ -16,22 +16,20 @@
 // under the License.
 
 use eventmesh::{
-    config::{Endpoint, ProducerOptions, TcpConfig},
+    config::{Endpoint, TcpConfig},
     EventMeshMessage, Message, TcpClient,
 };
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
-    let producer = client
-        .producer(ProducerOptions::new("test-producerGroup"))
-        .await?;
+    let producer = client.producer("test-producerGroup").await?;
     producer
         .broadcast(Message::from(EventMeshMessage::new(
             "test-topic-rust-sdk",
             "broadcast from rust",
         )?))
         .await?;
-    producer.shutdown().await;
-    Ok(())
+    producer.shutdown();
+    producer.join().await
 }

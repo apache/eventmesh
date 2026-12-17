@@ -19,7 +19,7 @@ Start a compatible Runtime on the default EventMesh ports before running the net
 | TCP | `tcp_consumer` | Connected TCP subscribe | `cargo run --example tcp_consumer --features tcp` |
 | TCP | `tcp_producer_cloud_events` | Publish a CloudEvent over TCP | `cargo run --example tcp_producer_cloud_events --features tcp,cloud_events` |
 | TCP | `tcp_broadcast` | Send a fire-and-forget broadcast | `cargo run --example tcp_broadcast --features tcp` |
-| TCP | `tcp_request_reply` | Use `request_handler` and match the bundled Runtime content limit with `with_max_event_size(1000)` | `cargo run --example tcp_request_reply --features tcp` |
+| TCP | `tcp_request_reply` | Pass a typed request closure and match the bundled Runtime content limit with `with_max_event_size(1000)` | `cargo run --example tcp_request_reply --features tcp` |
 
 For a CloudEvent producer, start a matching consumer with CloudEvent decoding enabled.
 
@@ -41,7 +41,7 @@ Runtime may store and forward basic credentials with gRPC and HTTP events. Use n
 
 The two HTTP consumer examples handle Ctrl-C and call `close().await`, which drains an in-flight heartbeat, stops further scheduling, unregisters remote subscriptions, and joins local background work. Use the same shutdown pattern in long-running applications.
 
-The custom HTTP example watches `WebhookRegistration::join()` alongside Ctrl-C. Either Ctrl-C or a terminal heartbeat failure triggers graceful shutdown of the axum server. The example attempts `close()` even after a failure and returns `Error::Cleanup` if cleanup also fails.
+The custom HTTP example watches `WebhookRegistration::join()` alongside Ctrl-C. Either Ctrl-C or a terminal heartbeat failure triggers graceful shutdown of the axum server. The example attempts `close()` even after a failure and uses `combine_cleanup_results` to preserve both errors in `Error::Cleanup` if cleanup also fails.
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 

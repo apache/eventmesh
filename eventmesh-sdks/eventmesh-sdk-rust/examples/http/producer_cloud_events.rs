@@ -17,7 +17,7 @@
 
 use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
-    config::{Credentials, Endpoint, EndpointSet, HttpConfig, ProducerOptions},
+    config::{Credentials, Endpoint, HttpConfig},
     Error, HttpClient, Message,
 };
 
@@ -31,13 +31,13 @@ async fn main() -> eventmesh::Result<()> {
         .data("application/json", serde_json::json!({"message": "hello"}))
         .build()
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
-    let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", 10_105)?])?;
+    let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
     let producer = HttpClient::new(
-        HttpConfig::new(endpoints)
+        HttpConfig::new(endpoint)
             // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh")),
     )?
-    .producer(ProducerOptions::new("test-producerGroup"))?;
+    .producer("test-producerGroup")?;
 
     println!(
         "published: {:?}",

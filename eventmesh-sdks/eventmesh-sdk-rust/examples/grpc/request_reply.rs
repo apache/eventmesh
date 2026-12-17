@@ -16,7 +16,7 @@
 // under the License.
 
 use eventmesh::{
-    config::{Endpoint, GrpcConfig, GrpcConsumerOptions, ProducerOptions},
+    config::{Endpoint, GrpcConfig, GrpcConsumerOptions},
     EventMeshMessage, GrpcChannel, GrpcProducer, GrpcStreamConsumer, Message, Subscription,
 };
 use std::time::Duration;
@@ -37,7 +37,7 @@ async fn main() -> eventmesh::Result<()> {
         },
     )
     .await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("rust-sdk-grpc-requesters"))?;
+    let producer = GrpcProducer::new(channel, "rust-sdk-grpc-requesters")?;
 
     // Give EventMesh time to make the new subscription routable before the
     // first synchronous request.

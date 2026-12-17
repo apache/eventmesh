@@ -32,11 +32,12 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::config::{ConsumerOptions, TcpConfig};
+use crate::combine_cleanup_results;
+use crate::config::TcpConfig;
 use crate::error::{Error, Result, TcpReplayOperation};
 use crate::handler::{check_handler, Handlers};
 use crate::subscription::{DeliveryMode, DeliveryType, Subscription};
-use crate::transport::task::{combine_cleanup_results, BackgroundTask};
+use crate::transport::task::BackgroundTask;
 use crate::transport::tcp::connection::{
     DeliveryFailure, InboundPackage, InboundQueue, TcpConnection, CHANNEL_CAPACITY,
 };
@@ -88,11 +89,12 @@ impl TcpConsumer {
     /// replaying the confirmed subscriptions.
     pub(crate) async fn connect(
         config: TcpConfig,
-        options: &ConsumerOptions,
+        group: impl Into<String>,
         handlers: Handlers<impl NotificationHandler, impl RequestHandler>,
     ) -> Result<Self> {
-        options.validate()?;
-        let user_agent = UserAgent::from_role(&config, options.group(), "sub")?;
+        let group = group.into();
+        crate::config::validate_group("consumer", &group)?;
+        let user_agent = UserAgent::from_role(&config, group, "sub")?;
         let (conn, inbound_rx, reconnect_rx) = TcpConnection::connect(config, user_agent).await?;
 
         let shutdown = CancellationToken::new();
@@ -104,7 +106,7 @@ impl TcpConsumer {
                 // A redirect retires the socket and drops the pending LISTEN.
                 // There is no consumer handle yet to report it through join().
                 // Cancel any reconnect before waiting for the terminal reason.
-                conn.shutdown().await;
+                conn.shutdown();
                 conn.wait_for_shutdown().await?;
             }
             return Err(error);
@@ -183,6 +185,7 @@ impl TcpConsumer {
 
     /// Unsubscribe every topic on this TCP session.
     ///
+    /// On a ready session with no subscriptions this succeeds locally.
     /// The Java Runtime ignores the unsubscribe body and clears the entire
     /// session. Failed requests keep local subscriptions available for replay.
     /// Rejection, timeout or cancellation of a queued request closes that
@@ -192,9 +195,7 @@ impl TcpConsumer {
         let mut subscriptions = self.subscriptions.lock().await;
         self.ensure_running()?;
         if subscriptions.is_empty() {
-            return Err(Error::InvalidArgument(
-                "TCP consumer has no active subscriptions".into(),
-            ));
+            return self.conn.ready_generation().await.map(|_| ());
         }
         let _change = PendingChange::start(&self.pending, Pending::All);
         self.conn.control(message::unsubscribe()).await?;
@@ -351,9 +352,10 @@ fn spawn_driver(
                             continue;
                         }
                     };
-                    if let Err(error) = dispatch(&delivery, &conn, &handlers, ack).await {
+                    let generation = delivery.generation;
+                    if let Err(error) = dispatch(delivery, &conn, &handlers, ack).await {
                         if let DeliveryFailure::Permanent(error) = error {
-                            if conn.is_generation_active(delivery.generation).await {
+                            if conn.is_generation_active(generation).await {
                                 break Err(error);
                             }
                             continue;
@@ -362,7 +364,7 @@ fn spawn_driver(
                             break Err(error.into_error());
                         }
                         warn!(%error, "failed TCP delivery, closing its session without ACK");
-                        recovering_generation = Some(conn.request_reconnect(delivery.generation, error).await);
+                        recovering_generation = Some(conn.request_reconnect(generation, error).await);
                     }
                 }
             }
@@ -376,7 +378,7 @@ fn spawn_driver(
             let replay = replay_outcome(replay, &conn).await.map(|_| ());
             result = combine_cleanup_results(result, replay);
         }
-        conn.shutdown().await;
+        conn.shutdown();
         result
     })
 }

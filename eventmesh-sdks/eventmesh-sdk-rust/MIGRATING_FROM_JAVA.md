@@ -18,7 +18,7 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该�
 | gRPC `subscribe(items, url)` | `GrpcWebhookConsumer::subscribe(items, url).await`；回调仍通过 HTTP 到达应用 |
 | `EventMeshHttpProducer.publish(...)` | `HttpClient::producer(...)` 创建 `HttpProducer`，再调用 `publish().await` |
 | HTTP `request(...)` / `RRCallback` | 没有对应的公开请求/响应 API；同步业务改用 gRPC 或 TCP |
-| `EventMeshHttpConsumer.subscribe(items, url)` | 已有 HTTP 服务用 `webhook_registration(...)`；由 SDK 托管回调用 `consumer(...).await` |
+| `EventMeshHttpConsumer.subscribe(items, url)` | 已有服务时保存 `webhook_registration(group)?` 返回的句柄，再调用 `subscribe_all(items, url).await?`。托管服务用 `consumer(...).await` |
 | Java HTTP 的显式 `heartBeat(items, url)` | Rust HTTP 注册管理器自动维护心跳，无需单独启动 |
 | `EventMeshTCPClientFactory`、`init()`、`listen()` | `TcpClient` 创建生产者/消费者时完成连接和握手；消费者还自动执行 LISTEN |
 | TCP `publish`、`broadcast`、`rr` / `asyncRR` | `TcpProducer::{publish, broadcast, request_reply}`；通过 future 取得结果，不暴露 Java `Package` |
@@ -87,8 +87,8 @@ Java 通常把身份、认证、组名放在一个配置对象中；Rust 将其�
 | HTTP `ip` / `pid`；TCP `UserAgent.host` / `pid` | `Identity::with_ip(...)` / `with_process_id(...)`。TCP 要求 PID 可解析为有符号 32 位整数，HTTP 和 gRPC 要求非空 ASCII 数字串，保留前导零 |
 | `userName` / `password` | `Credentials::new().with_basic(...)` |
 | TCP `UserAgent.token` | `Credentials::with_token(...)`，gRPC 不支持此项 |
-| `producerGroup` / TCP pub `UserAgent.group` | 发布端使用 `ProducerOptions::new(group)`。gRPC 应答端使用 `GrpcConsumerOptions::with_reply_producer_group(group)`，默认 `DefaultProducerGroup` |
-| `consumerGroup` / TCP sub `UserAgent.group` | `ConsumerOptions::new(group)`；gRPC 流用 `GrpcConsumerOptions::new(group)` |
+| `producerGroup` / TCP pub `UserAgent.group` | 创建发布端时直接传 `group`。gRPC 应答端使用 `GrpcConsumerOptions::with_reply_producer_group(group)`，默认 `DefaultProducerGroup` |
+| `consumerGroup` / TCP sub `UserAgent.group` | 直接传 `group`，gRPC 流用 `GrpcConsumerOptions::new(group)` |
 | 请求超时毫秒数 | 在所选协议配置上调用 `with_request_timeout(Duration)` |
 | Java TCP 的 `reconnect()` 调用 | `TcpConfig::with_reconnect(ReconnectPolicy)` 配置后续断线恢复，用 `with_max_retries(0)` 禁用重连 |
 
@@ -107,7 +107,7 @@ TCP 的完整 `UserAgent` 不作为公共配置暴露，不能逐项照搬其 `p
 | 语言标识 | `JAVA` | `RUST` |
 | gRPC 用户名 / 密码 | `username` / `passwd` | `GrpcConfig::new` 使用相同默认值 |
 | HTTP/TCP 认证 | HTTP 默认空；TCP 由 `UserAgent` 提供 | 默认空 |
-| 生产组 / 消费组 | gRPC/HTTP 默认 `DefaultProducerGroup` / `DefaultConsumerGroup` | 发布和订阅各自在角色 options 中指定，gRPC 流的回复生产组可单独覆盖 |
+| 生产组 / 消费组 | gRPC/HTTP 默认 `DefaultProducerGroup` / `DefaultConsumerGroup` | 创建发布和订阅角色时分别传入，gRPC 流的回复生产组可单独覆盖 |
 | HTTP 负载均衡 | 默认随机 | 默认 `LoadBalance::Random`；另有 `WeightedRandom`、`WeightedRoundRobin` |
 
 为 `Endpoint::new` 分别传入主机和端口。Rust 支持 IPv4、IPv6 和 ASCII 主机名，国际化域名使用 Punycode。
@@ -197,7 +197,7 @@ Rust 对应完整程序，显式保留 Java gRPC 默认的 `sys123`；实际迁�
 use std::time::Duration;
 
 use eventmesh::{
-    config::{Credentials, Endpoint, GrpcConfig, Identity, ProducerOptions},
+    config::{Credentials, Endpoint, GrpcConfig, Identity},
     EventMeshMessage, GrpcChannel, GrpcProducer, Message,
 };
 
@@ -208,7 +208,7 @@ async fn main() -> eventmesh::Result<()> {
         .with_credentials(Credentials::new().with_basic("username", "passwd"))
         .with_request_timeout(Duration::from_secs(5));
     let channel = GrpcChannel::connect(config).await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("orders-producer"))?;
+    let producer = GrpcProducer::new(channel, "orders-producer")?;
     let message = EventMeshMessage::builder()
         .topic("orders.created")
         .content(r#"{"id":42}"#)
@@ -262,8 +262,7 @@ Java gRPC 的 `getProtocolType()` 不再有对应方法，由收到的 `Message`
 handler 必须满足 `Send + Sync + 'static`，也可以使用符合约束的异步闭包。
 业务失败可用 `.map_err(eventmesh::Error::handler)?` 包装为 `Error::Handler`，原始错误可以从 `source()` 读取。
 日志建议只记录 `message.kind()`、业务 ID 和处理结果，避免直接打印完整的 CloudEvent。
-SDK 托管的 HTTP webhook 实现 `webhook::NotificationHandler`，可使用 [`webhook::notification_handler`](examples/http/consumer_server.rs)
-包装返回 `Result<()>` 的异步闭包。成功时确认收到消息，失败时请求 Runtime 重投。需要返回业务消息时使用 gRPC 流或 TCP。
+SDK 托管的 HTTP webhook 实现 `webhook::NotificationHandler`，可直接传入[参数类型为 `Message` 的异步闭包](examples/http/consumer_server.rs)，返回 `Result<()>`。成功时确认收到消息，失败时请求 Runtime 重投。需要返回业务消息时使用 gRPC 流或 TCP。
 
 异步原生消息消费者可以写成下面的完整程序。它同时等待消费任务结束与 Ctrl-C，避免后台已经失败却仍只等退出信号：
 
@@ -339,7 +338,7 @@ async fn reply(request: Message) -> eventmesh::Result<Message> {
 
 如果原 Java 回调有时返回空、有时返回业务消息，请按传输方式选择入口。
 
-- `TcpClient::consumer_with_requests(options, notify, reply)` 按实际帧命令分派。只有 `REQUEST_TO_CLIENT` 调用 `reply`。
+- `TcpClient::consumer_with_requests(group, notify, reply)` 按实际帧命令分派。只有 `REQUEST_TO_CLIENT` 调用 `reply`。
   Runtime 沿用同组先订阅者的主题设置。Java 和 Rust 使用同一个消费组时要协调订阅类型。收到没有对应回调的帧时，
   Rust 停止消费且不发 ACK，`join()` 返回 `Error::Unsupported`。
 - `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, classify, notify, reply)` 对每条业务消息调用
@@ -372,7 +371,7 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
   用 `eventmesh::http::codec::parse_push_body(body)?.to_message(&headers)?` 解码，传入请求的 `http::HeaderMap`。
   成功/失败分别返回 JSON 格式的 `WebhookReply::ok()` / `WebhookReply::retry(...)`。
   不能只解析 `content` 后一律构造成原生消息，否则会丢失 CloudEvents 方言。
-- 新建托管回调：使用 `HttpClient::consumer(options, webhook, subscriptions, handler).await`，启用 `http-server`。
+- 新建托管回调：使用 `HttpClient::consumer(group, webhook, subscriptions, handler).await`，启用 `http-server`。
   SDK 先绑定回调 socket，再注册订阅，并持有 server、心跳和订阅生命周期。
 
 外部回调注册前，应用须已提供 Runtime 可达的 HTTP(S) URL。HTTP 和 gRPC 均会检查主机和显式端口（1–65535）。监听通配地址时，请单独配置对外 URL。
@@ -380,19 +379,20 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
 
 ```rust,ignore
 use eventmesh::{
-    config::{ConsumerOptions, Endpoint, EndpointSet, HttpConfig},
+    combine_cleanup_results,
+    config::{Endpoint, HttpConfig},
     HttpClient, Subscription,
 };
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", 10_105)?])?;
-    let client = HttpClient::new(HttpConfig::new(endpoints))?;
-    let registration = client.webhook_registration(ConsumerOptions::new("orders-consumer"))?;
+    let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
+    let client = HttpClient::new(HttpConfig::new(endpoint))?;
+    let registration = client.webhook_registration("orders-consumer")?;
     let result: eventmesh::Result<()> = async {
         registration
-            .subscribe(
-                Subscription::new("orders.created"),
+            .subscribe_all(
+                [Subscription::new("orders.created")],
                 "http://127.0.0.1:8081/eventmesh/callback",
             )
             .await?;
@@ -403,13 +403,7 @@ async fn main() -> eventmesh::Result<()> {
     }
     .await;
     // 即使订阅响应丢失，Runtime 也可能已登记该回调。
-    match (result, registration.close().await) {
-        (Err(operation), Err(shutdown)) => Err(eventmesh::Error::Cleanup {
-            operation: Box::new(operation),
-            shutdown: Box::new(shutdown),
-        }),
-        (operation, shutdown) => operation.and(shutdown),
-    }
+    combine_cleanup_results(result, registration.close().await)
 }
 ```
 
@@ -430,16 +424,17 @@ HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。HTTP 发布�
 ### TCP：由角色创建完成握手和接收准备
 
 消费通知时，Java 的 `init → registerBusiHandler → subscribe → listen` 改为
-`TcpClient::consumer(options, handler).await → consumer.subscribe(subscription).await`。
+`TcpClient::consumer(group, handler).await → consumer.subscribe(subscription).await`。
 创建消费者时已完成 HELLO 和 LISTEN；不再手工调用 `init`、`listen` 或维护心跳。
-生产者也在 `client.producer(options).await` 时连接并握手。
+生产者也在 `client.producer(group).await` 时连接并握手。
 
 Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的回复直接交给请求 future。
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
 迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。ACK 保留收到的序号。
 
 Runtime 1.12.0 上，Java 和 Rust 并发 TCP 发布都可能超时或收到错配的 ACK。
-成功 ACK 中的事件 ID 与原生帧序号或 CloudEvent ID 不符时，Rust 返回 `Error::Protocol`。
+Rust 在处理 ACK 的成功或拒绝状态前核对回显字段。原生消息用帧序号核对事件 ID，CloudEvent 逐项核对 `source` 和 `id`。
+身份不符或字段重复时返回 `Error::Protocol`。没有可核验字段时按帧序号关联。
 `TcpConfig::with_serialized_publish(true)` 可把一个 Rust producer 的 `publish` 串行化，默认关闭。
 排队和等待 ACK 共用请求超时。其他连接和迟到的请求仍可能影响服务端。超时或 ACK 错配后请先按业务 ID 查证结果。
 
@@ -457,7 +452,7 @@ Java 重连时先重放订阅再执行 LISTEN。Rust 先执行 LISTEN，再逐�
 Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心跳拒绝，或连续两次等待响应超过控制超时，也会按重连策略恢复。
 重放订阅或 LISTEN 遭拒或超时会终止消费者。`join()` 返回的 `Error::TcpReplay` 保留原始错误，操作为 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen`。
 
-`unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；无已跟踪订阅时返回 `Error::InvalidArgument`。
+`unsubscribe_all()` 对应 Java 无参数 `unsubscribe()`，清空当前会话的全部订阅；会话就绪且无订阅时在本地直接成功。
 完全相同的订阅只有在当前连接完成 LISTEN 和订阅恢复后才会在本地成功。重放开始前，请求可能返回 `Error::ChannelClosed`。
 相同 topic 更改模式或类型、广播搭配 `Sync` 都会返回 `Error::Unsupported`。
 同组修改模式或类型时，先协调旧实例全部退出该主题，再注册新集合。Runtime 会保留该组该主题的首个配置直到最后一个会话离开。
@@ -576,7 +571,7 @@ TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求
 | `GrpcWebhookConsumer` | `close().await` | 按 URL 注销已确认订阅，失败项可以重试。单独停止本地任务不注销远端 |
 | `HttpConsumer` / `WebhookRegistration` | `close().await` | 等待已提交心跳，停止后续调度，注销跟踪的订阅，再等待本地任务 |
 | `TcpConsumer` | 按需 `unsubscribe_all().await`，再 `shutdown()` / `join().await` | unsubscribe 是会话级操作 |
-| `TcpProducer` | `shutdown().await`，再 `join().await` | 没有消费订阅；join 仍用于观察终止的连接/推送 handler 错误 |
+| `TcpProducer` | `shutdown()`，再 `join().await` | 没有消费订阅；join 仍用于观察终止的连接/推送 handler 错误 |
 
 gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回 `Error::Unsupported`。
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
@@ -596,21 +591,22 @@ gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句
 `Error::UnconfirmedSubscriptions` 报告其余主题。对这些未确认主题，关闭后仍可按原参数显式退订。
 Runtime 1.12 的退订可能移除同组同主题同模式其他地址的心跳记录。先确认消费组归属，并考虑迟到的注册仍可能生效。
 
-Java HTTP 退订使用主题和 URL。Rust 额外检查原订阅模式和投递类型，不匹配时返回 `Error::InvalidArgument`。
+Java HTTP 退订使用主题和 URL。Rust 的 `registration.unsubscribe_all(url)` 使用已记录的完整批次，只移除指定 URL。
+托管服务用 `consumer.unsubscribe_all()` 退订后继续监听。要切换主题，再调用 `consumer.subscribe_all(items)`，两次操作间可能暂停投递。
 Java HTTP `close()` 只关闭本地资源和调度器，不自动注销订阅，也不等待已提交心跳。
 Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败的注销仍被跟踪，可再次 `close()` 重试。
 各主题与 URL 的心跳、退订及重试都使用接受订阅的 Runtime 端点。若通过代理连接，应配置会话保持。
 每个注册对象使用独立消费组。用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 首次批量注册所有主题。
 同一节点上重复注册可能使整组停止接收，部分退订可能导致整组被删除。
-Rust 对已确认的相同订阅直接返回成功。同组跨节点分批追加主题会造成漏投，即使还有空闲节点也会返回 `Error::Unsupported`。
+Rust 按主题和模式比较完整批次，顺序不限。重复提交已确认批次在本地直接成功。同组跨节点分批追加主题会造成漏投，即使还有空闲节点也会返回 `Error::Unsupported`。
 确认 Runtime 重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
 恢复原节点上的完整批次。心跳无法恢复丢失的订阅。请勿对健康节点周期性重订。
-另一 URL 只可在空闲节点上注册完全相同的主题和模式集合。变更模式和部分退订同节点的批次也会被拒绝。
-请用 `close()` 整体注销，独立增删的主题使用不同消费组。
+另一 URL 只可在空闲节点上注册完全相同的主题和模式集合。直接变更模式或提交子集会被拒绝。
+最终用 `close()` 整体注销，独立增删的主题使用不同消费组。
 若只想停止本地 HTTP 任务，使用 `shutdown()` 后 `join()`；关闭开始后或 shutdown 后不能再修改订阅，
 会返回 `Error::ChannelClosed`，重启须创建新角色。HTTP 客户端遇到 3xx 会返回 `Error::Http`，请直接配置最终地址。
 注册或退订的结果不确定时，SDK 会保留节点和主题、暂停该批次的心跳并阻止重复注册。
-请用 `close()` 尝试清理。退订成功后，之前延迟的注册请求仍有可能到达。
+请重试整批退订或用 `close()` 清理。退订成功后，之前延迟的注册请求仍有可能到达。
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
 可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。

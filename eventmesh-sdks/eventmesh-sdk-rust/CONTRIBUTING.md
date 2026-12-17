@@ -101,7 +101,7 @@ The tests exchange native gRPC text with the working tree SDK in both directions
 
 The native gRPC and HTTP delivery cases also check that decoded credentials stay out of both business properties and delivery context. The HTTP CloudEvent regression checks that 0.3 and 1.0 callbacks carry the matching `protocolversion` extension. The gRPC CloudEvent regressions check 0.3 version and schema preservation, the Runtime content-type/oneof matrix, protobuf Any, cross-protocol subject forwarding, request/reply routing, and default credentials. The Rust-to-Java native gRPC test checks both default text and bare `application/json`. The forwarding regression receives via gRPC, republishes via HTTP, and checks the actual JSON value, subject, sequence, unique ID and TTL on the HTTP webhook. A binary delivery also checks absence of a media type. Both Runtime 1.12.0 and upstream `da665d1d3` fail to deliver an HTTP CloudEvent directly to a gRPC stream. The Runtime attempts to cast `HttpCommand` to `EventMeshCloudEventWrapper`. Native HTTP messages also failed to reach a gRPC stream on 1.12.0. An HTTP publish receipt alone cannot verify this route.
 
-The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream test checks both topics still receive messages after a conflicting stream is rejected and unregisters them together. The HTTP test verifies that rejecting partial removal leaves both topics active.
+The gRPC webhook regression captures a real callback, checks that the data arrived and requires `Error::Unsupported` from the decoder. A delivery timeout fails the test. The gRPC stream test checks both topics still receive messages after a conflicting stream is rejected and unregisters them together. The HTTP test verifies that a rejected subset leaves both topics active, then unregisters both topics and receives a new batch on the same callback server.
 
 The CloudEvent publish tests also exercise blank sequence aliases on HTTP and gRPC, a parameterized `+json` HTTP callback and a stripped RocketMQ transaction flag. The native publish tests verify that a TTL above `i32::MAX` survives all three transports. TCP also preserves a whitespace-only payload. The native HTTP subscription test checks the four Runtime instance headers. Local gRPC control peers simulate status 17 and 18 and uncertain webhook changes across URLs. Confirm recovery on a live deployment by sending a probe to each expected topic, including topics registered before the failed change.
 
@@ -111,7 +111,7 @@ The same-group gRPC regression requires a peer to receive another delivery or re
 
 The TCP request/reply test switches a group from two asynchronous sessions to synchronous delivery. It checks the session count after each unsubscribe and requires a business reply from the replacement session.
 
-Local TCP peers cover early pushes on a pending topic, continued delivery on confirmed topics, LISTEN before replay, retry limits during partial recovery and oversized replies without an ACK. The TCP reconnect test runs in the normal e2e suite. It uses a unique client subsystem and the Runtime admin API to disconnect only its own TCP sessions, so it does not restart or disrupt the shared Runtime container.
+Local TCP peers cover mismatched publish ACK identities on both success and rejection, early pushes on a pending topic, continued delivery on confirmed topics, LISTEN before replay, retry limits during partial recovery and oversized replies without an ACK. The TCP reconnect test runs in the normal e2e suite. It uses a unique client subsystem and the Runtime admin API to disconnect only its own TCP sessions, so it does not restart or disrupt the shared Runtime container.
 
 TCP handler failure tests verify redelivery to another session after a prompt failure, followed by reconnect and replay. One optional capability probe checks whether a long TTL keeps an unacknowledged delivery eligible for retry past the default expiry. It is expected to fail on 1.12.0 and upstream `da665d1d3`, which look up `TTL` instead of `ttl`. Run it separately when evaluating other Runtime versions.
 
@@ -142,6 +142,6 @@ Public rustdoc should state feature requirements, ownership/lifecycle rules, and
 
 - Add the Apache license header to every new `.rs` file.
 - Mirror the established consuming builder style for configuration additions.
-- Keep transport wire formats behind the public v2 API. Transports consume the public configuration types (`GrpcConfig`, `HttpConfig`, `TcpConfig`, role options) directly — do not reintroduce transport-private configuration adapters.
+- Keep transport wire formats behind the public v2 API. Transports consume the public configuration types (`GrpcConfig`, `HttpConfig`, `TcpConfig`, `GrpcConsumerOptions`) directly — do not reintroduce transport-private configuration adapters.
 
 Follow the additional protocol boundaries and internal constraints in [ARCHITECTURE.md](ARCHITECTURE.md).

@@ -52,23 +52,6 @@ where
     }
 }
 
-/// Infer the [`Message`] argument type of a notification callback.
-///
-/// ```
-/// use eventmesh::notification_handler;
-/// let handler = notification_handler(|message| async move {
-///     println!("received {:?}", message.kind());
-///     Ok(())
-/// });
-/// ```
-pub fn notification_handler<F, Fut>(callback: F) -> impl NotificationHandler
-where
-    F: Fn(Message) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<()>> + Send,
-{
-    callback
-}
-
 /// Answer one request with a business message.
 ///
 /// The SDK restores routing from the current request. Return a fresh reply
@@ -104,23 +87,6 @@ where
     fn handle_request(&self, request: Message) -> impl Future<Output = Result<Message>> + Send {
         (self)(request)
     }
-}
-
-/// Infer the [`Message`] argument type of a request callback.
-///
-/// ```
-/// use eventmesh::{request_handler, EventMeshMessage};
-/// let handler = request_handler(|message| async move {
-///     let request = message.into_event_mesh()?;
-///     Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
-/// });
-/// ```
-pub fn request_handler<F, Fut>(callback: F) -> impl RequestHandler
-where
-    F: Fn(Message) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Message>> + Send,
-{
-    callback
 }
 
 #[cfg(any(feature = "grpc", feature = "tcp"))]

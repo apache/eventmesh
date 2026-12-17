@@ -16,7 +16,7 @@
 // under the License.
 
 use eventmesh::{
-    config::{Endpoint, GrpcConfig, ProducerOptions},
+    config::{Endpoint, GrpcConfig},
     message::{EventMeshMessage, Message},
     GrpcChannel, GrpcProducer,
 };
@@ -25,7 +25,7 @@ use eventmesh::{
 async fn main() -> eventmesh::Result<()> {
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("test-producerGroup"))?;
+    let producer = GrpcProducer::new(channel, "test-producerGroup")?;
     let receipt = producer
         .publish(Message::from(EventMeshMessage::new(
             "test-topic-rust-sdk",

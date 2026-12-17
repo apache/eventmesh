@@ -37,9 +37,10 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::combine_cleanup_results;
 use crate::config::TcpConfig;
 use crate::error::{Error, Result};
-use crate::transport::task::{combine_cleanup_results, BackgroundTask};
+use crate::transport::task::BackgroundTask;
 
 use super::codec::EncodedFrame;
 use super::frame::{Command, Package, UserAgent};
@@ -504,11 +505,10 @@ impl TcpConnection {
         }
     }
 
-    /// Cancel queued work immediately. The driver can flush a best-effort
-    /// CLIENT_GOODBYE directly on an idle socket before exiting.
-    pub async fn shutdown(&self) {
+    /// Stop the supervisor and producer pushes without waiting for their tasks.
+    /// The driver can flush a best-effort CLIENT_GOODBYE on an idle socket.
+    pub(super) fn shutdown(&self) {
         self.cancel.cancel();
-        self.join.lock().await.wait().await;
     }
 
     /// Wait for a role's receive loop, including a possible in-flight reply.
@@ -516,7 +516,7 @@ impl TcpConnection {
     /// results until the final await so cancellation cannot lose a failure.
     pub(super) async fn join_driver(&self, driver: &mut BackgroundTask<Result<()>>) -> Result<()> {
         driver.wait().await;
-        self.shutdown().await;
+        self.shutdown();
         let connection_result = self.wait_for_shutdown().await;
         let driver_result = driver
             .take_result()
@@ -547,7 +547,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{Endpoint, ProducerOptions, ReconnectPolicy, TcpConfig};
+    use crate::config::{Endpoint, ReconnectPolicy, TcpConfig};
     use crate::model::EventMeshMessage;
     use crate::transport::tcp::codec::TcpCodec;
     use crate::transport::tcp::frame::{Command, Header, Package, PackageBody};
@@ -627,25 +627,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cancelled_shutdown_keeps_waiting_for_connection_task() {
+    async fn cancelled_wait_preserves_the_connection_error_after_shutdown() {
         let (mut connection, _outbound) = blocked_test_connection();
         let (release, released) = oneshot::channel::<()>();
         *Arc::get_mut(&mut connection).unwrap().join.get_mut() =
             BackgroundTask::new(tokio::spawn(async move {
                 released.await.unwrap();
-                Ok(())
+                Err(Error::ChannelClosed("socket stopped".into()))
             }));
+        connection.shutdown();
         for _ in 0..2 {
             assert!(
-                tokio::time::timeout(Duration::from_secs(1), connection.shutdown())
+                tokio::time::timeout(Duration::from_secs(1), connection.wait_for_shutdown())
                     .await
                     .is_err()
             );
         }
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), connection.shutdown())
+        let result = tokio::time::timeout(Duration::from_secs(1), connection.wait_for_shutdown())
             .await
             .unwrap();
+        assert!(matches!(result, Err(Error::ChannelClosed(_))));
     }
 
     async fn simulate_teardown(
@@ -842,9 +844,11 @@ mod tests {
         };
         let _broadcast = outbound_rx.recv().await.unwrap();
 
-        tokio::time::timeout(Duration::from_secs(1), conn.shutdown())
+        conn.shutdown();
+        tokio::time::timeout(Duration::from_secs(1), conn.wait_for_shutdown())
             .await
-            .expect("waiting for write completion must not hold the lifecycle lock");
+            .expect("waiting for write completion must not hold the lifecycle lock")
+            .unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), sender)
             .await
             .expect("shutdown must interrupt the completion wait")
@@ -877,9 +881,11 @@ mod tests {
     async fn shutdown_does_not_wait_for_a_full_outbound_queue() {
         let (conn, _outbound_rx) = blocked_test_connection();
 
-        tokio::time::timeout(Duration::from_secs(1), conn.shutdown())
+        conn.shutdown();
+        tokio::time::timeout(Duration::from_secs(1), conn.wait_for_shutdown())
             .await
-            .expect("shutdown must not wait for outbound queue capacity");
+            .expect("shutdown must not wait for outbound queue capacity")
+            .unwrap();
 
         assert!(conn.cancel.is_cancelled());
     }
@@ -977,7 +983,8 @@ mod tests {
         let _ = send_late_response_tx.send(());
 
         assert!(server.await.expect("server task failed"));
-        conn.shutdown().await;
+        conn.shutdown();
+        let _ = conn.wait_for_shutdown().await;
     }
 
     #[tokio::test]
@@ -1069,13 +1076,13 @@ mod tests {
             socket.send(Package::new(rejection)).await.unwrap();
             // A consumer delivery must never reach the publisher's handler.
             let wrong_role = message::build_message_package(
-                &EventMeshMessage::new("orders", "consumer only").unwrap(),
+                EventMeshMessage::new("orders", "consumer only").unwrap(),
                 Command::AsyncMessageToClient,
             )
             .unwrap();
             socket.send(wrong_role).await.unwrap();
             let push = message::build_message_package(
-                &EventMeshMessage::new("orders", "valid push").unwrap(),
+                EventMeshMessage::new("orders", "valid push").unwrap(),
                 Command::ResponseToClient,
             )
             .unwrap();
@@ -1097,7 +1104,7 @@ mod tests {
             TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
         )
         .unwrap()
-        .producer_with_handler(ProducerOptions::new("g"), move |message: crate::Message| {
+        .producer_with_handler("g", move |message: crate::Message| {
             handled
                 .send(message.into_event_mesh().unwrap().content().to_owned())
                 .unwrap();
@@ -1115,7 +1122,7 @@ mod tests {
         let _socket = server.await.unwrap();
         assert_eq!(deliveries.try_recv().unwrap(), "valid push");
         assert!(deliveries.try_recv().is_err());
-        producer.shutdown().await;
+        producer.shutdown();
         producer.join().await.unwrap();
     }
 
@@ -1135,7 +1142,7 @@ mod tests {
         let client = crate::TcpClient::new(config).unwrap();
         let (started, mut received) = mpsc::unbounded_channel();
         let (producer, mut socket) = tokio::join!(
-            client.producer_with_handler(ProducerOptions::new("g"), move |_| {
+            client.producer_with_handler("g", move |_| {
                 let (release, blocked) = oneshot::channel();
                 started.send(release).unwrap();
                 async move {
@@ -1146,7 +1153,7 @@ mod tests {
             accept_hello(listener)
         );
         let push = message::build_message_package(
-            &EventMeshMessage::new("orders", "push").unwrap(),
+            EventMeshMessage::new("orders", "push").unwrap(),
             Command::ResponseToClient,
         )
         .unwrap();
@@ -1159,8 +1166,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             let (producer, mut socket, release) = producer_with_blocked_push(&listener).await;
-            let (result, ()) = tokio::join!(producer.join(), producer.shutdown());
-            result.unwrap();
+            let joined = producer.join();
+            tokio::pin!(joined);
+            assert!(futures_util::poll!(&mut joined).is_pending());
+            producer.shutdown();
+            joined.await.unwrap();
             assert!(release.is_closed());
             while let Some(frame) = socket.next().await {
                 assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
@@ -1293,8 +1303,9 @@ mod tests {
             }
             let _ = ack_tx.send(got_ack);
 
-            // Keep the connection open until the client drops it.
-            let _ = SinkExt::<Package>::close(&mut framed).await;
+            while let Some(frame) = framed.next().await {
+                assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
+            }
         });
 
         let config = TcpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())
@@ -1304,7 +1315,7 @@ mod tests {
 
         let producer = crate::TcpClient::new(config)
             .unwrap()
-            .producer(ProducerOptions::new("g"))
+            .producer("g")
             .await
             .expect("connect");
 
@@ -1321,7 +1332,8 @@ mod tests {
         assert_eq!(reply.topic(), "reply");
         assert_eq!(reply.content(), "pong");
 
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
 
         let ack_seq = ack_rx
             .await
@@ -1333,7 +1345,7 @@ mod tests {
             "RESPONSE_TO_CLIENT_ACK must carry the reply seq"
         );
 
-        let _ = server.await;
+        server.await.unwrap();
     }
 
     async fn accept_hello(listener: &TcpListener) -> Framed<tokio::net::TcpStream, TcpCodec> {
@@ -1373,7 +1385,8 @@ mod tests {
                 assert_eq!(*reconnect_rx.borrow_and_update(), generation);
                 assert!(conn.is_generation_active(generation).await);
             }
-            conn.shutdown().await;
+            conn.shutdown();
+            conn.wait_for_shutdown().await.unwrap();
         })
         .await
         .expect("each successful HELLO must allow a fresh producer recovery");
@@ -1384,10 +1397,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let client = crate::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
-        let (producer, mut socket) = tokio::join!(
-            client.producer(ProducerOptions::new("g")),
-            accept_hello(&listener)
-        );
+        let (producer, mut socket) = tokio::join!(client.producer("g"), accept_hello(&listener));
         let producer = producer.unwrap();
         let publish = || {
             producer.publish(
@@ -1400,51 +1410,56 @@ mod tests {
                     .into(),
             )
         };
-        let server = async {
-            let first = socket.next().await.unwrap().unwrap();
-            let second = socket.next().await.unwrap().unwrap();
-            // Runtime can use the second frame's sequence in the first
-            // publish callback, while the echoed event keeps the first ID.
-            let body = serde_json::json!({"id": first.header.seq, "specVersion": "V1"});
-            for request in [second, first] {
-                let ack = Header::new(
-                    Command::AsyncMessageToServerAck,
-                    request.header.seq.unwrap(),
-                );
-                socket
-                    .send(Package::new(ack).with_body(PackageBody::Text(body.to_string())))
-                    .await
-                    .unwrap();
-            }
-        };
-        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(biased; publish(), publish(), server)
-        })
-        .await
-        .unwrap();
-        first.unwrap();
-        assert!(matches!(
-            second,
-            Err(Error::Protocol {
-                transport: "tcp",
-                ..
+        for code in [0, 1] {
+            let server = async {
+                let first = socket.next().await.unwrap().unwrap();
+                let second = socket.next().await.unwrap().unwrap();
+                // Runtime can use the second frame's sequence in the first
+                // publish callback, while the echoed event keeps the first ID.
+                let body = serde_json::json!({"id": first.header.seq, "specVersion": "V1"});
+                for request in [second, first] {
+                    let mut ack = Header::new(
+                        Command::AsyncMessageToServerAck,
+                        request.header.seq.unwrap(),
+                    );
+                    ack.code = code;
+                    socket
+                        .send(Package::new(ack).with_body(PackageBody::Text(body.to_string())))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (first, second, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(biased; publish(), publish(), server)
             })
-        ));
-        producer.shutdown().await;
+            .await
+            .unwrap();
+            if code == 0 {
+                first.unwrap();
+            } else {
+                assert!(matches!(first, Err(Error::Server { code: 1, .. })));
+            }
+            assert!(matches!(
+                second,
+                Err(Error::Protocol {
+                    transport: "tcp",
+                    ..
+                })
+            ));
+        }
+        producer.shutdown();
+        producer.join().await.unwrap();
     }
 
     #[cfg(feature = "cloud_events")]
     #[tokio::test]
-    async fn publish_ack_checks_the_cloud_event_id_and_preserves_rejections() {
+    async fn publish_ack_checks_cloud_event_source_and_id_before_status() {
         use cloudevents::{EventBuilder, EventBuilderV10};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let client = crate::TcpClient::new(TcpConfig::new(endpoint)).unwrap();
-        let (producer, mut socket) = tokio::join!(
-            client.producer(ProducerOptions::new("g")),
-            accept_hello(&listener)
-        );
+        let (producer, mut socket) = tokio::join!(client.producer("g"), accept_hello(&listener));
         let producer = producer.unwrap();
         let event = EventBuilderV10::new()
             .id("ce-id")
@@ -1457,40 +1472,64 @@ mod tests {
             )
             .build()
             .unwrap();
-        for (code, id) in [(0, "other-id"), (1, "other-id"), (0, "ce-id")] {
-            let server = async {
-                let request = socket.next().await.unwrap().unwrap();
-                let mut ack = Header::new(
-                    Command::AsyncMessageToServerAck,
-                    request.header.seq.unwrap(),
-                );
-                ack.code = code;
-                let body = serde_json::json!({"id": id});
-                socket
-                    .send(Package::new(ack).with_body(PackageBody::Text(body.to_string())))
-                    .await
-                    .unwrap();
-            };
-            let (receipt, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(producer.publish(event.clone().into()), server)
-            })
-            .await
-            .unwrap();
-            if code != 0 {
-                assert!(matches!(receipt, Err(Error::Server { code: 1, .. })));
-            } else if id == "ce-id" {
-                receipt.unwrap();
-            } else {
-                assert!(matches!(
-                    receipt,
-                    Err(Error::Protocol {
-                        transport: "tcp",
-                        ..
-                    })
-                ));
+        for (echo, mismatch) in [
+            (r#"{"id":"ce-id","source":"/orders"}"#, false),
+            (r#"{"id":"ce-id","source":"/billing"}"#, true),
+            (r#"{"id":"other-id","source":"/orders"}"#, true),
+            (
+                r#"{"id":"other-id","source":"/orders","source":"/orders"}"#,
+                true,
+            ),
+            (r#"{"id":"other-id","id":"ce-id","source":"/orders"}"#, true),
+            (r#"{"id":"ce-id"}"#, false),
+            (r#"{"id":"other-id"}"#, true),
+            (r#"{"source":"/billing"}"#, true),
+            (r#"{"id":null,"source":"/billing"}"#, true),
+            (r#"{"id":"other-id","source":123}"#, true),
+            (r#"{"id":"  ","source":""}"#, false),
+            ("OK", false),
+        ] {
+            for code in [0, 1] {
+                let server = async {
+                    let request = socket.next().await.unwrap().unwrap();
+                    let mut ack = Header::new(
+                        Command::AsyncMessageToServerAck,
+                        request.header.seq.unwrap(),
+                    );
+                    ack.code = code;
+                    socket
+                        .send(Package::new(ack).with_body(PackageBody::Text(echo.into())))
+                        .await
+                        .unwrap();
+                };
+                let (receipt, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::join!(producer.publish(event.clone().into()), server)
+                })
+                .await
+                .unwrap();
+                if mismatch {
+                    assert!(
+                        matches!(
+                            receipt,
+                            Err(Error::Protocol {
+                                transport: "tcp",
+                                ..
+                            })
+                        ),
+                        "{echo} (code {code})"
+                    );
+                } else if code == 0 {
+                    receipt.unwrap();
+                } else {
+                    assert!(
+                        matches!(receipt, Err(Error::Server { code: 1, .. })),
+                        "{echo}"
+                    );
+                }
             }
         }
-        producer.shutdown().await;
+        producer.shutdown();
+        producer.join().await.unwrap();
     }
 
     #[tokio::test]
@@ -1508,26 +1547,22 @@ mod tests {
             ),
         ] {
             let client = crate::tcp::TcpClient::new(config).unwrap();
-            let (producer, mut socket) = tokio::join!(
-                client.producer(ProducerOptions::new("g")),
-                accept_hello(&listener)
-            );
+            let (producer, mut socket) =
+                tokio::join!(client.producer("g"), accept_hello(&listener));
             let producer = producer.unwrap();
             let message = || EventMeshMessage::new("orders", "created").unwrap().into();
             let server = async {
                 let first = socket.next().await.unwrap().unwrap();
                 let next = socket.next().await.unwrap().unwrap();
                 let ack = |pkg| message::ack(Command::AsyncMessageToServerAck, pkg);
-                socket.send(ack(&first)).await.unwrap();
+                let first_cmd = first.header.cmd;
+                socket.send(ack(first)).await.unwrap();
                 let last = socket.next().await.unwrap().unwrap();
-                assert_eq!(
-                    [first.header.cmd, next.header.cmd, last.header.cmd],
-                    expected
-                );
+                assert_eq!([first_cmd, next.header.cmd, last.header.cmd], expected);
                 let second = if next.header.cmd == publish {
-                    &next
+                    next
                 } else {
-                    &last
+                    last
                 };
                 socket.send(ack(second)).await.unwrap();
             };
@@ -1546,7 +1581,8 @@ mod tests {
             first.unwrap();
             second.unwrap();
             sent.unwrap();
-            producer.shutdown().await;
+            producer.shutdown();
+            producer.join().await.unwrap();
         }
     }
 
@@ -1589,7 +1625,9 @@ mod tests {
                 accept_hello(&listener)
             );
             let (conn, _, _) = conn.unwrap();
-            tokio::join!(conn.shutdown(), conn.shutdown());
+            conn.shutdown();
+            conn.shutdown();
+            conn.wait_for_shutdown().await.unwrap();
             let goodbye = socket.next().await.unwrap().unwrap();
             assert_eq!(goodbye.header.cmd, Command::ClientGoodbyeRequest);
             assert!(socket.next().await.is_none());

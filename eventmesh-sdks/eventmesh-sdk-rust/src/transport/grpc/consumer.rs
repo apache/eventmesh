@@ -34,7 +34,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::debug;
 
 use super::GrpcChannel;
-use crate::config::{ConsumerOptions, GrpcConfig, GrpcConsumerOptions};
+use crate::config::{validate_group, GrpcConfig, GrpcConsumerOptions};
 use crate::error::{Error, Result};
 use crate::handler::Handlers;
 use crate::message::Message;
@@ -45,10 +45,10 @@ use crate::model::EventMeshProtocolType;
 use crate::proto_gen::{PbCloudEvent, PbCloudEventAttributeValue};
 use crate::subscription::Subscription;
 use crate::transport::grpc::codec;
-use crate::transport::grpc::heartbeat;
-use crate::transport::grpc::subscription::Subscriptions;
-use crate::transport::task::{combine_cleanup_results, BackgroundTask};
-use crate::{DeliveryType, NotificationHandler, RequestHandler};
+use crate::transport::grpc::heartbeat::Subscriptions;
+use crate::transport::grpc::subscription::{StreamSubscriptions, WebhookSubscriptions};
+use crate::transport::task::BackgroundTask;
+use crate::{combine_cleanup_results, DeliveryType, NotificationHandler, RequestHandler};
 
 fn encode_message(
     message: Message,
@@ -124,7 +124,7 @@ fn encode_message(
 /// ```
 #[must_use = "dropping the consumer stops the stream and heartbeat"]
 pub struct GrpcStreamConsumer {
-    subscriptions: Arc<Subscriptions>,
+    subscriptions: Arc<StreamSubscriptions>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
     driver_handle: Mutex<BackgroundTask<Result<()>>>,
 }
@@ -132,6 +132,7 @@ pub struct GrpcStreamConsumer {
 impl GrpcStreamConsumer {
     /// Treat every business delivery as a notification, regardless of the
     /// subscription's delivery type. The handler cannot send business replies.
+    /// The reply producer group is unused and can be left blank.
     /// Use [`Self::open_requests`] for a request-only stream or
     /// [`Self::open_mixed`] when the application distinguishes both kinds.
     ///
@@ -246,12 +247,12 @@ impl GrpcStreamConsumer {
         handlers: Handlers<N, R>,
         classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
     ) -> Result<Self> {
-        options.validate()?;
+        options.validate(handlers.only() != Some(DeliveryType::Async))?;
         let items = subscriptions.into_iter().collect::<Vec<_>>();
-        let mut control = Subscriptions::new(channel, options.consumer().clone());
+        let mut control = StreamSubscriptions::new(channel, options.group());
         let (reply_tx, stream) = control.open_stream(items).await?;
         let subscriptions = Arc::new(control);
-        let heartbeat_handle = heartbeat::spawn(subscriptions.clone())?;
+        let heartbeat_handle = Subscriptions::Stream(subscriptions.clone()).spawn()?;
         let driver_handle = spawn_stream_driver(
             stream,
             reply_tx,
@@ -275,7 +276,7 @@ impl GrpcStreamConsumer {
     /// Changing an active topic's mode or delivery type is unsupported.
     /// New topics use the same handlers and classification as the original stream.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
-        self.subscriptions.subscribe(vec![subscription], None).await
+        self.subscriptions.subscribe(subscription).await
     }
 
     /// Unregister all tracked topics in one RPC and end this stream.
@@ -295,7 +296,7 @@ impl GrpcStreamConsumer {
     /// Any concurrent unsubscribe must also finish or be dropped. A timed-out
     /// or cancelled request may still reach Runtime after local shutdown.
     pub fn shutdown(&self) {
-        self.subscriptions.shutdown.cancel();
+        self.subscriptions.control.shutdown.cancel();
     }
 
     /// Wait for stream shutdown and report task or transport failures.
@@ -362,7 +363,7 @@ impl Drop for GrpcStreamConsumer {
 ///
 /// ```no_run
 /// # use eventmesh::{
-/// #     config::{ConsumerOptions, Endpoint, GrpcConfig},
+/// #     config::{Endpoint, GrpcConfig},
 /// #     GrpcChannel, GrpcWebhookConsumer, Subscription,
 /// # };
 /// # #[tokio::main]
@@ -370,10 +371,7 @@ impl Drop for GrpcStreamConsumer {
 /// let channel = GrpcChannel::connect(
 ///     GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?),
 /// ).await?;
-/// let consumer = GrpcWebhookConsumer::new(
-///     channel,
-///     ConsumerOptions::new("consumer-group"),
-/// )?;
+/// let consumer = GrpcWebhookConsumer::new(channel, "consumer-group")?;
 /// consumer.subscribe(
 ///     [Subscription::new("t")],
 ///     "http://127.0.0.1:8080/cb",
@@ -385,21 +383,22 @@ impl Drop for GrpcStreamConsumer {
 /// ```
 #[must_use = "dropping the consumer stops heartbeats without unregistering webhooks"]
 pub struct GrpcWebhookConsumer {
-    subscriptions: Arc<Subscriptions>,
+    subscriptions: Arc<WebhookSubscriptions>,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
 }
 
 impl GrpcWebhookConsumer {
-    /// Create a webhook-registration consumer over `channel`.
+    /// Create a webhook consumer for a nonblank group over `channel`.
     ///
     /// The Runtime delivers events to the registered URL over HTTP. Enable
     /// `http-server` for the SDK's managed webhook server, or use your own HTTP
     /// endpoint. A background heartbeat keeps registrations alive.
     /// Returns [`Error::Config`] outside an active Tokio runtime.
-    pub fn new(channel: GrpcChannel, options: ConsumerOptions) -> Result<Self> {
-        options.validate()?;
-        let subscriptions = Arc::new(Subscriptions::new(channel, options));
-        let heartbeat_handle = heartbeat::spawn(subscriptions.clone())?;
+    pub fn new(channel: GrpcChannel, group: impl Into<String>) -> Result<Self> {
+        let group = group.into();
+        validate_group("consumer", &group)?;
+        let subscriptions = Arc::new(WebhookSubscriptions::new(channel, group));
+        let heartbeat_handle = Subscriptions::Webhook(subscriptions.clone()).spawn()?;
         Ok(Self {
             subscriptions,
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat_handle)),
@@ -431,10 +430,7 @@ impl GrpcWebhookConsumer {
         webhook_url: impl Into<String>,
     ) -> Result<()> {
         self.subscriptions
-            .subscribe(
-                subscriptions.into_iter().collect(),
-                Some(webhook_url.into()),
-            )
+            .subscribe(subscriptions.into_iter().collect(), webhook_url.into())
             .await
     }
 
@@ -451,7 +447,7 @@ impl GrpcWebhookConsumer {
         webhook_url: impl Into<String>,
     ) -> Result<()> {
         self.subscriptions
-            .unsubscribe_webhook(subscriptions.into_iter().collect(), webhook_url.into())
+            .unsubscribe(subscriptions.into_iter().collect(), webhook_url.into())
             .await
     }
 
@@ -466,13 +462,13 @@ impl GrpcWebhookConsumer {
     /// They are not removed automatically. Use [`unsubscribe`](Self::unsubscribe)
     /// with the original parameters to attempt explicit cleanup.
     pub async fn close(&self) -> Result<()> {
-        let unregister = self.subscriptions.close_webhooks().await;
+        let unregister = self.subscriptions.close().await;
         combine_cleanup_results(unregister, self.join().await)
     }
 
     /// Signal the heartbeat task to stop without unregistering remote subscriptions.
     pub fn shutdown(&self) {
-        self.subscriptions.shutdown.cancel();
+        self.subscriptions.control.shutdown.cancel();
     }
 
     /// Wait for the heartbeat task to stop and report task failures.
@@ -489,14 +485,14 @@ impl GrpcWebhookConsumer {
     pub async fn join(&self) -> Result<()> {
         let mut task = self.heartbeat_handle.lock().await;
         task.wait().await;
-        self.subscriptions.shutdown.cancel();
+        self.shutdown();
         task_result(&mut task, "webhook heartbeat")
     }
 }
 
 impl Drop for GrpcWebhookConsumer {
     fn drop(&mut self) {
-        self.subscriptions.shutdown.cancel();
+        self.shutdown();
     }
 }
 
@@ -521,12 +517,12 @@ fn spawn_stream_driver<
     mut stream: tonic::Streaming<PbCloudEvent>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
     listener: Arc<StreamHandler<N, R, C>>,
-    subscriptions: Arc<Subscriptions>,
+    subscriptions: Arc<StreamSubscriptions>,
     options: GrpcConsumerOptions,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let shutdown = &subscriptions.shutdown;
-        let config = Arc::clone(&subscriptions.channel.config);
+        let shutdown = &subscriptions.control.shutdown;
+        let config = Arc::clone(&subscriptions.control.channel.config);
         let options = Arc::new(options);
         let mut handlers = JoinSet::new();
         let mut reply_queued = false;
@@ -959,9 +955,9 @@ mod tests {
         heartbeat: JoinHandle<Result<()>>,
     ) -> GrpcStreamConsumer {
         GrpcStreamConsumer {
-            subscriptions: Arc::new(Subscriptions::new(
+            subscriptions: Arc::new(StreamSubscriptions::new(
                 GrpcChannel::connect_lazy(config()).unwrap(),
-                ConsumerOptions::new("consumer"),
+                "consumer",
             )),
             heartbeat_handle: Mutex::new(BackgroundTask::new(heartbeat)),
             driver_handle: Mutex::new(BackgroundTask::new(driver)),
@@ -1033,7 +1029,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(consumer.subscriptions.shutdown.is_cancelled());
+            assert!(consumer.subscriptions.control.shutdown.is_cancelled());
         }
         release.send(()).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), consumer.join())
@@ -1046,11 +1042,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelled_webhook_join_preserves_heartbeat_panic() {
         let config = config();
-        let consumer = GrpcWebhookConsumer::new(
-            GrpcChannel::connect_lazy(config).unwrap(),
-            ConsumerOptions::new("consumer"),
-        )
-        .unwrap();
+        let consumer =
+            GrpcWebhookConsumer::new(GrpcChannel::connect_lazy(config).unwrap(), "consumer")
+                .unwrap();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         *consumer.heartbeat_handle.lock().await = BackgroundTask::new(tokio::spawn(async move {
             released.await.unwrap();
@@ -1075,11 +1069,9 @@ mod tests {
     #[tokio::test]
     async fn webhook_shutdown_then_join_preserves_task_panic() {
         let config = config();
-        let consumer = GrpcWebhookConsumer::new(
-            GrpcChannel::connect_lazy(config).unwrap(),
-            ConsumerOptions::new("consumer"),
-        )
-        .unwrap();
+        let consumer =
+            GrpcWebhookConsumer::new(GrpcChannel::connect_lazy(config).unwrap(), "consumer")
+                .unwrap();
         *consumer.heartbeat_handle.lock().await = BackgroundTask::new(tokio::spawn(async {
             panic!("heartbeat panic");
         }));

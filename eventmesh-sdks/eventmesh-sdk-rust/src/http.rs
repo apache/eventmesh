@@ -27,7 +27,8 @@ pub mod codec {
     };
 }
 
-use crate::config::{ConsumerOptions, ProducerOptions};
+#[cfg(feature = "http-server")]
+use crate::combine_cleanup_results;
 #[cfg(feature = "http-server")]
 use crate::error::Error;
 use crate::error::Result;
@@ -37,7 +38,7 @@ use crate::subscription::Subscription;
 use crate::transport::http::WebhookServer;
 pub use crate::transport::http::{HttpClient, HttpProducer, WebhookRegistration};
 #[cfg(feature = "http-server")]
-use crate::transport::task::{combine_cleanup_results, BackgroundTask};
+use crate::transport::task::BackgroundTask;
 #[cfg(feature = "http-server")]
 use crate::webhook::{NotificationHandler, WebhookOptions};
 #[cfg(feature = "http-server")]
@@ -45,9 +46,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 impl HttpClient {
-    /// Create a publishing role.
-    pub fn producer(&self, options: ProducerOptions) -> Result<HttpProducer> {
-        HttpProducer::new(self.clone(), options)
+    /// Create a publishing role for the given producer group.
+    pub fn producer(&self, group: impl Into<String>) -> Result<HttpProducer> {
+        HttpProducer::new(self.clone(), group.into())
     }
 
     /// Start an SDK-managed HTTP consumer.
@@ -57,9 +58,7 @@ impl HttpClient {
     /// heartbeat task as one lifecycle.
     /// Requires the `http-server` feature (also included by `http`).
     /// Pass a [`NotificationHandler`] or an async callback returning `Result<()>`.
-    /// [`crate::webhook::notification_handler`] helps infer the callback's
-    /// argument type. An error requests redelivery. Webhooks cannot deliver a
-    /// business reply.
+    /// An error requests redelivery. Webhooks cannot deliver a business reply.
     ///
     /// Register all topics for this group together. Runtime can stop delivering
     /// to the group if it receives a second registration on the same node.
@@ -75,7 +74,7 @@ impl HttpClient {
     #[cfg(feature = "http-server")]
     pub async fn consumer<H>(
         &self,
-        options: ConsumerOptions,
+        group: impl Into<String>,
         webhook: WebhookOptions,
         subscriptions: impl IntoIterator<Item = Subscription>,
         handler: H,
@@ -86,7 +85,8 @@ impl HttpClient {
         let path = webhook.managed_route()?;
         let subscriptions: Vec<_> = subscriptions.into_iter().collect();
         let lifecycle = CancellationToken::new();
-        let mut registration = WebhookRegistration::new(self.clone(), options, lifecycle.clone())?;
+        let mut registration =
+            WebhookRegistration::new(self.clone(), group.into(), lifecycle.clone())?;
         let abort_handlers = CancellationToken::new();
         let server = WebhookServer::bind_with_abort(
             webhook,
@@ -114,18 +114,8 @@ impl HttpClient {
             server_handle: Mutex::new(BackgroundTask::new(server_handle)),
         };
 
-        if let Err(error) = consumer
-            .registration
-            .subscribe_all(subscriptions, consumer.webhook_url.clone())
-            .await
-        {
-            return Err(match consumer.close().await {
-                Ok(()) => error,
-                Err(cleanup) => Error::Cleanup {
-                    operation: Box::new(error),
-                    shutdown: Box::new(cleanup),
-                },
-            });
+        if let Err(error) = consumer.subscribe_all(subscriptions).await {
+            return combine_cleanup_results(Err(error), consumer.close().await);
         }
 
         let server_finished = consumer.server_handle.lock().await.is_finished();
@@ -141,8 +131,8 @@ impl HttpClient {
 
     /// Create a registration manager for an application-owned HTTP endpoint.
     /// Register multiple topics together with [`WebhookRegistration::subscribe_all`].
-    pub fn webhook_registration(&self, options: ConsumerOptions) -> Result<WebhookRegistration> {
-        WebhookRegistration::new(self.clone(), options, CancellationToken::new())
+    pub fn webhook_registration(&self, group: impl Into<String>) -> Result<WebhookRegistration> {
+        WebhookRegistration::new(self.clone(), group.into(), CancellationToken::new())
     }
 }
 
@@ -163,16 +153,20 @@ pub struct HttpConsumer {
 
 #[cfg(feature = "http-server")]
 impl HttpConsumer {
-    /// Add a subscription to this consumer's callback URL.
+    /// Register a complete set of topics on the running callback server.
     ///
-    /// Exact repeats are local no-ops. Adding a topic or changing a mode
-    /// while subscribed returns [`Error::Unsupported`] without contacting
-    /// Runtime, even when another endpoint is available.
-    /// Pass all topics to [`HttpClient::consumer`] at startup when possible.
+    /// The initial batch is registered by [`HttpClient::consumer`]. Repeating
+    /// a confirmed batch succeeds locally. A different set of topics or
+    /// modes returns [`Error::Unsupported`] until [`Self::unsubscribe_all`]
+    /// succeeds. These two operations are independent and can leave a gap
+    /// in delivery.
     /// Use [`Self::resubscribe`] to recover a lost registration.
-    pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
+    pub async fn subscribe_all(
+        &self,
+        subscriptions: impl IntoIterator<Item = Subscription>,
+    ) -> Result<()> {
         self.registration
-            .subscribe(subscription, self.webhook_url.clone())
+            .subscribe_all(subscriptions, &self.webhook_url)
             .await
     }
 
@@ -185,20 +179,14 @@ impl HttpConsumer {
         self.registration.resubscribe(&self.webhook_url).await
     }
 
-    /// Remove a subscription from this consumer's callback URL.
+    /// Remove all topics while keeping the callback server running.
     ///
-    /// The topic, delivery mode and delivery type must match the original
-    /// subscription. A mismatch returns [`Error::InvalidArgument`] locally.
-    ///
-    /// If the same Runtime endpoint owns multiple topics for this handle,
-    /// returns [`Error::Unsupported`] without contacting Runtime. Use
-    /// [`close`](Self::close) to unregister the entire group.
-    /// After successful removal, late callbacks for this topic request a
-    /// retry without entering the handler. Already running handlers may finish.
-    pub async fn unsubscribe(&self, subscription: Subscription) -> Result<()> {
-        self.registration
-            .unsubscribe(subscription, self.webhook_url.clone())
-            .await
+    /// After success, late deliveries request a retry without entering the
+    /// handler. Already running handlers may finish. Call [`Self::subscribe_all`]
+    /// to register another batch. If no batch is registered this returns
+    /// [`Error::InvalidArgument`]. Use [`Self::close`] to stop the server too.
+    pub async fn unsubscribe_all(&self) -> Result<()> {
+        self.registration.unsubscribe_all(&self.webhook_url).await
     }
 
     /// Return the URL registered with EventMesh.
@@ -235,7 +223,7 @@ impl HttpConsumer {
     /// Subscription changes are rejected once closing begins. Failed remote
     /// unregisters remain tracked and can be retried by calling `close` again.
     pub async fn close(&self) -> Result<()> {
-        let unregister_result = self.registration.unsubscribe_all().await;
+        let unregister_result = self.registration.stop_and_unregister().await;
         self.shutdown();
         let join_result = self.join().await;
         combine_cleanup_results(unregister_result, join_result)

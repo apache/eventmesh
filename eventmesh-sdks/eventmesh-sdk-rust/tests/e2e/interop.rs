@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::{
     harness::{
-        consumer_options, ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer,
+        consumer_group, ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer,
         http_producer, http_warm_topic, let_stream_settle, let_tcp_subscription_settle,
         serialize_tcp_e2e, tcp_client, tcp_producer, tcp_warm_topic, unique_topic,
         wait_for_client_group, wait_for_tcp_topic_listener, warm_topic,
@@ -273,7 +273,7 @@ async fn tcp_java_request_receives_rust_reply() {
     let topic = unique_topic("interop-tcp-java-request");
     ensure_topic(&topic).await;
     let consumer = tcp_client()
-        .request_consumer(consumer_options(), rust_reply)
+        .request_consumer(consumer_group(), rust_reply)
         .await
         .expect("open Rust TCP request handler");
     consumer
@@ -308,7 +308,7 @@ async fn tcp_rust_request_receives_java_reply() {
         .await
         .expect("TCP request to Java");
     assert_java_reply(&mut child, &mut lines, &topic, reply).await;
-    producer.shutdown().await;
+    producer.shutdown();
     producer.join().await.expect("join TCP producer");
 }
 
@@ -335,7 +335,8 @@ async fn tcp_rust_publishes_to_java_consumer() {
     )
     .await;
     assert_peer_success(&mut child).await;
-    producer.shutdown().await;
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
 }
 
 #[tokio::test(flavor = "multi_thread")]

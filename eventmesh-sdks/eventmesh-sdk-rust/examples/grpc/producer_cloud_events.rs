@@ -17,7 +17,7 @@
 
 use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
-    config::{Endpoint, GrpcConfig, ProducerOptions},
+    config::{Endpoint, GrpcConfig},
     message::Message,
     Error, GrpcChannel, GrpcProducer,
 };
@@ -35,7 +35,7 @@ async fn main() -> eventmesh::Result<()> {
 
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
-    let producer = GrpcProducer::new(channel, ProducerOptions::new("test-producerGroup"))?;
+    let producer = GrpcProducer::new(channel, "test-producerGroup")?;
     println!(
         "published: {:?}",
         producer.publish(Message::from(event)).await?

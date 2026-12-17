@@ -24,12 +24,12 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 
 use super::HttpClient;
-use crate::config::{ConsumerOptions, HttpConfig, ProducerOptions};
+use crate::config::HttpConfig;
 use crate::error::Error;
 use crate::subscription::Subscription;
 use crate::transport::http::WebhookServer;
-use crate::transport::task::combine_cleanup_results;
 use crate::webhook::WebhookOptions;
+use crate::Message;
 
 #[derive(Clone)]
 struct RuntimeState {
@@ -107,8 +107,7 @@ async fn mock_runtime(
         .unwrap();
     });
     let endpoint = crate::config::Endpoint::new("127.0.0.1", address.port()).unwrap();
-    let endpoints = crate::config::EndpointSet::new([endpoint]).unwrap();
-    let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
     (client, codes, task)
 }
 
@@ -122,10 +121,9 @@ fn available_address() -> std::net::SocketAddr {
 #[test]
 fn webhook_registration_returns_error_without_a_tokio_runtime() {
     let endpoint = crate::config::Endpoint::new("127.0.0.1", 10_104).unwrap();
-    let endpoints = crate::config::EndpointSet::new([endpoint]).unwrap();
-    let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
 
-    let result = client.webhook_registration(ConsumerOptions::new("consumer-group"));
+    let result = client.webhook_registration("consumer-group");
 
     assert!(matches!(
         result,
@@ -133,49 +131,10 @@ fn webhook_registration_returns_error_without_a_tokio_runtime() {
     ));
 }
 
-#[test]
-fn cleanup_result_preserves_one_or_both_failures() {
-    assert!(combine_cleanup_results(Ok(()), Ok(())).is_ok());
-
-    let operation_only =
-        combine_cleanup_results(Err(Error::InvalidArgument("unregister".into())), Ok(()));
-    assert!(matches!(
-        operation_only,
-        Err(Error::InvalidArgument(message)) if message == "unregister"
-    ));
-
-    let shutdown_only = combine_cleanup_results(Ok(()), Err(Error::ChannelClosed("join".into())));
-    assert!(matches!(
-        shutdown_only,
-        Err(Error::ChannelClosed(message)) if message == "join"
-    ));
-
-    let both = combine_cleanup_results(
-        Err(Error::InvalidArgument("unregister".into())),
-        Err(Error::ChannelClosed("join".into())),
-    );
-    match both {
-        Err(Error::Cleanup {
-            operation,
-            shutdown,
-        }) => {
-            assert!(matches!(
-                *operation,
-                Error::InvalidArgument(ref message) if message == "unregister"
-            ));
-            assert!(matches!(
-                *shutdown,
-                Error::ChannelClosed(ref message) if message == "join"
-            ));
-        }
-        other => panic!("expected combined cleanup error, got {other:?}"),
-    }
-}
-
 #[tokio::test]
 #[cfg(feature = "cloud_events")]
 async fn publish_keeps_http_version_independent_of_cloud_event_version() {
-    use crate::config::{Endpoint, EndpointSet};
+    use crate::config::Endpoint;
     use cloudevents::{EventBuilder, EventBuilderV03, EventBuilderV10};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -190,8 +149,8 @@ async fn publish_keeps_http_version_independent_of_cloud_event_version() {
             .await
             .unwrap();
     });
-    let client = HttpClient::new(HttpConfig::new(EndpointSet::new([endpoint]).unwrap())).unwrap();
-    let producer = client.producer(ProducerOptions::new("group")).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
+    let producer = client.producer("group").unwrap();
     let event = EventBuilderV10::new()
         .id("event-id")
         .source("urn:test")
@@ -215,7 +174,7 @@ async fn publish_keeps_http_version_independent_of_cloud_event_version() {
 #[tokio::test]
 async fn empty_native_payload_reaches_runtime_and_preserves_storage_rejection() {
     let (client, _, runtime) = mock_runtime(0, 0).await;
-    let producer = client.producer(ProducerOptions::new("group")).unwrap();
+    let producer = client.producer("group").unwrap();
     let message = crate::EventMeshMessage::new("orders", "").unwrap();
     assert!(matches!(
         producer.publish(message.into()).await,
@@ -227,7 +186,7 @@ async fn empty_native_payload_reaches_runtime_and_preserves_storage_rejection() 
 #[tokio::test]
 async fn invalid_native_property_names_never_reach_runtime() {
     let (client, codes, runtime) = mock_runtime(0, 0).await;
-    let producer = client.producer(ProducerOptions::new("group")).unwrap();
+    let producer = client.producer("group").unwrap();
     let message = crate::EventMeshMessage::new("orders", "created")
         .unwrap()
         .with_property("order_id", "42")
@@ -254,12 +213,9 @@ async fn invalid_managed_routes_and_urls_never_reach_runtime() {
         WebhookOptions::new("0.0.0.0:0".parse().unwrap()),
     ] {
         let result = client
-            .consumer(
-                ConsumerOptions::new("group"),
-                options,
-                [Subscription::new("orders")],
-                |_| async { Ok(()) },
-            )
+            .consumer("group", options, [Subscription::new("orders")], |_| async {
+                Ok(())
+            })
             .await;
         assert!(matches!(
             result,
@@ -350,18 +306,18 @@ async fn webhook_limit_counts_encoded_bytes_before_dispatch() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new(address)
                 .with_local_path("/orders")
                 .with_max_body_bytes(form.len()),
             [Subscription::new("orders")],
-            crate::webhook::notification_handler(move |msg| {
+            move |msg: Message| {
                 let tx = tx.clone();
                 async move {
                     tx.send(msg).unwrap();
                     Ok(())
                 }
-            }),
+            },
         )
         .await
         .unwrap();
@@ -390,7 +346,7 @@ async fn managed_consumer_binds_before_registering() {
 
     let result = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new(address),
             [Subscription::new("orders")],
             |_message| async { Ok(()) },
@@ -412,7 +368,7 @@ async fn managed_resubscribe_keeps_the_bound_callback() {
     let (client, codes, runtime) = mock_runtime(0, 0).await;
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
             [Subscription::new("orders"), Subscription::new("payments")],
             |_message| async { Ok(()) },
@@ -460,10 +416,10 @@ async fn managed_consumer_keeps_serving_after_rejecting_incremental_registration
     let (tx, mut rx) = mpsc::unbounded_channel();
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
             [Subscription::new("orders")],
-            crate::webhook::notification_handler(move |message| {
+            move |message: Message| {
                 let tx = tx.clone();
                 async move {
                     if message.as_event_mesh().unwrap().content() == "retry" {
@@ -472,17 +428,19 @@ async fn managed_consumer_keeps_serving_after_rejecting_incremental_registration
                     tx.send(message).unwrap();
                     Ok(())
                 }
-            }),
+            },
         )
         .await
         .unwrap();
 
     assert!(matches!(
-        consumer.subscribe(Subscription::new("payments")).await,
+        consumer
+            .subscribe_all([Subscription::new("payments")])
+            .await,
         Err(Error::Unsupported(_))
     ));
     consumer
-        .subscribe(Subscription::new("orders"))
+        .subscribe_all([Subscription::new("orders")])
         .await
         .unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -527,39 +485,47 @@ async fn managed_callback_refuses_late_retries_after_unsubscribe_and_topic_chang
     let (tx, mut rx) = mpsc::unbounded_channel();
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
-            [Subscription::new("orders")],
-            crate::webhook::notification_handler(move |msg| {
+            [Subscription::new("orders"), Subscription::new("returns")],
+            move |msg: Message| {
                 tx.send(msg).unwrap();
                 std::future::ready(Ok(()))
-            }),
+            },
         )
         .await
         .unwrap();
     let url = consumer.webhook_url();
-    assert_eq!(push_ack(url, "orders").await, 1);
-    rx.try_recv().unwrap();
+    for topic in ["orders", "returns"] {
+        assert_eq!(push_ack(url, topic).await, 1);
+        assert_eq!(
+            rx.try_recv().unwrap().as_event_mesh().unwrap().topic(),
+            topic
+        );
+    }
+    consumer.unsubscribe_all().await.unwrap();
+    for topic in ["orders", "returns"] {
+        assert_eq!(push_ack(url, topic).await, 2);
+    }
     consumer
-        .unsubscribe(Subscription::new("orders"))
+        .subscribe_all([Subscription::new("payments"), Subscription::new("refunds")])
         .await
         .unwrap();
-    assert_eq!(push_ack(url, "orders").await, 2);
-    consumer
-        .subscribe(Subscription::new("payments"))
-        .await
-        .unwrap();
-    assert_eq!(push_ack(url, "orders").await, 2);
+    for topic in ["orders", "returns"] {
+        assert_eq!(push_ack(url, topic).await, 2);
+    }
     assert!(rx.try_recv().is_err());
-    assert_eq!(push_ack(url, "payments").await, 1);
-    assert_eq!(
-        rx.try_recv().unwrap().as_event_mesh().unwrap().topic(),
-        "payments"
-    );
+    for topic in ["payments", "refunds"] {
+        assert_eq!(push_ack(url, topic).await, 1);
+        assert_eq!(
+            rx.try_recv().unwrap().as_event_mesh().unwrap().topic(),
+            topic
+        );
+    }
     #[cfg(feature = "cloud_events")]
     {
         let event = r#"{"specversion":"1.0","id":"1","type":"created","source":"urn:test","subject":"payments"}"#;
-        for (topic, expected) in [("orders", 2), ("payments", 1)] {
+        for (topic, expected) in [("orders", 2), ("refunds", 2), ("payments", 1)] {
             let form = [
                 ("content", event),
                 ("topic", topic),
@@ -567,7 +533,7 @@ async fn managed_callback_refuses_late_retries_after_unsubscribe_and_topic_chang
             ];
             assert_eq!(push_form(url, &form).await, expected);
         }
-        assert!(matches!(rx.try_recv(), Ok(crate::Message::CloudEvent(_))));
+        assert!(matches!(rx.try_recv(), Ok(Message::CloudEvent(_))));
         assert!(rx.try_recv().is_err());
     }
     consumer.close().await.unwrap();
@@ -622,12 +588,11 @@ async fn managed_close_keeps_callback_running_until_unregister_finishes() {
     );
     let runtime = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let endpoint = crate::config::Endpoint::new("127.0.0.1", address.port()).unwrap();
-    let endpoints = crate::config::EndpointSet::new([endpoint]).unwrap();
-    let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
     let consumer = Arc::new(
         client
             .consumer(
-                ConsumerOptions::new("group"),
+                "group",
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders")],
                 |_| async { Ok(()) },
@@ -661,7 +626,7 @@ async fn cancelled_join_still_waits_for_inflight_http_handler() {
     let handler_release = release.clone();
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
             [Subscription::new("orders")],
             move |_| {
@@ -714,7 +679,7 @@ async fn cancelled_join_then_drop_cancels_all_inflight_http_handlers() {
     let (entered, mut running) = mpsc::unbounded_channel();
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
             [Subscription::new("orders")],
             move |_| {
@@ -775,7 +740,7 @@ async fn managed_consumer_shutdown_only_signals_local_tasks() {
     let (client, codes, runtime) = mock_runtime(0, 0).await;
     let consumer = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
             [Subscription::new("orders")],
             |_message| async { Ok(()) },
@@ -802,7 +767,7 @@ async fn managed_startup_cleans_up_possible_registration_and_preserves_failures(
         let (client, codes, runtime) = mock_runtime(19, usize::from(failed_cleanup)).await;
         let error = client
             .consumer(
-                ConsumerOptions::new("group"),
+                "group",
                 WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
                 [Subscription::new("orders")],
                 |_| async { Ok(()) },
@@ -832,7 +797,7 @@ async fn registration_failure_stops_managed_server() {
     let address = available_address();
     let result = client
         .consumer(
-            ConsumerOptions::new("group"),
+            "group",
             WebhookOptions::new(address),
             [Subscription::new("orders")],
             |_message| async { Ok(()) },
@@ -864,14 +829,13 @@ async fn cancelled_startup_releases_callback_server() {
         axum::serve(listener, app).await.unwrap();
     });
     let endpoint = crate::config::Endpoint::new("127.0.0.1", runtime_address.port()).unwrap();
-    let endpoints = crate::config::EndpointSet::new([endpoint]).unwrap();
-    let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
     let address = available_address();
     let (handler_tx, mut handler_rx) = mpsc::unbounded_channel::<()>();
     let startup = tokio::spawn(async move {
         client
             .consumer(
-                ConsumerOptions::new("group"),
+                "group",
                 WebhookOptions::new(address),
                 [Subscription::new("orders")],
                 move |_message| {
@@ -916,17 +880,21 @@ async fn same_node_registration_changes_do_not_interrupt_delivery() {
     use crate::subscription::DeliveryMode;
 
     let (client, codes, runtime) = mock_runtime(0, 0).await;
-    let registration = client
-        .webhook_registration(ConsumerOptions::new("consumer-group"))
-        .unwrap();
+    let registration = client.webhook_registration("consumer-group").unwrap();
     let url = "http://127.0.0.1:30001/orders";
     let orders = Subscription::new("orders");
-    registration.subscribe(orders.clone(), url).await.unwrap();
-    registration.subscribe(orders.clone(), url).await.unwrap();
+    registration
+        .subscribe_all([orders.clone()], url)
+        .await
+        .unwrap();
+    registration
+        .subscribe_all([orders.clone()], url)
+        .await
+        .unwrap();
     assert!(matches!(
         registration
-            .subscribe(
-                orders.clone().with_delivery_mode(DeliveryMode::Broadcast),
+            .subscribe_all(
+                [orders.clone().with_delivery_mode(DeliveryMode::Broadcast)],
                 url
             )
             .await,
@@ -940,8 +908,8 @@ async fn same_node_registration_changes_do_not_interrupt_delivery() {
     ));
     assert!(matches!(
         registration
-            .subscribe(
-                Subscription::new("payments"),
+            .subscribe_all(
+                [Subscription::new("payments")],
                 "http://127.0.0.1:30002/payments"
             )
             .await,
@@ -949,11 +917,14 @@ async fn same_node_registration_changes_do_not_interrupt_delivery() {
     ));
     assert_eq!(*codes.lock().await, [RequestCode::SUBSCRIBE]);
 
-    registration.unsubscribe(orders.clone(), url).await.unwrap();
-    registration.subscribe(orders.clone(), url).await.unwrap();
+    registration.unsubscribe_all(url).await.unwrap();
+    registration
+        .subscribe_all([orders.clone()], url)
+        .await
+        .unwrap();
     registration.close().await.unwrap();
     assert!(matches!(
-        registration.subscribe(orders, url).await,
+        registration.subscribe_all([orders], url).await,
         Err(Error::ChannelClosed(_))
     ));
     assert_eq!(

@@ -21,7 +21,8 @@ use std::future::IntoFuture;
 
 use axum::{body::Bytes, http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
 use eventmesh::{
-    config::{ConsumerOptions, Credentials, Endpoint, EndpointSet, HttpConfig},
+    combine_cleanup_results,
+    config::{Credentials, Endpoint, HttpConfig},
     http::codec::{parse_push_body, WebhookReply},
     subscription::Subscription,
     Error, HttpClient,
@@ -53,15 +54,15 @@ async fn main() -> eventmesh::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let app = Router::new().route("/eventmesh/callback", post(webhook));
 
-    let endpoints = EndpointSet::new([Endpoint::new("127.0.0.1", 10_105)?])?;
+    let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
     // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
-    let config = HttpConfig::new(endpoints)
+    let config = HttpConfig::new(endpoint)
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
-    let consumer = client.webhook_registration(ConsumerOptions::new("test-consumerGroup"))?;
+    let consumer = client.webhook_registration("test-consumerGroup")?;
     let operation: eventmesh::Result<()> = async {
         consumer
-            .subscribe(Subscription::new("test-topic-rust-sdk"), webhook_url)
+            .subscribe_all([Subscription::new("test-topic-rust-sdk")], webhook_url)
             .await?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut server = axum::serve(listener, app)
@@ -76,17 +77,10 @@ async fn main() -> eventmesh::Result<()> {
         };
         // Drain in-flight callbacks on either Ctrl-C or heartbeat failure.
         let _ = stop.send(());
-        server.await?;
-        result
+        combine_cleanup_results(result, server.await.map_err(Error::from))
     }
     .await;
 
     // Runtime may have registered the callback even if subscribe returned an error.
-    match (operation, consumer.close().await) {
-        (Err(operation), Err(shutdown)) => Err(Error::Cleanup {
-            operation: Box::new(operation),
-            shutdown: Box::new(shutdown),
-        }),
-        (operation, shutdown) => operation.and(shutdown),
-    }
+    combine_cleanup_results(operation, consumer.close().await)
 }

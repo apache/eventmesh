@@ -29,7 +29,7 @@ use eventmesh::{
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    consumer_options, ensure_topic, free_port, http_client, http_producer, let_stream_settle,
+    consumer_group, ensure_topic, free_port, http_client, http_producer, let_stream_settle,
     unique_topic,
 };
 use crate::require_runtime;
@@ -62,7 +62,7 @@ async fn http_publish_cloud_event() {
     let advertise_url = format!("http://{}:{port}/eventmesh/callback", webhook_host());
     let consumer = http_client()
         .consumer(
-            consumer_options(),
+            consumer_group(),
             WebhookOptions::new(bind_address).with_advertise_url(advertise_url),
             [Subscription::new(&topic)],
             CloudEventListener(tx),

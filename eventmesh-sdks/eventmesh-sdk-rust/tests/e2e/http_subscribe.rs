@@ -15,12 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: HTTP webhook subscriptions through the v2 facade.
+//! End-to-end HTTP webhook registration, delivery and batch changes.
 
 use std::time::Duration;
 
 use eventmesh::{
-    config::ConsumerOptions,
     message::{EventMeshMessage, Message},
     subscription::Subscription,
     webhook::WebhookOptions,
@@ -76,12 +75,12 @@ async fn http_subscribe_and_receive() {
         );
     }
     consumer
-        .subscribe(Subscription::new(&topic))
+        .subscribe_all([Subscription::new(&topic)])
         .await
         .expect("identical registration is a local no-op");
     assert!(matches!(
         consumer
-            .subscribe(Subscription::new(unique_topic("http-extra")))
+            .subscribe_all([Subscription::new(unique_topic("http-extra"))])
             .await,
         Err(Error::Unsupported(_))
     ));
@@ -116,10 +115,7 @@ async fn http_unsubscribe_stops_delivery() {
         .expect("HTTP publish before unsubscribe");
     let _ = receive(&mut receiver).await;
 
-    consumer
-        .unsubscribe(Subscription::new(&topic))
-        .await
-        .expect("HTTP unsubscribe");
+    consumer.unsubscribe_all().await.expect("HTTP unsubscribe");
     wait_for_client_group("http", &consumer_group, false).await;
 
     producer
@@ -129,16 +125,16 @@ async fn http_unsubscribe_stops_delivery() {
         .await
         .expect("HTTP publish after unsubscribe");
     assert!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(3), receiver.recv()).await,
-            Err(_) | Ok(None)
-        ),
-        "webhook delivery leaked after unsubscribe"
+        tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .is_err(),
+        "unexpected delivery or stopped handler after unsubscribe"
     );
+    consumer.close().await.expect("close HTTP consumer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn http_rejects_partial_unsubscribe_and_keeps_both_topics() {
+async fn http_requires_a_complete_batch_and_unregisters_both_topics() {
     require_runtime!();
     let requested_topic = unique_topic("http-unsub-requested");
     let retained_topic = unique_topic("http-unsub-retained");
@@ -149,7 +145,7 @@ async fn http_rejects_partial_unsubscribe_and_keeps_both_topics() {
     let port = free_port();
     let consumer = http_client()
         .consumer(
-            ConsumerOptions::new(&consumer_group),
+            &consumer_group,
             WebhookOptions::new(format!("0.0.0.0:{port}").parse().unwrap()).with_advertise_url(
                 format!("http://{}:{port}/eventmesh/callback", webhook_host()),
             ),
@@ -165,18 +161,18 @@ async fn http_rejects_partial_unsubscribe_and_keeps_both_topics() {
     let producer = http_producer();
     producer
         .publish(Message::from(
-            EventMeshMessage::new(&retained_topic, "before-partial-unsubscribe").unwrap(),
+            EventMeshMessage::new(&retained_topic, "before-partial-registration").unwrap(),
         ))
         .await
-        .expect("publish before partial unsubscribe");
+        .expect("publish before partial registration");
     assert_eq!(
         receive(&mut receiver).await.content(),
-        "before-partial-unsubscribe"
+        "before-partial-registration"
     );
 
     assert!(matches!(
         consumer
-            .unsubscribe(Subscription::new(&requested_topic))
+            .subscribe_all([Subscription::new(&requested_topic)])
             .await,
         Err(Error::Unsupported(_))
     ));
@@ -184,14 +180,40 @@ async fn http_rejects_partial_unsubscribe_and_keeps_both_topics() {
     for topic in [&requested_topic, &retained_topic] {
         producer
             .publish(Message::from(
-                EventMeshMessage::new(topic, "after-rejected-unsubscribe").unwrap(),
+                EventMeshMessage::new(topic, "after-rejected-registration").unwrap(),
             ))
             .await
             .expect("publish to each active subscription");
         let received = receive(&mut receiver).await;
         assert_eq!(received.topic(), topic);
-        assert_eq!(received.content(), "after-rejected-unsubscribe");
+        assert_eq!(received.content(), "after-rejected-registration");
     }
+    consumer
+        .unsubscribe_all()
+        .await
+        .expect("remove both topics");
+    wait_for_client_group("http", &consumer_group, false).await;
+
+    // Reuse the same callback and group after fully removing the original batch.
+    let replacement = unique_topic("http-replacement");
+    ensure_topic(&replacement).await;
+    consumer
+        .subscribe_all([Subscription::new(&replacement)])
+        .await
+        .expect("register a new batch on the running callback server");
+    wait_for_client_group("http", &consumer_group, true).await;
+    let_stream_settle().await;
+    producer
+        .publish(
+            EventMeshMessage::new(&replacement, "after-replacement")
+                .unwrap()
+                .into(),
+        )
+        .await
+        .expect("publish to replacement subscription");
+    let received = receive(&mut receiver).await;
+    assert_eq!(received.topic(), replacement);
+    assert_eq!(received.content(), "after-replacement");
     consumer.close().await.expect("close HTTP consumer");
     wait_for_client_group("http", &consumer_group, false).await;
 }
