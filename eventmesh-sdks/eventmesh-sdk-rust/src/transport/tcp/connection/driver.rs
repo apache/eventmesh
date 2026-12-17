@@ -378,6 +378,7 @@ mod tests {
                 generation: 1,
                 phase: SocketPhase::Ready,
                 socket_cancel: cancel,
+                publish_gate: None,
                 delivery_failure: None,
                 deliveries: Default::default(),
             }),

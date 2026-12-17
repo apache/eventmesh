@@ -140,8 +140,6 @@ pub struct TcpConnection {
     pending_cancel_tx: mpsc::UnboundedSender<PendingKey>,
     /// Serializes enqueue commitment with connection teardown.
     state: Arc<Mutex<ConnectionState>>,
-    /// Optional per-producer lock held until the publish response arrives.
-    publish_lock: Option<Mutex<()>>,
     /// Only an explicit shutdown cancels a producer's submitted operations.
     shutdown: CancellationToken,
     /// Background tasks can stop I/O without invalidating delivered results.
@@ -178,7 +176,6 @@ impl TcpConnection {
         let control_timeout = config.control_timeout();
         let max_event_size = config.max_event_size();
         let reconnect_enabled = config.reconnect().max_retries() != 0;
-        let publish_lock = config.serialized_publish().then(|| Mutex::new(()));
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = InboundQueue::channel(CHANNEL_CAPACITY);
@@ -190,6 +187,7 @@ impl TcpConnection {
             generation: 0,
             phase: SocketPhase::Connected,
             socket_cancel: cancel.child_token(),
+            publish_gate: ConnectionState::new_publish_gate(&config),
             delivery_failure: None,
             deliveries: Default::default(),
         }));
@@ -218,7 +216,6 @@ impl TcpConnection {
             outbound_tx,
             pending_cancel_tx,
             state,
-            publish_lock,
             shutdown,
             cancel,
             stop_reconnect,
@@ -313,24 +310,29 @@ impl TcpConnection {
                 response_cmd,
                 Command::SubscribeResponse | Command::UnsubscribeResponse
             );
-        let generation = if user_mutation {
-            self.ready_generation().await?
-        } else {
-            self.active_generation().await?
+        // Snapshot the permit queue and its generation under the same lock.
+        let (generation, publish_gate) = match response_cmd {
+            Command::AsyncMessageToServerAck => {
+                let state = self.state.lock().await;
+                if !state.is_active() {
+                    return Err(Self::inactive_error());
+                }
+                (state.generation, state.publish_gate.clone())
+            }
+            _ if user_mutation => (self.ready_generation().await?, None),
+            _ => (self.active_generation().await?, None),
         };
         if expected.is_some_and(|expected| expected != generation) {
             return Err(Self::inactive_error());
         }
-        // Pin the generation before waiting. A queued publish must never
-        // silently move to a replacement socket after a disconnect.
-        let _publish_guard = match (&self.publish_lock, response_cmd) {
-            (Some(lock), Command::AsyncMessageToServerAck) => Some(tokio::select! {
+        let _publish_guard = match publish_gate {
+            Some(gate) => Some(tokio::select! {
                 biased;
                 _ = self.cancelled() => return Err(Self::inactive_error()),
                 _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout(timeout)),
-                guard = lock.lock() => guard,
+                permit = gate.acquire_owned() => permit.map_err(|_| Self::inactive_error())?,
             }),
-            _ => None,
+            None => None,
         };
         let permit = self.reserve_outbound(deadline, timeout).await?;
         let pending_key = Arc::new((generation, response_cmd, seq));
@@ -646,6 +648,7 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
     use tokio_util::codec::Framed;
 
     fn queued_broadcast() -> (OutboundCommand, oneshot::Receiver<Result<()>>) {
@@ -672,11 +675,11 @@ mod tests {
         let connection = TcpConnection {
             outbound_tx,
             pending_cancel_tx,
-            publish_lock: None,
             state: Arc::new(Mutex::new(ConnectionState {
                 generation: 0,
                 phase: SocketPhase::Connected,
                 socket_cancel: cancel.child_token(),
+                publish_gate: None,
                 delivery_failure: None,
                 deliveries: Default::default(),
             })),
@@ -752,8 +755,7 @@ mod tests {
         outbound_rx: &mut mpsc::Receiver<OutboundCommand>,
     ) {
         let mut state = conn.state.lock().await;
-        state.phase = SocketPhase::Disconnected;
-        state.generation = state.generation.wrapping_add(1);
+        state.retire_socket();
         while outbound_rx.try_recv().is_ok() {}
     }
 
@@ -1421,8 +1423,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn terminal_close_wakes_a_serialized_publish_before_the_first_caller_resumes() {
-        let (mut connection, mut outbound) = blocked_test_connection();
-        Arc::get_mut(&mut connection).unwrap().publish_lock = Some(Mutex::new(()));
+        let (connection, mut outbound) = blocked_test_connection();
+        connection.state.lock().await.publish_gate = Some(Arc::new(Semaphore::new(1)));
         let _occupied = outbound.recv().await.unwrap();
         let publish = || {
             connection.io(
@@ -1440,7 +1442,7 @@ mod tests {
         response_tx
             .send(Ok(message::package(Command::AsyncMessageToServerAck)))
             .unwrap();
-        simulate_teardown(&connection, &mut outbound).await;
+        // A supervisor panic can drop the receiver without retiring the socket.
         drop(outbound);
 
         assert!(matches!(queued.await, Err(Error::ChannelClosed(_))));
@@ -1980,12 +1982,80 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn serialized_publish_is_scoped_to_the_socket_generation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config = TcpConfig::new(endpoint)
+            .with_serialized_publish(true)
+            .with_reconnect(
+                ReconnectPolicy::default()
+                    .with_max_retries(1)
+                    .with_initial_backoff(Duration::from_millis(10)),
+            );
+        let user_agent = UserAgent::from_role(&config, "g", "pub").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (conn, mut socket) = tokio::join!(
+                TcpConnection::connect(config, user_agent),
+                accept_hello(&listener)
+            );
+            let (conn, _, mut reconnect_rx) = conn.unwrap();
+            let timeout = Duration::from_secs(5);
+            let publish = || conn.io(message::package(Command::AsyncMessageToServer), timeout);
+            let mut first = std::pin::pin!(publish());
+            let mut queued = std::pin::pin!(publish());
+            let mut suspended = std::pin::pin!(publish());
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut queued).is_pending());
+            assert!(futures_util::poll!(&mut suspended).is_pending());
+            let sent = socket.next().await.unwrap().unwrap();
+            let first_seq = sent.header.seq.clone();
+            socket
+                .send(message::echo_response(
+                    Command::AsyncMessageToServerAck,
+                    sent,
+                ))
+                .await
+                .unwrap();
+            drop(socket);
+
+            // The old queue must wake before the peer answers another HELLO.
+            assert!(matches!(queued.await, Err(Error::ChannelClosed(_))));
+            let mut replacement = accept_hello(&listener).await;
+            reconnect_rx.changed().await.unwrap();
+            assert_eq!(*reconnect_rx.borrow_and_update(), 1);
+
+            // Neither the old permit holder nor the remaining waiter is polled.
+            let fresh = message::package(Command::AsyncMessageToServer);
+            let seq = fresh.header.seq.clone();
+            let (result, ()) = tokio::join!(conn.io(fresh, timeout), async {
+                let sent = replacement.next().await.unwrap().unwrap();
+                assert_eq!(sent.header.seq, seq);
+                replacement
+                    .send(message::echo_response(
+                        Command::AsyncMessageToServerAck,
+                        sent,
+                    ))
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(result.unwrap().header.seq, seq);
+            assert!(matches!(suspended.await, Err(Error::ChannelClosed(_))));
+            assert_eq!(first.await.unwrap().header.seq, first_seq);
+            conn.shutdown();
+            conn.wait_for_shutdown().await.unwrap();
+        })
+        .await
+        .expect("a replacement socket must publish independently of earlier callers");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn serialized_publish_uses_one_deadline_for_lock_and_ack() {
-        let (mut conn, mut outbound) = blocked_test_connection();
-        Arc::get_mut(&mut conn).unwrap().publish_lock = Some(Mutex::new(()));
+        let (conn, mut outbound) = blocked_test_connection();
+        let gate = Arc::new(Semaphore::new(1));
+        conn.state.lock().await.publish_gate = Some(gate.clone());
         let _occupied = outbound.recv().await.unwrap();
-        let lock = conn.publish_lock.as_ref().unwrap().lock().await;
+        let lock = gate.acquire().await.unwrap();
         let timeout = Duration::from_millis(100);
         let expired = conn
             .io(message::package(Command::AsyncMessageToServer), timeout)

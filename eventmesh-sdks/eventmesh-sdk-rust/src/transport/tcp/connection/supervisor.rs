@@ -21,7 +21,7 @@ use std::sync::{Arc, Weak};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -51,6 +51,9 @@ pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) phase: SocketPhase,
     pub(super) socket_cancel: CancellationToken,
+    /// Only this socket's publishers share the permit. The previous holder
+    /// can still be suspended with a matched ACK after a reconnect.
+    pub(super) publish_gate: Option<Arc<Semaphore>>,
     /// Belongs to this generation only. A recovered delivery failure must
     /// never replace the reason a later session terminates.
     pub(super) delivery_failure: Option<DeliveryFailure>,
@@ -77,6 +80,20 @@ impl Default for DeliveryProgress {
 }
 
 impl ConnectionState {
+    pub(super) fn new_publish_gate(config: &TcpConfig) -> Option<Arc<Semaphore>> {
+        config
+            .serialized_publish()
+            .then(|| Arc::new(Semaphore::new(1)))
+    }
+
+    pub(super) fn retire_socket(&mut self) {
+        self.phase = SocketPhase::Disconnected;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(gate) = self.publish_gate.take() {
+            gate.close();
+        }
+    }
+
     /// A cancelled RPC can invalidate its socket synchronously, before the
     /// supervisor gets a chance to advance the generation.
     pub(super) fn is_active(&self) -> bool {
@@ -242,8 +259,7 @@ impl ConnectionSupervisor {
                     backoff = reconnect.initial_backoff();
                     failure = None;
                 }
-                state.phase = SocketPhase::Disconnected;
-                state.generation = state.generation.wrapping_add(1);
+                state.retire_socket();
                 let progress = std::mem::take(&mut state.deliveries);
                 let unfinished = progress.received - progress.completed;
                 if unfinished != 0 {
@@ -304,6 +320,7 @@ impl ConnectionSupervisor {
                                 return Ok(());
                             }
                             state.socket_cancel = self.cancel.child_token();
+                            state.publish_gate = ConnectionState::new_publish_gate(&self.config);
                             state.phase = SocketPhase::Connected;
                             state.generation
                         };
