@@ -455,6 +455,14 @@ HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。即使 HTTP �
 创建消费者时已完成 HELLO 和 LISTEN；不再手工调用 `init`、`listen` 或维护心跳。
 生产者也在 `client.producer(group).await` 时连接并握手。
 
+**在同一 TCP 主题上切换到 CloudEvent 前，先升级所有读取端。** Java 1.12 在[创建客户端](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/EventMeshTCPClientFactory.java)时固定消息类型。
+[原生消费者](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/impl/eventmeshmessage/EventMeshMessageTCPSubClient.java)收到 CloudEvent 后可能解出 `topic=null`、`body=null` 的 `EventMeshMessage`。
+异步回调若正常返回，Java 仍会[发送 ACK](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/impl/AbstractEventMeshTCPSubHandler.java)，业务可能漏处理这条消息。
+
+1. 混部期间继续发布原生消息。Rust 消费者启用 `tcp,cloud_events`，按帧中的 `protocoltype` 解码，在回调中处理 `Message::EventMesh` 和 `Message::CloudEvent`。
+2. 核对所有订阅该主题的消费组，确认旧原生消费者都已退出，验证新消费者能处理两种消息后再切换生产者。无法同步升级时，将 CloudEvent 发往独立主题。
+3. 回滚时先停发 CloudEvent，保留兼容消费者处理积压、重试和死信，再恢复 Java 原生消费者。使用独立主题时，回滚期间保持隔离。
+
 Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的回复直接交给请求 future。
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
 迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。
