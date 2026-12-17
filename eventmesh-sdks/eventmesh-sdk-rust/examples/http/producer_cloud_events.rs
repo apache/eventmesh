@@ -18,7 +18,7 @@
 use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
     config::{Credentials, Endpoint, HttpConfig},
-    Error, HttpClient, Message,
+    Error, HttpClient,
 };
 
 #[tokio::main]
@@ -39,9 +39,6 @@ async fn main() -> eventmesh::Result<()> {
     )?
     .producer("test-producerGroup")?;
 
-    println!(
-        "published: {:?}",
-        producer.publish(Message::from(event)).await?
-    );
+    println!("published: {:?}", producer.publish(event).await?);
     Ok(())
 }

@@ -52,7 +52,8 @@ impl GrpcProducer {
     }
 
     /// Publish one event and wait for the EventMesh acknowledgement.
-    pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
+    pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
+        let message = message.into();
         let kind = message.kind();
         let event = self.encode_publish(message)?;
         let response = self.channel.publish(event).await?;
@@ -69,21 +70,26 @@ impl GrpcProducer {
     /// A receipt confirms that the Runtime accepted the batch. Individual
     /// broker sends may still fail asynchronously. Use [`Self::publish`] for
     /// a separate acknowledgement per event.
-    pub async fn publish_batch(&self, messages: Vec<Message>) -> Result<PublishReceipt> {
+    pub async fn publish_batch(
+        &self,
+        messages: impl IntoIterator<Item = impl Into<Message>>,
+    ) -> Result<PublishReceipt> {
+        let mut messages = messages.into_iter().map(Into::into).peekable();
         let kind = messages
-            .first()
+            .peek()
             .ok_or_else(|| {
                 Error::InvalidArgument("batch publish requires at least one message".into())
             })?
             .kind();
-        if messages.iter().any(|message| message.kind() != kind) {
-            return Err(Error::Unsupported(
-                "mixed EventMesh and CloudEvents gRPC batches".into(),
-            ));
-        }
         let events = messages
-            .into_iter()
-            .map(|message| self.encode_publish(message))
+            .map(|message| {
+                if message.kind() != kind {
+                    return Err(Error::Unsupported(
+                        "mixed EventMesh and CloudEvents gRPC batches".into(),
+                    ));
+                }
+                self.encode_publish(message)
+            })
             .collect::<Result<Vec<_>>>()?;
         let response = self
             .channel
@@ -102,7 +108,7 @@ impl GrpcProducer {
     /// An explicit native or CloudEvent `ttl` must be an integer number of milliseconds
     /// in `1..=i32::MAX`. It controls the Runtime's request separately from
     /// the caller's deadline.
-    pub async fn request_reply(&self, message: Message) -> Result<Message> {
+    pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {
         self.request_reply_with_timeout(message, self.channel.config.request_timeout())
             .await
     }
@@ -114,7 +120,7 @@ impl GrpcProducer {
     /// A zero or unencodable gRPC timeout returns [`Error::InvalidArgument`].
     pub async fn request_reply_with_timeout(
         &self,
-        message: Message,
+        message: impl Into<Message>,
         timeout: Duration,
     ) -> Result<Message> {
         if timeout.is_zero() {
@@ -122,6 +128,7 @@ impl GrpcProducer {
                 "request/reply timeout must be greater than zero".into(),
             ));
         }
+        let message = message.into();
         validate_request_ttl(&message)?;
         let event = self.encode_publish(message)?;
         let response = self.channel.request_reply(event, timeout).await?;
@@ -196,26 +203,45 @@ mod tests {
             "validation-test",
         )
         .unwrap();
+        assert!(matches!(
+            producer.publish_batch(std::iter::empty::<Message>()).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        #[cfg(feature = "cloud_events")]
+        {
+            use cloudevents::{EventBuilder, EventBuilderV10};
+            let native = EventMeshMessage::new("orders", "created").unwrap();
+            let event = EventBuilderV10::new()
+                .id("order-1")
+                .source("urn:orders")
+                .ty("order.created")
+                .subject("orders")
+                .data("text/plain", "created")
+                .build()
+                .unwrap();
+            let mixed = [Message::from(native), Message::from(event)];
+            assert!(matches!(
+                producer.publish_batch(mixed).await,
+                Err(Error::Unsupported(_))
+            ));
+        }
         for message in [
             EventMeshMessage::new("orders", "").unwrap(),
-            EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .ttl_millis(0)
-                .build()
-                .unwrap(),
+            EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_ttl_millis(0),
         ] {
             assert!(matches!(
-                producer.publish(message.clone().into()).await,
+                producer.publish(message.clone()).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
-                producer.publish_batch(vec![message.clone().into()]).await,
+                producer.publish_batch([message.clone()]).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
                 producer
-                    .request_reply_with_timeout(message.into(), Duration::from_millis(10))
+                    .request_reply_with_timeout(message, Duration::from_millis(10))
                     .await,
                 Err(Error::InvalidMessage(_))
             ));
@@ -234,17 +260,16 @@ mod tests {
                 .data("application/order+json", payload)
                 .build()
                 .unwrap();
-            let message = Message::CloudEvent(event);
             assert!(matches!(
-                producer.publish(message.clone()).await,
+                producer.publish(event.clone()).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
-                producer.publish_batch(vec![message.clone()]).await,
+                producer.publish_batch([event.clone()]).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
-                producer.request_reply(message).await,
+                producer.request_reply(event).await,
                 Err(Error::InvalidMessage(_))
             ));
         }

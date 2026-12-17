@@ -754,12 +754,9 @@ mod tests {
     #[test]
     fn native_publish_reuses_payload_allocation() {
         for content_type in ["text/plain", "application/octet-stream"] {
-            let message = EventMeshMessage::builder()
-                .topic("orders")
-                .content("x".repeat(4096))
-                .data_content_type(content_type)
-                .build()
-                .unwrap();
+            let message = EventMeshMessage::new("orders", "x".repeat(4096))
+                .unwrap()
+                .with_data_content_type(content_type);
             let payload = message.content().as_ptr();
             let wire = from_event_mesh_message(message, &cfg(), PRODUCER_GROUP).unwrap();
             match wire.data.unwrap() {
@@ -1080,13 +1077,11 @@ mod tests {
     #[test]
     fn round_trips_message_to_cloud_event() {
         let cfg = cfg();
-        let msg = EventMeshMessage::builder()
-            .topic("test-topic")
-            .content("hello")
-            .biz_seq_no("seq-1")
-            .unique_id("uid-1")
-            .prop("custom", "val")
-            .build()
+        let msg = EventMeshMessage::new("test-topic", "hello")
+            .unwrap()
+            .with_biz_seq_no("seq-1")
+            .with_unique_id("uid-1")
+            .with_property("custom", "val")
             .unwrap();
         let ce = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         assert_eq!(get_subject(&ce), "test-topic");
@@ -1102,11 +1097,7 @@ mod tests {
     #[test]
     fn decodes_java_compatible_whitespace_content_and_unbounded_ttl() {
         let cfg = cfg();
-        let msg = EventMeshMessage::builder()
-            .topic("test-topic")
-            .content(" \t")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("test-topic", " \t").unwrap();
         let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         // A Java peer can send TTL values that Rust must preserve on receive
         // even though they are rejected for a new outbound operation.
@@ -1117,12 +1108,9 @@ mod tests {
         assert_eq!(decoded.get_prop(ProtocolKey::TTL), None);
         assert_eq!(decoded.ttl_millis(), Some(2_147_483_648));
 
-        let msg = EventMeshMessage::builder()
-            .topic("test-topic")
-            .content("payload")
-            .ttl_millis(4000)
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("test-topic", "payload")
+            .unwrap()
+            .with_ttl_millis(4000);
         let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
         wire.attributes
             .insert(ProtocolKey::TTL.into(), attr_str("java-specific"));

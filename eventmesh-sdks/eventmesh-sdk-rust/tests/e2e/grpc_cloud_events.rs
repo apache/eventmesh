@@ -100,7 +100,7 @@ async fn grpc_publish_cloud_event() {
         .expect("valid CloudEvent");
     grpc_producer()
         .await
-        .publish(Message::from(event))
+        .publish(event)
         .await
         .expect("publish gRPC CloudEvent");
 
@@ -127,11 +127,7 @@ async fn grpc_publish_cloud_event() {
         .build()
         .unwrap();
     binary.set_datacontenttype(None::<String>);
-    grpc_producer()
-        .await
-        .publish(binary.clone().into())
-        .await
-        .unwrap();
+    grpc_producer().await.publish(binary.clone()).await.unwrap();
     let received = receive_cloud_event(&consumer, &mut receiver).await;
     assert_eq!(received.data(), binary.data());
     assert_eq!(received.datacontenttype(), None);
@@ -165,11 +161,7 @@ async fn grpc_cloud_event_v03_preserves_version_and_schema() {
         .data_with_schema("text/plain", "https://example.com/schema", "order")
         .build()
         .unwrap();
-    grpc_producer()
-        .await
-        .publish(event.clone().into())
-        .await
-        .unwrap();
+    grpc_producer().await.publish(event.clone()).await.unwrap();
     let received = receive_cloud_event(&consumer, &mut receiver).await;
     consumer.shutdown();
     consumer.join().await.unwrap();
@@ -222,7 +214,7 @@ async fn grpc_cloud_event_payload_variants_match_runtime_validation() {
             .build()
             .unwrap();
         producer
-            .publish(event.into())
+            .publish(event)
             .await
             .unwrap_or_else(|error| panic!("Runtime rejected {id}: {error}"));
     }
@@ -272,7 +264,7 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
         .unwrap();
     grpc_producer()
         .await
-        .publish(event.into())
+        .publish(event)
         .await
         .expect("publish original CloudEvent");
     let mut received = receive_cloud_event(&consumer, &mut receiver).await;
@@ -280,7 +272,7 @@ async fn grpc_received_cloud_event_can_be_rerouted_over_http() {
     received.set_subject(Some(destination_topic.clone()));
     received.set_id("after-forwarding");
     http_producer()
-        .publish(received.into())
+        .publish(received)
         .await
         .expect("forward received CloudEvent through HTTP");
     let forwarded = tokio::time::timeout(Duration::from_secs(20), destination_receiver.recv())
@@ -368,7 +360,7 @@ async fn cloud_event_request_reply(content_type: &'static str, data: Data) {
         .data("text/plain", "ping")
         .build()
         .unwrap();
-    let result = producer.request_reply(request.into()).await;
+    let result = producer.request_reply(request).await;
     consumer.shutdown();
     consumer.join().await.unwrap();
     let Message::CloudEvent(reply) = result.expect("gRPC CloudEvent reply") else {

@@ -17,8 +17,7 @@
 
 use eventmesh::{
     config::{Credentials, Endpoint, HttpConfig},
-    message::{EventMeshMessage, Message},
-    HttpClient,
+    EventMeshMessage, HttpClient,
 };
 
 #[tokio::main]
@@ -31,10 +30,10 @@ async fn main() -> eventmesh::Result<()> {
     )?;
     let producer = client.producer("test-producerGroup")?;
     let receipt = producer
-        .publish(Message::from(EventMeshMessage::new(
+        .publish(EventMeshMessage::new(
             "test-topic-rust-sdk",
             "hello from rust",
-        )?))
+        )?)
         .await?;
     println!("published: {receipt:?}");
     Ok(())

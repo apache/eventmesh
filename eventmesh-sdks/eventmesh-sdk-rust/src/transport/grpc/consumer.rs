@@ -20,12 +20,13 @@
 //! Two consumer types are provided:
 //!
 //! - [`GrpcStreamConsumer`] — opens a bidirectional gRPC stream and
-//!   dispatches delivered messages to a notification or request handler.
+//!   dispatches deliveries to a notification, request or mixed handler.
 //!   The stream, receive loop, and heartbeat all run as background tasks.
 //! - [`GrpcWebhookConsumer`] — a lightweight RPC-only client that registers
 //!   webhook URLs with the runtime (the runtime POSTs delivered messages to
 //!   the URL over HTTP).  No listener, no receive loop.
 //!
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +37,6 @@ use tracing::debug;
 use super::GrpcChannel;
 use crate::config::{validate_group, GrpcConfig, GrpcConsumerOptions};
 use crate::error::{Error, Result};
-use crate::handler::Handlers;
 use crate::message::Message;
 #[cfg(test)]
 use crate::model::EventMeshMessage;
@@ -48,7 +48,7 @@ use crate::transport::grpc::codec;
 use crate::transport::grpc::heartbeat::Subscriptions;
 use crate::transport::grpc::subscription::{StreamSubscriptions, WebhookSubscriptions};
 use crate::transport::task::BackgroundTask;
-use crate::{combine_cleanup_results, DeliveryType, NotificationHandler, RequestHandler};
+use crate::{combine_cleanup_results, NotificationHandler, RequestHandler};
 
 fn encode_message(
     message: Message,
@@ -152,14 +152,7 @@ impl GrpcStreamConsumer {
         subscriptions: impl IntoIterator<Item = Subscription>,
         handler: H,
     ) -> Result<Self> {
-        Self::start(
-            channel,
-            options,
-            subscriptions,
-            Handlers::notifications(handler),
-            |_| DeliveryType::Async,
-        )
-        .await
+        Self::start(channel, options, subscriptions, Notifications(handler)).await
     }
 
     /// Treat every business delivery as a request, regardless of the
@@ -175,79 +168,62 @@ impl GrpcStreamConsumer {
         subscriptions: impl IntoIterator<Item = Subscription>,
         handler: H,
     ) -> Result<Self> {
-        Self::start(
-            channel,
-            options,
-            subscriptions,
-            Handlers::requests(handler),
-            |_| DeliveryType::Sync,
-        )
-        .await
+        Self::start(channel, options, subscriptions, Requests(handler)).await
     }
 
     /// Open a stream carrying both notifications and requests.
     ///
-    /// `classify` runs once per business delivery. Return [`DeliveryType::Async`]
-    /// to call `notifications` or [`DeliveryType::Sync`] to call `requests`.
-    /// Use an application-level distinction such as a dedicated topic or
-    /// message type. The wire subscription type and broker correlation fields
-    /// cannot establish whether an individual gRPC delivery expects a reply.
-    /// Control frames bypass classification. Concurrency and shutdown follow
-    /// [`Self::open`].
+    /// Handle each business delivery once. Return `Ok(Some(reply))` to
+    /// send a reply using the current request's routing, or `Ok(None)` to
+    /// finish a notification. An error stops the stream and reaches
+    /// [`Self::join`]. Control frames bypass the handler.
     ///
-    /// For example, a Java and Rust application can agree to tag requests
-    /// with the business property `operation=query` on a shared topic.
+    /// Use a topic or business field agreed with the publisher. The subscription
+    /// type and broker correlation fields cannot reliably identify a request.
+    /// Returning `None` for a request can leave its caller waiting until timeout.
+    /// Concurrency and shutdown follow [`Self::open`].
     ///
     /// ```no_run
     /// # use eventmesh::{config::GrpcConsumerOptions, GrpcChannel, GrpcStreamConsumer};
     /// # async fn run(channel: GrpcChannel) -> eventmesh::Result<()> {
-    /// use eventmesh::{DeliveryType, EventMeshMessage, Message, Subscription};
+    /// use eventmesh::{EventMeshMessage, Message, Subscription};
     /// let consumer = GrpcStreamConsumer::open_mixed(
     ///     channel,
     ///     GrpcConsumerOptions::new("orders-consumer"),
     ///     [Subscription::new("orders")],
-    ///     |message| match message.as_event_mesh().and_then(|m| m.get_prop("operation")) {
-    ///         Some("query") => DeliveryType::Sync,
-    ///         _ => DeliveryType::Async,
-    ///     },
-    ///     |notice: Message| async move {
-    ///         println!("received {:?}", notice.kind());
-    ///         Ok(())
-    ///     },
-    ///     |request: Message| async move {
-    ///         let request = request.into_event_mesh()?;
-    ///         Ok(EventMeshMessage::new(request.topic(), "accepted")?.into())
+    ///     |message: Message| async move {
+    ///         let order = message.into_event_mesh()?;
+    ///         if order.get_prop("operation") == Some("query") {
+    ///             let reply = EventMeshMessage::new(order.topic(), "accepted")?;
+    ///             Ok(Some(reply.into()))
+    ///         } else {
+    ///             println!("received {}", order.content());
+    ///             Ok(None)
+    ///         }
     ///     },
     /// ).await?;
     /// consumer.join().await
     /// # }
     /// ```
-    pub async fn open_mixed(
+    pub async fn open_mixed<Fut>(
         channel: GrpcChannel,
         options: GrpcConsumerOptions,
         subscriptions: impl IntoIterator<Item = Subscription>,
-        classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
-        notifications: impl NotificationHandler,
-        requests: impl RequestHandler,
-    ) -> Result<Self> {
-        Self::start(
-            channel,
-            options,
-            subscriptions,
-            Handlers::both(notifications, requests),
-            classify,
-        )
-        .await
+        handler: impl Fn(Message) -> Fut + Send + Sync + 'static,
+    ) -> Result<Self>
+    where
+        Fut: Future<Output = Result<Option<Message>>> + Send,
+    {
+        Self::start(channel, options, subscriptions, handler).await
     }
 
-    async fn start<N: NotificationHandler, R: RequestHandler>(
+    async fn start<H: StreamHandler>(
         channel: GrpcChannel,
         options: GrpcConsumerOptions,
         subscriptions: impl IntoIterator<Item = Subscription>,
-        handlers: Handlers<N, R>,
-        classify: impl Fn(&Message) -> DeliveryType + Send + Sync + 'static,
+        handler: H,
     ) -> Result<Self> {
-        options.validate(handlers.only() != Some(DeliveryType::Async))?;
+        options.validate(H::MAY_REPLY)?;
         let items = subscriptions.into_iter().collect::<Vec<_>>();
         let mut control = StreamSubscriptions::new(channel, options.group());
         let (reply_tx, stream) = control.open_stream(items).await?;
@@ -256,7 +232,7 @@ impl GrpcStreamConsumer {
         let driver_handle = spawn_stream_driver(
             stream,
             reply_tx,
-            Arc::new(StreamHandler { handlers, classify }),
+            Arc::new(handler),
             Arc::clone(&subscriptions),
             options,
         );
@@ -274,7 +250,7 @@ impl GrpcStreamConsumer {
     /// As with [`open`](Self::open), [`join`](Self::join) reports Runtime
     /// rejections. A closed or backpressured stream returns an error here.
     /// Changing an active topic's mode or delivery type is unsupported.
-    /// New topics use the same handlers and classification as the original stream.
+    /// New topics use the same handler as the original stream.
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         self.subscriptions.subscribe(subscription).await
     }
@@ -517,17 +493,50 @@ enum StreamExit {
     TransportFailure(Error),
 }
 
+// Adapt the two typed entry points to the same optional reply as open_mixed.
+// Notification-only streams can skip copying reply metadata before decoding.
+trait StreamHandler: Send + Sync + 'static {
+    const MAY_REPLY: bool = true;
+
+    fn handle(&self, message: Message) -> impl Future<Output = Result<Option<Message>>> + Send;
+}
+
+struct Notifications<H>(H);
+
+impl<H: NotificationHandler> StreamHandler for Notifications<H> {
+    const MAY_REPLY: bool = false;
+
+    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+        self.0.notify(message).await?;
+        Ok(None)
+    }
+}
+
+struct Requests<H>(H);
+
+impl<H: RequestHandler> StreamHandler for Requests<H> {
+    async fn handle(&self, message: Message) -> Result<Option<Message>> {
+        self.0.handle_request(message).await.map(Some)
+    }
+}
+
+impl<F, Fut> StreamHandler for F
+where
+    F: Fn(Message) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<Message>>> + Send,
+{
+    fn handle(&self, message: Message) -> impl Future<Output = Result<Option<Message>>> + Send {
+        self(message)
+    }
+}
+
 /// Stop reading when the set is full. A completed task still counts against
 /// the limit until its result has been checked, so a serial handler failure
 /// cannot release a slot for the next delivery.
-fn spawn_stream_driver<
-    N: NotificationHandler,
-    R: RequestHandler,
-    C: Fn(&Message) -> DeliveryType + Send + Sync + 'static,
->(
+fn spawn_stream_driver<H: StreamHandler>(
     mut stream: tonic::Streaming<PbCloudEvent>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
-    listener: Arc<StreamHandler<N, R, C>>,
+    handler: Arc<H>,
     subscriptions: Arc<StreamSubscriptions>,
     options: GrpcConsumerOptions,
 ) -> JoinHandle<Result<()>> {
@@ -554,19 +563,17 @@ fn spawn_stream_driver<
                         },
                         Err(status) => break StreamExit::TransportFailure(status.into()),
                     };
-                    // Decoding consumes the frame. Only request-capable streams
-                    // need to preserve wire attributes for a possible reply.
-                    let metadata = if listener.handlers.only() == Some(DeliveryType::Async) {
-                        ReplyMetadata::default()
-                    } else {
+                    let metadata = if H::MAY_REPLY {
                         ReplyMetadata::from(&event)
+                    } else {
+                        ReplyMetadata::default()
                     };
                     match codec::decode_stream_frame(event, options.json_text_fallback()) {
                         Ok(Some(message)) => {
                             handlers.spawn(handle_one(
                                 metadata,
                                 message,
-                                Arc::clone(&listener),
+                                Arc::clone(&handler),
                                 reply_tx.clone(),
                                 Arc::clone(&config),
                                 Arc::clone(&options),
@@ -628,52 +635,35 @@ async fn finish_replies(
 }
 
 fn handler_result(
-    completed: std::result::Result<Result<DeliveryType>, JoinError>,
+    completed: std::result::Result<Result<bool>, JoinError>,
     reply_queued: &mut bool,
 ) -> Result<()> {
-    let kind = completed.map_err(|error| {
+    *reply_queued |= completed.map_err(|error| {
         Error::ChannelClosed(format!("gRPC message handler task failed: {error}"))
     })??;
-    *reply_queued |= kind == DeliveryType::Sync;
     Ok(())
 }
 
-struct StreamHandler<N, R, C> {
-    handlers: Handlers<N, R>,
-    classify: C,
-}
-
-/// A graceful shutdown lets in-flight handlers finish and enqueue their replies.
+/// Return whether a reply was enqueued so shutdown knows when to drain.
 /// A stalled peer must not leave a handler waiting forever for queue capacity.
-async fn handle_one<
-    N: NotificationHandler,
-    R: RequestHandler,
-    C: Fn(&Message) -> DeliveryType + Send + Sync,
->(
+async fn handle_one(
     metadata: ReplyMetadata,
     message: Message,
-    listener: Arc<StreamHandler<N, R, C>>,
+    handler: Arc<impl StreamHandler>,
     reply_tx: mpsc::Sender<PbCloudEvent>,
     config: Arc<GrpcConfig>,
     options: Arc<GrpcConsumerOptions>,
-) -> Result<DeliveryType> {
-    let kind = (listener.classify)(&message);
-    match kind {
-        DeliveryType::Async => {
-            drop(metadata);
-            listener.handlers.notifications.notify(message).await?;
-        }
-        DeliveryType::Sync => {
-            let reply = listener.handlers.requests.handle_request(message).await?;
-            let event = build_reply(reply, metadata, &config, options.reply_producer_group())?;
-            let timeout = config.request_timeout();
-            tokio::time::timeout(timeout, reply_tx.send(event))
-                .await
-                .map_err(|_| Error::Timeout(timeout))?
-                .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
-        }
-    }
-    Ok(kind)
+) -> Result<bool> {
+    let Some(reply) = handler.handle(message).await? else {
+        return Ok(false);
+    };
+    let event = build_reply(reply, metadata, &config, options.reply_producer_group())?;
+    let timeout = config.request_timeout();
+    tokio::time::timeout(timeout, reply_tx.send(event))
+        .await
+        .map_err(|_| Error::Timeout(timeout))?
+        .map_err(|_| Error::ChannelClosed("gRPC reply channel closed".into()))?;
+    Ok(true)
 }
 
 /// Preserve routing and inheritable attributes in their original protobuf
@@ -810,10 +800,7 @@ mod tests {
         let request = encode_message(message.clone(), &config, "producer").unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(request.clone()).await.unwrap();
-        let listener = Arc::new(StreamHandler {
-            handlers: Handlers::requests(|message: Message| async move { Ok(message) }),
-            classify: |_: &Message| DeliveryType::Sync,
-        });
+        let listener = Arc::new(|message: Message| async move { Ok(Some(message)) });
         let result = handle_one(
             ReplyMetadata::from(&request),
             message,
@@ -862,13 +849,10 @@ mod tests {
         request
             .attributes
             .insert("bizseqno".into(), crate::proto_gen::attr_str("old"));
-        let reply = EventMeshMessage::builder()
-            .topic("orders")
-            .content("answer")
-            .biz_seq_no("reply")
-            .unique_id("unique-reply")
-            .build()
-            .unwrap();
+        let reply = EventMeshMessage::new("orders", "answer")
+            .unwrap()
+            .with_biz_seq_no("reply")
+            .with_unique_id("unique-reply");
         let mut wire =
             build_reply(reply.into(), (&request).into(), &config(), "responder").unwrap();
         assert!(!wire.attributes.contains_key("bizseqno"));
@@ -954,12 +938,9 @@ mod tests {
             "producer",
         )
         .unwrap();
-        let message = EventMeshMessage::builder()
-            .topic("orders")
-            .content("reply")
-            .ttl_millis(i64::from(i32::MAX) + 1)
-            .build()
-            .unwrap();
+        let message = EventMeshMessage::new("orders", "reply")
+            .unwrap()
+            .with_ttl_millis(i64::from(i32::MAX) + 1);
         let reply =
             build_reply(message.into(), (&request).into(), &config(), "reply-group").unwrap();
         let decoded = codec::to_event_mesh_message(reply).unwrap();

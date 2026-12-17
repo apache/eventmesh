@@ -17,7 +17,7 @@
 
 //! E2e: HTTP producer operations through the v2 facade.
 
-use eventmesh::message::{EventMeshMessage, Message};
+use eventmesh::EventMeshMessage;
 
 use crate::harness::{ensure_topic, http_producer, http_warm_topic, unique_topic};
 use crate::require_runtime;
@@ -40,18 +40,16 @@ async fn http_publish_single() {
     let (handle, mut receiver) = http_warm_topic(&topic).await;
 
     http_producer()
-        .publish(Message::from(
-            EventMeshMessage::builder()
-                .topic(&topic)
-                .content("hello from rust http e2e")
-                .ttl_millis(2_147_483_648)
-                .data_content_type("text/plain")
-                .biz_seq_no(" ")
-                .unique_id("business-id")
-                .prop("tenant", "sales")
-                .build()
+        .publish(
+            EventMeshMessage::new(&topic, "hello from rust http e2e")
+                .unwrap()
+                .with_ttl_millis(2_147_483_648)
+                .with_data_content_type("text/plain")
+                .with_biz_seq_no(" ")
+                .with_unique_id("business-id")
+                .with_property("tenant", "sales")
                 .unwrap(),
-        ))
+        )
         .await
         .expect("HTTP publish");
     let delivery = receive(&mut receiver).await;

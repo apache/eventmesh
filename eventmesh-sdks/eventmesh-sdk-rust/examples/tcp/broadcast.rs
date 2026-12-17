@@ -17,7 +17,7 @@
 
 use eventmesh::{
     config::{Endpoint, TcpConfig},
-    EventMeshMessage, Message, TcpClient,
+    EventMeshMessage, TcpClient,
 };
 
 #[tokio::main]
@@ -25,10 +25,10 @@ async fn main() -> eventmesh::Result<()> {
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
     let producer = client.producer("test-producerGroup").await?;
     producer
-        .broadcast(Message::from(EventMeshMessage::new(
+        .broadcast(EventMeshMessage::new(
             "test-topic-rust-sdk",
             "broadcast from rust",
-        )?))
+        )?)
         .await?;
     producer.shutdown();
     producer.join().await

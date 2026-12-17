@@ -360,13 +360,12 @@ mod tests {
             .extension("custom", "request")
             .build()
             .unwrap();
-        let native = crate::EventMeshMessage::builder()
-            .topic("replies")
-            .content("reply payload")
-            .data_content_type("text/plain")
-            .prop("custom", "reply")
-            .prop("msgtype", "foreign")
-            .build()
+        let native = crate::EventMeshMessage::new("replies", "reply payload")
+            .unwrap()
+            .with_data_content_type("text/plain")
+            .with_property("custom", "reply")
+            .unwrap()
+            .with_property("msgtype", "foreign")
             .unwrap();
         let mut reply = Message::EventMesh(native);
 

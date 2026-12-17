@@ -31,24 +31,18 @@ fn message_kind_is_explicit() {
 }
 
 #[test]
-fn message_construction_requires_fields_and_builder_is_public() {
+fn native_message_construction_validates_topic_and_preserves_optional_fields() {
     assert!(EventMeshMessage::new("", "created").is_err());
-    let transport_specific_ttl = EventMeshMessage::builder()
-        .topic("orders")
-        .content("")
-        .ttl_millis(0)
-        .build()
-        .unwrap();
+    let transport_specific_ttl = EventMeshMessage::new("orders", "")
+        .unwrap()
+        .with_ttl_millis(0);
     assert_eq!(transport_specific_ttl.content(), "");
     assert_eq!(transport_specific_ttl.ttl_millis(), Some(0));
 
-    let message = EventMeshMessage::builder()
-        .topic("orders")
-        .content("created")
-        .unique_id("event-1")
-        .ttl_millis(1_000)
-        .build()
-        .unwrap();
+    let message = EventMeshMessage::new("orders", "created")
+        .unwrap()
+        .with_unique_id("event-1")
+        .with_ttl_millis(1_000);
     assert_eq!(message.topic(), "orders");
     assert_eq!(message.content(), "created");
     assert_eq!(message.unique_id(), Some("event-1"));
@@ -113,22 +107,44 @@ mod webhook_messages {
         parse_push_body(&body).unwrap()
     }
 
-    #[test]
-    fn remove_prop_edits_only_business_properties() {
+    fn delivered_order() -> EventMeshMessage {
         let form = serde_urlencoded::to_string([
             ("topic", "orders"),
             ("content", "created"),
             ("bizseqno", "s"),
             ("uniqueId", "u"),
-            ("extFields", r#"{"ttl":"7000","queueid":"3"}"#),
+            (
+                "extFields",
+                r#"{"ttl":"7000","queueid":"3","region":"west"}"#,
+            ),
         ])
         .unwrap();
-        let body = parse_push_body(&form).unwrap();
-        let original = body
+        parse_push_body(&form)
+            .unwrap()
             .to_message(&HeaderMap::new())
             .unwrap()
             .into_event_mesh()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn retarget_discards_wire_metadata_and_preserves_business_fields() {
+        let original = delivered_order();
+        assert!(original.delivery_context().is_some());
+        let forwarded = original.retarget("orders.v2").unwrap();
+        assert_eq!(forwarded.topic(), "orders.v2");
+        assert_eq!(forwarded.content(), "created");
+        assert_eq!(forwarded.biz_seq_no(), Some("s"));
+        assert_eq!(forwarded.unique_id(), Some("u"));
+        assert_eq!(forwarded.ttl_millis(), Some(7000));
+        assert_eq!(forwarded.get_prop("region"), Some("west"));
+        assert_eq!(forwarded.get_prop("queueid"), None);
+        assert!(forwarded.delivery_context().is_none());
+    }
+
+    #[test]
+    fn remove_prop_edits_only_business_properties() {
+        let original = delivered_order();
         assert_eq!(
             original.delivery_context().unwrap().attribute("queueid"),
             Some("3")

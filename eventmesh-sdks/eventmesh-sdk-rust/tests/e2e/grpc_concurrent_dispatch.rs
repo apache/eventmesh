@@ -82,9 +82,7 @@ async fn concurrent_dispatch_overlaps_handlers() {
     let producer = grpc_producer().await;
     for index in 0..COUNT {
         producer
-            .publish(Message::from(
-                EventMeshMessage::new(&topic, format!("m{index}")).unwrap(),
-            ))
+            .publish(EventMeshMessage::new(&topic, format!("m{index}")).unwrap())
             .await
             .expect("publish");
     }

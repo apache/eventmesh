@@ -1499,18 +1499,14 @@ async fn native_handler_reply(content: &'static str, ttl: i64) {
 
 #[test]
 fn request_reply_inherits_routing_properties_without_overwriting_reply() {
-    let request = EventMeshMessage::builder()
-        .topic("request-topic")
-        .content("request")
-        .ttl_millis(4000)
-        .prop("correlationid", "request-id")
-        .build()
+    let request = EventMeshMessage::new("request-topic", "request")
+        .unwrap()
+        .with_ttl_millis(4000)
+        .with_property("correlationid", "request-id")
         .unwrap();
-    let reply = EventMeshMessage::builder()
-        .topic("reply-topic")
-        .content("reply")
-        .prop("correlationid", "reply-id")
-        .build()
+    let reply = EventMeshMessage::new("reply-topic", "reply")
+        .unwrap()
+        .with_property("correlationid", "reply-id")
         .unwrap();
 
     let request = crate::transport::decode_native_message(

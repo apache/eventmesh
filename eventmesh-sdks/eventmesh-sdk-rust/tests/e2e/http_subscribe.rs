@@ -19,12 +19,7 @@
 
 use std::time::Duration;
 
-use eventmesh::{
-    message::{EventMeshMessage, Message},
-    subscription::Subscription,
-    webhook::WebhookOptions,
-    Error,
-};
+use eventmesh::{subscription::Subscription, webhook::WebhookOptions, Error, EventMeshMessage};
 
 use crate::harness::{
     ensure_topic, free_port, http_client, http_producer, http_warm_topic, http_warm_topic_as,
@@ -52,9 +47,7 @@ async fn http_subscribe_and_receive() {
 
     let producer = http_producer();
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "delivered-via-http").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "delivered-via-http").unwrap())
         .await
         .expect("HTTP publish");
     let message = receive(&mut receiver).await;
@@ -86,9 +79,7 @@ async fn http_subscribe_and_receive() {
         Err(Error::Unsupported(_))
     ));
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "after-registration-attempts").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "after-registration-attempts").unwrap())
         .await
         .expect("HTTP publish to original subscription");
     assert_eq!(
@@ -123,7 +114,7 @@ async fn http_external_callbacks_have_independent_lifetimes() {
     let_stream_settle().await;
     let producer = http_producer();
     producer
-        .publish(EventMeshMessage::new(&topic, "both").unwrap().into())
+        .publish(EventMeshMessage::new(&topic, "both").unwrap())
         .await
         .unwrap();
     assert_eq!(receive(&mut first_rx).await.content(), "both");
@@ -133,7 +124,7 @@ async fn http_external_callbacks_have_independent_lifetimes() {
     wait_for_client_group("http", &first_group, false).await;
     wait_for_client_group("http", &second_group, true).await;
     producer
-        .publish(EventMeshMessage::new(&topic, "remaining").unwrap().into())
+        .publish(EventMeshMessage::new(&topic, "remaining").unwrap())
         .await
         .unwrap();
     assert_eq!(receive(&mut second_rx).await.content(), "remaining");
@@ -152,9 +143,7 @@ async fn http_unsubscribe_stops_delivery() {
     wait_for_client_group("http", &consumer_group, true).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "before-http-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "before-http-unsub").unwrap())
         .await
         .expect("HTTP publish before unsubscribe");
     let _ = receive(&mut receiver).await;
@@ -163,9 +152,7 @@ async fn http_unsubscribe_stops_delivery() {
     wait_for_client_group("http", &consumer_group, false).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "after-http-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "after-http-unsub").unwrap())
         .await
         .expect("HTTP publish after unsubscribe");
     assert!(
@@ -204,9 +191,7 @@ async fn http_requires_a_complete_batch_and_unregisters_both_topics() {
     let_stream_settle().await;
     let producer = http_producer();
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&retained_topic, "before-partial-registration").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&retained_topic, "before-partial-registration").unwrap())
         .await
         .expect("publish before partial registration");
     assert_eq!(
@@ -223,9 +208,7 @@ async fn http_requires_a_complete_batch_and_unregisters_both_topics() {
     wait_for_client_group("http", &consumer_group, true).await;
     for topic in [&requested_topic, &retained_topic] {
         producer
-            .publish(Message::from(
-                EventMeshMessage::new(topic, "after-rejected-registration").unwrap(),
-            ))
+            .publish(EventMeshMessage::new(topic, "after-rejected-registration").unwrap())
             .await
             .expect("publish to each active subscription");
         let received = receive(&mut receiver).await;
@@ -248,11 +231,7 @@ async fn http_requires_a_complete_batch_and_unregisters_both_topics() {
     wait_for_client_group("http", &consumer_group, true).await;
     let_stream_settle().await;
     producer
-        .publish(
-            EventMeshMessage::new(&replacement, "after-replacement")
-                .unwrap()
-                .into(),
-        )
+        .publish(EventMeshMessage::new(&replacement, "after-replacement").unwrap())
         .await
         .expect("publish to replacement subscription");
     let received = receive(&mut receiver).await;

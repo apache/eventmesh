@@ -41,7 +41,7 @@ All transports share `Message`, `EventMeshMessage` and `Subscription`. Pass the 
 ```rust
 use eventmesh::{
     config::{Endpoint, GrpcConfig},
-    EventMeshMessage, GrpcChannel, GrpcProducer, Message,
+    EventMeshMessage, GrpcChannel, GrpcProducer,
 };
 
 #[tokio::main]
@@ -49,16 +49,15 @@ async fn main() -> eventmesh::Result<()> {
     let channel =
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let producer = GrpcProducer::new(channel, "orders-producer")?;
-    let receipt = producer
-        .publish(Message::from(EventMeshMessage::new(
-            "orders.created",
-            r#"{"id": 42}"#,
-        )?))
-        .await?;
+    let message = EventMeshMessage::new("orders.created", r#"{"id": 42}"#)?
+        .with_data_content_type("application/json");
+    let receipt = producer.publish(message).await?;
     println!("published: {receipt:?}");
     Ok(())
 }
 ```
+
+Pass an `EventMeshMessage`, a `Message` or, with `cloud_events` enabled, a `cloudevents::Event` directly to the producer. The same applies to `broadcast` and `request_reply` on transports that support them. Handlers receive a `Message` so they can inspect the actual dialect.
 
 Choose the callback by the kind of work your consumer handles. Async functions and closures implement the corresponding trait automatically. For a closure, annotate the parameter as in `|message: Message| async move { log(message).await }`.
 
@@ -66,7 +65,7 @@ Choose the callback by the kind of work your consumer handles. Async functions a
 | --- | --- | --- | --- |
 | Notifications | `NotificationHandler` returns `Result<()>` | `open` | `consumer` |
 | Requests | `RequestHandler` returns `Result<Message>` | `open_requests` | `request_consumer` |
-| Both | Register both callbacks | `open_mixed` with an application classifier | `consumer_with_requests` |
+| Both | gRPC takes one callback returning `Result<Option<Message>>`. TCP takes both callbacks above. | `open_mixed` | `consumer_with_requests` |
 
 ```rust,ignore
 use eventmesh::{EventMeshMessage, Message, Result};
@@ -180,7 +179,9 @@ All consumers and `TcpProducer` use the same local lifecycle contract. `shutdown
 
 As in the Java SDK, gRPC consumers schedule the first heartbeat after 10 seconds and subsequent heartbeats every 30 seconds by default. Ticks with no active subscriptions skip the RPC. Set `GrpcConfig::with_heartbeat_interval` before connecting to change the period for both roles. A period shorter than 10 seconds also advances the first tick. Leave room for scheduling and network delays below Runtime's session expiry (`eventMesh.server.session.expiredInMills`, default 60000 ms).
 
-Java publishers and the Runtime provide no reliable per-delivery request flag on a gRPC stream. Use `open_requests` only on topics dedicated to requests. For mixed traffic, pass `open_mixed` a function that returns `DeliveryType::Async` for notifications and `DeliveryType::Sync` for requests. Base the decision on a topic or business field agreed with publishers. A subscription's delivery type and broker routing fields cannot reliably identify a request. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
+Java publishers and the Runtime provide no reliable per-delivery request flag on a gRPC stream. Even a single asynchronous subscription can receive both requests and notifications. For mixed traffic, agree on a topic or business field with the publishers and pass one async function to `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, handler)`. The handler can parse the payload once, perform the work and return `Ok(Some(reply))` to send a reply or `Ok(None)` to finish without one. Returning `None` for a request can leave the caller waiting until timeout.
+
+`Err(error)` ends the stream and surfaces through `join()`. A gRPC stream has no per-message handler ACK. Runtime can commit delivery before the handler finishes, so a handler error does not guarantee a retry.
 
 On Runtime 1.12.0 with RocketMQ, a new producer group that publishes and immediately requests on the same topic can time out while the broker is still missing its reply channel. For this startup pattern use separate producer groups for publishing and requesting. They can share a `GrpcChannel`.
 
@@ -233,6 +234,7 @@ The native HTTP → TCP conversion can also fail when the stored message retains
 
 ### gRPC publishing
 
+- Pass a nonempty collection or iterator of owned messages to `publish_batch`, for example `producer.publish_batch([first, second]).await?`. A batch must contain either all native messages or all CloudEvents. The SDK checks the dialect even for a collection of `Message` values.
 - A `publish_batch` receipt confirms that Runtime accepted the batch. Individual broker writes can still fail asynchronously. Use `publish` per message when you need separate acknowledgements.
 - When sending native JSON to a Java SDK 1.12 consumer, use `application/json`. Adding `; charset=utf-8` selects the binary field, which the Java native consumer reads as an empty string. The same applies to `application/octet-stream`. Use CloudEvents and a compatible consumer for arbitrary bytes.
 - gRPC preserves CloudEvents 0.3 and 1.0 and their respective schema attributes. On ordinary publishes, express `ttl` as a decimal number of milliseconds. Java webhook timeout handling parses the value as a signed 64-bit integer. For CloudEvent request/reply, an explicit `ttl` must be an integer or a decimal integer string in `1..=2147483647` milliseconds. The caller's RPC deadline is independent of this value. An unrepresentable deadline such as `Duration::MAX` is rejected locally.
@@ -249,7 +251,7 @@ When sending CloudEvents, follow these rules across transports.
 - Use signed 32-bit integers for numeric extensions. Encode wider business IDs explicitly as decimal strings. The SDK checks the final wire extensions after transport filtering and operation-specific TTL conversion.
 - A gRPC publish prefers a nonblank `seqnum` and HTTP prefers `bizseqno`. Each falls back to the other spelling before generating a value. If both are present, align them before forwarding. Set a stable `uniqueid` separately for deduplication.
 
-`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Set TTL with `EventMeshMessageBuilder::ttl_millis` and content type with `data_content_type`. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace. Handler replies have separate encoding rules. CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
+`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Use `EventMeshMessage::new(topic, content)?` with a nonblank topic. Chain `with_ttl_millis` and `with_data_content_type` to set the optional TTL and media type. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace. Handler replies have separate encoding rules. CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
 
 For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC and TCP check `seqnum` before `bizseqno`. HTTP callbacks check the form's `bizseqno`, then `extFields.bizseqno`, then `extFields.seqnum`. The TCP frame sequence is independent. On send, gRPC and HTTP generate missing or blank business sequences and unique IDs separately. TCP omits missing or blank native IDs from the frame header and body. A reply that supplies its own sequence does not inherit the other spelling from the request.
 
@@ -257,7 +259,7 @@ CloudEvent sends drop blank sequence aliases from the outbound copy, including a
 
 `properties()` and `get_prop()` expose application-set properties and received business extensions. Received protocol descriptors, identity, and known routing attributes live in the separate, read-only `DeliveryContext` returned by `message.delivery_context()`. It is `None` on locally built messages. Use `context.protocol_description()` for the source protocol and `context.attribute("cluster")` for received routing metadata. Producers ignore this context and rebuild transport metadata from the destination client. Consumer reply paths automatically restore the original request's routing; ACKs continue to use the received transport frame.
 
-For compatibility with Java TCP examples, use `.prop("msgtype", "persistent")` on a native builder or `.extension("msgtype", "persistent")` on a CloudEvent. A received native value stays in `DeliveryContext`. Set it explicitly for a new TCP send. TCP preserves the extension on a forwarded CloudEvent, so call `event.remove_extension("msgtype")` to drop it. HTTP and gRPC omit it on new sends. Replies use the current request's value. The field alone does not guarantee persistence.
+For compatibility with Java TCP examples, use `.with_property("msgtype", "persistent")?` on a native message or `.extension("msgtype", "persistent")` on a CloudEvent. A received native value stays in `DeliveryContext`. Set it explicitly for a new TCP send. TCP preserves the extension on a forwarded CloudEvent, so call `event.remove_extension("msgtype")` to drop it. HTTP and gRPC omit it on new sends. Replies use the current request's value. The field alone does not guarantee persistence.
 
 Read broker attributes such as `queueid`, `queueoffset`, `messageid` and RocketMQ's `uniq99key` with `message.delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` on a native message. Forwarding or replying with either dialect strips the original storage attributes. The received CloudEvent retains its storage extensions. RocketMQ retry and delay-queue fields such as `retry99topic`, `origin99message99id` and `reconsume99time` also stay with the original delivery, as do `store99time` and `leave99time`. The exact key `uniq99key` is reserved. Business keys such as `keys`, `tags` and `uniq99key2` are preserved.
 
@@ -269,27 +271,31 @@ CloudEvent extensions must not shadow standard attributes or payload fields such
 
 RocketMQ treats `delay` as a delay level, `tran99msg` as a transaction flag and `wait` as the storage confirmation setting `WAIT`. All three are reserved. Native messages expose received values through `DeliveryContext`. CloudEvents keep them on receipt and strip them on outbound operations, even for locally constructed events. Use a distinctive business name such as `orderdelayms` for application data. The SDK does not implement RocketMQ transactional or delayed publishing.
 
-The TCP `msgtype` option is the sole exception to reserved property validation. `builder.prop(...)` and `builder.props(...)` report `Error::InvalidArgument` at `build()` for reserved keys. `set_prop` and `with_property` return `Result` and reject them immediately.
+The TCP `msgtype` option is the sole exception to reserved property validation. `set_prop` and `with_property` immediately return `Error::InvalidArgument` for reserved keys.
 
 ```rust
 use eventmesh::EventMeshMessage;
 
-let mut message = EventMeshMessage::builder()
-    .topic("orders")
-    .content(r#"{"id":42}"#)
-    .ttl_millis(7_000)
-    .data_content_type("application/json")
-    .prop("tenant", "store-a")
-    .build()?;
-message.set_prop("tenant", "store-b")?;
-assert_eq!(message.remove_prop("tenant").as_deref(), Some("store-b"));
-assert!(message.set_prop("protocoldesc", "tcp").is_err());
-# Ok::<(), eventmesh::Error>(())
+fn main() -> eventmesh::Result<()> {
+    let mut message = EventMeshMessage::new("orders", r#"{"id":42}"#)?
+        .with_unique_id("event-42")
+        .with_biz_seq_no("order-42")
+        .with_ttl_millis(7_000)
+        .with_data_content_type("application/json")
+        .with_property("tenant", "store-a")?;
+    message.set_prop("tenant", "store-b")?;
+    assert_eq!(message.remove_prop("tenant").as_deref(), Some("store-b"));
+    assert!(message.set_prop("protocoldesc", "tcp").is_err());
+
+    let forwarded = message.retarget("orders.v2")?;
+    assert_eq!(forwarded.unique_id(), Some("event-42"));
+    Ok(())
+}
 ```
 
-To forward a native message, use `message.into_builder().topic("orders.v2").build()?`. This moves its body, business properties, IDs, TTL and media type into the builder and discards the previous delivery context. Set new IDs explicitly if the new publish represents a different event.
+`retarget` consumes the message, checks that the new topic is nonblank and clears the previous delivery context. The payload, business properties, IDs, TTL and media type move with the message. Set new IDs explicitly if the new publish represents a different event.
 
-For upgrades from 1.9, drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Migrate gRPC consumers to `NotificationHandler` or `RequestHandler` before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
+For upgrades from 1.9, drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Choose `open`, `open_requests` or `open_mixed` for the gRPC consumer before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
 
 ## Configuration and errors
 

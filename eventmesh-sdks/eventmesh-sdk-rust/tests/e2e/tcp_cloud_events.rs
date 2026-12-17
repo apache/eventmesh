@@ -82,14 +82,11 @@ async fn tcp_publish_cloud_event() {
     wide.set_extension("businessid", 4_294_967_297_i64);
     for invalid in [binary, wide] {
         assert!(matches!(
-            producer.publish(invalid.into()).await,
+            producer.publish(invalid).await,
             Err(Error::InvalidMessage(_))
         ));
     }
-    producer
-        .publish(Message::from(event))
-        .await
-        .expect("publish CloudEvent");
+    producer.publish(event).await.expect("publish CloudEvent");
 
     let received = tokio::time::timeout(Duration::from_secs(35), receiver.recv())
         .await
@@ -169,7 +166,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
             .build()
             .expect("valid CloudEvent");
         let reply = producer
-            .request_reply_with_timeout(request.into(), Duration::from_secs(5))
+            .request_reply_with_timeout(request, Duration::from_secs(5))
             .await
             .unwrap_or_else(|error| panic!("TCP {id} request failed: {error}"));
         let Message::CloudEvent(reply) = reply else {

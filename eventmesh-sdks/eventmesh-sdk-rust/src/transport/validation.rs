@@ -204,32 +204,23 @@ mod tests {
 
     #[test]
     fn ttl_is_preserved_at_construction_and_validated_for_publish() {
-        let message = EventMeshMessage::builder()
-            .topic("topic")
-            .content("content")
-            .ttl_millis(0)
-            .build()
-            .unwrap();
+        let message = EventMeshMessage::new("topic", "content")
+            .unwrap()
+            .with_ttl_millis(0);
         assert_eq!(message.ttl_millis(), Some(0));
         assert!(validate_native_publish(&message).is_err());
     }
 
     #[test]
     fn publish_accepts_positive_ttl_beyond_i32() {
-        let wide = EventMeshMessage::builder()
-            .topic("topic")
-            .content("content")
-            .ttl_millis(i64::from(i32::MAX) + 1)
-            .build()
-            .unwrap();
+        let wide = EventMeshMessage::new("topic", "content")
+            .unwrap()
+            .with_ttl_millis(i64::from(i32::MAX) + 1);
         validate_native_publish(&wide).unwrap();
 
-        let invalid = EventMeshMessage::builder()
-            .topic("topic")
-            .content("content")
-            .ttl_millis(-1)
-            .build()
-            .unwrap();
+        let invalid = EventMeshMessage::new("topic", "content")
+            .unwrap()
+            .with_ttl_millis(-1);
         assert!(validate_native_publish(&invalid).is_err());
     }
 }

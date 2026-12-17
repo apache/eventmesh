@@ -104,16 +104,13 @@ async fn current_to_rust_1_9_preserves_text_and_ids() {
     );
     consumer.subscribe(vec![item.clone()]).await.unwrap();
     harness::let_stream_settle().await;
-    let message = EventMeshMessage::builder()
-        .topic(&topic)
-        .content("订单已出库 🚚")
-        .biz_seq_no("s2")
-        .unique_id("u2")
-        .build()
-        .unwrap();
+    let message = EventMeshMessage::new(&topic, "订单已出库 🚚")
+        .unwrap()
+        .with_biz_seq_no("s2")
+        .with_unique_id("u2");
     harness::grpc_producer()
         .await
-        .publish(message.into())
+        .publish(message)
         .await
         .unwrap();
     let received = timeout(DELIVERY_TIMEOUT, rx.recv()).await.unwrap().unwrap();
@@ -197,11 +194,7 @@ async fn rust_1_9_protobuf_replay_preserves_value_and_ids_on_a_new_topic() {
         )
         .build()
         .unwrap();
-    harness::grpc_producer()
-        .await
-        .publish(event.into())
-        .await
-        .unwrap();
+    harness::grpc_producer().await.publish(event).await.unwrap();
     let received = timeout(DELIVERY_TIMEOUT, rx.recv()).await.unwrap().unwrap();
     let Message::CloudEvent(event) = received else {
         panic!("expected a CloudEvent");

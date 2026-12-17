@@ -43,7 +43,7 @@ async fn main() -> eventmesh::Result<()> {
     // first synchronous request.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let reply = producer
-        .request_reply(Message::from(EventMeshMessage::new(TOPIC, "ping")?))
+        .request_reply(EventMeshMessage::new(TOPIC, "ping")?)
         .await?;
     println!("reply: {}", reply.into_event_mesh()?.content());
 

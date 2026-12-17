@@ -17,7 +17,7 @@
 
 use eventmesh::{
     config::{Endpoint, GrpcConfig},
-    EventMeshMessage, GrpcChannel, GrpcProducer, Message,
+    EventMeshMessage, GrpcChannel, GrpcProducer,
 };
 
 #[tokio::main]
@@ -31,7 +31,6 @@ async fn main() -> eventmesh::Result<()> {
                 "test-topic-rust-sdk",
                 format!("hello from rust batch #{index}"),
             )
-            .map(Message::from)
         })
         .collect::<eventmesh::Result<Vec<_>>>()?;
 

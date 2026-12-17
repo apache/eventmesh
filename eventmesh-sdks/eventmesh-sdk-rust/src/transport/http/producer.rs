@@ -59,7 +59,7 @@ impl HttpProducer {
     /// contain only lowercase ASCII letters and digits. Invalid names return
     /// [`crate::Error::InvalidMessage`] before contacting Runtime. HTTP preserves
     /// an empty native payload on the wire, but RocketMQ rejects empty bodies.
-    pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
+    pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
         let config = self.client.config();
         let headers_for = |protocol_type, version: &str| {
             codec::build_headers(
@@ -70,7 +70,7 @@ impl HttpProducer {
                 config.credentials(),
             )
         };
-        let (body, headers) = match message {
+        let (body, headers) = match message.into() {
             Message::EventMesh(message) => {
                 crate::transport::validation::validate_native_publish(&message)?;
                 for key in message.properties().keys() {

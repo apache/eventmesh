@@ -124,7 +124,7 @@ async fn http_publish_cloud_event() {
         let version = outbound.specversion();
         let content_type = outbound.datacontenttype().unwrap().to_owned();
         producer
-            .publish(Message::from(outbound))
+            .publish(outbound)
             .await
             .expect("publish HTTP CloudEvent");
 

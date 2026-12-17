@@ -48,13 +48,11 @@ mod forwarding_tests {
 
     #[test]
     fn http_and_grpc_generate_missing_native_ids_and_omit_tcp_msgtype() {
-        let message = EventMeshMessage::builder()
-            .topic("orders")
-            .content("payload")
-            .biz_seq_no(" ")
-            .unique_id("\t")
-            .prop("msgtype", "persistent")
-            .build()
+        let message = EventMeshMessage::new("orders", "payload")
+            .unwrap()
+            .with_biz_seq_no(" ")
+            .with_unique_id("\t")
+            .with_property("msgtype", "persistent")
             .unwrap();
         let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
         let grpc = grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
@@ -158,15 +156,14 @@ mod forwarding_tests {
         let source_config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap())
             .with_identity(Identity::default().with_system("source-system"))
             .with_credentials(Credentials::new().with_basic("source-user", "source-password"));
-        let original = EventMeshMessage::builder()
-            .topic("orders")
-            .content("payload")
-            .biz_seq_no("business-id")
-            .unique_id("unique-id")
-            .ttl_millis(7000)
-            .prop("custom", "business-value")
-            .prop("tag", "order-created")
-            .build()
+        let original = EventMeshMessage::new("orders", "payload")
+            .unwrap()
+            .with_biz_seq_no("business-id")
+            .with_unique_id("unique-id")
+            .with_ttl_millis(7000)
+            .with_property("custom", "business-value")
+            .unwrap()
+            .with_property("tag", "order-created")
             .unwrap();
         let mut wire =
             grpc::codec::from_event_mesh_message(original.clone(), &source_config, "source-group")
@@ -459,14 +456,13 @@ mod ttl_tests {
     #[test]
     fn native_encoders_ignore_generic_ttl_properties() {
         for ttl in [None, Some(7000)] {
-            let mut builder = EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .prop("custom", "value");
+            let mut message = EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_property("custom", "value")
+                .unwrap();
             if let Some(ttl) = ttl {
-                builder = builder.ttl_millis(ttl);
+                message = message.with_ttl_millis(ttl);
             }
-            let mut message = builder.build().unwrap();
             // Defense in depth if crate-private code supplies a reserved key.
             message.props.insert("ttl".into(), "99000".into());
             assert_outbound_ttl(&message);

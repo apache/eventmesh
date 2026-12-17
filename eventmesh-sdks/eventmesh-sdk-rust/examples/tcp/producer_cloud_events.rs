@@ -18,7 +18,6 @@
 use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
     config::{Endpoint, TcpConfig},
-    message::Message,
     Error, TcpClient,
 };
 
@@ -42,10 +41,7 @@ async fn main() -> eventmesh::Result<()> {
 
     let client = TcpClient::new(TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?))?;
     let producer = client.producer("test-producerGroup").await?;
-    println!(
-        "published: {:?}",
-        producer.publish(Message::from(event)).await?
-    );
+    println!("published: {:?}", producer.publish(event).await?);
     producer.shutdown();
     producer.join().await
 }

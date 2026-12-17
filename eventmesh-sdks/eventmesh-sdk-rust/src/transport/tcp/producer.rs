@@ -102,7 +102,8 @@ impl TcpProducer {
     /// `serde_json::json!("created")` for a JSON string value. Integer
     /// extensions must fit in `i32`. Use decimal strings for wider values.
     /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
-    pub async fn publish(&self, message: Message) -> Result<PublishReceipt> {
+    pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
+        let message = message.into();
         let expected = message::PublishIdentity::from(&message);
         let package = message::encode_outbound(
             message,
@@ -122,9 +123,9 @@ impl TcpProducer {
     /// Queueing and writing share the TCP control timeout. A write failure or
     /// timeout does not establish whether the server received the message.
     /// CloudEvents have the same requirements as [`Self::publish`].
-    pub async fn broadcast(&self, message: Message) -> Result<()> {
+    pub async fn broadcast(&self, message: impl Into<Message>) -> Result<()> {
         let package = message::encode_outbound(
-            message,
+            message.into(),
             Command::BroadcastMessageToServer,
             self.conn.max_event_size(),
         )?;
@@ -144,7 +145,7 @@ impl TcpProducer {
     /// Receiving a CloudEvent without `cloud_events` returns [`Error::Unsupported`].
     /// [`Error::Codec`] retains the original JSON error. An unexpected body or
     /// invalid native field returns [`Error::InvalidMessage`].
-    pub async fn request_reply(&self, message: Message) -> Result<Message> {
+    pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {
         self.request_reply_with_timeout(message, self.request_timeout)
             .await
     }
@@ -156,7 +157,7 @@ impl TcpProducer {
     /// CloudEvent requirements are the same as for [`Self::request_reply`].
     pub async fn request_reply_with_timeout(
         &self,
-        message: Message,
+        message: impl Into<Message>,
         timeout: Duration,
     ) -> Result<Message> {
         if timeout.is_zero() {
@@ -165,7 +166,7 @@ impl TcpProducer {
             ));
         }
         let package = message::encode_outbound(
-            message,
+            message.into(),
             Command::RequestToServer,
             self.conn.max_event_size(),
         )?;

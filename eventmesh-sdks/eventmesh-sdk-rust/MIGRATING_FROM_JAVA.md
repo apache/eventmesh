@@ -11,8 +11,8 @@ Rust crate 当前声明版本为 `2.0.0`，最低 Rust 版本为 `1.89.0`。该�
 
 | Java SDK 用法 | Rust SDK 对应 API / 差异 |
 | --- | --- |
-| `EventMeshGrpcProducer.publish(message)` | `GrpcProducer::publish(Message).await` |
-| gRPC `publish(List<T>)` | `GrpcProducer::publish_batch(Vec<Message>).await`；批次不能为空，也不能混用原生消息和 CloudEvents |
+| `EventMeshGrpcProducer.publish(message)` | `producer.publish(message).await`，可直接传入原生消息或 CloudEvent |
+| gRPC `publish(List<T>)` | `producer.publish_batch(messages).await`，接收非空集合或迭代器。批次内只能有一种消息类型 |
 | gRPC `requestReply(message, timeout)` | `request_reply().await` 或 `request_reply_with_timeout(...).await` |
 | `EventMeshGrpcConsumer` 的流订阅 | 通知用 `GrpcStreamConsumer::open`，请求用 `open_requests`，混合流用 `open_mixed` |
 | gRPC `subscribe(items, url)` | `GrpcWebhookConsumer::subscribe(items, url).await`；回调仍通过 HTTP 到达应用 |
@@ -163,13 +163,13 @@ Rust 所有传输统一使用公共 `EventMeshMessage`，由传输层负责 wire
 
 | Java 字段 / 访问方式 | Rust API |
 | --- | --- |
-| `topic`；TCP `topic` | `topic()` / builder `topic(...)` |
-| `content`；TCP `body` | `content()` / builder `content(...)`，原生内容为 `String` |
-| `bizSeqNo`；TCP properties 的 `seqnum` | `biz_seq_no()` / builder `biz_seq_no(...)` |
-| `uniqueId`；TCP properties 的 `uniqueid` | `unique_id()` / builder `unique_id(...)` |
-| `getProp("ttl")`；TCP properties 的 `ttl` | `ttl_millis()` / builder `ttl_millis(i64)` |
-| `getProp("datacontenttype")`；TCP headers 的同名键 | `data_content_type()` / builder `data_content_type(...)` |
-| 业务 `prop` / properties | `properties()`、`get_prop(...)`、builder `prop(...)`、`set_prop(...)?` |
+| `topic`；TCP `topic` | `topic()` / `EventMeshMessage::new(topic, content)?` 的第一个参数 |
+| `content`；TCP `body` | `content()` / `new` 的第二个参数，原生内容为 `String` |
+| `bizSeqNo`；TCP properties 的 `seqnum` | `biz_seq_no()` / `with_biz_seq_no(...)` |
+| `uniqueId`；TCP properties 的 `uniqueid` | `unique_id()` / `with_unique_id(...)` |
+| `getProp("ttl")`；TCP properties 的 `ttl` | `ttl_millis()` / `with_ttl_millis(i64)` |
+| `getProp("datacontenttype")`；TCP headers 的同名键 | `data_content_type()` / `with_data_content_type(...)` |
+| 业务 `prop` / properties | `properties()`、`get_prop(...)`、`with_property(...)?`、`set_prop(...)?` |
 | RocketMQ 的 `queueid`、`queueoffset`、`messageid`、`destination`、`uniq99key` | `delivery_context().and_then(\|ctx\| ctx.attribute("uniq99key"))` 等只读访问 |
 | 收到的协议描述、身份、内部路由属性 | `delivery_context()`，再读取 `protocol_description()` / `attribute(...)` |
 
@@ -208,7 +208,7 @@ use std::time::Duration;
 
 use eventmesh::{
     config::{Credentials, Endpoint, GrpcConfig, Identity},
-    EventMeshMessage, GrpcChannel, GrpcProducer, Message,
+    EventMeshMessage, GrpcChannel, GrpcProducer,
 };
 
 #[tokio::main]
@@ -219,23 +219,21 @@ async fn main() -> eventmesh::Result<()> {
         .with_request_timeout(Duration::from_secs(5));
     let channel = GrpcChannel::connect(config).await?;
     let producer = GrpcProducer::new(channel, "orders-producer")?;
-    let message = EventMeshMessage::builder()
-        .topic("orders.created")
-        .content(r#"{"id":42}"#)
-        .biz_seq_no("order-42")
-        .unique_id("event-42")
-        .ttl_millis(4_000)
-        .data_content_type("application/json")
-        .prop("tenant", "store-a")
-        .build()?;
-    let receipt = producer.publish(Message::from(message)).await?;
+    let message = EventMeshMessage::new("orders.created", r#"{"id":42}"#)?
+        .with_biz_seq_no("order-42")
+        .with_unique_id("event-42")
+        .with_ttl_millis(4_000)
+        .with_data_content_type("application/json")
+        .with_property("tenant", "store-a")?;
+    let receipt = producer.publish(message).await?;
     println!("published: {receipt:?}");
     Ok(())
 }
 ```
 
-Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_events` 后，可直接传入 `Message::CloudEvent(event)`。
-收到 CloudEvent 时 `into_event_mesh()` 返回错误，不会自动丢掉 CloudEvents 属性并转换为原生消息。
+Rust 的发布、广播和请求方法直接接收 `EventMeshMessage`、`Message` 或启用 `cloud_events` 后的 `cloudevents::Event`。
+回调和请求方通过 `Message` 枚举区分收到的消息类型。对 CloudEvent 调用 `into_event_mesh()` 会返回错误。
+转发原生消息时用 `message.retarget(topic)?` 修改目标主题并清除旧的投递上下文。正文、业务属性、ID、TTL 和媒体类型保持不变。
 如业务使用消息 ID 去重，显式保留旧 ID；不要依赖两种 SDK 自动生成 ID 的格式相同。
 
 还有三处需要调整：
@@ -243,7 +241,7 @@ Rust 通过 `Message` 显式区分原生消息和 CloudEvents。启用 `cloud_ev
 - **保留字段不再放进业务 properties。** `ttl`、`seqnum`、`uniqueid`、`datacontenttype` 使用专用字段；
   `username`、`cluster` 等使用客户端配置或只读 delivery context。
   `timeout` 是 Runtime 推送时限，不能用作原生业务属性。发送 CloudEvent 时该扩展也会被过滤。
-  builder 的 `prop` / `props` 在 `build()` 时拒绝保留键，`set_prop` / `with_property` 立即返回 `Result`。
+  `set_prop` 和 `with_property` 遇到保留键时立即返回 `Error::InvalidArgument`。
 - **构造成功不代表可发布。** 原生消息接收时保留能放入 `i64` 的数值 TTL，畸形值会解码失败；
   新发布、广播和发起请求时，显式设置的 TTL 必须是正整数毫秒。只有 gRPC 请求应答要求它不超过 `i32::MAX`。
   gRPC/HTTP 未设置时发送 4000 ms，TCP 未设置时交给 Runtime。gRPC 和 TCP 拒绝零字节正文，允许纯空白正文。
@@ -260,13 +258,13 @@ Rust 在出站编码时对非法名称返回 `Error::InvalidMessage`，包含原
 
 ## 5. 迁移流式处理和通知回调
 
-迁移 Java gRPC 的 `ReceiveMsgHook<T>` 或 TCP 的 `ReceiveMsgHook` 时，按业务是否需要回复拆分回调。
+迁移 Java gRPC 的 `ReceiveMsgHook<T>` 或 TCP 的 `ReceiveMsgHook` 时，gRPC 混合流可以直接沿用按消息决定是否回复的逻辑。
 
-| Java 回调结果 | Rust handler 结果 | 含义 |
+| Java 回调结果 | Rust 专用回调 | Rust gRPC 混合流 `open_mixed` |
 | --- | --- | --- |
-| `Optional.empty()` | `NotificationHandler::notify` 返回 `Ok(())` | 通知处理成功，无业务回复 |
-| `Optional.of(reply)` | `RequestHandler::handle_request` 返回 `Ok(Message::from(reply))` | 返回同步请求的业务回复 |
-| 抛出异常 | `Err(eventmesh::Error::...)` | 将失败交给当前传输处理 |
+| `Optional.empty()` | `NotificationHandler::notify` 返回 `Ok(())` | `Ok(None)`，不发送业务回复 |
+| `Optional.of(reply)` | `RequestHandler::handle_request` 返回 `Ok(reply.into())` | `Ok(Some(reply.into()))`，发送业务回复 |
+| 抛出异常 | `Err(error)`，按传输处理 | `Err(error)`，流结束，`join()` 报错 |
 
 Java gRPC 的 `getProtocolType()` 不再有对应方法，由收到的 `Message` variant 表达消息类型。
 handler 必须满足 `Send + Sync + 'static`，也可以使用符合约束的异步闭包。
@@ -351,8 +349,9 @@ async fn reply(request: Message) -> eventmesh::Result<Message> {
 - `TcpClient::consumer_with_requests(group, notify, reply)` 按实际帧命令分派。只有 `REQUEST_TO_CLIENT` 调用 `reply`。
   Runtime 沿用同组先订阅者的主题设置。Java 和 Rust 使用同一个消费组时要协调订阅类型。收到没有对应回调的帧时，
   Rust 停止消费且不发 ACK，`join()` 返回 `Error::Unsupported`。
-- `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, classify, notify, reply)` 对每条业务消息调用
-  `classify(&Message)`。按与 Java 发送方约定的主题或业务字段返回 `DeliveryType::Async` 或 `DeliveryType::Sync`。
+- `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, handler)` 接收一个异步回调。
+  回调接收 `Message`，按与 Java 发送方约定的主题或业务字段处理消息，再返回 `Result<Option<Message>>`。
+  SDK 用当前请求的路由发送 `Some(reply)`。对请求返回 `None` 可能导致调用方超时。
   Java 发布和请求使用相同的消息构造逻辑，Runtime 的流式投递没有可靠的逐条请求标志。
   同一个异步订阅也可能收到请求，不能用订阅类型或 RocketMQ 的关联字段判定。
 
@@ -552,7 +551,7 @@ Rust 原生消息通过 `biz_seq_no()` 读取业务流水号。gRPC 和 TCP 优�
 HTTP 回调依次查找表单 `bizseqno`、`extFields.bizseqno` 和 `extFields.seqnum`。TCP 帧头的 `seq` 单独用于请求关联。
 gRPC 和 TCP 回复已有流水号时，不再从请求补入另一种拼写。
 
-Java TCP 示例中的 `msgtype=persistent` 可用 Rust 原生 builder 的 `.prop("msgtype", "persistent")`
+Java TCP 示例中的 `msgtype=persistent` 可用 Rust 原生消息的 `.with_property("msgtype", "persistent")?`
 或 CloudEvent 的 `.extension("msgtype", "persistent")` 表达。收到的原生值保留在 `DeliveryContext`，重新发送时需显式设置。
 转发 CloudEvent 到 TCP 时会保留此扩展，可用 `event.remove_extension("msgtype")` 移除。
 HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字段本身不保证消息持久化。

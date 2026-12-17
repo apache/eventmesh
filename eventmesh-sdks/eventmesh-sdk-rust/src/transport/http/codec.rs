@@ -328,16 +328,10 @@ impl PushMessageRequestBody {
             .topic
             .clone()
             .ok_or_else(|| Error::InvalidMessage("topic is required".into()))?;
-        let mut builder = EventMeshMessage::builder()
-            .topic(topic)
-            .content(self.content.clone());
-        if let Some(value) = &self.bizseqno {
-            builder = builder.biz_seq_no(value.clone());
-        }
-        if let Some(value) = &self.unique_id {
-            builder = builder.unique_id(value.clone());
-        }
-        crate::transport::decode_native_message(builder.build()?, props, BIZSEQNO_FIRST)
+        let mut message = EventMeshMessage::new(topic, self.content.clone())?;
+        message.biz_seq_no = self.bizseqno.clone();
+        message.unique_id = self.unique_id.clone();
+        crate::transport::decode_native_message(message, props, BIZSEQNO_FIRST)
     }
 }
 
@@ -768,12 +762,9 @@ mod tests {
 
     #[test]
     fn encode_publish_round_trip() {
-        let msg = EventMeshMessage::builder()
-            .topic("test-topic")
-            .content("hello")
-            .biz_seq_no("seq-1")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("test-topic", "hello")
+            .unwrap()
+            .with_biz_seq_no("seq-1");
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let encoded = form_encode(&fields);
         assert!(encoded.contains("topic=test-topic"));
@@ -786,11 +777,7 @@ mod tests {
 
     #[test]
     fn encode_publish_auto_generates_ids_when_missing() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c").unwrap();
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let biz = map
@@ -807,13 +794,10 @@ mod tests {
 
     #[test]
     fn encode_publish_keeps_caller_supplied_ids() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .biz_seq_no("my-seq")
-            .unique_id("my-uid")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_biz_seq_no("my-seq")
+            .with_unique_id("my-uid");
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("bizseqno"), Some(&"my-seq".to_string()));
@@ -822,11 +806,7 @@ mod tests {
 
     #[test]
     fn encode_publish_keeps_identity_out_of_body() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c").unwrap();
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let encoded = form_encode(&fields);
         // Identity must be in headers, not body.
@@ -838,12 +818,11 @@ mod tests {
 
     #[test]
     fn encode_publish_includes_ext_fields() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .prop("key1", "val1")
-            .prop("key2", "val2")
-            .build()
+        let msg = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_property("key1", "val1")
+            .unwrap()
+            .with_property("key2", "val2")
             .unwrap();
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
@@ -879,14 +858,12 @@ mod tests {
 
     #[test]
     fn encode_publish_filters_reserved_keys_from_ext_fields() {
-        let mut msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .ttl_millis(7_000)
-            .biz_seq_no("my-seq")
-            .unique_id("my-uid")
-            .prop("key1", "val1")
-            .build()
+        let mut msg = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_ttl_millis(7_000)
+            .with_biz_seq_no("my-seq")
+            .with_unique_id("my-uid")
+            .with_property("key1", "val1")
             .unwrap();
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert("ttl".into(), "99000".into());
@@ -914,11 +891,7 @@ mod tests {
 
     #[test]
     fn encode_publish_omits_ext_fields_when_all_props_filtered() {
-        let mut msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let mut msg = EventMeshMessage::new("t", "c").unwrap();
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert("ttl".into(), "99000".into());
         msg.props.insert("bizseqno".into(), "stale".into());
@@ -929,11 +902,7 @@ mod tests {
 
     #[test]
     fn encode_publish_omits_ext_fields_when_empty() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c").unwrap();
         let fields = encode_publish(msg, "DefaultProducerGroup");
         assert!(!fields.iter().any(|(k, _)| k == "extFields"));
     }
@@ -942,11 +911,7 @@ mod tests {
     fn encode_publish_defaults_ttl_when_unset() {
         // The runtime's SendSyncMessageProcessor rejects a blank TTL with
         // EVENTMESH_PROTOCOL_BODY_ERR, so encode_publish must always emit one.
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c").unwrap();
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         let ttl = map.get("ttl").expect("ttl should always be present");
@@ -955,12 +920,9 @@ mod tests {
 
     #[test]
     fn encode_publish_keeps_caller_supplied_ttl() {
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .ttl_millis(30_000)
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_ttl_millis(30_000);
         let fields = encode_publish(msg, "DefaultProducerGroup");
         let map: HashMap<String, String> = fields.into_iter().collect();
         assert_eq!(map.get("ttl"), Some(&"30000".to_string()));
@@ -969,11 +931,7 @@ mod tests {
     #[test]
     fn encode_publish_ignores_ttl_prop_when_field_unset() {
         // Generic properties never configure native-message TTL.
-        let mut msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .build()
-            .unwrap();
+        let mut msg = EventMeshMessage::new("t", "c").unwrap();
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
         let fields = encode_publish(msg, "DefaultProducerGroup");
@@ -983,12 +941,9 @@ mod tests {
 
     #[test]
     fn encode_publish_typed_ttl_takes_precedence_over_prop() {
-        let mut msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .ttl_millis(7_000)
-            .build()
-            .unwrap();
+        let mut msg = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_ttl_millis(7_000);
         // Exercise the encoder guard against malformed crate-private state.
         msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
         let fields = encode_publish(msg, "DefaultProducerGroup");

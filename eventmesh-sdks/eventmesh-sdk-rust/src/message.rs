@@ -17,11 +17,10 @@
 
 //! Public EventMesh message models.
 //!
-//! [`Message`] is the protocol-independent envelope accepted by every v2
-//! producer and delivered to stream consumers. Transport-specific wire
-//! encoding remains an implementation detail. [`EventMeshMessage`] deliberately
-//! does not implement serde: each transport maps it to a private protobuf,
-//! form, or TCP JSON wire DTO.
+//! Producers accept [`EventMeshMessage`], [`Message`] and, with `cloud_events`,
+//! a CloudEvent directly. Consumers receive a [`Message`] that preserves the
+//! original dialect. Each transport maps [`EventMeshMessage`] to a private
+//! protobuf, HTTP form or TCP JSON representation.
 //!
 //! Native messages expose business properties separately from their read-only
 //! [`DeliveryContext`]. Publishers ignore that context; consumers use the
@@ -32,7 +31,7 @@
 use crate::error::Error;
 use crate::error::Result;
 
-pub use crate::model::{DeliveryContext, EventMeshMessage, EventMeshMessageBuilder};
+pub use crate::model::{DeliveryContext, EventMeshMessage};
 
 /// Which public event dialect a [`Message`] contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

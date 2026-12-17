@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use eventmesh::message::{EventMeshMessage, Message};
+use eventmesh::EventMeshMessage;
 
 use crate::harness::{
     ensure_topic, serialize_tcp_e2e, tcp_producer, tcp_warm_topic, unique_topic,
@@ -47,9 +47,7 @@ async fn tcp_subscribe_and_receive() {
     wait_for_tcp_topic_listener(&topic, true).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "delivered-via-tcp").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "delivered-via-tcp").unwrap())
         .await
         .expect("TCP publish");
     let received = receive(&mut receiver).await;
@@ -73,9 +71,7 @@ async fn tcp_unsubscribe_stops_delivery() {
     wait_for_tcp_topic_listener(&topic, true).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "before-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "before-unsub").unwrap())
         .await
         .expect("publish before unsubscribe");
     let _ = receive(&mut receiver).await;
@@ -83,9 +79,7 @@ async fn tcp_unsubscribe_stops_delivery() {
     wait_for_tcp_topic_listener(&topic, false).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "after-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "after-unsub").unwrap())
         .await
         .expect("TCP publish after unsubscribe");
     assert!(

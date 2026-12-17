@@ -106,16 +106,13 @@ impl TryFrom<TcpWireMessage> for EventMeshMessage {
         for (k, v) in wire.headers {
             props.entry(k).or_insert(v);
         }
-        let builder = EventMeshMessage::builder()
-            .topic(
-                wire.topic
-                    .ok_or_else(|| Error::InvalidMessage("topic is required".into()))?,
-            )
-            .content(
-                wire.body
-                    .ok_or_else(|| Error::InvalidMessage("content is required".into()))?,
-            );
-        crate::transport::decode_native_message(builder.build()?, props, SEQNUM_FIRST)
+        let message = EventMeshMessage::new(
+            wire.topic
+                .ok_or_else(|| Error::InvalidMessage("topic is required".into()))?,
+            wire.body
+                .ok_or_else(|| Error::InvalidMessage("content is required".into()))?,
+        )?;
+        crate::transport::decode_native_message(message, props, SEQNUM_FIRST)
     }
 }
 
@@ -612,14 +609,11 @@ mod tests {
     #[test]
     fn native_blank_ids_are_absent_from_body_and_header() {
         for (sequence, unique_id) in [("", " \t"), (" order-1 ", ""), (" ", "u1")] {
-            let message: Message = EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .biz_seq_no(sequence)
-                .unique_id(unique_id)
-                .ttl_millis(500)
-                .build()
+            let message: Message = EventMeshMessage::new("orders", "payload")
                 .unwrap()
+                .with_biz_seq_no(sequence)
+                .with_unique_id(unique_id)
+                .with_ttl_millis(500)
                 .into();
             for cmd in [Command::AsyncMessageToServer, Command::ResponseToServer] {
                 let frame = encode_outbound(message.clone(), cmd, None).unwrap();
@@ -643,12 +637,9 @@ mod tests {
     #[test]
     fn native_send_preserves_whitespace_and_long_ttl() {
         let ttl = i64::from(i32::MAX) + 1;
-        let message: Message = EventMeshMessage::builder()
-            .topic("orders")
-            .content(" \t\n")
-            .ttl_millis(ttl)
-            .build()
+        let message: Message = EventMeshMessage::new("orders", " \t\n")
             .unwrap()
+            .with_ttl_millis(ttl)
             .into();
         for cmd in [
             Command::AsyncMessageToServer,
@@ -783,11 +774,9 @@ mod tests {
 
     #[test]
     fn native_tcp_msgtype_must_be_explicit_on_a_new_send() {
-        let original = EventMeshMessage::builder()
-            .topic("orders")
-            .content("payload")
-            .prop("msgtype", "persistent")
-            .build()
+        let original = EventMeshMessage::new("orders", "payload")
+            .unwrap()
+            .with_property("msgtype", "persistent")
             .unwrap();
         let sent = build_message_package(original, Command::RequestToServer).unwrap();
         let mut received = parse_message(&sent.body).unwrap();
@@ -851,11 +840,7 @@ mod tests {
 
     #[test]
     fn build_message_sets_protocol_type() {
-        let msg = EventMeshMessage::builder()
-            .topic("test")
-            .content("hello")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("test", "hello").unwrap();
         let pkg = build_message_package(msg, Command::AsyncMessageToServer).expect("build pkg");
         assert_eq!(
             pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE),
@@ -909,12 +894,9 @@ mod tests {
         // `org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`, which
         // uses `body` and `properties` — NOT `content` and `props`. If the SDK
         // emits the wrong field names, the server reads null for the content.
-        let msg = EventMeshMessage::builder()
-            .topic("test-topic")
-            .content("hello-body")
-            .ttl_millis(4000)
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("test-topic", "hello-body")
+            .unwrap()
+            .with_ttl_millis(4000);
         let pkg = build_message_package(msg, Command::AsyncMessageToServer).expect("build pkg");
         let json = match &pkg.body {
             PackageBody::Text(s) => s.as_str(),
@@ -975,11 +957,9 @@ mod tests {
 
     #[test]
     fn wire_format_round_trip() {
-        let original = EventMeshMessage::builder()
-            .topic("round-trip")
-            .content("payload")
-            .prop("key", "val")
-            .build()
+        let original = EventMeshMessage::new("round-trip", "payload")
+            .unwrap()
+            .with_property("key", "val")
             .unwrap();
         let pkg = build_message_package(original.clone(), Command::AsyncMessageToServer)
             .expect("build pkg");

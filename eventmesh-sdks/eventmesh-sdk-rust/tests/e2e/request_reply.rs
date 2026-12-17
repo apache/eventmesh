@@ -29,7 +29,7 @@ use eventmesh::{
 
 use crate::harness::{
     ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer, let_stream_settle,
-    producer_group, unique_topic, CollectingListener, ReplyingListener,
+    producer_group, unique_topic, ReplyingListener,
 };
 use crate::require_runtime;
 
@@ -38,21 +38,24 @@ async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
     require_runtime!();
     let topic = unique_topic("mixed-stream");
     ensure_topic(&topic).await;
-    let (notifications, mut received) = CollectingListener::new();
+    let (notifications, mut received) = tokio::sync::mpsc::unbounded_channel();
     let consumer = GrpcStreamConsumer::open_mixed(
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic).with_delivery_type(DeliveryType::Async)],
-        |message: &Message| match message.as_event_mesh().unwrap().content() {
-            "notice" => DeliveryType::Async,
-            "ping" => DeliveryType::Sync,
-            other => panic!("unexpected application payload {other:?}"),
-        },
-        notifications,
-        |message: Message| async move {
-            let request = message.into_event_mesh()?;
-            assert_eq!(request.content(), "ping");
-            Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+        move |message: Message| {
+            let notifications = notifications.clone();
+            async move {
+                let message = message.into_event_mesh()?;
+                match message.content() {
+                    "notice" => {
+                        notifications.send(message).unwrap();
+                        Ok(None)
+                    }
+                    "ping" => Ok(Some(EventMeshMessage::new(message.topic(), "pong")?.into())),
+                    other => panic!("unexpected application payload {other:?}"),
+                }
+            }
         },
     )
     .await
@@ -66,7 +69,7 @@ async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
     let producer = GrpcProducer::new(channel.clone(), producer_group()).unwrap();
     let requester = GrpcProducer::new(channel, producer_group()).unwrap();
     producer
-        .publish(EventMeshMessage::new(&topic, "notice").unwrap().into())
+        .publish(EventMeshMessage::new(&topic, "notice").unwrap())
         .await
         .expect("publish notification");
     let notice = tokio::time::timeout(Duration::from_secs(10), received.recv())
@@ -75,7 +78,7 @@ async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
         .expect("notification handler stopped");
     assert_eq!(notice.content(), "notice");
     let reply = requester
-        .request_reply(EventMeshMessage::new(&topic, "ping").unwrap().into())
+        .request_reply(EventMeshMessage::new(&topic, "ping").unwrap())
         .await
         .expect("request/reply on the same subscription");
     assert_eq!(reply.into_event_mesh().unwrap().content(), "pong");
@@ -103,9 +106,7 @@ async fn request_reply_roundtrip() {
 
     let reply = grpc_producer()
         .await
-        .request_reply(Message::from(
-            EventMeshMessage::new(&topic, "ping").unwrap(),
-        ))
+        .request_reply(EventMeshMessage::new(&topic, "ping").unwrap())
         .await
         .expect("gRPC request/reply");
     match reply {
@@ -151,7 +152,7 @@ async fn request_reply_during_consumer_shutdown() {
         resume.send(()).unwrap();
         consumer.join().await.unwrap();
     };
-    let (reply, ()) = tokio::join!(producer.request_reply(request.into()), shutdown);
+    let (reply, ()) = tokio::join!(producer.request_reply(request), shutdown);
     assert_eq!(reply.unwrap().into_event_mesh().unwrap().content(), "pong");
 }
 
@@ -182,7 +183,7 @@ async fn request_reply_preserves_binary_cloud_event_reply_to_native_request() {
     let_stream_settle().await;
     let reply = grpc_producer()
         .await
-        .request_reply(EventMeshMessage::new(topic, "ping").unwrap().into())
+        .request_reply(EventMeshMessage::new(topic, "ping").unwrap())
         .await
         .unwrap();
     consumer.shutdown();
@@ -238,11 +239,7 @@ async fn cloud_event_business_status_survives_request_reply() {
         .extension("responsemessage", "processing")
         .build()
         .unwrap();
-    let reply = grpc_producer()
-        .await
-        .request_reply(request.into())
-        .await
-        .unwrap();
+    let reply = grpc_producer().await.request_reply(request).await.unwrap();
     consumer.shutdown();
     consumer.join().await.unwrap();
     let Message::CloudEvent(reply) = reply else {
@@ -281,7 +278,7 @@ async fn rejected_reply_is_reported_once_without_redispatch() {
     let response = grpc_producer()
         .await
         .request_reply_with_timeout(
-            EventMeshMessage::new(topic, "ping").unwrap().into(),
+            EventMeshMessage::new(topic, "ping").unwrap(),
             Duration::from_secs(3),
         )
         .await;
@@ -334,7 +331,7 @@ async fn request_reply_deadline_times_out() {
     let timeout = Duration::from_millis(1500);
     let started = Instant::now();
     let error = producer
-        .request_reply_with_timeout(Message::from(request_message(&topic)), timeout)
+        .request_reply_with_timeout(request_message(&topic), timeout)
         .await
         .expect_err("request/reply must hit the deadline");
     let elapsed = started.elapsed();
@@ -354,10 +351,7 @@ async fn request_reply_deadline_times_out() {
     // The cancelled HTTP/2 stream must not poison the shared channel: a
     // follow-up request on the same producer still gets its (late) reply.
     let reply = producer
-        .request_reply_with_timeout(
-            Message::from(request_message(&topic)),
-            Duration::from_secs(15),
-        )
+        .request_reply_with_timeout(request_message(&topic), Duration::from_secs(15))
         .await
         .expect("request/reply after a timed-out call");
     match reply {
@@ -372,10 +366,7 @@ async fn request_reply_deadline_times_out() {
 /// The server-side reply wait is bounded by the message TTL (the SDK defaults
 /// it to 4s), so the late replies in the deadline test need a longer one.
 fn request_message(topic: &str) -> EventMeshMessage {
-    EventMeshMessage::builder()
-        .topic(topic)
-        .content("ping")
-        .ttl_millis(15_000)
-        .build()
+    EventMeshMessage::new(topic, "ping")
         .expect("build request message")
+        .with_ttl_millis(15_000)
 }

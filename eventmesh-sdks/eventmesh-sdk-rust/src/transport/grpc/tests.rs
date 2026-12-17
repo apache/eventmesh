@@ -95,7 +95,7 @@ async fn peer(deliveries: Vec<u8>, finish: bool) -> GrpcChannel {
 #[tokio::test]
 async fn unary_deadline_includes_waiting_for_the_body_after_headers() {
     let producer = GrpcProducer::new(peer(Vec::new(), false).await, "producer").unwrap();
-    let operation = producer.publish(EventMeshMessage::new("orders", "order").unwrap().into());
+    let operation = producer.publish(EventMeshMessage::new("orders", "order").unwrap());
     let result = timeout(TEST_LIMIT, operation).await.unwrap();
     assert!(matches!(result, Err(Error::Timeout(value)) if value == DEADLINE));
 }
@@ -156,9 +156,7 @@ async fn unencodable_grpc_deadlines_fail_locally() {
         .unwrap();
         let message = EventMeshMessage::new("orders", "order").unwrap();
         assert!(matches!(
-            producer
-                .request_reply_with_timeout(message.into(), timeout)
-                .await,
+            producer.request_reply_with_timeout(message, timeout).await,
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -167,36 +165,33 @@ async fn unencodable_grpc_deadlines_fail_locally() {
 #[tokio::test]
 async fn native_request_ttl_limit_does_not_apply_to_publish_or_batch() {
     let message = |ttl| {
-        EventMeshMessage::builder()
-            .topic("orders")
-            .content("order")
-            .ttl_millis(ttl)
-            .build()
+        EventMeshMessage::new("orders", "order")
             .unwrap()
+            .with_ttl_millis(ttl)
     };
     let max = i64::from(i32::MAX);
     let producer =
         GrpcProducer::new(peer(delivery("receipt", true), true).await, "producer").unwrap();
     for ttl in [-1, 0, max + 1] {
         assert!(matches!(
-            producer.request_reply(message(ttl).into()).await,
+            producer.request_reply(message(ttl)).await,
             Err(Error::InvalidMessage(reason)) if reason.contains("ttl")
         ));
         assert!(matches!(
-            producer.request_reply_with_timeout(message(ttl).into(), DEADLINE).await,
+            producer.request_reply_with_timeout(message(ttl), DEADLINE).await,
             Err(Error::InvalidMessage(reason)) if reason.contains("ttl")
         ));
     }
-    producer.request_reply(message(max).into()).await.unwrap();
+    producer.request_reply(message(max)).await.unwrap();
 
     let mut ack = PbCloudEvent::default();
     ack.attributes
         .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
     for batch in [false, true] {
         let producer = GrpcProducer::new(peer(frame(&ack), true).await, "producer").unwrap();
-        let event = message(max + 1).into();
+        let event = message(max + 1);
         if batch {
-            producer.publish_batch(vec![event]).await.unwrap();
+            producer.publish_batch([event]).await.unwrap();
         } else {
             producer.publish(event).await.unwrap();
         }
@@ -233,12 +228,12 @@ async fn only_cloud_event_requests_require_a_positive_int32_ttl() {
         // Publish and handler reply encoders can still forward the original extension.
         codec::from_cloudevent(request.clone(), &config(10205), "producer").unwrap();
         assert!(matches!(
-            producer.request_reply(request.into()).await,
+            producer.request_reply(request).await,
             Err(Error::InvalidMessage(reason)) if reason.contains("ttl")
         ));
     }
     let accepted = event(ExtensionValue::Integer(i64::from(i32::MAX)));
-    producer.request_reply(accepted.into()).await.unwrap();
+    producer.request_reply(accepted).await.unwrap();
 }
 
 #[tokio::test]
@@ -254,7 +249,7 @@ async fn request_reply_distinguishes_missing_invalid_and_rejected_status() {
             );
         }
         let producer = GrpcProducer::new(peer(frame(&reply), true).await, "p").unwrap();
-        let result = producer.request_reply(message.clone().into()).await;
+        let result = producer.request_reply(message.clone()).await;
         match status {
             None | Some("0") => assert_eq!(
                 result.unwrap().as_event_mesh().unwrap().content(),
@@ -291,7 +286,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
         .insert("datacontenttype".into(), attr_str("application/json"));
     let producer = GrpcProducer::new(peer(frame(&wire), true).await, "p").unwrap();
     let reply = producer
-        .request_reply(EventMeshMessage::new("orders", "ping").unwrap().into())
+        .request_reply(EventMeshMessage::new("orders", "ping").unwrap())
         .await
         .unwrap();
     let Message::CloudEvent(reply) = reply else {
@@ -307,7 +302,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
     // New publishes drop the reply marker. Ordinary consumers require valid JSON.
     let (channel, mut requests) = control_peer([Code("0")]).await;
     let forwarder = GrpcProducer::new(channel, "forwarder").unwrap();
-    let result = forwarder.publish(Message::CloudEvent(reply)).await;
+    let result = forwarder.publish(reply).await;
     assert!(
         matches!(result, Err(Error::InvalidMessage(_))),
         "a mislabeled JSON payload must be rejected before publish: {result:?}"
@@ -395,7 +390,7 @@ async fn unique_id_is_sufficient_for_a_stream_delivery() {
 }
 
 #[tokio::test]
-async fn mixed_stream_classifies_only_business_messages_and_ignores_route_hints() {
+async fn mixed_stream_replies_only_on_some_and_drains_before_reporting_failure() {
     let mut control = PbCloudEvent::default();
     control
         .attributes
@@ -410,39 +405,67 @@ async fn mixed_stream_classifies_only_business_messages_and_ignores_route_hints(
     notice
         .attributes
         .insert("reply99to99client".into(), attr_str("client"));
-    let frames = [frame(&control), frame(&notice), delivery("query", true)].concat();
+    let frames = [
+        frame(&control),
+        frame(&notice),
+        delivery("query", true),
+        delivery("error", true),
+        delivery("late", true),
+    ]
+    .concat();
+    let (channel, server) = reply_peer(frames, false).await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let consumer = GrpcStreamConsumer::open_mixed(
-        peer(frames, false).await,
+        channel,
         GrpcConsumerOptions::new("consumer"),
         [Subscription::new("orders")],
         move |message| {
-            let content = message.as_event_mesh().unwrap().content();
-            tx.send(content.to_owned()).unwrap();
-            if content == "query" {
-                DeliveryType::Sync
-            } else {
-                DeliveryType::Async
+            let tx = tx.clone();
+            async move {
+                let order = message.into_event_mesh()?;
+                tx.send(order.content().to_owned()).unwrap();
+                match order.content() {
+                    "notice" => Ok(None),
+                    "query" => Ok(Some(EventMeshMessage::new(order.topic(), "answer")?.into())),
+                    "error" => Err(Error::InvalidMessage("handler failed".into())),
+                    _ => panic!("unexpected delivery"),
+                }
             }
-        },
-        |message: Message| async move {
-            assert_eq!(message.into_event_mesh()?.content(), "notice");
-            Ok(())
-        },
-        |request: Message| async move {
-            assert_eq!(request.into_event_mesh()?.content(), "query");
-            Err(Error::InvalidMessage("query failed".into()))
         },
     )
     .await
     .unwrap();
     assert!(matches!(
         timeout(TEST_LIMIT, consumer.join()).await.unwrap(),
-        Err(Error::InvalidMessage(reason)) if reason == "query failed"
+        Err(Error::InvalidMessage(reason)) if reason == "handler failed"
     ));
     assert_eq!(rx.try_recv().unwrap(), "notice");
     assert_eq!(rx.try_recv().unwrap(), "query");
+    assert_eq!(rx.try_recv().unwrap(), "error");
     assert!(rx.try_recv().is_err());
+    let reply = timeout(TEST_LIMIT, server).await.unwrap().unwrap();
+    assert_eq!(codec::get_text_data(reply.data).unwrap(), "answer");
+    assert!(!reply.attributes.contains_key("correlation99id"));
+    assert!(!reply.attributes.contains_key("reply99to99client"));
+}
+
+#[tokio::test]
+async fn mixed_stream_without_replies_does_not_wait_for_peer_to_finish() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let consumer = GrpcStreamConsumer::open_mixed(
+        peer(delivery("notice", true), false).await,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders").with_delivery_type(DeliveryType::Sync)],
+        move |_| {
+            tx.send(()).unwrap();
+            async { Ok(None) }
+        },
+    )
+    .await
+    .unwrap();
+    timeout(TEST_LIMIT, rx.recv()).await.unwrap().unwrap();
+    consumer.shutdown();
+    timeout(TEST_LIMIT, consumer.join()).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -701,6 +724,7 @@ async fn group_validation_only_requires_a_reply_group_for_request_handlers() {
     let options = GrpcConsumerOptions::new("orders").with_reply_producer_group(" ");
     let orders = [Subscription::new("orders")];
     let reply = |message: Message| async move { Ok(message) };
+    let mixed = |_: Message| async { Ok(None) };
     let notify = |_: Message| async { Ok(()) };
     assert!(matches!(
         GrpcStreamConsumer::open_requests(channel.clone(), options.clone(), orders.clone(), reply)
@@ -708,15 +732,7 @@ async fn group_validation_only_requires_a_reply_group_for_request_handlers() {
         Err(Error::Config(_))
     ));
     assert!(matches!(
-        GrpcStreamConsumer::open_mixed(
-            channel,
-            options.clone(),
-            orders.clone(),
-            |_| DeliveryType::Async,
-            notify,
-            reply
-        )
-        .await,
+        GrpcStreamConsumer::open_mixed(channel, options.clone(), orders.clone(), mixed).await,
         Err(Error::Config(_))
     ));
     let consumer = GrpcStreamConsumer::open(peer(Vec::new(), false).await, options, orders, notify)

@@ -17,8 +17,7 @@
 
 use eventmesh::{
     config::{Endpoint, GrpcConfig},
-    message::{EventMeshMessage, Message},
-    GrpcChannel, GrpcProducer,
+    EventMeshMessage, GrpcChannel, GrpcProducer,
 };
 
 #[tokio::main]
@@ -27,10 +26,10 @@ async fn main() -> eventmesh::Result<()> {
         GrpcChannel::connect(GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205)?)).await?;
     let producer = GrpcProducer::new(channel, "test-producerGroup")?;
     let receipt = producer
-        .publish(Message::from(EventMeshMessage::new(
+        .publish(EventMeshMessage::new(
             "test-topic-rust-sdk",
             "hello from rust",
-        )?))
+        )?)
         .await?;
     println!("published: {receipt:?}");
     Ok(())

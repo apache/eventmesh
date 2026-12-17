@@ -180,7 +180,7 @@ async fn publish_keeps_http_version_independent_of_cloud_event_version() {
         .unwrap();
     let legacy = EventBuilderV03::from(event.clone()).build().unwrap();
     for (event, version) in [(legacy, "0.3"), (event, "1.0")] {
-        producer.publish(event.into()).await.unwrap();
+        producer.publish(event).await.unwrap();
         let (headers, form) = requests.try_recv().unwrap();
         assert_eq!(headers["version"], "1.0");
         assert_eq!(headers["protocolversion"], version);
@@ -196,7 +196,7 @@ async fn empty_native_payload_reaches_runtime_and_preserves_storage_rejection() 
     let producer = client.producer("group").unwrap();
     let message = crate::EventMeshMessage::new("orders", "").unwrap();
     assert!(matches!(
-        producer.publish(message.into()).await,
+        producer.publish(message).await,
         Err(Error::Server { code: 15, message }) if message == "empty message body"
     ));
     runtime.abort();
@@ -211,7 +211,7 @@ async fn invalid_native_property_names_never_reach_runtime() {
         .with_property("order_id", "42")
         .unwrap();
     assert!(matches!(
-        producer.publish(message.into()).await,
+        producer.publish(message).await,
         Err(Error::InvalidMessage(message)) if message.contains("order_id")
     ));
     assert!(codes.lock().await.is_empty());

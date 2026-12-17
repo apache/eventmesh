@@ -93,15 +93,12 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
         .expect("open handler failure test producer");
     let_tcp_subscription_settle().await;
 
-    let original = EventMeshMessage::builder()
-        .topic(&topic)
-        .content("failed-delivery")
-        .unique_id(unique_topic("failed-message"))
-        .ttl_millis(60_000)
-        .build()
-        .unwrap();
+    let original = EventMeshMessage::new(&topic, "failed-delivery")
+        .unwrap()
+        .with_unique_id(unique_topic("failed-message"))
+        .with_ttl_millis(60_000);
     producer
-        .publish(original.clone().into())
+        .publish(original.clone())
         .await
         .expect("publish failed delivery");
     let failed = tokio::time::timeout(Duration::from_secs(35), failed_rx.recv())
@@ -144,11 +141,7 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
 
     for subscribed_topic in [&topic, &other_topic] {
         producer
-            .publish(
-                EventMeshMessage::new(subscribed_topic, "after-handler-failure")
-                    .unwrap()
-                    .into(),
-            )
+            .publish(EventMeshMessage::new(subscribed_topic, "after-handler-failure").unwrap())
             .await
             .expect("publish after subscription replay");
     }
@@ -222,9 +215,7 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match producer
-            .publish(Message::from(
-                EventMeshMessage::new(&topic, "after-real-reconnect").unwrap(),
-            ))
+            .publish(EventMeshMessage::new(&topic, "after-real-reconnect").unwrap())
             .await
         {
             Ok(_) => break,

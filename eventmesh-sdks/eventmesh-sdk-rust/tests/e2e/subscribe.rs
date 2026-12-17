@@ -20,10 +20,8 @@
 use std::time::Duration;
 
 use eventmesh::{
-    config::GrpcConsumerOptions,
-    message::{EventMeshMessage, Message},
-    subscription::Subscription,
-    DeliveryMode, Error, GrpcStreamConsumer,
+    config::GrpcConsumerOptions, subscription::Subscription, DeliveryMode, Error, EventMeshMessage,
+    GrpcStreamConsumer,
 };
 
 use crate::harness::{
@@ -57,9 +55,7 @@ async fn subscribe_and_receive() {
 
     grpc_producer()
         .await
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "delivered-payload").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "delivered-payload").unwrap())
         .await
         .expect("publish");
     let received = receive(&mut receiver).await;
@@ -78,9 +74,7 @@ async fn subscribe_batch_receive() {
     ensure_topic(&topic).await;
     let (_consumer, mut receiver) = warm_topic(&topic).await;
 
-    let messages = (0..3)
-        .map(|index| Message::from(EventMeshMessage::new(&topic, format!("m{index}")).unwrap()))
-        .collect();
+    let messages = (0..3).map(|index| EventMeshMessage::new(&topic, format!("m{index}")).unwrap());
     grpc_producer()
         .await
         .publish_batch(messages)
@@ -106,9 +100,7 @@ async fn unsubscribe_stops_delivery() {
     wait_for_client_group("grpc", &consumer_group, true).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "before-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "before-unsub").unwrap())
         .await
         .expect("publish before unsubscribe");
     let _ = receive(&mut receiver).await;
@@ -118,9 +110,7 @@ async fn unsubscribe_stops_delivery() {
     wait_for_client_group("grpc", &consumer_group, false).await;
 
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "after-unsub").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "after-unsub").unwrap())
         .await
         .expect("publish after unsubscribe");
     assert!(
@@ -156,7 +146,7 @@ async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
     let_stream_settle().await;
     let producer = grpc_producer().await;
     producer
-        .publish(EventMeshMessage::new(&topic, "before").unwrap().into())
+        .publish(EventMeshMessage::new(&topic, "before").unwrap())
         .await
         .unwrap();
     assert_eq!(receive(&mut first_rx).await.content(), "before");
@@ -171,7 +161,7 @@ async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
         // Newer Runtimes match the unsubscribing IP and PID.
         Err(_) => {
             producer
-                .publish(EventMeshMessage::new(&topic, "after").unwrap().into())
+                .publish(EventMeshMessage::new(&topic, "after").unwrap())
                 .await
                 .unwrap();
             assert_eq!(receive(&mut peer_rx).await.content(), "after");
@@ -213,9 +203,7 @@ async fn grpc_rejects_duplicate_stream_and_removes_all_topics() {
     let producer = grpc_producer().await;
     for topic in [&first, &second] {
         producer
-            .publish(Message::from(
-                EventMeshMessage::new(topic, "before").unwrap(),
-            ))
+            .publish(EventMeshMessage::new(topic, "before").unwrap())
             .await
             .unwrap();
         assert_eq!(receive(&mut rx).await.topic(), topic);

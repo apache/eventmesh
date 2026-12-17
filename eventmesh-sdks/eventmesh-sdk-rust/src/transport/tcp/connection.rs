@@ -1145,7 +1145,7 @@ mod tests {
         .unwrap();
         tokio::time::timeout(
             Duration::from_secs(3),
-            producer.publish(EventMeshMessage::new("orders", "pending").unwrap().into()),
+            producer.publish(EventMeshMessage::new("orders", "pending").unwrap()),
         )
         .await
         .unwrap()
@@ -1427,13 +1427,9 @@ mod tests {
             .await
             .expect("connect");
 
-        let msg = EventMeshMessage::builder()
-            .topic("t")
-            .content("ping")
-            .build()
-            .unwrap();
+        let msg = EventMeshMessage::new("t", "ping").unwrap();
         let reply = producer
-            .request_reply_with_timeout(msg.into(), Duration::from_secs(3))
+            .request_reply_with_timeout(msg, Duration::from_secs(3))
             .await
             .expect("request_reply");
         let reply = reply.into_event_mesh().expect("native reply");
@@ -1509,13 +1505,9 @@ mod tests {
         let producer = producer.unwrap();
         let publish = || {
             producer.publish(
-                EventMeshMessage::builder()
-                    .topic("orders")
-                    .content("created")
-                    .unique_id("business-id")
-                    .build()
+                EventMeshMessage::new("orders", "created")
                     .unwrap()
-                    .into(),
+                    .with_unique_id("business-id"),
             )
         };
         for code in [0, 1] {
@@ -1611,7 +1603,7 @@ mod tests {
                         .unwrap();
                 };
                 let (receipt, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-                    tokio::join!(producer.publish(event.clone().into()), server)
+                    tokio::join!(producer.publish(event.clone()), server)
                 })
                 .await
                 .unwrap();
@@ -1658,7 +1650,7 @@ mod tests {
             let (producer, mut socket) =
                 tokio::join!(client.producer("g"), accept_hello(&listener));
             let producer = producer.unwrap();
-            let message = || EventMeshMessage::new("orders", "created").unwrap().into();
+            let message = || EventMeshMessage::new("orders", "created").unwrap();
             let server = async {
                 let first = socket.next().await.unwrap().unwrap();
                 let next = socket.next().await.unwrap().unwrap();

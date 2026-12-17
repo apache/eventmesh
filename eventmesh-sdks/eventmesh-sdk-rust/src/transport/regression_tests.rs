@@ -1145,13 +1145,9 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
         client.producer("a").unwrap(),
         client.clone().producer("b").unwrap(),
     ] {
-        role.publish(
-            crate::EventMeshMessage::new("orders", "payload")
-                .unwrap()
-                .into(),
-        )
-        .await
-        .unwrap();
+        role.publish(crate::EventMeshMessage::new("orders", "payload").unwrap())
+            .await
+            .unwrap();
     }
     let registration = client
         .webhook_registration("group", "http://127.0.0.1:8080/callback")
@@ -1210,11 +1206,7 @@ async fn http_registration_uses_one_turn_in_the_shared_weighted_round_robin_sequ
         .unwrap();
     let first = client.producer("a").unwrap();
     let second = client.clone().producer("b").unwrap();
-    let message = || {
-        crate::EventMeshMessage::new("orders", "payload")
-            .unwrap()
-            .into()
-    };
+    let message = || crate::EventMeshMessage::new("orders", "payload").unwrap();
 
     // Neither construction nor local validation consumes a turn.
     assert!(matches!(

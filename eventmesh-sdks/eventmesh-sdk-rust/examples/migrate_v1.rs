@@ -70,21 +70,19 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         create_time,
     } = serde_json::from_str(json)?;
     let topic = merge(topic, &mut prop, &["subject", "topic"])?.ok_or("missing topic")?;
-    let mut builder = EventMeshMessage::builder()
-        .topic(topic)
-        .content(content.ok_or("missing content")?);
+    let mut message = EventMeshMessage::new(topic, content.ok_or("missing content")?)?;
     if let Some(seq) = merge(biz_seq_no, &mut prop, &["seqnum", "bizseqno"])? {
-        builder = builder.biz_seq_no(seq);
+        message = message.with_biz_seq_no(seq);
     }
     if let Some(id) = merge(unique_id, &mut prop, &["uniqueid"])? {
-        builder = builder.unique_id(id);
+        message = message.with_unique_id(id);
     }
     if let Some(ttl) = prop.remove("ttl") {
         let millis = ttl.parse::<i64>()?;
         if millis <= 0 {
             return Err("publish TTL must be positive".into());
         }
-        builder = builder.ttl_millis(millis);
+        message = message.with_ttl_millis(millis);
     }
     if let Some(media_type) = prop.remove("datacontenttype") {
         // 1.9 wrapped the content in Any.value. Even if those bytes also
@@ -92,13 +90,12 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         if media_type == "application/protobuf" {
             return Err("legacy Any.value needs an explicit protobuf conversion".into());
         }
-        builder = builder.data_content_type(media_type);
+        message = message.with_data_content_type(media_type);
     }
 
     // Adapt this mapping to your schema. Quarantine unknown names until
     // their owner confirms how to handle them. RocketMQ interprets "delay"
     // as a level, "tran99msg" as a transaction flag and "wait" as a storage setting.
-    let mut message = builder.build()?;
     let mut delivery_metadata = HashMap::new();
     for (key, value) in prop {
         let target = match key.as_str() {

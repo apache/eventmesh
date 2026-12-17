@@ -19,9 +19,8 @@
 
 use eventmesh::{
     config::{Credentials, Endpoint, ReconnectPolicy, TcpConfig},
-    message::{EventMeshMessage, Message},
     subscription::{DeliveryMode, Subscription},
-    TcpClient,
+    EventMeshMessage, TcpClient,
 };
 
 use crate::harness::{
@@ -51,15 +50,13 @@ async fn tcp_publish_single() {
 
     let producer = tcp_producer().await;
     producer
-        .publish(Message::from(
-            EventMeshMessage::builder()
-                .topic(&topic)
-                .content(" \t ")
-                .ttl_millis(2_147_483_648)
-                .prop("msgtype", "persistent")
-                .build()
+        .publish(
+            EventMeshMessage::new(&topic, " \t ")
+                .unwrap()
+                .with_ttl_millis(2_147_483_648)
+                .with_property("msgtype", "persistent")
                 .unwrap(),
-        ))
+        )
         .await
         .expect("TCP publish");
     let received = receive(&mut receiver).await;
@@ -92,7 +89,7 @@ async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
     for id in &expected {
         let message = EventMeshMessage::new(&topic, id).unwrap();
         let producer = producer.clone();
-        pending.spawn(async move { producer.publish(message.into()).await });
+        pending.spawn(async move { producer.publish(message).await });
     }
     while let Some(result) = pending.join_next().await {
         result.unwrap().unwrap();
@@ -129,14 +126,14 @@ async fn tcp_broadcast_300() {
     // driver time to read more ACKs than its 256-slot push queue could hold.
     for index in 1..=300 {
         producer
-            .broadcast(message.clone().into())
+            .broadcast(message.clone())
             .await
             .unwrap_or_else(|error| panic!("broadcast #{index} failed: {error}"));
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
     // A normal publish waits for its own ACK on the same connection.
     producer
-        .publish(message.into())
+        .publish(message)
         .await
         .expect("publish after 300 broadcasts");
     producer.shutdown();
@@ -151,9 +148,7 @@ async fn tcp_broadcast() {
     ensure_topic(&topic).await;
     let producer = tcp_producer().await;
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "warm TCP broadcast topic").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "warm TCP broadcast topic").unwrap())
         .await
         .expect("warm TCP broadcast topic");
 
@@ -169,9 +164,7 @@ async fn tcp_broadcast() {
     let_tcp_subscription_settle().await;
 
     producer
-        .broadcast(Message::from(
-            EventMeshMessage::new(&topic, "broadcast from rust TCP e2e").unwrap(),
-        ))
+        .broadcast(EventMeshMessage::new(&topic, "broadcast from rust TCP e2e").unwrap())
         .await
         .expect("TCP broadcast");
     assert_eq!(

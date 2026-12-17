@@ -22,9 +22,9 @@
 //! Start with a feature-gated transport handle: `GrpcChannel` (`grpc`),
 //! `HttpClient` (`http-client` or `http`), or `TcpClient` (`tcp`). A gRPC channel is
 //! connected inside its owning Tokio runtime and passed explicitly to gRPC
-//! producer and consumer roles. Producers accept [`Message`], while consumers
-//! deliver it to [`NotificationHandler`] or [`RequestHandler`] depending on
-//! the role. Use [`config`] for endpoints, identity,
+//! producer and consumer roles. Producers accept [`EventMeshMessage`], [`Message`]
+//! and, with `cloud_events`, `cloudevents::Event` directly. Consumers always
+//! deliver a [`Message`]. Use [`config`] for endpoints, identity,
 //! credentials, timeouts, HTTP TLS, and reconnect settings; use
 //! [`Subscription`] to declare what a consumer receives.
 //!
@@ -43,7 +43,9 @@
 //! # Delivery and lifecycle
 //!
 //! [`NotificationHandler`] returns `Result<()>`. [`RequestHandler`] returns
-//! `Result<Message>`. Both accept asynchronous closures. HTTP webhooks and
+//! `Result<Message>`. Both accept asynchronous closures. A mixed gRPC stream
+//! takes one callback returning `Result<Option<Message>>` to decide which
+//! deliveries receive a business reply. HTTP webhooks and
 //! unmatched TCP producer responses support notifications only.
 //! Consumers and TCP producers use `shutdown` to signal cancellation.
 //! `join` waits for background work and reports failures. Managed HTTP consumers
@@ -85,10 +87,7 @@ pub mod tcp;
 pub use error::TcpReplayOperation;
 pub use error::{combine_cleanup_results, Error, Result};
 pub use handler::{NotificationHandler, RequestHandler};
-pub use message::{
-    DeliveryContext, EventMeshMessage, EventMeshMessageBuilder, Message, MessageKind,
-    PublishReceipt,
-};
+pub use message::{DeliveryContext, EventMeshMessage, Message, MessageKind, PublishReceipt};
 pub use subscription::{DeliveryMode, DeliveryType, Subscription};
 
 #[cfg(feature = "grpc")]

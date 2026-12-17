@@ -25,7 +25,7 @@ pub mod response;
 pub mod subscription;
 
 pub use delivery::DeliveryContext;
-pub use message::{EventMeshMessage, EventMeshMessageBuilder};
+pub use message::EventMeshMessage;
 #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 pub use response::PublishResponse;
 #[cfg(any(feature = "grpc", feature = "http-client"))]

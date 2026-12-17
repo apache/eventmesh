@@ -17,7 +17,7 @@
 
 //! E2e: gRPC producer operations through the v2 facade.
 
-use eventmesh::message::{EventMeshMessage, Message};
+use eventmesh::EventMeshMessage;
 
 use crate::harness::{ensure_topic, grpc_producer, unique_topic, warm_topic};
 use crate::require_runtime;
@@ -41,16 +41,13 @@ async fn publish_single() {
 
     let receipt = grpc_producer()
         .await
-        .publish(Message::from(
-            EventMeshMessage::builder()
-                .topic(&topic)
-                .content("hello from rust e2e")
-                .ttl_millis(2_147_483_648)
-                .biz_seq_no(" ")
-                .unique_id(" ")
-                .build()
-                .unwrap(),
-        ))
+        .publish(
+            EventMeshMessage::new(&topic, "hello from rust e2e")
+                .unwrap()
+                .with_ttl_millis(2_147_483_648)
+                .with_biz_seq_no(" ")
+                .with_unique_id(" "),
+        )
         .await
         .expect("publish");
     assert!(receipt.server_time_millis.is_some_and(|time| time > 0));
@@ -70,17 +67,15 @@ async fn forwarding_keeps_the_business_id_but_gets_a_new_rocketmq_id() {
     ensure_topic(&topic).await;
     let (consumer, mut receiver) = warm_topic(&topic).await;
     let producer = grpc_producer().await;
-    let original = EventMeshMessage::builder()
-        .topic(&topic)
-        .content("forward me")
-        .unique_id("order-42")
-        .prop("tenant", "sales")
-        .build()
+    let original = EventMeshMessage::new(&topic, "forward me")
+        .unwrap()
+        .with_unique_id("order-42")
+        .with_property("tenant", "sales")
         .unwrap();
     let mut outgoing = original;
     let mut broker_ids = Vec::new();
     for _ in 0..2 {
-        producer.publish(outgoing.into()).await.unwrap();
+        producer.publish(outgoing).await.unwrap();
         outgoing = receive(&mut receiver).await;
         assert_eq!(outgoing.unique_id(), Some("order-42"));
         assert_eq!(outgoing.get_prop("tenant"), Some("sales"));
@@ -104,10 +99,7 @@ async fn publish_batch() {
     let (_consumer, mut receiver) = warm_topic(&topic).await;
 
     let messages = (0..3)
-        .map(|index| {
-            Message::from(EventMeshMessage::new(&topic, format!("batch message #{index}")).unwrap())
-        })
-        .collect();
+        .map(|index| EventMeshMessage::new(&topic, format!("batch message #{index}")).unwrap());
     grpc_producer()
         .await
         .publish_batch(messages)

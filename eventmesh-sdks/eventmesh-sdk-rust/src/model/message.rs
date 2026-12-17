@@ -64,39 +64,79 @@ impl EventMeshMessage {
     ///
     /// Blank topics are rejected. The model preserves empty payloads received
     /// from other SDKs. HTTP can encode them, but RocketMQ rejects empty bodies.
-    pub fn new(topic: impl Into<String>, content: impl Into<String>) -> Result<Self> {
-        Self::builder().topic(topic).content(content).build()
-    }
-
-    /// Start a builder. Equivalent to [`EventMeshMessageBuilder::default`].
-    pub fn builder() -> EventMeshMessageBuilder {
-        EventMeshMessageBuilder::default()
-    }
-
-    /// Move the business fields into a builder, discarding the received delivery context.
     ///
-    /// For example, forward a message to another topic while keeping its IDs,
-    /// payload, media type, TTL and business properties.
+    /// ```
+    /// use eventmesh::EventMeshMessage;
+    ///
+    /// let message = EventMeshMessage::new("orders", "created")?
+    ///     .with_unique_id("123")
+    ///     .with_biz_seq_no("456")
+    ///     .with_ttl_millis(5000)
+    ///     .with_property("tenant", "west")?;
+    /// assert_eq!(message.get_prop("tenant"), Some("west"));
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn new(topic: impl Into<String>, content: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            topic: checked_topic(topic.into())?,
+            content: content.into(),
+            biz_seq_no: None,
+            unique_id: None,
+            props: HashMap::new(),
+            ttl: None,
+            data_content_type: None,
+            delivery_context: None,
+        })
+    }
+
+    /// Forward this message to a nonblank topic, discarding the old delivery context.
+    ///
+    /// Preserves the IDs, payload, media type, TTL and business properties.
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
     ///
     /// let message = EventMeshMessage::new("orders", "created")?;
-    /// let forwarded = message.into_builder().topic("orders.v2").build()?;
+    /// let forwarded = message.retarget("orders.v2")?;
     /// assert_eq!(forwarded.topic(), "orders.v2");
     /// assert_eq!(forwarded.content(), "created");
     /// # Ok::<(), eventmesh::Error>(())
     /// ```
-    pub fn into_builder(self) -> EventMeshMessageBuilder {
-        EventMeshMessageBuilder {
-            biz_seq_no: self.biz_seq_no,
-            unique_id: self.unique_id,
-            topic: Some(self.topic),
-            content: Some(self.content),
-            props: self.props,
-            ttl: self.ttl,
-            data_content_type: self.data_content_type,
-        }
+    pub fn retarget(mut self, topic: impl Into<String>) -> Result<Self> {
+        self.topic = checked_topic(topic.into())?;
+        self.delivery_context = None;
+        Ok(self)
+    }
+
+    /// Set the business sequence number.
+    #[must_use]
+    pub fn with_biz_seq_no(mut self, value: impl Into<String>) -> Self {
+        self.biz_seq_no = Some(value.into());
+        self
+    }
+
+    /// Set the application-level unique ID.
+    #[must_use]
+    pub fn with_unique_id(mut self, value: impl Into<String>) -> Self {
+        self.unique_id = Some(value.into());
+        self
+    }
+
+    /// Set the EventMesh TTL in milliseconds.
+    ///
+    /// Publishes, broadcasts and requests require a positive value when sent.
+    /// gRPC request/reply also requires a value no greater than `i32::MAX`.
+    #[must_use]
+    pub fn with_ttl_millis(mut self, ttl: i64) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Set the payload's media type, for example `application/json`.
+    #[must_use]
+    pub fn with_data_content_type(mut self, value: impl Into<String>) -> Self {
+        self.data_content_type = Some(value.into());
+        self
     }
 
     /// Return the destination topic.
@@ -153,7 +193,7 @@ impl EventMeshMessage {
     ///
     /// Reserved names such as `ttl`, `cluster`, and the RocketMQ controls
     /// `delay`, `tran99msg` and `wait` return
-    /// [`crate::Error::InvalidArgument`]. Use dedicated builder fields for
+    /// [`crate::Error::InvalidArgument`]. Use dedicated message fields for
     /// business metadata and client configuration for transport settings.
     /// The Java TCP property `msgtype` may be set explicitly for a new TCP
     /// send. A received value stays in the delivery context. HTTP and gRPC
@@ -193,7 +233,7 @@ impl EventMeshMessage {
         self.props.remove(key)
     }
 
-    /// Return a copy with an additional business extension property.
+    /// Insert or overwrite a business property and return this message.
     ///
     /// Reserved names return [`crate::Error::InvalidArgument`], as with
     /// [`Self::set_prop`].
@@ -216,90 +256,11 @@ fn validate_property_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fluent builder for [`EventMeshMessage`].
-#[derive(Debug, Clone, Default)]
-pub struct EventMeshMessageBuilder {
-    biz_seq_no: Option<String>,
-    unique_id: Option<String>,
-    topic: Option<String>,
-    content: Option<String>,
-    props: HashMap<String, String>,
-    ttl: Option<i64>,
-    data_content_type: Option<String>,
-}
-
-impl EventMeshMessageBuilder {
-    /// Set the optional business sequence number.
-    pub fn biz_seq_no(mut self, v: impl Into<String>) -> Self {
-        self.biz_seq_no = Some(v.into());
-        self
+fn checked_topic(topic: String) -> Result<String> {
+    if topic.trim().is_empty() {
+        return Err(Error::InvalidMessage("topic is required".into()));
     }
-    /// Set the optional application-level unique ID.
-    pub fn unique_id(mut self, v: impl Into<String>) -> Self {
-        self.unique_id = Some(v.into());
-        self
-    }
-    /// Set the required destination topic.
-    pub fn topic(mut self, v: impl Into<String>) -> Self {
-        self.topic = Some(v.into());
-        self
-    }
-    /// Set the required text payload.
-    pub fn content(mut self, v: impl Into<String>) -> Self {
-        self.content = Some(v.into());
-        self
-    }
-    /// Set the optional EventMesh TTL in milliseconds in its dedicated field.
-    ///
-    /// Publishes, broadcasts and requests require a positive value when sent.
-    /// gRPC request/reply also requires a value no greater than `i32::MAX`.
-    pub fn ttl_millis(mut self, v: i64) -> Self {
-        self.ttl = Some(v);
-        self
-    }
-    /// Set the payload's media type (for example `application/json`).
-    pub fn data_content_type(mut self, value: impl Into<String>) -> Self {
-        self.data_content_type = Some(value.into());
-        self
-    }
-    /// Insert or overwrite a business property. Reserved names fail at build.
-    pub fn prop(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.props.insert(key.into(), value.into());
-        self
-    }
-    /// Replace all business properties. Reserved names fail at build.
-    pub fn props(mut self, props: HashMap<String, String>) -> Self {
-        self.props = props;
-        self
-    }
-
-    /// Validate required fields and business property names, then construct the message.
-    ///
-    /// The payload must be present but may be empty. Transport-specific
-    /// constraints such as TTL range are checked when publishing.
-    pub fn build(self) -> Result<EventMeshMessage> {
-        for key in self.props.keys() {
-            validate_property_key(key)?;
-        }
-        let message = EventMeshMessage {
-            biz_seq_no: self.biz_seq_no,
-            unique_id: self.unique_id,
-            topic: self
-                .topic
-                .ok_or_else(|| Error::InvalidMessage("topic is required".into()))?,
-            content: self
-                .content
-                .ok_or_else(|| Error::InvalidMessage("content is required".into()))?,
-            props: self.props,
-            ttl: self.ttl,
-            data_content_type: self.data_content_type,
-            delivery_context: None,
-        };
-        if message.topic.trim().is_empty() {
-            return Err(Error::InvalidMessage("topic is required".into()));
-        }
-        Ok(message)
-    }
+    Ok(topic)
 }
 
 #[cfg(test)]
@@ -308,39 +269,37 @@ mod tests {
 
     #[test]
     fn forwarding_moves_business_fields_and_drops_the_delivery_context() {
-        let mut message = EventMeshMessage::builder()
-            .topic("orders")
-            .content("created")
-            .biz_seq_no("seq")
-            .unique_id("id")
-            .prop("tenant", "west")
-            .ttl_millis(5000)
-            .data_content_type("text/plain")
-            .build()
-            .unwrap();
+        let mut message = EventMeshMessage::new("orders", "created")
+            .unwrap()
+            .with_biz_seq_no("seq")
+            .with_unique_id("id")
+            .with_property("tenant", "west")
+            .unwrap()
+            .with_ttl_millis(5000)
+            .with_data_content_type("text/plain");
         let mut expected = message.clone();
         expected.topic = "orders.v2".into();
         message.delivery_context = Some(Box::default());
         let payload = message.content().as_ptr();
-        let forwarded = message.into_builder().topic("orders.v2").build().unwrap();
+        let forwarded = message.retarget("orders.v2").unwrap();
         assert_eq!(forwarded, expected);
         assert_eq!(forwarded.content().as_ptr(), payload);
-        assert!(forwarded.into_builder().topic(" ").build().is_err());
+        assert!(forwarded.retarget(" ").is_err());
     }
 
     #[test]
-    fn builder_round_trip() {
-        let m = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .biz_seq_no("b")
-            .unique_id("u")
-            .prop("k", "v")
-            .ttl_millis(1000)
-            .build()
-            .unwrap();
+    fn consuming_methods_set_business_fields() {
+        let m = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_biz_seq_no("b")
+            .with_unique_id("u")
+            .with_property("k", "v")
+            .unwrap()
+            .with_ttl_millis(1000);
         assert_eq!(m.topic(), "t");
         assert_eq!(m.content(), "c");
+        assert_eq!(m.unique_id(), Some("u"));
+        assert_eq!(m.biz_seq_no(), Some("b"));
         assert_eq!(m.get_prop("k"), Some("v"));
         assert_eq!(m.ttl_millis(), Some(1000));
     }
@@ -370,24 +329,16 @@ mod tests {
             "req0sys",
             "correlation99id",
         ] {
-            assert!(EventMeshMessage::builder()
-                .topic("t")
-                .content("c")
-                .prop(key, "value")
-                .build()
-                .is_err());
             let mut message = EventMeshMessage::new("t", "c").unwrap();
             assert!(message.set_prop(key, "value").is_err());
             assert!(message.properties().is_empty());
             assert!(message.delivery_context().is_none());
             assert!(message.with_property(key, "value").is_err());
         }
-        let mut message = EventMeshMessage::builder()
-            .topic("t")
-            .content("c")
-            .data_content_type("application/json")
-            .prop("requestid", "business-id")
-            .build()
+        let mut message = EventMeshMessage::new("t", "c")
+            .unwrap()
+            .with_data_content_type("application/json")
+            .with_property("requestid", "business-id")
             .unwrap();
         message.set_prop("custom", "value").unwrap();
         assert_eq!(message.get_prop("requestid"), Some("business-id"));

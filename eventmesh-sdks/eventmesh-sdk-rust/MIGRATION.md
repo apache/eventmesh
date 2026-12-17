@@ -21,6 +21,11 @@
 
 | 原调用 | 现在的写法 |
 | --- | --- |
+| `EventMeshMessageBuilder`、`EventMeshMessage::builder()` | `EventMeshMessage::new(topic, content)?`，再调用 `with_biz_seq_no`、`with_unique_id`、`with_ttl_millis` 和 `with_data_content_type` |
+| `builder.prop(k, v)`、`builder.props(map)` | 单个属性用 `with_property(k, v)?`。批量设置时遍历属性，逐个调用 `message.set_prop(k, v)?` |
+| `message.into_builder().topic(topic).build()?` | 转发用 `message.retarget(topic)?`。若正文也变了，用 `new` 创建新消息并显式保留所需字段 |
+| `producer.publish(message.into())` | `producer.publish(message)`。广播、请求和批次元素也可直接传消息，删除多余的 `.into()` 可避免类型推断歧义 |
+| `GrpcStreamConsumer::open_mixed(channel, options, subscriptions, classify, notify, reply)` | 末尾三个参数合并为一个异步回调，接收 `Message`，返回 `Result<Option<Message>>` |
 | `ProducerOptions::new(group)`、`ConsumerOptions::new(group)` | 直接向角色构造函数传 `group`。gRPC 流保留 `GrpcConsumerOptions::new(group)` |
 | `notification_handler(...)`、`request_handler(...)` | 直接传异步函数或标注参数类型的闭包，例如 `\|message: Message\| async move { log(message).await }` |
 | HTTP `consumer.subscribe(item)`、`consumer.unsubscribe(item)` | `consumer.subscribe_all([item])`、`consumer.unsubscribe_all()`，整批退订后保留回调服务 |
@@ -178,7 +183,7 @@ use std::time::Duration;
 
 use eventmesh::{
     config::{Credentials, Endpoint, GrpcConfig, Identity},
-    EventMeshMessage, GrpcChannel, GrpcProducer, Message,
+    EventMeshMessage, GrpcChannel, GrpcProducer,
 };
 
 #[tokio::main]
@@ -189,16 +194,13 @@ async fn main() -> eventmesh::Result<()> {
         .with_request_timeout(Duration::from_secs(5));
     let channel = GrpcChannel::connect(config).await?;
     let producer = GrpcProducer::new(channel, "orders-producer")?;
-    let message = EventMeshMessage::builder()
-        .topic("orders.created")
-        .content(r#"{"id":42}"#)
-        .biz_seq_no("order-42")
-        .unique_id("event-42")
-        .ttl_millis(4_000)
-        .data_content_type("application/json")
-        .prop("tenant", "store-a")
-        .build()?;
-    let receipt = producer.publish(Message::from(message)).await?;
+    let message = EventMeshMessage::new("orders.created", r#"{"id":42}"#)?
+        .with_biz_seq_no("order-42")
+        .with_unique_id("event-42")
+        .with_ttl_millis(4_000)
+        .with_data_content_type("application/json")
+        .with_property("tenant", "store-a")?;
+    let receipt = producer.publish(message).await?;
     println!("published: {receipt:?}");
     Ok(())
 }
@@ -214,11 +216,11 @@ async fn main() -> eventmesh::Result<()> {
 
 | 旧用法 | 新用法 / 影响 |
 | --- | --- |
-| `EventMeshMessage::default().with_topic(...).with_content(...)` | `EventMeshMessage::new(topic, content)?` 或 `builder().topic(...).content(...).build()?` |
-| 六参数 `EventMeshMessage::new(...)` | 使用 builder 显式设置业务 ID、内容和业务属性 |
-| `with_biz_seq_no` / `with_unique_id` | builder 的 `biz_seq_no` / `unique_id` |
+| `EventMeshMessage::default().with_topic(...).with_content(...)` | `EventMeshMessage::new(topic, content)?` |
+| 六参数 `EventMeshMessage::new(...)` | 用 `new(topic, content)?` 构造，再按需设置 ID 和业务属性 |
+| `with_biz_seq_no` / `with_unique_id` | 在 `new(...)?` 返回的消息上继续调用同名方法 |
 | `with_create_time` | 需要审计时，在应用中单独保存原始 `createTime` |
-| `add_prop(key, value)` | builder 的 `prop`，或 `message.with_property(key, value)?` / `message.set_prop(key, value)?` |
+| `add_prop(key, value)` | `message.with_property(key, value)?` / `message.set_prop(key, value)?` |
 | `get_prop(...) -> Option<&String>` | `get_prop(...) -> Option<&str>` |
 | `remove_prop_if_present` | `message.remove_prop(key) -> Option<String>` 返回原值，其他属性、业务 ID、TTL 和投递上下文不变 |
 | 直接 serde 序列化/反序列化 `EventMeshMessage` | 不再实现 serde；持久化或接口交换使用应用自己的 DTO，协议序列化交给 SDK |
@@ -235,13 +237,13 @@ async fn main() -> eventmesh::Result<()> {
 如需重放，按原约定构造 `Any`，把旧正文的完整 UTF-8 字节写入 `value`，再序列化整个 `Any`。
 序列化结果无法表示为 UTF-8 时，请用支持二进制的 CloudEvent 并先验证接收端。核对时逐字节比较原值。
 
-topic 不能为空白，builder 必须提供 content，但构造阶段允许空字符串。
+`new` 要求同时传入 topic 和 content。topic 不能为空白，content 在构造阶段允许为空字符串。
 新原生发布、广播和请求在发送阶段进一步验证。gRPC 和 TCP 拒绝零字节正文，允许纯空白正文。
 HTTP 表单可以编码空字符串，但 RocketMQ 会拒绝零长度正文。应用应处理 `Error::Server`。
 回复有独立的校验规则。TCP 原生回复拒绝零字节正文，允许非零长度的纯空白正文。使用 RocketMQ 时，Runtime 1.12 的原生 HTTP 回调可能没有
 `datacontenttype`，此时 `data_content_type()` 返回 `None`。需要传递媒体类型时可选用 gRPC，或与消费方明确约定业务字段。
 
-转发原生消息时，`message.into_builder().topic("orders.v2").build()?` 会移动正文和业务属性，保留原有业务序号、唯一 ID、TTL 与媒体类型，并清除投递上下文。要生成新事件时，请按业务需要重设 ID。
+转发原生消息时，`let forwarded = message.retarget("orders.v2")?;` 会校验新主题并清除旧投递上下文。正文、业务属性、业务序号、唯一 ID、TTL 和媒体类型都会随消息移动。要生成新事件时，请按业务需要重设 ID。
 
 Java Runtime 将业务属性转为 CloudEvents 扩展。扩展名应为非空的小写 ASCII 字母和数字组合。
 发送 `order_id`、`orderId` 或 `order-id` 会在本地得到包含键名的 `Error::InvalidMessage`。
@@ -265,10 +267,10 @@ CloudEvent 在接收时保留这些扩展，在发送副本和回复中移除。
 
 | 旧属性访问 | 新访问 / 设置方式 |
 | --- | --- |
-| `get_prop("ttl")` / `add_prop("ttl", ...)` | `ttl_millis()` / builder `ttl_millis(i64)` |
+| `get_prop("ttl")` / `add_prop("ttl", ...)` | `ttl_millis()` / `with_ttl_millis(i64)` |
 | `get_prop("seqnum")` 或 `get_prop("bizseqno")` | `biz_seq_no()`，gRPC 和 TCP 优先取非空白的 `seqnum`，HTTP 优先取表单 `bizseqno` |
 | `get_prop("uniqueid")` | `unique_id()` |
-| `get_prop("datacontenttype")` | `data_content_type()` / builder `data_content_type(...)` |
+| `get_prop("datacontenttype")` | `data_content_type()` / `with_data_content_type(...)` |
 | `get_prop("protocoldesc")` | `delivery_context().and_then(|c| c.protocol_description())` |
 | 收到的 `cluster`、`req0*` / `rsp0*` 等已知路由字段 | `delivery_context().and_then(|c| c.attribute("cluster"))` 等只读访问 |
 | `get_prop("queueoffset")` 等存储属性 | `delivery_context().and_then(|c| c.attribute("queueoffset"))` |
@@ -277,11 +279,10 @@ CloudEvent 在接收时保留这些扩展，在发送副本和回复中移除。
 HTTP 和 gRPC 发送时会为缺失或全为空白的业务流水号和 `uniqueid` 分别生成新值。
 需要稳定去重键时，显式设置非空白的 `unique_id`。
 
-Java TCP 的 `msgtype` 允许显式设置，例如 `.prop("msgtype", "persistent")`。原生消息收到的值在 `delivery_context()` 中，
+Java TCP 的 `msgtype` 允许显式设置，例如 `.with_property("msgtype", "persistent")?`。原生消息收到的值在 `delivery_context()` 中，
 新发送时需重新设置。转发 CloudEvent 到 TCP 会保留 `msgtype` 扩展，HTTP 和 gRPC 新发送时会移除它。
 
-对于其他保留字段，builder 的 `prop` / `props` 在 `build()` 时报错，
-`set_prop` / `with_property` 立即返回 `Error::InvalidArgument`，调用处需要处理 `Result`。
+对于其他保留字段，`set_prop` 和 `with_property` 立即返回 `Error::InvalidArgument`，调用处需要处理 `Result`。
 `queueid`、`queueoffset`、`messageid`、`destination` 以及已知存储时间和位置字段只描述本次投递。
 转发和回复都会移除这类字段。需要持久保留的业务标识请使用独立业务键。
 RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` 读取，转发时不继承。
@@ -297,7 +298,7 @@ RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute
 ## 5. 迁移消费回调和订阅
 
 旧 `ReceiveMessageListener` 是同步 trait，使用关联消息类型和 `Box<dyn ...>`。
-新版按是否需要回复拆分回调。两个 trait 都接收 `Message`，要求 handler 为 `Send + Sync + 'static`，
+新版回调都接收 `Message`，要求 handler 为 `Send + Sync + 'static`，
 返回的 future 也必须是 `Send`。可用具体类型或异步闭包替代旧 boxed listener。
 包含阻塞 I/O 的旧处理逻辑应迁移到异步 API，或在适当位置使用 `spawn_blocking`。
 
@@ -305,10 +306,11 @@ RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute
 | --- | --- | --- | --- |
 | 通知，TCP 使用 `Async` | `NotificationHandler::notify` 返回 `Result<()>` | `open` | `consumer` |
 | 请求，TCP 使用 `Sync` | `RequestHandler::handle_request` 返回 `Result<Message>` | `open_requests` | `request_consumer` |
-| 同时处理两种投递 | 分别提供两个回调 | `open_mixed`，另需传入判定函数 | `consumer_with_requests` |
+| 同时处理两种投递 | gRPC 返回 `Result<Option<Message>>`，TCP 分别提供上述两个回调 | `open_mixed` | `consumer_with_requests` |
 
-如果已使用 2.0 开发版的 `MessageHandler::handle`，请把原来的 `Ok(None)` 分支迁移到通知回调并返回 `Ok(())`，
-把 `Ok(Some(reply))` 分支迁移到请求回调并返回 `Ok(reply)`。TCP 只注册一种回调时，订阅另一种投递类型会返回 `Error::Unsupported`。
+如果已使用 2.0 开发版的 `MessageHandler::handle`，gRPC 混合流可在异步回调中保留 `Ok(None)` 和 `Ok(Some(reply))` 分支。
+对专用流和 TCP，用通知回调的 `Ok(())` 和请求回调的 `Ok(reply)` 分别替换这两个结果。
+TCP 只注册一种回调时，订阅另一种投递类型会返回 `Error::Unsupported`。
 gRPC 专用流把所有投递交给开流时选定的回调，`open_requests` 也可以使用默认的 `Subscription::new(topic)`。
 
 下面是完整的异步原生消费示例，收到 Ctrl-C 时停止并等待后台任务：
@@ -362,8 +364,8 @@ async fn main() -> eventmesh::Result<()> {
 
 | handler 结果 | 旧 gRPC consumer 实际行为 | 新版约定 / gRPC 行为 |
 | --- | --- | --- |
-| `Ok(None)` | 不回发消息 | 通知回调返回 `Ok(())`，gRPC 不发业务回复，TCP 发送 ACK |
-| `Ok(Some(message))` | 只给原帧设置回复标记并清空 data，返回消息内容未使用 | 请求回调返回 `Ok(message)`，SDK 实际编码并发送回复正文 |
+| `Ok(None)` | 不回发消息 | 通知回调返回 `Ok(())`，gRPC 混合流返回 `Ok(None)`。TCP 发送 ACK |
+| `Ok(Some(message))` | 只给原帧设置回复标记并清空 data，返回消息内容未使用 | 请求回调返回 `Ok(message)`，gRPC 混合流返回 `Ok(Some(message))`。SDK 实际编码并发送回复正文 |
 | `Err(error)` | 记录日志后继续接收 | gRPC 终止流并经 `join()` 报错；其他传输见第 9 节 |
 
 如果旧 handler 返回 `Some(msg)` 只是为了表示“处理成功”，请改用通知回调。HTTP 托管回调也使用同一个 trait。
@@ -373,8 +375,26 @@ TCP 只把 `REQUEST_TO_CLIENT` 交给请求回调。异步、广播和生产者�
 `join()` 返回 `Error::Unsupported`。
 
 Java Runtime 的 gRPC 流没有可靠的逐条请求标志。仅在约定所有消息都是请求时使用 `open_requests`。
-混合流用 `open_mixed`，根据与发送方约定的主题或业务字段为每条消息返回 `DeliveryType::Async`（通知）
-或 `DeliveryType::Sync`（请求）。同一个异步订阅也可能收到请求，不应靠订阅类型或存储路由字段推断。
+同一个异步订阅也可能收到请求，不应靠订阅类型或存储路由字段推断。混合流用一个异步回调处理消息并决定是否回复。
+例如，双方约定原生消息带有 `operation=query` 时需要回复，其余消息都是通知。把下面的 `handle` 传给
+`GrpcStreamConsumer::open_mixed(channel, options, subscriptions, handle).await?`。
+
+```rust,ignore
+use eventmesh::{EventMeshMessage, Message};
+
+async fn handle(message: Message) -> eventmesh::Result<Option<Message>> {
+    let message = message.into_event_mesh()?;
+    if message.get_prop("operation") == Some("query") {
+        let reply = EventMeshMessage::new(message.topic(), "accepted")?;
+        Ok(Some(reply.into()))
+    } else {
+        println!("notification on {}", message.topic());
+        Ok(None)
+    }
+}
+```
+
+若判定依赖正文，可在回调内只解析一次，直接使用解析结果完成业务处理。对请求返回 `Ok(None)` 会让调用方等不到回复。
 gRPC 按回复自身声明的协议解码，即使请求是原生消息，回复也可以是 `Message::CloudEvent`。
 需要接收这类回复时启用 `cloud_events`，否则会得到 `Error::Unsupported`。
 原生消息和 CloudEvent 的回复都保留各自声明的内容类型。
@@ -417,7 +437,8 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
 旧发布路径把 Runtime 返回包装成 `EventMeshResponse`，非成功业务码也可能处在 `Ok` 中；
 新版发布路径要求明确成功状态，拒绝或不完整响应走错误路径，不应继续解析旧响应的 Display 字符串。
 
-gRPC `publish_batch(Vec<Message>)` 要求非空且消息类型一致：全是原生消息或全是 CloudEvents。
+gRPC `publish_batch` 接收集合或迭代器，如 `producer.publish_batch([first, second]).await?`。
+元素应能转换为 `Message`。批次须非空，且全为原生消息或全为 CloudEvents。
 空批次返回 `InvalidArgument`，混合两种类型返回 `Unsupported`。HTTP/TCP 没有对应的公开批量方法。
 批次回执只确认 Runtime 接受了批次，后续仍可能有个别消息写入 broker 失败。需要逐条确认时请逐条调用 `publish`。
 
@@ -433,7 +454,7 @@ use eventmesh::{EventMeshMessage, GrpcProducer};
 async fn request_order(producer: &GrpcProducer) -> eventmesh::Result<EventMeshMessage> {
     let request = EventMeshMessage::new("orders.query", "order-42")?;
     let reply = producer
-        .request_reply_with_timeout(request.into(), Duration::from_secs(1))
+        .request_reply_with_timeout(request, Duration::from_secs(1))
         .await?;
     reply.into_event_mesh()
 }
@@ -501,17 +522,15 @@ HTTP 非成功响应若已完整读出，状态码和正文就是错误信息。
 ## 7. 保留 CloudEvents 类型
 
 旧生产者用泛型和运行时类型判断选取编码，旧 consumer 固定输出原生 `EventMeshMessage`。
-新版生产者和 handler 统一使用 `Message`：
-
-- 原生消息：`Message::EventMesh(message)` 或 `Message::from(message)`。
-- 启用 `cloud_events` 后：`Message::CloudEvent(event)` 或 `Message::from(event)`。
-- 接收端匹配实际 variant；`Message::into_event_mesh()` 对 CloudEvent 返回 `Error::Unsupported`，不会隐式丢失其语义。
+新版的发布、广播和请求方法接收 `impl Into<Message>`，可直接传入 `EventMeshMessage`、`Message` 或启用
+`cloud_events` 后的 `cloudevents::Event`。接收端按 `Message::EventMesh` 和 `Message::CloudEvent` 匹配实际消息类型。
+对 CloudEvent 调用 `Message::into_event_mesh()` 返回 `Error::Unsupported`。
 
 例如，启用 `grpc,cloud_events` 并直接依赖 `cloudevents-sdk` 和 `serde_json` 后：
 
 ```rust,ignore
 use cloudevents::{EventBuilder, EventBuilderV10};
-use eventmesh::{Error, GrpcProducer, Message, PublishReceipt};
+use eventmesh::{Error, GrpcProducer, PublishReceipt};
 
 async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<PublishReceipt> {
     let event = EventBuilderV10::new()
@@ -523,7 +542,7 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
         .data("application/json", serde_json::json!({"id": 42}))
         .build()
         .map_err(|error| Error::InvalidArgument(format!("invalid CloudEvent: {error}")))?;
-    producer.publish(Message::CloudEvent(event)).await
+    producer.publish(event).await
 }
 ```
 
@@ -716,9 +735,9 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
 
 1. 升级 Rust，按协议启用 features，删除 `eventmesh_message` / `tls`，直接依赖 Tokio。
 2. 替换旧模块导入；拆分 endpoint、身份、认证和角色配置，显式核对旧默认值。
-3. 把消息改成 builder / `new(topic, content)?`；TTL、内容类型与路由属性按归属迁移。
+3. 用 `new(topic, content)?` 创建消息，按归属迁移 TTL、内容类型与路由属性。
 4. 用 `GrpcChannel` 和具体 producer 替换泛型生产者；修改 receipt、单次超时及错误处理。
-5. 把同步 listener 拆成返回 `Result<()>` 的通知回调和返回 `Result<Message>` 的请求回调。迁移订阅枚举，确认混合流的请求判定规则。
+5. 用异步回调替换同步 listener。迁移订阅枚举，确认 gRPC 混合流返回 `Some(reply)` 与 `None` 的业务条件。
 6. 持有 consumer，接入停止信号并等待 `join()`；webhook 保存并显式取消远端注册。
 7. 在现有 Runtime 上验证发布/接收、业务属性、认证、超时、request/reply、停机及重启订阅。
    CloudEvents 应同时核对 topic、标准属性、业务扩展、内容类型和实际数据。

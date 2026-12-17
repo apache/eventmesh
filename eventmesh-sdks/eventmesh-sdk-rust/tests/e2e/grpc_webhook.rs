@@ -24,9 +24,8 @@ use cloudevents::{EventBuilder, EventBuilderV10};
 use eventmesh::{
     grpc::GrpcWebhookConsumer,
     http::codec::{parse_push_body, WebhookReply},
-    message::{EventMeshMessage, Message},
     subscription::Subscription,
-    Error,
+    Error, EventMeshMessage,
 };
 use tokio::{net::TcpListener, sync::mpsc};
 
@@ -85,9 +84,7 @@ async fn grpc_webhook_consumer_receives_delivery() {
 
     grpc_producer()
         .await
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "delivered-via-grpc-webhook").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "delivered-via-grpc-webhook").unwrap())
         .await
         .expect("publish to gRPC webhook");
     let delivered = tokio::time::timeout(Duration::from_secs(15), receiver.recv())
@@ -128,7 +125,7 @@ async fn grpc_webhook_rejects_data_only_cloud_event() {
         .data("application/json", data.clone())
         .build()
         .unwrap();
-    grpc_producer().await.publish(event.into()).await.unwrap();
+    grpc_producer().await.publish(event).await.unwrap();
     let (headers, body) = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("timed out waiting for gRPC CloudEvent webhook")

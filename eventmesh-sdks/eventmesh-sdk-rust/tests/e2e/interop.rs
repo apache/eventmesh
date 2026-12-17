@@ -130,13 +130,13 @@ async fn grpc_native_to_java(content: &str, content_type: Option<&str>) {
     wait_for_line(&mut lines, "INTEROP_READY").await;
     // Java's subscribe call returns before the Runtime registers the stream.
     wait_for_client_group("grpc", &format!("java-interop-{topic}-consumer"), true).await;
-    let mut message = EventMeshMessage::builder().topic(&topic).content(content);
+    let mut message = EventMeshMessage::new(&topic, content).unwrap();
     if let Some(content_type) = content_type {
-        message = message.data_content_type(content_type);
+        message = message.with_data_content_type(content_type);
     }
     grpc_producer()
         .await
-        .publish(Message::from(message.build().unwrap()))
+        .publish(message)
         .await
         .expect("Rust gRPC publish");
     wait_for_line(&mut lines, &format!("INTEROP_RECEIVED={topic}\t{content}")).await;
@@ -216,11 +216,7 @@ async fn grpc_rust_request_receives_java_reply() {
     let_stream_settle().await;
     let reply = grpc_producer()
         .await
-        .request_reply(
-            EventMeshMessage::new(&topic, "ping-from-rust")
-                .unwrap()
-                .into(),
-        )
+        .request_reply(EventMeshMessage::new(&topic, "ping-from-rust").unwrap())
         .await
         .expect("gRPC request to Java");
     assert_java_reply(&mut child, &mut lines, &topic, reply).await;
@@ -237,9 +233,7 @@ async fn http_rust_publishes_to_java_consumer() {
     wait_for_line(&mut lines, "INTEROP_READY").await;
     let_stream_settle().await;
     http_producer()
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "from-rust-http").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "from-rust-http").unwrap())
         .await
         .expect("Rust HTTP publish");
     wait_for_line(
@@ -300,11 +294,7 @@ async fn tcp_rust_request_receives_java_reply() {
     let_tcp_subscription_settle().await;
     let producer = tcp_producer().await;
     let reply = producer
-        .request_reply(
-            EventMeshMessage::new(&topic, "ping-from-rust")
-                .unwrap()
-                .into(),
-        )
+        .request_reply(EventMeshMessage::new(&topic, "ping-from-rust").unwrap())
         .await
         .expect("TCP request to Java");
     assert_java_reply(&mut child, &mut lines, &topic, reply).await;
@@ -324,9 +314,7 @@ async fn tcp_rust_publishes_to_java_consumer() {
     wait_for_tcp_topic_listener(&topic, true).await;
     let producer = tcp_producer().await;
     producer
-        .publish(Message::from(
-            EventMeshMessage::new(&topic, "from-rust-tcp").unwrap(),
-        ))
+        .publish(EventMeshMessage::new(&topic, "from-rust-tcp").unwrap())
         .await
         .expect("Rust TCP publish");
     wait_for_line(

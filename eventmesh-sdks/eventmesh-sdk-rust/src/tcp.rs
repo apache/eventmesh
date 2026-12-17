@@ -198,37 +198,27 @@ mod tests {
         .unwrap();
         for message in [
             crate::EventMeshMessage::new("orders", "").unwrap(),
-            crate::EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .ttl_millis(0)
-                .build()
-                .unwrap(),
-            crate::EventMeshMessage::builder()
-                .topic("orders")
-                .content("payload")
-                .ttl_millis(-1)
-                .build()
-                .unwrap(),
+            crate::EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_ttl_millis(0),
+            crate::EventMeshMessage::new("orders", "payload")
+                .unwrap()
+                .with_ttl_millis(-1),
         ] {
             assert!(matches!(
-                producer.publish(message.clone().into()).await,
+                producer.publish(message.clone()).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
-                producer.broadcast(message.clone().into()).await,
+                producer.broadcast(message.clone()).await,
                 Err(Error::InvalidMessage(_))
             ));
             assert!(matches!(
-                producer.request_reply(message.into()).await,
+                producer.request_reply(message).await,
                 Err(Error::InvalidMessage(_))
             ));
         }
-        let oversized = || {
-            crate::EventMeshMessage::new("orders", "小🦀!")
-                .unwrap()
-                .into()
-        };
+        let oversized = || crate::EventMeshMessage::new("orders", "小🦀!").unwrap();
         for result in [
             producer.publish(oversized()).await.map(|_| ()),
             producer.broadcast(oversized()).await,
@@ -267,11 +257,9 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_native_property_stops_the_consumer_without_reply_or_ack() {
-        let reply = crate::EventMeshMessage::builder()
-            .topic("orders")
-            .content("reply")
-            .prop("Bad-Key", "value")
-            .build()
+        let reply = crate::EventMeshMessage::new("orders", "reply")
+            .unwrap()
+            .with_property("Bad-Key", "value")
             .unwrap();
         let error = rejected_reply(reply.into(), None).await;
         assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("Bad-Key")));
@@ -471,11 +459,7 @@ mod tests {
         )
         .unwrap();
         let producer = client.producer("encoding-test").await.unwrap();
-        let send = |content| {
-            crate::EventMeshMessage::new("orders", content)
-                .unwrap()
-                .into()
-        };
+        let send = |content| crate::EventMeshMessage::new("orders", content).unwrap();
         let check = async {
             pending_rx.await.unwrap();
             // A 4 MiB body plus its envelope exceeds the frame limit.
