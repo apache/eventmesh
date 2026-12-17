@@ -580,7 +580,37 @@ async fn reply_peer(
     (GrpcChannel::connect(config(port)).await.unwrap(), server)
 }
 
-async fn shutdown_during_reply(channel: GrpcChannel, size: usize) -> crate::Result<()> {
+struct SkippedDeliveries(mpsc::UnboundedSender<u64>);
+
+impl tracing::field::Visit for SkippedDeliveries {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "skipped_deliveries" {
+            self.0.send(value).unwrap();
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SkippedDeliveries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().level() == &tracing::Level::WARN {
+            event.record(&mut Self(self.0.clone()));
+        }
+    }
+}
+
+async fn shutdown_during_reply(
+    channel: GrpcChannel,
+    size: usize,
+    expected_skipped: Option<u64>,
+) -> crate::Result<()> {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (tx, mut warnings) = mpsc::unbounded_channel();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(SkippedDeliveries(tx)),
+    );
     let (entered, mut started) = mpsc::unbounded_channel();
     let consumer = GrpcStreamConsumer::open_requests(
         channel,
@@ -602,15 +632,29 @@ async fn shutdown_during_reply(channel: GrpcChannel, size: usize) -> crate::Resu
     resume.send(()).unwrap();
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(started.try_recv().is_err(), "dispatched during shutdown");
+    assert_eq!(warnings.try_recv().ok(), expected_skipped);
+    assert!(warnings.try_recv().is_err(), "duplicate warning");
     result
 }
 
 #[tokio::test]
 async fn shutdown_drains_replies_and_reports_late_rejections() {
-    for (size, reject) in [(100_000, false), (4, true)] {
-        let frames = [delivery("query", true), delivery("late", true)].concat();
+    let mut control = PbCloudEvent::default();
+    control
+        .attributes
+        .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
+    for (size, reject, skipped) in [
+        (100_000, false, Some(2)),
+        (4, true, Some(2)),
+        (4, false, None),
+    ] {
+        let mut frames = [delivery("query", true), frame(&control)].concat();
+        if skipped.is_some() {
+            frames.extend(delivery("late", true));
+            frames.extend(delivery("late without sequence", false));
+        }
         let (channel, server) = reply_peer(frames, reject).await;
-        let result = shutdown_during_reply(channel, size).await;
+        let result = shutdown_during_reply(channel, size, skipped).await;
         if reject {
             assert!(
                 matches!(result, Err(Error::Server { code: 7, .. })),
@@ -626,7 +670,8 @@ async fn shutdown_drains_replies_and_reports_late_rejections() {
 
 #[tokio::test]
 async fn shutdown_bounds_the_wait_for_reply_stream_completion() {
-    let result = shutdown_during_reply(peer(delivery("query", true), false).await, 4).await;
+    let frames = [delivery("query", true), delivery("late", true)].concat();
+    let result = shutdown_during_reply(peer(frames, false).await, 4, Some(1)).await;
     assert!(
         matches!(result, Err(Error::Timeout(value)) if value == DEADLINE),
         "{result:?}"

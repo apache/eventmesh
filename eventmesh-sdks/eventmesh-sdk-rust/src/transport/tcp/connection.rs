@@ -1339,8 +1339,7 @@ mod tests {
         .expect("exhausted retries must interrupt a blocked publisher handler");
     }
 
-    /// Loopback test: a request/reply round-trip must produce a
-    /// `RESPONSE_TO_CLIENT_ACK` back to the server (mirroring the Java client).
+    /// A request/reply round-trip must produce a correlated `RESPONSE_TO_CLIENT_ACK`.
     #[tokio::test]
     async fn request_reply_acks_response_to_client() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1654,7 +1653,7 @@ mod tests {
             let server = async {
                 let first = socket.next().await.unwrap().unwrap();
                 let next = socket.next().await.unwrap().unwrap();
-                let ack = |pkg| message::ack(Command::AsyncMessageToServerAck, pkg);
+                let ack = |pkg| message::echo_response(Command::AsyncMessageToServerAck, pkg);
                 let first_cmd = first.header.cmd;
                 socket.send(ack(first)).await.unwrap();
                 let last = socket.next().await.unwrap().unwrap();

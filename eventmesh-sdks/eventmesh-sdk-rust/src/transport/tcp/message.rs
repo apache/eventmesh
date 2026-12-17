@@ -122,10 +122,15 @@ pub fn package(cmd: Command) -> Package {
     Package::new(Header::new(cmd, uuid::Uuid::new_v4().to_string()))
 }
 
-/// Reuse the inbound frame for the ACK, mirroring Java `MessageUtils.getPackage`.
-/// Preserve its body, properties, code and exact sequence, including a missing
-/// sequence on server-initiated frames such as `SERVER_GOODBYE_REQUEST`.
-pub fn ack(cmd: Command, mut package: Package) -> Package {
+/// Runtime's MessageAckProcessor needs only the command and sequence on the
+/// original socket. Echoing a full-size payload can exceed the frame limit.
+pub(super) fn delivery_ack(cmd: Command, seq: Option<String>) -> Package {
+    Package::new(Header::with_optional_seq(cmd, seq))
+}
+
+/// Preserve the original frame for control responses, including an absent
+/// sequence on `SERVER_GOODBYE_REQUEST`.
+pub(super) fn echo_response(cmd: Command, mut package: Package) -> Package {
     package.header.cmd = cmd;
     package.header.desc = None;
     package
@@ -184,7 +189,7 @@ pub fn unsubscribe() -> Package {
 // ---------------------------------------------------------------------------
 
 /// All business writes, including handler replies, share the content limit.
-/// Control frames and ACKs echoing a delivery are not checked by Runtime.
+/// Control frames and delivery ACKs bypass this Runtime check.
 pub(super) fn encode_outbound(
     message: Message,
     cmd: Command,
@@ -364,8 +369,8 @@ impl PublishIdentity {
     }
 }
 
-/// During a subscription change, inspect only the routing field. Keep the
-/// original bytes for the ACK without also retaining a decoded payload.
+/// During a subscription change, inspect only the routing field. Deferred
+/// deliveries retain their original bytes until the handler can run.
 pub(super) fn delivery_topic(pkg: &Package) -> Option<String> {
     #[derive(Deserialize)]
     struct Native {
@@ -816,11 +821,16 @@ mod tests {
     }
 
     #[test]
-    fn ack_preserves_seq() {
-        let pkg = Package::new(Header::new(Command::AsyncMessageToClient, "000123"));
-        let ack_pkg = ack(Command::AsyncMessageToClientAck, pkg);
-        assert_eq!(ack_pkg.header.seq.as_deref(), Some("000123"));
-        assert_eq!(ack_pkg.header.cmd, Command::AsyncMessageToClientAck);
+    fn delivery_ack_preserves_the_exact_sequence() {
+        for seq in [Some("000123".to_owned()), None] {
+            let ack = delivery_ack(Command::AsyncMessageToClientAck, seq.clone());
+            assert_eq!(ack.header.seq, seq);
+            assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
+            assert_eq!(ack.header.code, 0);
+            assert_eq!(ack.header.desc, None);
+            assert!(ack.header.properties.is_empty());
+            assert!(matches!(ack.body, PackageBody::Empty));
+        }
     }
 
     #[test]

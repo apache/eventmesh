@@ -214,6 +214,14 @@ impl PushMessageRequestBody {
     /// # Ok::<(), eventmesh::Error>(())
     /// ```
     pub fn to_message(&self, headers: &HeaderMap) -> Result<Message> {
+        self.to_message_for_group(headers, None)
+    }
+
+    pub(super) fn to_message_for_group(
+        &self,
+        headers: &HeaderMap,
+        expected_group: Option<&str>,
+    ) -> Result<Message> {
         let header_protocol_type = headers
             .get(ProtocolKey::PROTOCOL_TYPE)
             .map(|value| {
@@ -224,6 +232,16 @@ impl PushMessageRequestBody {
             })
             .transpose()?;
         let extensions = self.extensions()?;
+        // Runtime sets the delivery group on the outer form. An embedded
+        // CloudEvent may carry routing attributes from a previous delivery.
+        if let (Some(expected), Some(actual)) = (expected_group, extensions.get("rsp0group")) {
+            if actual != expected {
+                return Err(Error::Protocol {
+                    transport: "http",
+                    message: "webhook delivery targets a different consumer group".into(),
+                });
+            }
+        }
         let extension_protocol_type = extensions
             .get(ProtocolKey::PROTOCOL_TYPE)
             .map(String::as_str);

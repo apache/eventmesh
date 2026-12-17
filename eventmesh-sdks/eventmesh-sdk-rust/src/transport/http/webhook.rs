@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use crate::transport::http::codec::{parse_push_body, WebhookReply};
-use crate::transport::http::consumer::CallbackTopics;
+use crate::transport::http::consumer::CallbackSubscription;
 use crate::webhook::NotificationHandler;
 use crate::Message;
 
@@ -46,7 +46,7 @@ use crate::Message;
 pub(crate) struct WebhookState<L: NotificationHandler> {
     listener: L,
     abort_handlers: CancellationToken,
-    topics: Option<CallbackTopics>,
+    subscription: Option<CallbackSubscription>,
 }
 
 impl<L: NotificationHandler> WebhookState<L> {
@@ -54,17 +54,17 @@ impl<L: NotificationHandler> WebhookState<L> {
     pub(crate) fn new(
         listener: L,
         abort_handlers: CancellationToken,
-        topics: Option<CallbackTopics>,
+        subscription: Option<CallbackSubscription>,
     ) -> Self {
         Self {
             listener,
             abort_handlers,
-            topics,
+            subscription,
         }
     }
 
-    fn accepts(&self, form_topic: Option<&str>, message: &Message) -> bool {
-        let Some(topics) = &self.topics else {
+    fn accepts_topic(&self, form_topic: Option<&str>, message: &Message) -> bool {
+        let Some(subscription) = &self.subscription else {
             // Standalone servers have no registration to check.
             return true;
         };
@@ -77,7 +77,8 @@ impl<L: NotificationHandler> WebhookState<L> {
             }
         };
         topic.is_some_and(|topic| {
-            form_topic.is_none_or(|field| field == topic) && topics.borrow().contains_key(topic)
+            form_topic.is_none_or(|field| field == topic)
+                && subscription.topics.borrow().contains_key(topic)
         })
     }
 }
@@ -114,7 +115,8 @@ impl WebhookHandler {
             }
         };
 
-        let msg = match push_body.to_message(&headers) {
+        let group = state.subscription.as_ref().map(|s| s.group.as_str());
+        let msg = match push_body.to_message_for_group(&headers, group) {
             Ok(m) => m,
             Err(e) => {
                 error!("webhook message decode error: {e}");
@@ -122,7 +124,7 @@ impl WebhookHandler {
             }
         };
 
-        if !state.accepts(push_body.topic.as_deref(), &msg) {
+        if !state.accepts_topic(push_body.topic.as_deref(), &msg) {
             return Json(WebhookReply::retry("topic is not subscribed")).into_response();
         }
 

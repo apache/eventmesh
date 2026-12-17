@@ -84,7 +84,12 @@ impl fmt::Display for Subscription {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeliveryMode {
-    /// Every subscriber receives the event.
+    /// Ask Runtime to deliver to all subscribers it selects for the topic.
+    ///
+    /// For gRPC streams and webhooks, Runtime 1.12 first selects subscribers
+    /// matching its own IDC and falls back to all IDCs only if none match.
+    /// Coordinate the case-sensitive [`Identity::with_idc`](crate::config::Identity::with_idc)
+    /// setting across subscribers in the same group.
     #[serde(rename = "BROADCASTING")]
     Broadcast,
     /// One consumer in the group receives the event.

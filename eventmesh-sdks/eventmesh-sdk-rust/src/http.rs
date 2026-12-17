@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "http-server")]
 use crate::subscription::Subscription;
 #[cfg(feature = "http-server")]
-use crate::transport::http::WebhookServer;
+use crate::transport::http::{consumer::CallbackSubscription, WebhookServer};
 pub use crate::transport::http::{HttpClient, HttpProducer, WebhookRegistration};
 #[cfg(feature = "http-server")]
 use crate::transport::task::BackgroundTask;
@@ -68,13 +68,20 @@ impl HttpClient {
     /// Register all topics for this group together. Runtime can stop delivering
     /// to the group if it receives a second registration on the same node.
     /// Use a dedicated consumer group per handle. The managed server accepts
-    /// deliveries for those topics while registration is in progress, and
-    /// requests redelivery for other topics without invoking the handler.
+    /// deliveries for those topics while registration is in progress. It
+    /// requests redelivery without invoking the handler for other topics or
+    /// when the form's `extFields.rsp0group` names a different consumer group.
+    /// Callbacks without this field still use the topic check.
     ///
     /// If registration fails, the SDK cancels pending callbacks and requests
     /// redelivery where the connection remains available. If the registration
     /// may have taken effect, startup also attempts to unregister before
-    /// returning. A second failure is reported through [`Error::Cleanup`].
+    /// returning. A second failure is reported through [`Error::Cleanup`]
+    /// without a consumer handle. To retain control of cleanup retries,
+    /// bind a [`WebhookServer`](crate::webhook::WebhookServer) separately
+    /// and keep the handle from [`Self::webhook_registration`].
+    /// Startup cleanup waits for active connections, including requests
+    /// still reading the body, with no SDK deadline on that wait.
     /// Cancelling startup stops local tasks only.
     /// A registration already accepted by the runtime is not rolled back by
     /// cancellation.
@@ -101,7 +108,10 @@ impl HttpClient {
             webhook,
             handler,
             abort_handlers.clone(),
-            Some(receiver),
+            Some(CallbackSubscription {
+                group: group.clone(),
+                topics: receiver,
+            }),
         )
         .await?;
         let mut registration = WebhookRegistration::new(

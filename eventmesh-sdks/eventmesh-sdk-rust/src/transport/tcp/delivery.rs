@@ -183,7 +183,7 @@ fn native_reply_attributes(
 /// Dispatch one delivery without acknowledging or replying on another socket.
 /// Both future construction and polling are covered by the unwind boundary.
 pub(super) async fn dispatch(
-    delivery: InboundPackage,
+    mut delivery: InboundPackage,
     connection: &TcpConnection,
     handlers: &Handlers<impl NotificationHandler, impl RequestHandler>,
     ack: Command,
@@ -198,6 +198,9 @@ pub(super) async fn dispatch(
         DeliveryType::Async
     };
     check_handler(handlers.only(), kind).map_err(DeliveryFailure::Permanent)?;
+    // Release the raw payload before waiting on the application.
+    let seq = delivery.package.header.seq.take();
+    drop(delivery.package);
     let handled = AssertUnwindSafe(async {
         if kind == DeliveryType::Sync {
             let request = RequestMetadata::from(&message);
@@ -244,8 +247,8 @@ pub(super) async fn dispatch(
         }
         None => None,
     };
-    let ack = EncodedFrame::new(message::ack(ack, delivery.package))
-        .map_err(DeliveryFailure::Permanent)?;
+    let ack =
+        EncodedFrame::new(message::delivery_ack(ack, seq)).map_err(DeliveryFailure::Permanent)?;
     connection
         .finish_delivery(delivery.generation, reply, ack)
         .await

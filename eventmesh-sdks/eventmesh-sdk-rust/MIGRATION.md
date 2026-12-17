@@ -404,6 +404,8 @@ gRPC handler 默认串行执行；用 `GrpcConsumerOptions::with_max_concurrent_
 完成及回复顺序可能改变。串行模式先检查上一个 handler 的执行结果，再分派下一条消息。
 主动停机、handler 失败或本地解码失败时，SDK 停止分派并等待已开始的 handler，每条回复入队最多等待一次请求超时。
 业务代码的执行时间需由应用自行限制。若有回复入队，SDK 会关闭发送端，再等待 Runtime 结束响应流，最多再等一次请求超时。
+这段等待期间，驱动会跳过新读到的业务帧。跳过至少一帧时，`tracing` 会汇总输出一条 WARN，包含消费组 `group` 和帧数 `skipped_deliveries`。
+未读的消息不计入统计。未发过回复的流会直接结束读取。即使 `join()` 成功且没有告警，仍可能有在途消息未被处理。
 已有处理或解码错误时，`join()` 保留最初的错误。远端已关闭的流无法补发回复，流正常结束也不能保证 broker 已投递回复。
 HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定相同顺序。
 
@@ -420,6 +422,9 @@ HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定�
   独立连接无法互相检查。用相同身份建第二条流可能覆盖第一条流，旧流却仍然存活。
   需要同时接收广播时，给独立连接配置不同的 `Identity::with_process_id` 或 `with_ip`。
   同一主题上的流和 webhook 应使用不同的消费组。
+- Runtime 1.12 的 gRPC 广播优先发给同组同主题中 IDC 与本节点匹配的订阅者，只有无人匹配时才广播到全部 IDC。
+  匹配区分大小写。随附 Runtime 使用 `DEFAULT`，Rust 和 Java 客户端默认使用 `default`。
+  逐台切换前请统一规划同组的 `Identity::with_idc` 设置，以免先切换的实例独占广播。
 - Runtime 1.12.0 可能因同组、同主题、同模式的其他实例退订而关闭本流。
   意外 EOF 会让 `join()` 返回 `Error::ChannelClosed`。主动关闭或成功退订仍正常结束。
   由应用协调同组实例，显式重建流、订阅并验证实际收件。
@@ -552,7 +557,7 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 
 业务流水号与去重键分开核对。gRPC 优先读取非空白的 `seqnum`，HTTP 优先读取 `bizseqno`，
 目标字段缺失时回退到另一名称。若两者冲突，请在转发前明确选定值。发出的整数扩展需落在 i32 范围内，
-更大的标识请显式传十进制字符串。此限制针对扩展，JSON 正文可保留更大的数字。
+更大的标识请显式传十进制字符串。此限制仅针对扩展。
 
 gRPC 的时间戳扩展解码为纳秒精度的 RFC 3339 字符串，转发时仍是字符串。标准 `time` 字段保持时间类型。
 gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 request/reply 时，显式的 `ttl` 扩展
@@ -578,7 +583,8 @@ gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文
 原生消息的保留属性禁写规则与 CloudEvent 标准属性/扩展是两个层次，不要把整个 CloudEvent 拆进原生 `props`。
 
 三个协议中，标为 JSON 的字符串或字节必须是完整 JSON 文档。用 `serde_json::json!("hello")` 表达字符串值。
-转发时空白、键顺序和重复键可能变化。Java Runtime 往返 JSON 时还可能舍入高精度小数，精确金额请使用十进制字符串。
+转发时空白、键顺序和重复键可能变化。默认配置下，`serde_json` 可能舍入高精度小数以及小于 `i64::MIN` 或大于 `u64::MAX` 的整数。
+Java Runtime 转换 JSON 时也可能舍入。大整数 ID 和精确金额请使用十进制字符串。
 CloudEvent 的 `source` 需要合法的 URI 引用，可使用 `/orders`，空格应写为 `%20`。
 gRPC 能保留无媒体类型的二进制数据。HTTP 回调解码器收到显式 Base64 且未声明媒体类型的 0.3 或 1.0 事件时，
 保留 `Data::Binary` 和缺省媒体类型。Runtime 可能在生成回调前改写正文，请通过 gRPC 传输需要逐字节保真的数据。
@@ -630,16 +636,21 @@ HTTP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递
 
 取消一次 `join()` 等待不会丢失角色持有的任务或待报告错误，可以再次等待。
 对于 HTTP 和 gRPC webhook，`shutdown()` 只停止本地任务，`join()` 等待任务结束，`close()` 还会清理远端注册。
-托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。直接 drop 会通知 SDK 取消回调 future，
-无法撤回已产生的副作用，也无法停止应用自行启动的任务。
+托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。正常关闭和启动失败清理都可能等待未读完的请求体，出站请求超时不限制这段等待。
+直接 drop 会通知 SDK 取消回调 future，无法撤回已产生的副作用，也无法停止应用自行启动的任务。
 HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
 HTTP 托管消费者从提交订阅开始接收对应主题。注册失败时，SDK 会先取消仍在执行的回调，在连接可用时返回 RETRY，
 再尝试清理可能生效的注册。取消无法撤销已执行的业务操作。成功退订后，旧主题的新回调会返回 RETRY，
-已经进入 handler 的请求可以继续完成。独立 `WebhookServer` 由应用自行筛选主题。
+已经进入 handler 的请求可以继续完成。回调表单中 `extFields.rsp0group` 与注册组不一致时，托管服务会直接返回 RETRY，
+缺少该字段时仍按主题判断。独立 `WebhookServer` 由应用自行筛选主题和消费组。
 HTTP 心跳遇到 ACL 拒绝等永久错误时，托管服务器也会停止。`join()` 返回原始错误，随后还需调用 `close()` 清理远端。
 网络故障、超时或过载会等下一次心跳再尝试。
 
 HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但不会撤销 Runtime 已接受的订阅。
+若 `HttpClient::consumer` 注册和补偿退订都失败，调用方只会收到 `Error::Cleanup`。需要保留清理能力时，
+先绑定 `WebhookServer`，用 `client.webhook_registration(group, server.url())?` 创建句柄，再运行服务器并调用 `subscribe_all`。
+让句柄的生命周期覆盖订阅操作，失败或取消后仍可用它在原节点调用 `close()`，退订失败可以重试。
+参见[独立服务器与注册句柄的组合示例](src/transport/http/server.rs)。
 
 ## 9. HTTP、TCP 是新增选择，先确认能力差异
 

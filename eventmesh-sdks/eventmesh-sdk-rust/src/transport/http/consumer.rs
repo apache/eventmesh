@@ -38,7 +38,10 @@ use crate::transport::task::BackgroundTask;
 type Topics = Arc<HashMap<String, DeliveryMode>>;
 
 #[cfg(feature = "http-server")]
-pub(crate) type CallbackTopics = tokio::sync::watch::Receiver<Topics>;
+pub(crate) struct CallbackSubscription {
+    pub(crate) group: String,
+    pub(crate) topics: tokio::sync::watch::Receiver<Topics>,
+}
 
 struct Registration {
     client: HttpClient,

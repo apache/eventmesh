@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::GrpcChannel;
 use crate::config::{validate_group, GrpcConfig, GrpcConsumerOptions};
@@ -268,6 +268,9 @@ impl GrpcStreamConsumer {
     }
 
     /// Signal the stream driver and heartbeat task to stop.
+    /// The driver stops dispatching new deliveries and lets running handlers
+    /// finish. Runtime can commit a delivery before the handler runs, so
+    /// messages in flight at shutdown may never reach the application.
     /// Wait for [`join`](Self::join) before opening a replacement stream.
     /// Any concurrent unsubscribe must also finish or be dropped. A timed-out
     /// or cancelled request may still reach Runtime after local shutdown.
@@ -291,9 +294,12 @@ impl GrpcStreamConsumer {
     /// was queued and the response stream is still open, the driver allows
     /// one more request timeout for the Runtime to finish the stream. This
     /// also applies after a handler or decoding failure. During this wait
-    /// no new deliveries are dispatched. An earlier failure takes precedence
-    /// over a late rejection or timeout. This does not bound handler time
-    /// or confirm broker delivery.
+    /// no new deliveries are dispatched. If the driver reads any business
+    /// frames during this wait, it logs one warning with the group and
+    /// `skipped_deliveries` count. Unread frames are outside that count.
+    /// Skipping deliveries does not fail `join()`. An earlier failure takes
+    /// precedence over a late rejection or timeout. This does not bound
+    /// handler time or confirm broker delivery.
     ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
@@ -600,7 +606,9 @@ fn spawn_stream_driver<H: StreamHandler>(
             StreamExit::Local(result) => {
                 let result = result.and(pending);
                 if reply_queued {
-                    let flushed = finish_replies(&mut stream, config.request_timeout()).await;
+                    let flushed =
+                        finish_replies(&mut stream, config.request_timeout(), options.group())
+                            .await;
                     result.and(flushed)
                 } else {
                     result
@@ -622,16 +630,26 @@ fn spawn_stream_driver<H: StreamHandler>(
 async fn finish_replies(
     stream: &mut tonic::Streaming<PbCloudEvent>,
     timeout: Duration,
+    group: &str,
 ) -> Result<()> {
-    tokio::time::timeout(timeout, async {
+    let mut skipped_deliveries = 0u64;
+    let result = tokio::time::timeout(timeout, async {
         while let Some(event) = stream.message().await? {
             // A late rejection still matters. Never dispatch another delivery.
-            codec::check_stream_control(&event)?;
+            if !codec::check_stream_control(&event)? {
+                skipped_deliveries += 1;
+            }
         }
         Ok(())
     })
-    .await
-    .map_err(|_| Error::Timeout(timeout))?
+    .await;
+    if skipped_deliveries > 0 {
+        warn!(
+            group,
+            skipped_deliveries, "skipped gRPC deliveries during shutdown"
+        );
+    }
+    result.map_err(|_| Error::Timeout(timeout))?
 }
 
 fn handler_result(

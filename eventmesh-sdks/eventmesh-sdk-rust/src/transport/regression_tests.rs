@@ -200,10 +200,14 @@ fn json_documents_keep_their_shape_across_all_transports() {
 }
 
 #[test]
-fn json_numbers_survive_forwarding_beyond_u64() {
+fn json_integer_boundaries_and_quoted_ids_survive_forwarding() {
     use super::tcp::message::{build_cloud_event_package, parse_cloud_event};
-    let document = r#"{"id":18446744073709551617}"#;
-    let event = structured_event(document);
+    let expected = serde_json::json!({
+        "min": i64::MIN,
+        "max": u64::MAX,
+        "id": "18446744073709551617"
+    });
+    let event = structured_event(expected.to_string());
     let grpc = codec::to_cloudevent(
         codec::from_cloudevent(event.clone(), &config(), "group").unwrap(),
         false,
@@ -218,7 +222,7 @@ fn json_numbers_survive_forwarding_beyond_u64() {
         let Some(cloudevents::Data::Json(value)) = decoded.data() else {
             panic!("expected a JSON object")
         };
-        assert_eq!(value.to_string(), document);
+        assert_eq!(value, &expected);
     }
 }
 

@@ -322,6 +322,11 @@ async fn main() -> eventmesh::Result<()> {
 | `SubscriptionMode.CLUSTERING` / `BROADCASTING` | `DeliveryMode::Cluster` / `Broadcast`，通过 `with_delivery_mode` 设置 |
 | `SubscriptionType.ASYNC` / `SYNC` | `DeliveryType::Async` / `Sync`，通过 `with_delivery_type` 设置 |
 
+gRPC 流和 webhook 的广播范围由 Runtime 决定。Runtime 1.12 优先在本节点的 IDC 内广播，找不到匹配的订阅者时才回退到全部 IDC。
+Java 和 Rust 客户端的 IDC 默认值都是 `default`，随附 Runtime 的 `eventMesh.server.idc` 为 `DEFAULT`。匹配区分大小写。
+如果仅把 Rust 的 `Identity::with_idc` 改成 `DEFAULT`，同组仍用 `default` 的 Java 客户端可能收不到广播。
+混合部署时请协调同组配置。每个 IDC 需要独立副本时，可使用不同消费组并分别管理消费进度。
+
 仅处理请求时，使用集群订阅和返回 `Result<Message>` 的请求回调。TCP 要求 `DeliveryType::Sync`。
 gRPC 的 `open_requests` 会把整条流的消息交给请求回调，也可以使用默认的 `Subscription::new(topic)`。
 下面的 `reply` 可以直接传给 `GrpcStreamConsumer::open_requests` 或 `TcpClient::request_consumer`。
@@ -383,7 +388,14 @@ Java HTTP consumer 本身负责注册 URL，不为应用启动回调服务器。
   不能只解析 `content` 后一律构造成原生消息，否则会丢失 CloudEvents 方言。
 - 新建托管回调：使用 `HttpClient::consumer(group, webhook, subscriptions, handler).await`，启用 `http-server`。
   SDK 先绑定回调 socket，再注册订阅，并持有 server、心跳和订阅生命周期。
-  注册期间可能已有回调进入。注册失败时，SDK 会先取消未完成的回调，并在连接可用时回复 RETRY。
+  注册期间可能已有回调进入。注册失败时，SDK 会先取消正在执行的 handler，并在连接可用时回复 RETRY。
+
+托管服务检查回调表单的 `extFields.rsp0group`。组名与注册组不一致时直接返回 RETRY，缺少该字段时仍检查主题。
+外层表单表示本次投递目标，内层 CloudEvent 可能带有上次投递的组名。这项检查只用于路由。独立服务器由应用负责筛选。
+
+托管注册和补偿退订都失败时，`HttpClient::consumer` 返回 `Error::Cleanup`，调用方拿不到句柄。
+如需保留重试清理的能力，可[单独绑定 `WebhookServer`](src/transport/http/server.rs)，将 `server.url()` 传给
+`client.webhook_registration`。先持有注册句柄，再调用 `subscribe_all`。失败或取消后仍可用同一句柄在原节点调用 `close()`。
 
 外部回调注册前，应用须已提供 Runtime 可达的 HTTP(S) URL。HTTP 和 gRPC 均会检查主机和显式端口（1–65535）。监听通配地址时，请单独配置对外 URL。
 注册后同时等待 `registration.join()` 和 Ctrl-C。若 Runtime 永久拒绝心跳，`join()` 会返回错误，应用应调用 `close()` 注销订阅。
@@ -437,7 +449,12 @@ HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。HTTP 发布�
 
 Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的回复直接交给请求 future。
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
-迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。ACK 保留收到的序号。
+迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。
+
+**TCP 投递 ACK 的正文有变化。** Java SDK 1.12 的 [`MessageUtils`](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/common/MessageUtils.java) 会复制收到的正文。
+Rust 对异步、广播、请求和响应这四类 `*_TO_CLIENT_ACK` 都发送空正文，使用对应的 ACK 命令和原始 `seq`，不复制投递属性。
+Runtime 1.12 在原会话上按命令和序列号处理这两种 ACK。自定义代理若依赖回显正文，请调整关联逻辑。
+业务回复 `RESPONSE_TO_SERVER` 仍然携带 handler 返回的正文。Runtime 发给生产者的发布回执也保持原样。
 
 Runtime 1.12.0 上，Java 和 Rust 并发 TCP 发布都可能超时或收到错配的 ACK。
 Rust 在处理 ACK 的成功或拒绝状态前核对回显字段。原生消息用帧序号核对事件 ID，CloudEvent 逐项核对 `source` 和 `id`。
@@ -557,7 +574,8 @@ Java TCP 示例中的 `msgtype=persistent` 可用 Rust 原生消息的 `.with_pr
 HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字段本身不保证消息持久化。
 
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
-CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。Java 对 JSON 高精度小数的转换可能舍入，请用十进制字符串传递精确值。
+CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。
+Rust 默认的 `serde_json` 和 Java Runtime 在转换 JSON 时都可能舍入数字。大整数 ID 和精确金额请使用十进制字符串。
 对于 0.3 和 1.0 结构化 HTTP 回调，缺少媒体类型的显式 Base64 在 SDK 中按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
 RocketMQ 可将布尔和整数扩展转成字符串。新发布和回复会移除旧的重试属性，如 `retry99topic`、`origin99message99id` 和 `reconsume99time`。
 
@@ -621,15 +639,18 @@ Rust HTTP `close()` 做远端清理，可能耗时更久并返回错误。失败
 
 `shutdown()` 是停止信号，`join()` 才等待任务并报告错误。取消一次 `join()` 等待不会丢掉任务或待报告结果，
 可以再次等待；drop 会中止剩余任务，不能替代需要等待或远端清理的关闭流程。
-gRPC 流会等待已开始的 handler，每条回复入队受请求超时限制。若该流有过回复入队，SDK 随后关闭发送端，
+gRPC 流关闭时停止分派新消息，等待已开始的 handler，每条回复入队受请求超时限制。若该流有过回复入队，SDK 随后关闭发送端，
 最多再等一次请求超时，让 Runtime 结束响应流。超时或拒绝由 `join()` 报告。
+若等待期间读到了业务帧，驱动会跳过这些帧并汇总输出一条 WARN，包含 `group` 和 `skipped_deliveries`。
+未读取的消息不计入统计。Runtime 可能已推进消费进度，`join()` 成功也无法保证所有在途消息都已处理。
 TCP consumer 等待当前 handler 结束，再用一个控制超时写完回复和 ACK，写入失败由 `join()` 报告。
 TCP producer 的推送 handler 可在重连期间继续执行，显式关闭或连接最终终止会取消它。
 取消 HTTP 托管消费者的启动 future 会停止本地 server 与心跳，但不能撤销 Runtime 已接受的注册。
 
-HTTP 托管消费者在退订成功后会对旧主题的新投递返回 RETRY。独立服务器由应用控制主题筛选。
+HTTP 托管消费者在退订成功后会对旧主题的新投递返回 RETRY。
 心跳被永久拒绝时，`join()` 返回原始错误，托管回调服务器停止，应用仍应调用 `close()` 注销。
-HTTP 托管消费者正常关闭会等待回调结束。直接 drop 会通知 SDK 取消回调 future，已提交的操作和应用自行创建的任务不受影响。
+HTTP 托管消费者正常关闭会等待回调结束。正常关闭和启动失败清理都可能等待 axum 读完请求体，出站请求超时不限制这段等待。
+直接 drop 会通知 SDK 取消回调 future，已提交的操作和应用自行创建的任务不受影响。
 
 TCP 发布、广播和请求编码后的完整帧（含两个长度字段）若超过 4 MiB，Rust 会在入队前返回 `Error::InvalidArgument`。
 其他请求和连接继续工作。TCP 省略缺失或空白的原生业务流水号和去重键，协议序号由 SDK 单独生成。

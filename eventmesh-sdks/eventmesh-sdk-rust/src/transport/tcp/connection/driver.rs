@@ -209,7 +209,7 @@ impl SocketDriver<'_> {
                 });
             }
             Command::ServerGoodbyeRequest => {
-                let response = message::ack(Command::ServerGoodbyeResponse, package);
+                let response = message::echo_response(Command::ServerGoodbyeResponse, package);
                 return self
                     .write_frame(response)
                     .await
@@ -244,8 +244,8 @@ impl SocketDriver<'_> {
                 }
             }
             if package.header.cmd == Command::ResponseToClient {
-                // The waiting request still needs the original response to decode.
-                let ack = message::ack(Command::ResponseToClientAck, package.clone());
+                let ack =
+                    message::delivery_ack(Command::ResponseToClientAck, package.header.seq.clone());
                 if let Err((reason, _)) = self.write_frame(ack).await {
                     let _ = response_tx.send(Ok(package));
                     return Some(reason);

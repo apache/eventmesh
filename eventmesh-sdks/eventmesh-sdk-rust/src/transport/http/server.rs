@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::error::{Error, Result};
-use crate::transport::http::consumer::CallbackTopics;
+use crate::transport::http::consumer::CallbackSubscription;
 use crate::transport::http::webhook::{WebhookHandler, WebhookState};
 use crate::webhook::{NotificationHandler, WebhookOptions};
 
@@ -50,6 +50,53 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 /// perspective*. If the runtime runs in Docker and the consumer on the host,
 /// `0.0.0.0` is not a valid target — use [`WebhookServer::with_advertise_url`]
 /// to set a URL the runtime can actually POST to.
+///
+/// # Keeping the registration after a failed subscription
+///
+/// Bind a dedicated callback URL and keep the [`WebhookRegistration`](crate::http::WebhookRegistration)
+/// outside the subscription future. If the request fails or is cancelled,
+/// the same handle can unregister the original batch on the selected node.
+/// A standalone server leaves topic and group filtering to the application.
+///
+/// ```no_run
+/// use std::future::{Future, IntoFuture};
+/// use std::net::SocketAddr;
+/// use eventmesh::{
+///     combine_cleanup_results, webhook::WebhookServer, HttpClient,
+///     NotificationHandler, Result, Subscription,
+/// };
+///
+/// async fn serve(
+///     client: &HttpClient,
+///     addr: SocketAddr,
+///     handler: impl NotificationHandler,
+///     stop: impl Future<Output = ()>,
+/// ) -> Result<()> {
+///     let (shutdown, stopped) = tokio::sync::oneshot::channel();
+///     let server = WebhookServer::bind(addr, handler).await?
+///         .with_graceful_shutdown(async { let _ = stopped.await; });
+///     let registration = client.webhook_registration("orders-worker", server.url())?;
+///     let mut serving = server.into_future();
+///     let result = tokio::select! {
+///         result = &mut serving => {
+///             return combine_cleanup_results(result, registration.close().await);
+///         }
+///         _ = stop => Ok(()),
+///         result = async {
+///             registration.subscribe_all([Subscription::new("orders")]).await?;
+///             registration.join().await
+///         } => result,
+///     };
+///     let unregister = async {
+///         let cleanup = registration.close().await;
+///         // Retry failed removal here while you still own the group.
+///         let _ = shutdown.send(());
+///         combine_cleanup_results(result, cleanup)
+///     };
+///     let (result, drained) = tokio::join!(unregister, serving);
+///     combine_cleanup_results(result, drained)
+/// }
+/// ```
 #[must_use = "the bound webhook server must be awaited to serve callbacks"]
 pub struct WebhookServer {
     callback: MethodRouter,
@@ -92,7 +139,7 @@ impl WebhookServer {
         options: WebhookOptions,
         handler: H,
         abort_handlers: CancellationToken,
-        topics: Option<CallbackTopics>,
+        subscription: Option<CallbackSubscription>,
     ) -> Result<Self>
     where
         H: NotificationHandler,
@@ -102,7 +149,7 @@ impl WebhookServer {
         let callback = post(WebhookHandler::handle).with_state(Arc::new(WebhookState::new(
             handler,
             abort_handlers,
-            topics,
+            subscription,
         )));
         Ok(Self {
             callback,
@@ -150,7 +197,8 @@ impl WebhookServer {
     }
 
     /// Attach a graceful shutdown signal. When `signal` resolves, the server
-    /// stops accepting new connections and drains active ones.
+    /// stops accepting new connections and drains active ones. This includes
+    /// requests still reading the body. The server sets no drain deadline.
     pub fn with_graceful_shutdown(
         mut self,
         signal: impl Future<Output = ()> + Send + 'static,

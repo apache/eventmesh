@@ -279,6 +279,12 @@ async fn webhook_serves_advertised_path_or_explicit_proxy_target() {
     let task = tokio::spawn(async move { server.await });
     // Standalone servers accept notifications without any registration.
     assert_eq!(push_ack(&public, "t").await, 1);
+    let form = [
+        ("topic", "t"),
+        ("content", "created"),
+        ("extFields", r#"{"rsp0group":"any-group"}"#),
+    ];
+    assert_eq!(push_form(&public, &form).await, 1);
     task.abort();
 
     let server = WebhookServer::bind(address, |_| async { Ok(()) })
@@ -496,6 +502,59 @@ async fn managed_consumer_keeps_serving_after_rejecting_incremental_registration
     assert!(other_codes.lock().await.is_empty());
     runtime.abort();
     other_runtime.abort();
+}
+
+#[tokio::test]
+async fn managed_callback_checks_the_form_group_before_dispatch() {
+    let (client, _, runtime) = mock_runtime(0, 0).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let consumer = client
+        .consumer(
+            "current",
+            WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+            [Subscription::new("orders")],
+            move |msg: Message| {
+                tx.send(msg).unwrap();
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+    let url = consumer.webhook_url();
+    for (extensions, expected) in [
+        (r#"{"rsp0group":"old"}"#, 2),
+        (r#"{"rsp0group":"current"}"#, 1),
+        ("{}", 1),
+    ] {
+        let form = [
+            ("topic", "orders"),
+            ("content", "created"),
+            ("extFields", extensions),
+        ];
+        assert_eq!(push_form(url, &form).await, expected);
+        assert_eq!(rx.try_recv().is_ok(), expected == 1);
+    }
+    #[cfg(feature = "cloud_events")]
+    {
+        // The Runtime routes the outer form. A forwarded event can still
+        // carry a different group from its original delivery.
+        let event = r#"{"specversion":"1.0","id":"1","type":"created","source":"urn:test","subject":"orders","rsp0group":"old"}"#;
+        for (extensions, expected) in [
+            (r#"{"protocoltype":"cloudevents","rsp0group":"old"}"#, 2),
+            (r#"{"protocoltype":"cloudevents","rsp0group":"current"}"#, 1),
+            (r#"{"protocoltype":"cloudevents"}"#, 1),
+        ] {
+            let form = [
+                ("topic", "orders"),
+                ("content", event),
+                ("extFields", extensions),
+            ];
+            assert_eq!(push_form(url, &form).await, expected);
+            assert_eq!(rx.try_recv().is_ok(), expected == 1);
+        }
+    }
+    consumer.close().await.unwrap();
+    runtime.abort();
 }
 
 #[tokio::test]

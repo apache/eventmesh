@@ -16,6 +16,11 @@
 // under the License.
 
 //! Native TCP client API.
+//!
+//! TCP delivery ACKs carry the ACK command and the incoming frame's exact
+//! sequence. The Java SDK 1.12 echoes the payload, while Rust sends an empty
+//! body and no delivery properties. Runtime correlates ACKs by session and
+//! sequence. A request handler's business reply travels in a separate frame.
 
 use crate::config::TcpConfig;
 use crate::error::Result;
@@ -544,11 +549,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publisher_push_ack_over_the_frame_limit_is_terminal() {
+    async fn full_size_replies_and_pushes_leave_concurrent_publish_usable() {
         use tokio_util::codec::Encoder;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (pending_tx, pending_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = Framed::new(stream, TcpCodec::new());
@@ -560,21 +566,41 @@ mod tests {
                 )))
                 .await
                 .unwrap();
-            // A 4 MiB delivery fits, but echoing it with the longer
-            // RESPONSE_TO_CLIENT_ACK command would exceed the limit.
-            let mut header = Header::new(Command::ResponseToClient, "push");
-            header.set_property("protocoltype", "eventmeshmessage");
-            let mut bytes = bytes::BytesMut::new();
-            TcpCodec
-                .encode(Package::new(header.clone()), &mut bytes)
-                .unwrap();
-            let mut body = r#"{"topic":"orders","body":"reply"}"#.to_owned();
-            body.extend(std::iter::repeat_n(
-                ' ',
-                4 * 1024 * 1024 - bytes.len() - body.len(),
-            ));
+            let pending = socket.next().await.unwrap().unwrap();
+            assert_eq!(pending.header.cmd, Command::AsyncMessageToServer);
+            pending_tx.send(()).unwrap();
+            let request = socket.next().await.unwrap().unwrap();
+            assert_eq!(request.header.cmd, Command::RequestToServer);
+            for seq in [request.header.seq.unwrap(), "push".to_owned()] {
+                // A 4 MiB delivery fits, but echoing it with the longer
+                // RESPONSE_TO_CLIENT_ACK command would exceed the limit.
+                let mut header = Header::new(Command::ResponseToClient, &seq);
+                header.set_property("protocoltype", "eventmeshmessage");
+                let mut bytes = bytes::BytesMut::new();
+                TcpCodec
+                    .encode(Package::new(header.clone()), &mut bytes)
+                    .unwrap();
+                let mut body = r#"{"topic":"orders","body":"reply"}"#.to_owned();
+                body.extend(std::iter::repeat_n(
+                    ' ',
+                    4 * 1024 * 1024 - bytes.len() - body.len(),
+                ));
+                socket
+                    .send(Package::new(header).with_body(PackageBody::Text(body)))
+                    .await
+                    .unwrap();
+                let ack = socket.next().await.unwrap().unwrap();
+                assert_eq!(ack.header.cmd, Command::ResponseToClientAck);
+                assert_eq!(ack.header.seq, Some(seq));
+                assert!(ack.header.properties.is_empty());
+                assert!(matches!(ack.body, PackageBody::Empty));
+            }
+            // A failed ACK would have closed the socket and lost this receipt.
             socket
-                .send(Package::new(header).with_body(PackageBody::Text(body)))
+                .send(Package::new(Header::new(
+                    Command::AsyncMessageToServerAck,
+                    pending.header.seq.unwrap(),
+                )))
                 .await
                 .unwrap();
             while let Some(frame) = socket.next().await {
@@ -587,15 +613,21 @@ mod tests {
             .producer_with_handler("publisher", ResponseHandler(tx))
             .await
             .unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(3), producer.join())
-            .await
-            .expect("an unencodable ACK must not trigger reconnect")
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidArgument(_)));
-        assert!(
-            rx.try_recv().is_ok(),
-            "the push must have reached the handler"
-        );
+        let send = |body| crate::EventMeshMessage::new("orders", body).unwrap();
+        let (receipt, reply) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(producer.publish(send("pending")), async {
+                pending_rx.await.unwrap();
+                producer.request_reply(send("request")).await
+            })
+        })
+        .await
+        .unwrap();
+        receipt.unwrap();
+        for message in [reply.unwrap(), rx.try_recv().unwrap()] {
+            assert_eq!(message.into_event_mesh().unwrap().content(), "reply");
+        }
+        producer.shutdown();
+        producer.join().await.unwrap();
         server.await.unwrap();
     }
 

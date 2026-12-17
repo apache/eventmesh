@@ -45,6 +45,8 @@ The custom HTTP example calls `client.webhook_registration(group, webhook_url)?`
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 
+To keep a handle for cleanup retries while using the built-in server, follow the [standalone `WebhookServer` example](../src/transport/http/server.rs). It binds the callback first and keeps the registration alive if the subscription fails or is cancelled. Use a dedicated URL or handle routing yourself. Only the managed consumer checks the registered topics and the callback form's `extFields.rsp0group`.
+
 Start your own HTTP callback endpoint before running `grpc_webhook_consumer`. This example registers the URL and maintains the heartbeat. It uses `http://host.docker.internal:8080/eventmesh/callback` for the bundled Docker Runtime. Set `EVENTMESH_WEBHOOK_URL` to an address reachable from your Runtime for other deployments. Inside a container, `127.0.0.1` points to the container itself. Use a gRPC stream for CloudEvents because Runtime omits CloudEvent attributes in gRPC webhook callbacks.
 
 The example calls `close().await` to unregister confirmed topics by URL and join the heartbeat task. Retry failed removals with another `close()`. If registration was uncertain, `Error::UnconfirmedSubscriptions` lists topics left for explicit cleanup. Check that your application owns the group before calling `unsubscribe` with the original parameters. After an uncertain change, test delivery for every active topic in the group, even if a later heartbeat succeeds. Dropping the handle stops local work only.

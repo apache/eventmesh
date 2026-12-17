@@ -490,7 +490,7 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         fresh.header.seq = Some("fresh".into());
         second.feed(fresh.clone()).await.unwrap();
         second
-            .send(message::ack(Command::ListenResponse, listen))
+            .send(message::echo_response(Command::ListenResponse, listen))
             .await
             .unwrap();
         confirm_request(
@@ -1369,6 +1369,8 @@ async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
             let frame = socket.next().await.unwrap().unwrap();
             assert_eq!(frame.header.cmd, ack);
             assert_eq!(frame.header.seq, push.header.seq);
+            assert!(frame.header.properties.is_empty());
+            assert!(matches!(frame.body, PackageBody::Empty));
             assert_eq!(
                 notifications
                     .try_recv()
@@ -1400,6 +1402,8 @@ async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
         let ack = socket.next().await.unwrap().unwrap();
         assert_eq!(ack.header.cmd, Command::RequestToClientAck);
         assert_eq!(ack.header.seq.as_deref(), Some("request-seq"));
+        assert!(ack.header.properties.is_empty());
+        assert!(matches!(ack.body, PackageBody::Empty));
         assert!(notifications.try_recv().is_err());
         consumer.shutdown();
         consumer.join().await.unwrap();
@@ -1629,7 +1633,7 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
                 assert_eq!(deliveries.try_recv().unwrap(), "active");
                 assert!(deliveries.try_recv().is_err());
                 socket
-                    .feed(message::ack(Command::SubscribeResponse, pending))
+                    .feed(message::echo_response(Command::SubscribeResponse, pending))
                     .await
                     .unwrap();
                 socket.send(next.clone()).await.unwrap();
@@ -2109,7 +2113,7 @@ async fn shutdown_preserves_replay_rejection_while_an_active_handler_finishes() 
         .unwrap();
         second.send(push).await.unwrap();
         started.notified().await;
-        let mut rejection = message::ack(Command::SubscribeResponse, pending);
+        let mut rejection = message::echo_response(Command::SubscribeResponse, pending);
         rejection.header.code = 17;
         second.send(rejection).await.unwrap();
         // The replay owns this lock until it has observed the rejection.

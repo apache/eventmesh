@@ -146,18 +146,17 @@ pub struct Header {
 }
 
 impl Header {
-    /// Create a new header with the given command and a correlation seq.
-    ///
-    /// `seq` is stored as `Some(seq)` — client-originated frames always carry
-    /// a seq so the server can correlate the reply. Server-initiated frames
-    /// with no seq are only ever *received* (built directly on the wire by the
-    /// Java runtime), so there is no need to construct a `None`-seq header here.
+    /// Client-originated requests always carry a correlation sequence.
     pub fn new(cmd: Command, seq: impl Into<String>) -> Self {
+        Self::with_optional_seq(cmd, Some(seq.into()))
+    }
+
+    pub(super) fn with_optional_seq(cmd: Command, seq: Option<String>) -> Self {
         Self {
             cmd,
             code: 0,
             desc: None,
-            seq: Some(seq.into()),
+            seq,
             properties: HashMap::new(),
         }
     }
