@@ -158,8 +158,10 @@ impl GrpcStreamConsumer {
     /// Treat every business delivery as a request, regardless of the
     /// subscription's delivery type.
     ///
-    /// The callback returns one business reply. The SDK restores the current
-    /// request's routing. The Java Runtime does not tag individual gRPC
+    /// The SDK restores the request's routing and fills a missing CloudEvent
+    /// subject. Business properties come from the callback's reply. Missing
+    /// business IDs and TTL follow the normal gRPC send defaults.
+    /// The Java Runtime does not tag individual gRPC
     /// requests, so use [`Self::open_mixed`] if publishers also send notifications.
     /// Stream acceptance and shutdown follow [`Self::open`].
     pub async fn open_requests<H: RequestHandler>(
@@ -175,7 +177,8 @@ impl GrpcStreamConsumer {
     ///
     /// Handle each business delivery once. Return `Ok(Some(reply))` to
     /// send a reply using the current request's routing, or `Ok(None)` to
-    /// finish a notification. An error stops the stream and reaches
+    /// finish a notification. Reply properties follow [`Self::open_requests`].
+    /// An error stops the stream and reaches
     /// [`Self::join`]. Control frames bypass the handler.
     ///
     /// Use a topic or business field agreed with the publisher. The subscription
@@ -684,79 +687,51 @@ async fn handle_one(
     Ok(true)
 }
 
-/// Preserve routing and inheritable attributes in their original protobuf
-/// types. The handler owns the payload and never needs a second copy of it.
+/// Only retain the current route and a fallback topic while the handler
+/// owns the request. Keep the original protobuf attribute types.
 #[derive(Default)]
 pub(crate) struct ReplyMetadata {
     route: Vec<(String, PbCloudEventAttributeValue)>,
-    properties: Vec<(String, PbCloudEventAttributeValue)>,
+    #[cfg(feature = "cloud_events")]
+    subject: Option<PbCloudEventAttributeValue>,
 }
 
 impl From<&PbCloudEvent> for ReplyMetadata {
     fn from(request: &PbCloudEvent) -> Self {
         use crate::common::metadata::{classify, WireAttribute};
-        use crate::common::ProtocolKey;
 
-        let mut metadata = Self::default();
-        let request_schema = codec::schema_key(&request.spec_version);
-        for (key, value) in &request.attributes {
-            let target = match classify(key) {
-                WireAttribute::Transport | WireAttribute::Storage => continue,
-                WireAttribute::ReplyRoute => &mut metadata.route,
-                WireAttribute::Other => {
-                    // A reply has its own sequence, status and schema.
-                    if key == request_schema
-                        || crate::transport::metadata::SEQNUM_FIRST.contains(&key.as_str())
-                        || matches!(
-                            key.as_str(),
-                            ProtocolKey::GRPC_RESPONSE_CODE
-                                | ProtocolKey::GRPC_RESPONSE_MESSAGE
-                                | ProtocolKey::GRPC_RESPONSE_TIME
-                        )
-                    {
-                        continue;
-                    }
-                    &mut metadata.properties
-                }
-            };
-            target.push((key.clone(), value.clone()));
+        Self {
+            route: request
+                .attributes
+                .iter()
+                .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            #[cfg(feature = "cloud_events")]
+            subject: request
+                .attributes
+                .get(crate::common::ProtocolKey::SUBJECT)
+                .cloned(),
         }
-        metadata
     }
 }
 
-/// Build the wire event from a request handler's reply.
-///
-/// The current request owns internal delivery and routing attributes. The
-/// reply owns business attributes and content type; missing business
-/// attributes can be inherited from the request. Client identity and
-/// authentication always come from this consumer's configuration.
+/// Encode the handler's message with the responder's credentials and the
+/// current request's route. Only CloudEvent replies can omit the subject.
 pub(crate) fn build_reply(
     reply: Message,
     metadata: ReplyMetadata,
     config: &GrpcConfig,
     producer_group: &str,
 ) -> Result<PbCloudEvent> {
-    #[cfg(feature = "cloud_events")]
-    let metadata = {
-        let mut metadata = metadata;
-        if let Message::CloudEvent(event) = &reply {
-            // A fresh reply can inherit the topic, but a native request's
-            // business properties must never replace CloudEvent fields.
-            metadata.properties.retain(|(key, _)| {
-                key == crate::common::ProtocolKey::SUBJECT
-                    || !crate::transport::validation::is_cloud_event_field(event, key)
-            });
-        }
-        metadata
-    };
     let mut event = encode_message(reply, config, producer_group)?;
     event.attributes.extend(metadata.route);
-    for (key, value) in metadata.properties {
-        if let std::collections::hash_map::Entry::Vacant(entry) = event.attributes.entry(key) {
-            crate::transport::validate_extension_name(entry.key())?;
-            entry.insert(value);
-        }
+    #[cfg(feature = "cloud_events")]
+    if let Some(subject) = metadata.subject {
+        event
+            .attributes
+            .entry(crate::common::ProtocolKey::SUBJECT.into())
+            .or_insert(subject);
     }
     codec::mark_as_reply(&mut event);
     Ok(event)
@@ -903,6 +878,7 @@ mod tests {
             ("cluster", "request-cluster"),
             ("correlation99id", "request-id"),
             ("reply99to99client", "request-client"),
+            ("msg99type", "stale"),
             ("req0sys", "request-system"),
             ("token", "sender-token"),
             ("passwd", "sender-password"),
@@ -942,6 +918,7 @@ mod tests {
             assert_eq!(reply.attributes.get(key), request.attributes.get(key));
         }
         assert!(!reply.attributes.contains_key("token"));
+        assert!(!reply.attributes.contains_key("msg99type"));
         assert_eq!(
             reply.attributes[ProtocolKey::PASSWD],
             crate::proto_gen::attr_str(config().credentials().password())
@@ -1143,12 +1120,17 @@ mod tests {
             "reply-group",
         )
         .unwrap();
-        assert!(fresh.attributes.contains_key("tenant"));
         assert_eq!(
             fresh.attributes[ProtocolKey::PRODUCERGROUP],
             crate::proto_gen::attr_str("reply-group")
         );
-        for key in ["time", "dataschema", "statuscode", "responsemessage"] {
+        for key in [
+            "tenant",
+            "time",
+            "dataschema",
+            "statuscode",
+            "responsemessage",
+        ] {
             assert!(!fresh.attributes.contains_key(key), "inherited {key}");
         }
         reply.set_extension("statuscode", "approved");
@@ -1180,7 +1162,7 @@ mod tests {
 
     #[cfg(feature = "cloud_events")]
     #[test]
-    fn a_reply_inherits_schemaurl_only_when_it_is_a_business_extension() {
+    fn fresh_reply_inherits_subject_but_neither_schema_nor_same_named_extension() {
         use cloudevents::{EventBuilder, EventBuilderV03, EventBuilderV10};
 
         let request = EventBuilderV03::new()
@@ -1213,10 +1195,7 @@ mod tests {
         request.set_extension("schemaurl", "business");
         let wire = codec::from_cloudevent(request, &config(), "producer").unwrap();
         let result = build_reply(reply.into(), (&wire).into(), &config(), "reply-group").unwrap();
-        assert_eq!(
-            crate::proto_gen::attr_as_str(&result.attributes["schemaurl"]),
-            "business"
-        );
+        assert!(!result.attributes.contains_key("schemaurl"));
     }
 
     #[cfg(feature = "cloud_events")]

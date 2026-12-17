@@ -1541,7 +1541,7 @@ fn request_reply_inherits_routing_properties_without_overwriting_reply() {
 
 #[cfg(feature = "cloud_events")]
 #[test]
-fn cloud_event_reply_inherits_request_extensions() {
+fn cloud_event_reply_inherits_request_route() {
     use cloudevents::{EventBuilder, EventBuilderV10};
 
     let request = EventBuilderV10::new()

@@ -495,7 +495,7 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 | 场景 | Java SDK 源码行为 | Rust 行为与迁移动作 |
 | --- | --- | --- |
 | 转发收到的 CloudEvent | gRPC 只在扩展缺失时补身份/认证，可能沿用原发送方的凭据和路由 | 新发布、广播、请求从副本中过滤已知传输/投递属性，使用目标客户端配置；需要另一身份时配置另一客户端 |
-| 将别处收到的消息作为当前请求回复 | gRPC 先合并请求属性，再用回复属性覆盖；TCP 保留已有回复扩展 | 已知内部路由以当前请求为准，显式回复业务扩展优先；不要靠外来 correlation 信息重定向回复 |
+| 构造业务回复 | gRPC 先复制请求属性再合并回复属性。TCP 发送回调返回的消息 | gRPC 和 TCP 都从当前请求恢复已知路由。业务属性只取自返回的消息，需要回传的字段请显式复制 |
 | gRPC 回复纯文本或二进制 | `SubStreamHandler` 无条件标为 `application/json`，并未转换内容 | 保留声明的内容类型与 payload，按 Runtime 规则选择 protobuf oneof；Rust `Data` variant 可能归一化 |
 | gRPC 原生请求收到 CloudEvent 回复 | 原生 producer 按原生类型读取 | 按回复协议返回 `Message::CloudEvent`，需要 `cloud_events` feature |
 | TCP 请求的 CloudEvent 整数 TTL | 原样发送 JSON 数字，Runtime 上行路径要求字符串 | 仅在请求副本中改成十进制字符串，无法解析的 TTL 在本地报错 |
@@ -505,7 +505,10 @@ Java 心跳只在通道已失活时触发重连。Rust 收到匹配序号的心�
 原生消息的 `DeliveryContext` 只读，生产者开启新操作时忽略它。不要把它复制到业务 properties；
 回复路由由 SDK 从当前请求恢复，ACK 仍关联原接收帧。保留键按确切名称分类，不是按前缀过滤，
 例如业务属性 `requestid` 不会因为以 `req` 开头而被删除。
+业务消息里的 `url`、`clienttype` 和 `consumergroup` 可按普通属性读写，不改变订阅或心跳设置。
+HTTP Runtime 会把命令头 `code` 和 `version` 写进事件，这两个键在三种协议上都保留。
 RocketMQ 的 `UNIQ_KEY` 在传输中映射为 `uniq99key`。该键只用于检查原始投递，转发和回复会去掉它。
+RocketMQ 的 `msg99type`、`arrive99time` 和 `push99reply99time` 也只属于原投递。请勿用 `msg99type` 指定 TCP 的 `msgtype`。
 如有同名自定义字段，请在发送前改名。其他键如 `keys`、`tag`、`tags`、`uniq99key2` 仍作为业务属性保留。
 
 **迁移前检查 RocketMQ 控制字段。** Java 原生 gRPC、TCP 及三种协议的 CloudEvent 构包均可带出
@@ -535,9 +538,11 @@ Java gRPC 的 CloudEvent 时间戳扩展在 Rust 中以 RFC 3339 字符串保留
 新发送会去掉空白的流水号别名，避免有效 ID 旁边的空 `seqnum` 或 `bizseqno` 导致 Runtime 拒绝整条消息。
 Java HTTP CloudEvent 生产者会重新生成 `bizseqno` 和 `uniqueid`，Java gRPC CloudEvent 生产者只补缺失的
 `seqnum` 和 `uniqueid`。混部时请在收件端核对实际 ID。发送方已经覆盖的值无法在下游还原。
-CloudEvent 的 `id`、source、type、time、data 仍由应用拥有，已有 EventMesh 业务 ID 和 TTL 保留，
-传输层补齐缺少的必要字段。回复的显式业务扩展优先，缺少的可从请求继承；
-新回复不会自动继承请求的全部标准 CloudEvent 属性。直接返回当前请求作为 echo reply 仍可使用。
+CloudEvent 的 `id`、`source`、`type`、`time` 和 `data` 由应用设置。
+如果 Java gRPC 调用方依赖回复自动带回 `tenant`，迁移时请在新回复中显式设置该扩展。
+直接返回收到的请求会保留业务扩展，handler 删除的扩展不会被补回。
+gRPC 和 TCP 回复都可以省略 `subject`，由 SDK 填入请求主题。TCP 从请求补齐缺失的业务流水号、唯一 ID 和 TTL。
+gRPC 为缺失的业务 ID 生成新值，TTL 默认 4000 毫秒。
 对 CloudEvent 的 `subject`、`data` 等字段请使用标准 setter。使用同名扩展时，Rust 会在发送前返回 `Error::InvalidMessage`。
 gRPC 支持 0.3 和 1.0。请求的 `ttl` 扩展只接受 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。
 

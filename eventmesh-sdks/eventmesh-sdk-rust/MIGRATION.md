@@ -143,7 +143,9 @@ HTTP 客户端拒绝 `127.1` 等会被 URL 解析器转换成其他写法的数�
 
 升级前核对 Runtime 的 `eventMesh.server.session.expiredInMills`（默认 60000 毫秒）。
 如果会话过期时间不超过 30 秒，须显式缩短心跳周期。周期须大于零，并为网络和调度延迟留出余量。例如过期时间为 25 秒时，
-可在连接前设置 `config.with_heartbeat_interval(Duration::from_secs(10))`。周期短于 10 秒时，首次心跳也会提前到一个周期后。
+配置和订阅的 `with_*` 方法消耗原值。请链式调用或接收返回值，忽略结果会触发 `unused_must_use` 警告。
+例如连接前用 `let config = config.with_heartbeat_interval(Duration::from_secs(10));` 设置心跳周期。周期短于 10 秒时，首次心跳也会提前到一个周期后。
+通过 `config.identity()` 读取 `env()`、`idc()`、`system()`、`process_id()` 和 `ip()`。凭据内容保持私有。
 
 如果部署依赖旧环境、系统、分组或密码，迁移时显式填入原值。`with_credentials` 会替换整个认证对象，
 不会补上默认的用户名和密码。Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空。
@@ -287,10 +289,13 @@ Java TCP 的 `msgtype` 允许显式设置，例如 `.with_property("msgtype", "p
 转发和回复都会移除这类字段。需要持久保留的业务标识请使用独立业务键。
 RocketMQ 的 `uniq99key` 改用 `delivery_context().and_then(|ctx| ctx.attribute("uniq99key"))` 读取，转发时不继承。
 业务 `unique_id()` 与此键相互独立。`keys`、`tags`、`requestid` 和 `uniq99key2` 等仍保留。
+业务消息中的 `url`、`clienttype`、`consumergroup` 按普通属性处理。HTTP Runtime 会将命令头写入事件，`code` 和 `version` 仍是保留键。
 完整保留名称分类见 [common/metadata.rs](src/common/metadata.rs)。
 
 本地构造的消息没有 `DeliveryContext`。重新发布收到的原生消息时，SDK 忽略该上下文，
-使用目标客户端身份和认证重建协议属性；回复则自动使用当前请求的路由，不必把收到的属性复制进回复。
+使用目标客户端身份和认证重建协议属性。gRPC 和 TCP 回复自动使用当前请求的路由。
+业务属性以 handler 返回的消息为准。新建回复时，按需显式复制 `requestid` 等关联字段。
+直接返回请求会保留其业务属性，已用 `remove_prop` 删除的键不会被补回。
 
 原生消息 TTL 的单位是毫秒。接收时保留能解析为 `i64` 的数值。新发布、广播和请求显式设置 TTL 时必须为正数。
 只有 gRPC 请求应答要求它不超过 `i32::MAX`。未设置时，gRPC/HTTP 使用 4000 ms，TCP 交由 Runtime 决定。
@@ -572,7 +577,8 @@ gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 re
 `subject` 提供目标 topic。SDK 按接收帧解析 CloudEvent 标准属性、业务扩展和数据类型。
 经过 RocketMQ 后，整数和布尔扩展可能变成字符串。请按业务约定解析，迁移时验证真实存储链路。
 新发布会从发送副本过滤已知传输和投递扩展，包括 RocketMQ 的 `retry99topic`、`origin99message99id`、`reconsume99time` 等重试信息，以及 `store99time`、`leave99time`。身份和认证来自目标客户端。
-回复的已知路由属性来自当前请求，业务扩展和内容类型由回复保留。
+回复的已知路由属性来自当前请求，业务扩展和内容类型由回复决定。请求中独有的业务扩展不会自动加入新回复。
+gRPC 和 TCP 都可从请求补齐缺失的 `subject`。TCP 还会补齐缺失的业务流水号、唯一 ID 和 TTL。gRPC 为缺失的 ID 生成新值，TTL 默认 4000 毫秒。
 新建 gRPC 回复时请显式设置属于回复的 `statuscode`、`responsemessage`、`time` 和 `dataschema`。
 带投递 ID 和 `submessagetype=subscription_reply` 的一元业务回复允许携带业务状态码。
 Java 把纯文本回复标成 `application/json` 时，这类回复的非 JSON 文本保留为 `Data::String`，标签仍为收到的值。

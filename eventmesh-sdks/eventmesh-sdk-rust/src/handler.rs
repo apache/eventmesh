@@ -54,9 +54,13 @@ where
 
 /// Answer one request with a business message.
 ///
-/// The SDK restores routing from the current request. Return a fresh reply
-/// or echo the request. An error stops the gRPC stream or fails the TCP
-/// delivery without an ACK. Redelivery depends on Runtime and storage.
+/// The SDK restores routing from the current request. Business properties
+/// come from the returned message. Copy selected properties into a fresh
+/// reply or return the request to echo it. Removed properties stay removed.
+/// A CloudEvent reply can omit its subject to use the request topic.
+///
+/// An error stops the gRPC stream or fails the TCP delivery without an ACK.
+/// Redelivery depends on Runtime and storage.
 ///
 /// ```
 /// use eventmesh::{EventMeshMessage, Message, RequestHandler};
@@ -64,7 +68,11 @@ where
 /// impl RequestHandler for Ping {
 ///     async fn handle_request(&self, message: Message) -> eventmesh::Result<Message> {
 ///         let request = message.into_event_mesh()?;
-///         Ok(EventMeshMessage::new(request.topic(), "pong")?.into())
+///         let mut reply = EventMeshMessage::new(request.topic(), "pong")?;
+///         if let Some(id) = request.get_prop("requestid") {
+///             reply.set_prop("requestid", id)?;
+///         }
+///         Ok(reply.into())
 ///     }
 /// }
 /// ```

@@ -48,6 +48,8 @@ async fn http_publish_single() {
                 .with_biz_seq_no(" ")
                 .with_unique_id("business-id")
                 .with_property("tenant", "sales")
+                .unwrap()
+                .with_property("url", "/orders")
                 .unwrap(),
         )
         .await
@@ -60,6 +62,7 @@ async fn http_publish_single() {
         .is_some_and(|id| !id.trim().is_empty()));
     assert_eq!(delivery.unique_id(), Some("business-id"));
     assert_eq!(delivery.get_prop("tenant"), Some("sales"));
+    assert_eq!(delivery.get_prop("url"), Some("/orders"));
     assert_eq!(delivery.get_prop("uniq99key"), None);
     // Runtime 1.12 forwards only extensions for native callbacks. A Runtime
     // that includes the standard media type must preserve its value.

@@ -89,7 +89,7 @@ impl DeliveryContext {
             ProtocolKey::PROTOCOL_DESC => {
                 self.protocol_description.get_or_insert(value);
             }
-            _ if !is_sensitive(key) && classify(key) != WireAttribute::Other => {
+            _ if !is_sensitive(key) && classify(key) != WireAttribute::Message => {
                 self.attributes.entry(key.to_string()).or_insert(value);
             }
             _ => {}
@@ -216,7 +216,7 @@ pub(crate) fn outbound_cloud_event(
         let remove = match classify(key) {
             WireAttribute::Transport | WireAttribute::Storage => true,
             WireAttribute::ReplyRoute => !keep_route(key),
-            WireAttribute::Other => is_blank_sequence(key, value),
+            WireAttribute::Message => is_blank_sequence(key, value),
         };
         if remove {
             discarded.push(key.to_owned());

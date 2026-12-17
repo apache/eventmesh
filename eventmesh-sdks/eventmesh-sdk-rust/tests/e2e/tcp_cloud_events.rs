@@ -119,6 +119,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
     let consumer = tcp_client()
         .request_consumer(consumer_group(), |message: Message| async move {
             if let Message::CloudEvent(event) = &message {
+                assert_eq!(event.extension("clienttype").unwrap().to_string(), "mobile");
                 if event.id() == "fresh-reply" {
                     // A fresh reply has no subject. The encoder must recover
                     // it from this request for Runtime to accept the reply.
@@ -163,6 +164,7 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
             )
             .extension("ttl", ttl)
             .extension("seqnum", "request-seq")
+            .extension("clienttype", "mobile")
             .build()
             .expect("valid CloudEvent");
         let reply = producer
@@ -180,7 +182,9 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
                 "reply-seq"
             );
             assert!(reply.extension("seqnum").is_none());
+            assert!(reply.extension("clienttype").is_none());
         } else {
+            assert_eq!(reply.extension("clienttype").unwrap().to_string(), "mobile");
             assert_eq!(
                 reply.extension("seqnum").unwrap().to_string(),
                 "request-seq"

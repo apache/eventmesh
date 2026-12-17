@@ -18,13 +18,13 @@
 //! E2e: TCP synchronous request/reply through the v2 facade.
 
 use eventmesh::{
-    message::{EventMeshMessage, Message},
+    message::EventMeshMessage,
     subscription::{DeliveryType, Subscription},
 };
 
 use crate::harness::{
-    consumer_group, ensure_topic, let_tcp_subscription_settle, serialize_tcp_e2e, tcp_client,
-    tcp_producer, unique_topic, wait_for_tcp_session_count, CollectingListener, ReplyingListener,
+    consumer_group, ensure_topic, let_tcp_subscription_settle, reply_to_ping, serialize_tcp_e2e,
+    tcp_client, tcp_producer, unique_topic, wait_for_tcp_session_count, CollectingListener,
 };
 use crate::require_runtime;
 
@@ -63,12 +63,7 @@ async fn tcp_request_reply_roundtrip() {
     }
 
     let consumer = tcp_client()
-        .request_consumer(
-            group,
-            ReplyingListener {
-                reply_content: "pong".into(),
-            },
-        )
+        .request_consumer(group, reply_to_ping)
         .await
         .expect("open TCP request/reply consumer");
     consumer
@@ -84,7 +79,11 @@ async fn tcp_request_reply_roundtrip() {
     let request = EventMeshMessage::new(&topic, "ping")
         .unwrap()
         .with_biz_seq_no(" ")
-        .with_unique_id("");
+        .with_unique_id("")
+        .with_property("tenant", "alpha")
+        .unwrap()
+        .with_property("url", "/ping")
+        .unwrap();
     let reply = producer
         .request_reply(request)
         .await
@@ -94,9 +93,8 @@ async fn tcp_request_reply_roundtrip() {
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 
-    match reply {
-        Message::EventMesh(message) => assert_eq!(message.content(), "pong"),
-        #[cfg(feature = "cloud_events")]
-        other => panic!("expected native reply, got {other:?}"),
-    }
+    let reply = reply.into_event_mesh().unwrap();
+    assert_eq!(reply.content(), "pong");
+    assert_eq!(reply.get_prop("tenant"), None);
+    assert_eq!(reply.get_prop("url"), Some("/pong"));
 }

@@ -157,6 +157,7 @@ impl EndpointSet {
 
 /// Authentication material supplied to EventMesh.
 #[derive(Clone, Default, PartialEq, Eq)]
+#[must_use]
 pub struct Credentials {
     username: Option<String>,
     password: Option<String>,
@@ -217,7 +218,29 @@ impl std::fmt::Debug for Credentials {
 }
 
 /// Runtime identity attached to EventMesh requests.
+///
+/// Inspect the identity through the client configuration before connecting.
+///
+/// ```
+/// use eventmesh::config::{Endpoint, GrpcConfig, Identity};
+///
+/// let identity = Identity::default()
+///     .with_env("prod")
+///     .with_idc("east")
+///     .with_system("orders")
+///     .with_process_id("0042")
+///     .with_ip("192.0.2.1");
+/// let config = GrpcConfig::new(Endpoint::new("localhost", 10_205)?).with_identity(identity);
+/// let identity = config.identity();
+/// assert_eq!(identity.env(), "prod");
+/// assert_eq!(identity.idc(), "east");
+/// assert_eq!(identity.system(), "orders");
+/// assert_eq!(identity.process_id(), "0042");
+/// assert_eq!(identity.ip(), "192.0.2.1");
+/// # Ok::<(), eventmesh::Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct Identity {
     env: String,
     idc: String,
@@ -277,28 +300,28 @@ impl Identity {
         self
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn env(&self) -> &str {
+    /// Return the EventMesh environment label.
+    pub fn env(&self) -> &str {
         &self.env
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn idc(&self) -> &str {
+    /// Return the data-centre label.
+    pub fn idc(&self) -> &str {
         &self.idc
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn system(&self) -> &str {
+    /// Return the calling system or application name.
+    pub fn system(&self) -> &str {
         &self.system
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn process_id(&self) -> &str {
+    /// Return the configured process identifier, including any leading zeros.
+    pub fn process_id(&self) -> &str {
         &self.process_id
     }
 
-    #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
-    pub(crate) fn ip(&self) -> &str {
+    /// Return the client IP advertised to EventMesh.
+    pub fn ip(&self) -> &str {
         &self.ip
     }
 
@@ -318,6 +341,7 @@ impl Identity {
 /// Unlike HTTP webhook delivery and the serial TCP receive loop, gRPC stream
 /// delivery supports an explicit bound on concurrently running handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct GrpcConsumerOptions {
     group: String,
     reply_producer_group: String,
@@ -412,6 +436,7 @@ pub enum LoadBalance {
 
 /// gRPC client configuration.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct GrpcConfig {
     endpoint: Endpoint,
     request_timeout: Duration,
@@ -509,6 +534,7 @@ impl GrpcConfig {
 
 /// HTTP client configuration.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct HttpConfig {
     endpoints: EndpointSet,
     load_balance: LoadBalance,
@@ -617,6 +643,7 @@ impl HttpConfig {
 
 /// TCP reconnect settings.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct ReconnectPolicy {
     max_retries: usize,
     initial_backoff: Duration,
@@ -692,6 +719,7 @@ impl ReconnectPolicy {
 
 /// TCP client configuration.
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct TcpConfig {
     endpoint: Endpoint,
     request_timeout: Duration,

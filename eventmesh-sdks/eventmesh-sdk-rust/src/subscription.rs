@@ -26,6 +26,7 @@ use crate::error::{Error, Result};
 
 /// A requested subscription.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[must_use]
 pub struct Subscription {
     /// The topic to receive.
     pub topic: String,

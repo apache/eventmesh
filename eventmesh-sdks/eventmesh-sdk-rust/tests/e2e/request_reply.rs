@@ -29,7 +29,7 @@ use eventmesh::{
 
 use crate::harness::{
     ensure_topic, grpc_channel, grpc_consumer_options, grpc_producer, let_stream_settle,
-    producer_group, unique_topic, ReplyingListener,
+    producer_group, reply_to_ping, unique_topic,
 };
 use crate::require_runtime;
 
@@ -96,9 +96,7 @@ async fn request_reply_roundtrip() {
         grpc_channel().await,
         grpc_consumer_options(),
         [Subscription::new(&topic)],
-        ReplyingListener {
-            reply_content: "pong".into(),
-        },
+        reply_to_ping,
     )
     .await
     .expect("open request/reply consumer");
@@ -106,14 +104,21 @@ async fn request_reply_roundtrip() {
 
     let reply = grpc_producer()
         .await
-        .request_reply(EventMeshMessage::new(&topic, "ping").unwrap())
+        .request_reply(
+            EventMeshMessage::new(&topic, "ping")
+                .unwrap()
+                .with_property("tenant", "alpha")
+                .unwrap()
+                .with_property("url", "/ping")
+                .unwrap(),
+        )
         .await
-        .expect("gRPC request/reply");
-    match reply {
-        Message::EventMesh(message) => assert_eq!(message.content(), "pong"),
-        #[cfg(feature = "cloud_events")]
-        other => panic!("expected native reply, got {other:?}"),
-    }
+        .expect("gRPC request/reply")
+        .into_event_mesh()
+        .unwrap();
+    assert_eq!(reply.content(), "pong");
+    assert_eq!(reply.get_prop("tenant"), None);
+    assert_eq!(reply.get_prop("url"), Some("/pong"));
     consumer.shutdown();
     consumer.join().await.expect("join gRPC consumer");
 }
@@ -209,6 +214,10 @@ async fn cloud_event_business_status_survives_request_reply() {
             };
             assert_eq!(request.extension("statuscode").unwrap().to_string(), "202");
             assert_eq!(
+                request.extension("clienttype").unwrap().to_string(),
+                "mobile"
+            );
+            assert_eq!(
                 request.extension("bizseqno").unwrap().to_string(),
                 "request-seq"
             );
@@ -235,6 +244,7 @@ async fn cloud_event_business_status_survives_request_reply() {
         .subject(&topic)
         .data("text/plain", "ping")
         .extension("statuscode", "202")
+        .extension("clienttype", "mobile")
         .extension("bizseqno", "request-seq")
         .extension("responsemessage", "processing")
         .build()
@@ -250,6 +260,7 @@ async fn cloud_event_business_status_survives_request_reply() {
     assert_eq!(reply.extension("seqnum").unwrap().to_string(), "reply-seq");
     assert!(reply.extension("bizseqno").is_none());
     assert!(reply.extension("responsemessage").is_none());
+    assert!(reply.extension("clienttype").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

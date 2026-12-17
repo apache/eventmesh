@@ -75,6 +75,8 @@ async fn http_publish_cloud_event() {
         .id("http-ce-e2e-1")
         .source("https://eventmesh.apache.org/rust-sdk")
         .ty("com.example.rust.http")
+        .extension("clienttype", "mobile")
+        .extension("consumergroup", "customers")
         .subject(&topic)
         .data(
             "application/json",
@@ -135,6 +137,14 @@ async fn http_publish_cloud_event() {
         assert_eq!(received.subject(), Some(topic.as_str()));
         assert_eq!(received.specversion(), version);
         assert_eq!(received.datacontenttype(), Some(content_type.as_str()));
+        assert_eq!(
+            received.extension("clienttype").unwrap().to_string(),
+            "mobile"
+        );
+        assert_eq!(
+            received.extension("consumergroup").unwrap().to_string(),
+            "customers"
+        );
         assert_eq!(
             received.extension("protocolversion").unwrap().to_string(),
             version.as_str()

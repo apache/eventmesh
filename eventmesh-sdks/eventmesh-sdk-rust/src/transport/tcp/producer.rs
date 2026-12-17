@@ -141,6 +141,10 @@ impl TcpProducer {
     /// Java Runtime requests. A boolean or a string that cannot be parsed
     /// as an `i64` millisecond count returns [`Error::InvalidMessage`].
     ///
+    /// The driver attempts to acknowledge a matched response before handing
+    /// it to the caller. An ACK write failure closes that socket. The caller
+    /// can still receive the response within its original deadline.
+    ///
     /// A reply with an absent or unknown `protocoltype` returns [`Error::Protocol`].
     /// Receiving a CloudEvent without `cloud_events` returns [`Error::Unsupported`].
     /// [`Error::Codec`] retains the original JSON error. An unexpected body or

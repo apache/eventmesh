@@ -25,14 +25,16 @@ use super::codec::EncodedFrame;
 use super::connection::{DeliveryFailure, InboundPackage, TcpConnection};
 use super::frame::Command;
 use super::message;
+#[cfg(feature = "cloud_events")]
+use crate::common::metadata::{classify, WireAttribute};
 use crate::error::{Error, Result};
 use crate::handler::{check_handler, Handlers};
 use crate::message::Message;
 use crate::transport::metadata::SEQNUM_FIRST;
 use crate::{DeliveryType, NotificationHandler, RequestHandler};
 
-/// Retain the request route while the handler owns the message. The payload
-/// can be several MiB and is never needed to construct a reply.
+/// TCP also defaults missing reply IDs and TTL from the request. Keep only
+/// these fields, the route and a fallback topic while the handler runs.
 pub(crate) enum RequestMetadata {
     Native {
         #[cfg(feature = "cloud_events")]
@@ -62,6 +64,11 @@ impl From<&Message> for RequestMetadata {
                     subject: event.subject().map(str::to_owned),
                     extensions: event
                         .iter_extensions()
+                        .filter(|(key, _)| {
+                            classify(key) == WireAttribute::ReplyRoute
+                                || SEQNUM_FIRST.contains(key)
+                                || matches!(*key, "ttl" | "uniqueid")
+                        })
                         .map(|(key, value)| (key.to_owned(), value.clone()))
                         .collect(),
                 }
@@ -74,10 +81,6 @@ pub(crate) fn inherit_request_metadata(
     reply: &mut Message,
     request: RequestMetadata,
 ) -> Result<()> {
-    use crate::common::metadata::is_reserved_property;
-    #[cfg(feature = "cloud_events")]
-    use crate::common::metadata::{classify, WireAttribute};
-
     match reply {
         Message::EventMesh(reply) => {
             let mut attributes = match request {
@@ -89,17 +92,13 @@ pub(crate) fn inherit_request_metadata(
                     .collect(),
             };
             crate::transport::metadata::apply_native_fields(reply, &mut attributes, SEQNUM_FIRST)?;
-            reply.delivery_context =
-                Some(Box::new(crate::DeliveryContext::take_from(&mut attributes)));
-            for (key, value) in attributes {
-                if !is_reserved_property(&key) {
-                    reply.props.entry(key).or_insert(value);
-                }
-            }
+            reply.delivery_context = Some(Box::new(crate::DeliveryContext {
+                attributes,
+                ..Default::default()
+            }));
         }
         #[cfg(feature = "cloud_events")]
         Message::CloudEvent(reply) => {
-            use crate::transport::validation::is_cloud_event_field;
             use cloudevents::{AttributesReader, AttributesWriter};
 
             // Java needs a topic before it can apply the broker reply route.
@@ -115,7 +114,7 @@ pub(crate) fn inherit_request_metadata(
             // foreign delivery routing, including keys absent on this request.
             let stale: Vec<_> = reply
                 .iter_extensions()
-                .filter(|(key, _)| classify(key) != WireAttribute::Other)
+                .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
                 .map(|(key, _)| key.to_owned())
                 .collect();
             for key in stale {
@@ -126,18 +125,13 @@ pub(crate) fn inherit_request_metadata(
             let has_sequence =
                 crate::transport::metadata::cloud_event_sequence(reply, SEQNUM_FIRST).is_some();
             let mut inherit = |key: String, value: cloudevents::event::ExtensionValue| {
-                if is_cloud_event_field(reply, &key) {
-                    return;
-                }
-                match classify(&key) {
-                    WireAttribute::Transport | WireAttribute::Storage => {}
-                    WireAttribute::Other if SEQNUM_FIRST.contains(&key.as_str()) => {
-                        if !has_sequence {
-                            reply.set_extension(&key, value);
-                        }
-                    }
-                    WireAttribute::Other if reply.extension(&key).is_some() => {}
-                    _ => reply.set_extension(&key, value),
+                let missing = if SEQNUM_FIRST.contains(&key.as_str()) {
+                    !has_sequence
+                } else {
+                    reply.extension(&key).is_none()
+                };
+                if missing {
+                    reply.set_extension(&key, value);
                 }
             };
             match request {
@@ -160,7 +154,7 @@ pub(crate) fn inherit_request_metadata(
 fn native_reply_attributes(
     request: &crate::EventMeshMessage,
 ) -> std::collections::HashMap<String, String> {
-    let mut attributes = request.props.clone();
+    let mut attributes = std::collections::HashMap::new();
     if let Some(ttl) = request.ttl {
         attributes.insert("ttl".into(), ttl.to_string());
     }
@@ -301,7 +295,7 @@ mod tests {
             serde_json::json!({
                 "topic": "requests", "body": "request",
                 "properties": {"ttl": "5000", "cluster": "current", "custom": "request",
-                    "seqnum": "request-seq", "msgtype": "persistent",
+                    "seqnum": "request-seq", "msgtype": "persistent", "tenant": "alpha",
                     "data": "original request property", "data_base64": "conflict"}
             })
             .to_string(),
@@ -329,6 +323,7 @@ mod tests {
         assert_eq!(reply.data(), event.data());
         assert!(reply.extension("data").is_none());
         assert!(reply.extension("data_base64").is_none());
+        assert!(reply.extension("tenant").is_none());
         assert!(matches!(reply.data(), Some(Data::Binary(bytes)) if bytes == &[0, 255, 128]));
         assert_eq!(reply.id(), event.id());
         assert_eq!(reply.source(), event.source());
@@ -360,6 +355,7 @@ mod tests {
             .extension("seqnum", "sequence")
             .extension("bizseqno", "conflicting-alias")
             .extension("msgtype", "persistent")
+            .extension("tenant", "alpha")
             .extension("custom", "request")
             .build()
             .unwrap();
@@ -384,6 +380,7 @@ mod tests {
         assert_eq!(reply.ttl_millis(), Some(5000));
         assert_eq!(reply.biz_seq_no(), Some("sequence"));
         assert_eq!(reply.get_prop("custom"), Some("reply"));
+        assert_eq!(reply.get_prop("tenant"), None);
         assert_eq!(
             reply.delivery_context().unwrap().attribute("cluster"),
             Some("current")

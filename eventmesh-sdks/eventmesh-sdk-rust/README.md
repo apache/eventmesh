@@ -163,7 +163,7 @@ TCP prepares the entire reply and ACK before writing either frame. A zero-byte n
 
 TCP `request_reply()` reports decoding errors directly. `Error::Protocol` indicates a missing or unsupported `protocoltype`. A CloudEvent received without the `cloud_events` feature yields `Error::Unsupported`. `Error::Codec` retains the JSON deserializer error. An unexpected body or an invalid native field such as `ttl` yields `Error::InvalidMessage`.
 
-A matched reply is acknowledged before body decoding. For consumer and publisher pushes, a decoding failure skips both the handler and the ACK and triggers session recovery. If reconnect is disabled or attempts run out, `join()` returns the original decoding error. Successful recovery clears it. A corrupt frame header remains a connection failure.
+The driver attempts to acknowledge a matched reply before body decoding. An ACK write failure closes that socket. The caller can still receive the reply within its original deadline. For consumer and publisher pushes, a decoding failure skips both the handler and the ACK and triggers session recovery. If reconnect is disabled or attempts run out, `join()` returns the original decoding error. Successful recovery clears it. A corrupt frame header remains a connection failure.
 
 Rust sends header-only TCP delivery ACKs (`*_TO_CLIENT_ACK`) with the ACK command and original `seq`. Java SDK 1.12 echoes the delivery body. Runtime 1.12 accepts both forms. Custom proxies should correlate by session, command and sequence. Business replies (`RESPONSE_TO_SERVER`) still carry the reply payload.
 
@@ -266,7 +266,21 @@ When sending CloudEvents, follow these rules across transports.
 - Use signed 32-bit integers for numeric extensions. Encode wider business IDs explicitly as decimal strings. The SDK checks the final wire extensions after transport filtering and operation-specific TTL conversion.
 - A gRPC publish prefers a nonblank `seqnum` and HTTP prefers `bizseqno`. Each falls back to the other spelling before generating a value. If both are present, align them before forwarding. Set a stable `uniqueid` separately for deduplication.
 
-`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Use `EventMeshMessage::new(topic, content)?` with a nonblank topic. Chain `with_ttl_millis` and `with_data_content_type` to set the optional TTL and media type. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace. Handler replies have separate encoding rules. CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. New outbound operations filter known transport/delivery metadata from a copy and use destination credentials and identity. Replies restore routing from the current request, preserving the reply's business extensions, content type, and payload. gRPC selects the protobuf data field from the declared content type, as the Java Runtime requires; the Rust `Data` variant may be normalized on receive.
+`EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Use `EventMeshMessage::new(topic, content)?` with a nonblank topic. Chain `with_ttl_millis` and `with_data_content_type` to set the optional TTL and media type. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace.
+
+CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. gRPC selects the protobuf data field from the declared content type, so the Rust `Data` variant may be normalized on receive.
+
+#### Which properties travel with a message?
+
+The SDK recognizes [exact reserved names](src/common/metadata.rs). Other extensions belong to the application. For example, `url`, `clienttype` and `consumergroup` are ordinary properties on business messages. Setting them does not change subscriptions or heartbeat settings. The HTTP Runtime copies `code` and `version` from command headers into events, so both names stay reserved across transports.
+
+| Operation | Business properties and CloudEvent extensions | Routing |
+| --- | --- | --- |
+| Publish or forward | Keep the properties on the supplied message | Drop the old route and use the destination client |
+| Return a new gRPC or TCP reply | Include only properties set on the reply | Restore the current request's route |
+| Return the received message | Keep its properties, including edits. Removed keys stay absent | Restore the current request's route |
+
+For example, to return `requestid` without disclosing `tenant`, create a fresh reply and copy only `requestid`. A CloudEvent reply can omit `subject` to use the request topic. TCP uses the request's sequence, unique ID and TTL as defaults. gRPC generates missing IDs and defaults a missing TTL to 4000 ms. Both protocols use the reply's payload and content type.
 
 For native messages, `biz_seq_no()` returns the first nonblank sequence. gRPC and TCP check `seqnum` before `bizseqno`. HTTP callbacks check the form's `bizseqno`, then `extFields.bizseqno`, then `extFields.seqnum`. The TCP frame sequence is independent. On send, gRPC and HTTP generate missing or blank business sequences and unique IDs separately. TCP omits missing or blank native IDs from the frame header and body. A reply that supplies its own sequence does not inherit the other spelling from the request.
 
@@ -313,6 +327,8 @@ fn main() -> eventmesh::Result<()> {
 For upgrades from 1.9, drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Choose `open`, `open_requests` or `open_mixed` for the gRPC consumer before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
 
 ## Configuration and errors
+
+Chain `with_*` calls or save their return values. Configuration and subscription builders consume their input and warn on unused results. Inspect the configured identity through `config.identity()` and its `env()`, `idc()`, `system()`, `process_id()` and `ip()` accessors. Credential values remain private.
 
 When overriding `Identity::with_process_id`, use a nonempty string of ASCII digits for HTTP and gRPC. Leading zeros are preserved. TCP requires a signed 32-bit integer.
 

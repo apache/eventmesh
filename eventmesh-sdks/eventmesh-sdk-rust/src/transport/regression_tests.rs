@@ -295,6 +295,38 @@ fn text_cloud_event_reply_preserves_decodable_content_type() {
 }
 
 #[test]
+fn native_replies_do_not_restore_removed_properties() {
+    use super::tcp::{delivery::inherit_request_metadata, message};
+    use crate::EventMeshMessage;
+
+    let request = EventMeshMessage::new("orders", "ping")
+        .unwrap()
+        .with_property("tenant", "alpha")
+        .unwrap()
+        .with_property("requestid", "keep")
+        .unwrap();
+    let grpc = codec::from_event_mesh_message(request.clone(), &config(), "group").unwrap();
+    let mut edited = request.clone();
+    assert_eq!(edited.remove_prop("tenant").as_deref(), Some("alpha"));
+    let grpc_reply =
+        build_reply(edited.clone().into(), (&grpc).into(), &config(), "group").unwrap();
+    let mut tcp_reply = Message::from(edited);
+    inherit_request_metadata(&mut tcp_reply, (&Message::from(request)).into()).unwrap();
+    let tcp = message::build_message_package(
+        tcp_reply.into_event_mesh().unwrap(),
+        Command::ResponseToServer,
+    )
+    .unwrap();
+    for reply in [
+        codec::to_event_mesh_message(grpc_reply).unwrap(),
+        message::parse_message(&tcp.body).unwrap(),
+    ] {
+        assert_eq!(reply.get_prop("tenant"), None);
+        assert_eq!(reply.get_prop("requestid"), Some("keep"));
+    }
+}
+
+#[test]
 fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
     use cloudevents::{AttributesReader, Data};
     for (content_type, data) in [
@@ -345,10 +377,7 @@ fn grpc_reply_keeps_json_and_binary_payloads_and_business_attributes() {
             decoded.extension("tenant").unwrap().to_string(),
             "reply-tenant"
         );
-        assert_eq!(
-            decoded.extension("requestid").unwrap().to_string(),
-            "business-id"
-        );
+        assert!(decoded.extension("requestid").is_none());
     }
 }
 
@@ -363,6 +392,10 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
     current.set_extension("uniq99key", "request-id");
     current.set_extension("delay", "2");
     current.set_extension("tenant", "request-tenant");
+    current.set_extension("requestid", "request-only");
+    current.set_extension("submessagetype", "subscription_reply");
+    current.set_extension("msg99type", "old");
+    current.set_extension("statuscode", "202");
     let reply = EventBuilderV10::new()
         .id("reply")
         .source("urn:reply")
@@ -402,6 +435,10 @@ fn tcp_cloud_event_reply_overrides_only_current_delivery_route() {
         "current-client"
     );
     assert!(decoded.extension("username").is_none());
+    assert!(decoded.extension("requestid").is_none());
+    assert!(decoded.extension("submessagetype").is_none());
+    assert!(decoded.extension("msg99type").is_none());
+    assert!(decoded.extension("statuscode").is_none());
     assert!(decoded.extension("queueid").is_none());
     assert!(decoded.extension("queueoffset").is_none());
     assert!(decoded.extension("uniq99key").is_none());
@@ -494,6 +531,9 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         .extension("tags", "business-tags")
         .extension("uniq99key2", "custom")
         .extension("tenant", "store-a")
+        .extension("url", "https://example.org/orders")
+        .extension("clienttype", "mobile")
+        .extension("consumergroup", "customers")
         .extension("requestid", "business-request")
         .build()
         .unwrap();
@@ -536,7 +576,15 @@ fn new_cloud_event_operation_filters_reserved_metadata_without_mutating_input() 
         ] {
             assert!(outbound.extension(key).is_none(), "{key}");
         }
-        for key in ["keys", "tags", "uniq99key2", "waitms"] {
+        for key in [
+            "keys",
+            "tags",
+            "uniq99key2",
+            "waitms",
+            "url",
+            "clienttype",
+            "consumergroup",
+        ] {
             assert_eq!(outbound.extension(key), event.extension(key));
         }
         assert_ne!(

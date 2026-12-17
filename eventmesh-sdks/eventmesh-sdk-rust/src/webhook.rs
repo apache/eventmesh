@@ -29,6 +29,7 @@ const DEFAULT_WEBHOOK_PATH: &str = "/eventmesh/callback";
 /// Network settings for an SDK-managed HTTP webhook consumer.
 #[cfg(feature = "http-server")]
 #[derive(Debug, Clone)]
+#[must_use]
 pub struct WebhookOptions {
     bind_addr: std::net::SocketAddr,
     advertise_url: Option<String>,

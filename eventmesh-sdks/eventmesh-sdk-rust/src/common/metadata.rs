@@ -30,24 +30,42 @@ pub(crate) fn is_sensitive(key: &str) -> bool {
     SENSITIVE_KEYS.contains(&key)
 }
 
-/// Classification of wire attributes outside the native message fields.
-/// Only the current request can supply the reply route. Storage locations
-/// describe the original delivery and must never be copied to a new frame.
+/// Ownership of attributes on business frames. Control operations use their
+/// own fields. Here url, clienttype and consumergroup are ordinary extensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireAttribute {
+    /// Rebuilt by the sending client or Runtime.
     Transport,
+    /// Belongs to one broker delivery. Never replay on send or reply.
     Storage,
+    /// Restored only from the current request, including its tracing context.
     ReplyRoute,
-    Other,
+    /// Standard fields and application extensions travel with the message
+    /// supplied by the caller. A fresh reply gets no implicit extension copy.
+    Message,
 }
 
 // Match exact names so business keys such as "requestid" remain available.
 pub(crate) fn classify(key: &str) -> WireAttribute {
     match key {
-        ProtocolKey::PROTOCOL_TYPE | ProtocolKey::PROTOCOL_VERSION | ProtocolKey::PROTOCOL_DESC | "code" | "version" | "env"
-        | "idc" | "ip" | "pid" | "sys" | "username" | "language"
+        ProtocolKey::PROTOCOL_TYPE
+        | ProtocolKey::PROTOCOL_VERSION
+        | ProtocolKey::PROTOCOL_DESC
+        // The HTTP resolvers copy command headers into the event.
+        | "code"
+        | "version"
+        | "env"
+        | "idc"
+        | "ip"
+        | "pid"
+        | "sys"
+        | "username"
+        | "language"
+        | "producergroup"
         // Runtime reads timeout as the HTTP push deadline, independently of ttl.
-        | "producergroup" | "timeout" => WireAttribute::Transport,
+        | "timeout"
+        // The gRPC responder sets its own subscription_reply marker.
+        | "submessagetype" => WireAttribute::Transport,
         _ if is_sensitive(key) => WireAttribute::Transport,
         "queueid"
         | "queueoffset"
@@ -69,6 +87,11 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "storetime"
         | "store99time"
         | "leave99time"
+        | "arrive99time"
+        | "push99reply99time"
+        // RocketMQ's supplySysProp runs after the plugin sets MSG_TYPE=reply.
+        // Restoring an old value here can turn a reply into a normal send.
+        | "msg99type"
         | "min99offset"
         | "max99offset"
         | "consume99start99time"
@@ -82,10 +105,6 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "eventmeshsendbacktimes"
         | "eventmeshsendbackip" => WireAttribute::Storage,
         "cluster"
-        | "consumergroup"
-        | "url"
-        | "clienttype"
-        | "submessagetype"
         | MSG_TYPE
         | "req0sys"
         | "req0ip"
@@ -109,16 +128,16 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "rspsendeventmeship"
         | "rspreceiveeventmeship"
         | "correlation99id"
-        | "reply99to99client"
-        | "arrive99time"
-        | "push99reply99time"
-        | "msg99type" => WireAttribute::ReplyRoute,
-        _ => WireAttribute::Other,
+        | "reply99to99client" => WireAttribute::ReplyRoute,
+        _ => WireAttribute::Message,
     }
 }
 
+/// Native properties also share a namespace with typed fields, the
+/// CloudEvents envelope and gRPC status fields. CloudEvents handle these
+/// according to their spec version and frame type.
 pub(crate) fn is_reserved_property(key: &str) -> bool {
-    classify(key) != WireAttribute::Other
+    classify(key) != WireAttribute::Message
         || matches!(
             key,
             ProtocolKey::TTL
@@ -137,6 +156,5 @@ pub(crate) fn is_reserved_property(key: &str) -> bool {
                 | "time"
                 | "statuscode"
                 | "responsemessage"
-                | "subscription_reply"
         )
 }

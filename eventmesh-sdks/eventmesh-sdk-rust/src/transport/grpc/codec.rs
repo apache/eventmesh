@@ -392,7 +392,8 @@ pub(crate) fn mark_as_reply(cloud_event: &mut PbCloudEvent) {
     );
 }
 
-pub(super) fn schema_key(version: &str) -> &'static str {
+#[cfg(feature = "cloud_events")]
+fn schema_key(version: &str) -> &'static str {
     match version {
         "0.3" => ProtocolKey::SCHEMA_URL,
         _ => ProtocolKey::DATA_SCHEMA,
@@ -478,7 +479,7 @@ pub(crate) fn from_cloudevent(
     for (k, v) in event.iter_extensions() {
         crate::transport::validation::validate_cloud_event_extension(&event, k)?;
         if attrs.contains_key(k)
-            || classify(k) != WireAttribute::Other
+            || classify(k) != WireAttribute::Message
             || crate::transport::metadata::is_blank_sequence(k, v)
         {
             continue;

@@ -100,7 +100,7 @@ pub(super) fn prepare_structured_event(event: &mut cloudevents::Event) -> Result
 /// The CloudEvents builder accepts extensions even when they would create
 /// duplicate JSON keys or shadow a protobuf attribute.
 #[cfg(feature = "cloud_events")]
-pub(crate) fn is_cloud_event_field(event: &cloudevents::Event, key: &str) -> bool {
+fn is_cloud_event_field(event: &cloudevents::Event, key: &str) -> bool {
     use cloudevents::{event::SpecVersion, AttributesReader};
 
     let version = event.specversion();

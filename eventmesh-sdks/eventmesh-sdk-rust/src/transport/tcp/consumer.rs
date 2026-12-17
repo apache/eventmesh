@@ -63,6 +63,9 @@ use crate::{NotificationHandler, RequestHandler};
 /// The incoming command selects the handler. A missing handler stops the
 /// consumer without an ACK or reconnect. Only `REQUEST_TO_CLIENT` sends a business reply.
 /// Native replies require nonempty content. Whitespace is preserved.
+/// The SDK restores the current request's route and uses its business
+/// sequence, unique ID and TTL as defaults. Business properties come
+/// from the handler's reply.
 /// A CloudEvent reply with no subject inherits the current request's topic.
 /// CloudEvent replies require a valid URI reference as the source, a nonblank
 /// subject, JSON data, and `datacontenttype = application/cloudevents+json`.
