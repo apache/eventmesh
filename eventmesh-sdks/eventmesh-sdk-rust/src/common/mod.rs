@@ -21,7 +21,6 @@
 pub mod constants;
 #[cfg(feature = "http-client")]
 pub mod loadbalance;
-#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 pub mod protocol_key;
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub mod status_code;
@@ -29,7 +28,6 @@ pub mod util;
 
 #[cfg(feature = "http-client")]
 pub use constants::DEFAULT_MESSAGE_TTL;
-#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 pub use protocol_key::ProtocolKey;
 pub use util::local_ip_v4;
 #[cfg(any(feature = "grpc", feature = "http-client"))]

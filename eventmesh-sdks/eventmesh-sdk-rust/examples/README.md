@@ -31,7 +31,7 @@ For notifications, run a consumer first, then its corresponding producer.
 
 Run `grpc_request_reply` or `tcp_request_reply` on its own with RocketMQ. Each starts its own responder and prints `reply: pong`. Create `rust-sdk-grpc-requests` or `rust-sdk-tcp-requests` first if your broker requires explicit topic creation. These examples use separate request topics and groups so a notification consumer cannot take a request. TCP waits 45 seconds for route refresh.
 
-The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime.
+The HTTP examples listen on ports 8080 (built-in server) and 8081 (custom endpoint). They advertise `host.docker.internal` for the bundled Docker Runtime. Set the advertised URL to an address reachable from your own Runtime. Both examples use the same group and Runtime node, so run one HTTP consumer example at a time.
 
 The offline `migrate_v1` example prints `1 migrated, 11 quarantined`. It keeps both valid-looking and malformed legacy `application/protobuf` records for manual conversion. See the [migration guide](../MIGRATION.md) before replaying any stored data.
 
@@ -41,7 +41,7 @@ Runtime may store and forward basic credentials with gRPC and HTTP events. Use n
 
 The two HTTP consumer examples handle Ctrl-C and call `close().await`, which drains an in-flight heartbeat, stops further scheduling, unregisters remote subscriptions, and joins local background work. Use the same shutdown pattern in long-running applications.
 
-The custom HTTP example watches `WebhookRegistration::join()` alongside Ctrl-C. Either Ctrl-C or a terminal heartbeat failure triggers graceful shutdown of the axum server. The example attempts `close()` even after a failure and uses `combine_cleanup_results` to preserve both errors in `Error::Cleanup` if cleanup also fails.
+The custom HTTP example calls `client.webhook_registration(group, webhook_url)?` once, registers the topics with `registration.subscribe_all(items).await?`, then watches `registration.join()` alongside Ctrl-C. Either Ctrl-C or a terminal heartbeat failure triggers graceful shutdown of the axum server. The example attempts `close()` even after a failure and uses `combine_cleanup_results` to preserve both errors in `Error::Cleanup` if cleanup also fails.
 
 The custom HTTP webhook uses `PushMessageRequestBody::to_message` with the request headers to detect the message dialect. To receive CloudEvents as well as native messages, run `cargo run --example http_consumer_custom --features http-server,cloud_events`.
 

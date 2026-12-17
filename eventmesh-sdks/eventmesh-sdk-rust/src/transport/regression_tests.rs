@@ -940,16 +940,17 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client =
         HttpClient::new(HttpConfig::new(Endpoint::new("127.0.0.1", port).unwrap())).unwrap();
-    let registration = Arc::new(client.webhook_registration("group").unwrap());
+    let registration = Arc::new(
+        client
+            .webhook_registration("group", "http://127.0.0.1:8080/callback")
+            .unwrap(),
+    );
     registration
-        .subscribe_all(
-            [Subscription::new("orders")],
-            "http://127.0.0.1:8080/callback",
-        )
+        .subscribe_all([Subscription::new("orders")])
         .await
         .unwrap();
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::advance(crate::config::DEFAULT_HEARTBEAT_INTERVAL).await;
     tokio::time::resume();
     tokio::time::timeout(Duration::from_secs(2), state.heartbeat_entered.notified())
         .await
@@ -969,10 +970,7 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
     close.await.unwrap().unwrap();
     assert!(matches!(
         registration
-            .subscribe_all(
-                [Subscription::new("orders")],
-                "http://127.0.0.1:8080/callback"
-            )
+            .subscribe_all([Subscription::new("orders")])
             .await,
         Err(crate::Error::ChannelClosed(_))
     ));
@@ -1155,12 +1153,11 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
         .await
         .unwrap();
     }
-    let registration = client.webhook_registration("group").unwrap();
+    let registration = client
+        .webhook_registration("group", "http://127.0.0.1:8080/callback")
+        .unwrap();
     registration
-        .subscribe_all(
-            [Subscription::new("orders")],
-            "http://127.0.0.1:8080/callback",
-        )
+        .subscribe_all([Subscription::new("orders")])
         .await
         .unwrap();
     registration.close().await.unwrap();
@@ -1177,7 +1174,7 @@ async fn http_roles_and_clones_reuse_one_connection_pool() {
 }
 
 #[tokio::test]
-async fn http_roles_share_weighted_round_robin_sequence() {
+async fn http_registration_uses_one_turn_in_the_shared_weighted_round_robin_sequence() {
     use crate::{
         config::{EndpointSet, HttpConfig, LoadBalance},
         HttpClient,
@@ -1208,20 +1205,45 @@ async fn http_roles_share_weighted_round_robin_sequence() {
             .with_load_balance(LoadBalance::WeightedRoundRobin),
     )
     .unwrap();
-    for index in 0..4 {
-        client
-            .clone()
-            .producer(format!("group-{index}"))
+    let registration = client
+        .webhook_registration("group", "http://127.0.0.1:8080/callback")
+        .unwrap();
+    let first = client.producer("a").unwrap();
+    let second = client.clone().producer("b").unwrap();
+    let message = || {
+        crate::EventMeshMessage::new("orders", "payload")
             .unwrap()
-            .publish(
-                crate::EventMeshMessage::new("orders", "payload")
-                    .unwrap()
-                    .into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(rx.recv().await.unwrap(), index % 2);
+            .into()
+    };
+
+    // Neither construction nor local validation consumes a turn.
+    assert!(matches!(
+        registration.subscribe_all([]).await,
+        Err(crate::Error::InvalidArgument(_))
+    ));
+    first.publish(message()).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), 0);
+    registration
+        .subscribe_all([Subscription::new("orders")])
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap(), 1);
+
+    // All later operations stay on node 1, including a new batch after removal.
+    registration.resubscribe().await.unwrap();
+    registration.unsubscribe_all().await.unwrap();
+    registration
+        .subscribe_all([Subscription::new("payments")])
+        .await
+        .unwrap();
+    registration.close().await.unwrap();
+    for _ in 0..4 {
+        assert_eq!(rx.try_recv().unwrap(), 1);
     }
+    second.publish(message()).await.unwrap();
+    first.publish(message()).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), 0);
+    assert_eq!(rx.try_recv().unwrap(), 1);
     for server in servers {
         server.abort();
     }

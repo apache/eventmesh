@@ -22,19 +22,17 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::common::metadata::MSG_TYPE;
+use crate::common::ProtocolKey;
 use crate::error::{Error, Result};
 use crate::message::Message;
-use crate::model::{EventMeshMessage, PublishResponse};
+use crate::model::{EventMeshMessage, EventMeshProtocolType, PublishResponse};
 use crate::subscription::Subscription as TopicSubscription;
 use crate::transport::metadata::SEQNUM_FIRST;
 
 use super::frame::{Command, Header, Package, PackageBody, Subscription, UserAgent};
 
-const PROTOCOL_TYPE_KEY: &str = "protocoltype";
-const PROTOCOL_VERSION_KEY: &str = "protocolversion";
-const PROTOCOL_DESC_KEY: &str = "protocoldesc";
-const EM_MESSAGE_PROTOCOL: &str = "eventmeshmessage";
-const CLOUD_EVENTS_PROTOCOL: &str = "cloudevents";
+const EM_MESSAGE_PROTOCOL: &str = EventMeshProtocolType::EventMeshMessage.as_str();
+const CLOUD_EVENTS_PROTOCOL: &str = EventMeshProtocolType::CloudEvents.as_str();
 const PROTOCOL_DESC_TCP: &str = "tcp";
 #[cfg(feature = "cloud_events")]
 const REQUIRED_CE_DATA_CONTENT_TYPE: &str = "application/cloudevents+json";
@@ -241,10 +239,11 @@ fn check_content_size(content: &str, limit: usize) -> Result<()> {
 pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Package> {
     let mut pkg = package(cmd);
     pkg.header
-        .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
-    pkg.header.set_property(PROTOCOL_VERSION_KEY, "1.0");
+        .set_property(ProtocolKey::PROTOCOL_TYPE, EM_MESSAGE_PROTOCOL);
     pkg.header
-        .set_property(PROTOCOL_DESC_KEY, PROTOCOL_DESC_TCP);
+        .set_property(ProtocolKey::PROTOCOL_VERSION, "1.0");
+    pkg.header
+        .set_property(ProtocolKey::PROTOCOL_DESC, PROTOCOL_DESC_TCP);
 
     // Serialize the message body using the TCP wire format
     // (`org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`), which uses
@@ -385,7 +384,7 @@ pub(super) fn delivery_topic(pkg: &Package) -> Option<String> {
         PackageBody::Bytes(bytes) => bytes,
         _ => return None,
     };
-    match pkg.header.get_string_property(PROTOCOL_TYPE_KEY) {
+    match pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE) {
         Some(EM_MESSAGE_PROTOCOL) => Some(serde_json::from_slice::<Native>(bytes).ok()?.topic),
         Some(CLOUD_EVENTS_PROTOCOL) => {
             Some(serde_json::from_slice::<CloudEvent>(bytes).ok()?.subject)
@@ -400,7 +399,7 @@ pub(crate) fn decode_message(pkg: &Package) -> Result<Message> {
     // Runtime can signal a failed push with only the original command,
     // status and description. Check that status before requiring a dialect.
     response_from_pkg(pkg).ensure_success("TCP operation failed")?;
-    match pkg.header.get_string_property(PROTOCOL_TYPE_KEY) {
+    match pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE) {
         Some(EM_MESSAGE_PROTOCOL) => {
             let mut message = parse_message(&pkg.body)?;
             if let Some(context) = message.delivery_context.as_mut() {
@@ -449,7 +448,7 @@ pub fn parse_message(body: &PackageBody) -> Result<EventMeshMessage> {
 
 /// The frame encoder writes CloudEvent JSON bytes verbatim.
 pub fn is_cloudevents(pkg: &Package) -> bool {
-    pkg.header.get_string_property(PROTOCOL_TYPE_KEY) == Some(CLOUD_EVENTS_PROTOCOL)
+    pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE) == Some(CLOUD_EVENTS_PROTOCOL)
 }
 
 /// Wrap a native [`cloudevents::Event`] into a [`Package`] with the given
@@ -494,11 +493,11 @@ fn encode_cloud_event(
     validate_cloud_event(&event)?;
     let mut pkg = package(cmd);
     pkg.header
-        .set_property(PROTOCOL_TYPE_KEY, CLOUD_EVENTS_PROTOCOL);
+        .set_property(ProtocolKey::PROTOCOL_TYPE, CLOUD_EVENTS_PROTOCOL);
     pkg.header
-        .set_property(PROTOCOL_VERSION_KEY, event.specversion().as_str());
+        .set_property(ProtocolKey::PROTOCOL_VERSION, event.specversion().as_str());
     pkg.header
-        .set_property(PROTOCOL_DESC_KEY, PROTOCOL_DESC_TCP);
+        .set_property(ProtocolKey::PROTOCOL_DESC, PROTOCOL_DESC_TCP);
 
     // Serialize the CloudEvent as CloudEvents JSON
     // (application/cloudevents+json). The cloudevents crate's serde impl
@@ -679,7 +678,7 @@ mod tests {
         let mut frame = package(Command::RequestToClient);
         frame
             .header
-            .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
+            .set_property(ProtocolKey::PROTOCOL_TYPE, EM_MESSAGE_PROTOCOL);
         frame.header.set_property("passwd", "frame-secret");
         frame.header.set_property("token", "frame-secret");
         frame.body = PackageBody::Text(
@@ -754,13 +753,13 @@ mod tests {
         let mut frame = package(Command::AsyncMessageToClient);
         frame
             .header
-            .set_property(PROTOCOL_TYPE_KEY, EM_MESSAGE_PROTOCOL);
+            .set_property(ProtocolKey::PROTOCOL_TYPE, EM_MESSAGE_PROTOCOL);
         let wire = r#"{"topic":"orders","subject":"other","body":"payload"}"#;
         frame.body = PackageBody::Text(wire.into());
         assert_eq!(delivery_topic(&frame).as_deref(), Some("orders"));
         frame
             .header
-            .set_property(PROTOCOL_TYPE_KEY, CLOUD_EVENTS_PROTOCOL);
+            .set_property(ProtocolKey::PROTOCOL_TYPE, CLOUD_EVENTS_PROTOCOL);
         frame.body = PackageBody::Bytes(wire.as_bytes().to_vec());
         assert_eq!(delivery_topic(&frame).as_deref(), Some("other"));
         frame.body = PackageBody::Text("{".into());
@@ -859,7 +858,7 @@ mod tests {
             .unwrap();
         let pkg = build_message_package(msg, Command::AsyncMessageToServer).expect("build pkg");
         assert_eq!(
-            pkg.header.get_string_property(PROTOCOL_TYPE_KEY),
+            pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE),
             Some(EM_MESSAGE_PROTOCOL)
         );
         assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);
@@ -998,7 +997,7 @@ mod tests {
         let mut ce_pkg = package(Command::AsyncMessageToServer);
         ce_pkg
             .header
-            .set_property(PROTOCOL_TYPE_KEY, CLOUD_EVENTS_PROTOCOL);
+            .set_property(ProtocolKey::PROTOCOL_TYPE, CLOUD_EVENTS_PROTOCOL);
         assert!(is_cloudevents(&ce_pkg));
     }
 
@@ -1022,15 +1021,16 @@ mod tests {
         let pkg =
             build_cloud_event_package(&event, Command::AsyncMessageToServer).expect("build pkg");
         assert_eq!(
-            pkg.header.get_string_property(PROTOCOL_TYPE_KEY),
+            pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE),
             Some(CLOUD_EVENTS_PROTOCOL)
         );
         assert_eq!(
-            pkg.header.get_string_property(PROTOCOL_DESC_KEY),
+            pkg.header.get_string_property(ProtocolKey::PROTOCOL_DESC),
             Some(PROTOCOL_DESC_TCP)
         );
         assert_eq!(
-            pkg.header.get_string_property(PROTOCOL_VERSION_KEY),
+            pkg.header
+                .get_string_property(ProtocolKey::PROTOCOL_VERSION),
             Some("1.0")
         );
         assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);

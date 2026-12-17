@@ -104,6 +104,16 @@ pub(super) enum DeliveryFailure {
 }
 
 impl DeliveryFailure {
+    fn without_reconnect(self) -> Error {
+        match self {
+            Self::Processing(error @ Error::Handler(_)) => error,
+            Self::Processing(error) => Error::ChannelClosed(format!(
+                "TCP session ended with reconnect disabled: {error}"
+            )),
+            other => other.into_error(),
+        }
+    }
+
     pub(super) fn into_error(self) -> Error {
         match self {
             Self::Permanent(error) | Self::Decode(error) | Self::Processing(error) => error,
@@ -132,6 +142,9 @@ pub struct TcpConnection {
     publish_lock: Option<Mutex<()>>,
     /// Shutdown signal shared with the background task.
     cancel: CancellationToken,
+    /// A consumer can stop recovery while draining a delivery on its socket.
+    stop_reconnect: CancellationToken,
+    reconnect_enabled: bool,
     /// Shared budget for control RPCs and socket writes. Business requests
     /// use their own per-call deadline.
     control_timeout: Duration,
@@ -160,12 +173,14 @@ impl TcpConnection {
     ) -> Result<(Arc<Self>, Arc<InboundQueue>, watch::Receiver<u64>)> {
         let control_timeout = config.control_timeout();
         let max_event_size = config.max_event_size();
+        let reconnect_enabled = config.reconnect().max_retries() != 0;
         let publish_lock = config.serialized_publish().then(|| Mutex::new(()));
         let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (pending_cancel_tx, pending_cancel_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = InboundQueue::channel(CHANNEL_CAPACITY);
         let (reconnect_tx, reconnect_rx) = watch::channel(0);
         let cancel = CancellationToken::new();
+        let stop_reconnect = cancel.child_token();
         let state = Arc::new(Mutex::new(ConnectionState {
             generation: 0,
             phase: SocketPhase::Connected,
@@ -184,6 +199,7 @@ impl TcpConnection {
             reconnect_tx,
             state: Arc::clone(&state),
             cancel: cancel.clone(),
+            stop_reconnect: stop_reconnect.clone(),
         };
 
         // Return initial connection and HELLO failures to the caller. The
@@ -198,6 +214,8 @@ impl TcpConnection {
             state,
             publish_lock,
             cancel,
+            stop_reconnect,
+            reconnect_enabled,
             control_timeout,
             max_event_size,
             join: Mutex::new(BackgroundTask::new(join)),
@@ -207,6 +225,12 @@ impl TcpConnection {
 
     pub(super) fn max_event_size(&self) -> Option<usize> {
         self.max_event_size
+    }
+
+    /// Cancelling this token stops backoff and HELLO without interrupting a
+    /// reply or ACK on the current socket. Full shutdown cancels both.
+    pub(super) fn stop_reconnect_token(&self) -> CancellationToken {
+        self.stop_reconnect.clone()
     }
 
     /// Send a request and await a matching response command and sequence on
@@ -477,22 +501,27 @@ impl TcpConnection {
         Error::ChannelClosed("connection is not active (reconnecting or shut down)".into())
     }
 
-    /// Close the current socket without stopping the reconnect supervisor.
-    /// Returns the earliest generation that can complete this recovery.
+    /// Retire the socket without a GOODBYE and return the earliest generation
+    /// that can recover. The supervisor reports failures for the active socket.
     pub(super) async fn request_reconnect(
         &self,
         expected_generation: u64,
         error: DeliveryFailure,
-    ) -> u64 {
+    ) -> Result<u64> {
         let mut state = self.state.lock().await;
         if state.generation != expected_generation || state.phase == SocketPhase::Disconnected {
-            return state.generation;
+            // Shutdown can retire the only socket between handler completion
+            // and this lock. The role must then report the error itself.
+            if !self.reconnect_enabled {
+                return Err(error.without_reconnect());
+            }
+            return Ok(state.generation);
         }
         // Cancellation invalidates the socket immediately. Leave its last
         // confirmed phase for the supervisor to account for retry attempts.
         state.delivery_failure = Some(error);
         state.socket_cancel.cancel();
-        state.generation.wrapping_add(1)
+        Ok(state.generation.wrapping_add(1))
     }
 
     /// Producer push handlers stop with the connection, even mid-callback.
@@ -586,6 +615,8 @@ mod tests {
                 socket_cancel: cancel.child_token(),
                 delivery_failure: None,
             })),
+            stop_reconnect: cancel.child_token(),
+            reconnect_enabled: true,
             cancel,
             control_timeout,
             max_event_size: None,
@@ -1124,6 +1155,83 @@ mod tests {
         assert!(deliveries.try_recv().is_err());
         producer.shutdown();
         producer.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_keeps_a_completed_failure_if_shutdown_already_retired_the_only_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let config =
+            TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_max_retries(0));
+        let role = UserAgent::from_role(&config, "g", "pub").unwrap();
+        let (connected, _socket) = tokio::join!(
+            TcpConnection::connect(config, role),
+            accept_hello(&listener)
+        );
+        let (conn, _inbound, _) = connected.unwrap();
+        let generation = conn.state.lock().await.generation;
+        let failure = DeliveryFailure::Processing(Error::handler("completed"));
+        // Force the supervisor to finish before the receive task can hand
+        // over its result. No subsequent socket can recover this delivery.
+        conn.shutdown();
+        conn.wait_for_shutdown().await.unwrap();
+        assert!(matches!(
+            conn.request_reconnect(generation, failure).await,
+            Err(Error::Handler(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn producer_join_retains_terminal_push_failure() {
+        assert_terminal_push_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn producer_shutdown_retains_terminal_push_failure() {
+        assert_terminal_push_failure(true).await;
+    }
+
+    async fn assert_terminal_push_failure(shutdown: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::TcpClient::new(
+            TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
+        )
+        .unwrap();
+        let (failed, mut seen) = mpsc::unbounded_channel();
+        let (producer, mut socket) = tokio::join!(
+            client.producer_with_handler("g", move |_| {
+                failed.send(()).unwrap();
+                async { Err(Error::handler(std::io::Error::other("handler failed"))) }
+            }),
+            accept_hello(&listener)
+        );
+        let producer = producer.unwrap();
+
+        // Wake the application on the same poll that fails the handler.
+        // Shutdown may run before the supervisor observes socket cancellation.
+        let app = tokio::spawn(async move {
+            seen.recv().await.unwrap();
+            if shutdown {
+                producer.shutdown();
+            }
+            producer.join().await
+        });
+        tokio::task::yield_now().await;
+        let push = message::build_message_package(
+            EventMeshMessage::new("orders", "payload").unwrap(),
+            Command::ResponseToClient,
+        )
+        .unwrap();
+        socket.send(push).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), app)
+            .await
+            .expect("terminal failure must stop the producer")
+            .unwrap();
+        assert!(
+            matches!(&result, Err(Error::Handler(source)) if source.is::<std::io::Error>()),
+            "join returned {result:?}"
+        );
     }
 
     async fn producer_with_blocked_push(

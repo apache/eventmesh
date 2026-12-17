@@ -42,6 +42,12 @@ impl HttpProducer {
 
     /// Publish one native EventMesh message or CloudEvent and await acceptance.
     ///
+    /// `Error::Server { code: 15, .. }` leaves delivery uncertain. The Java
+    /// Runtime can retry the broker send ten seconds after reporting this
+    /// error. For deduplication, set `biz_seq_no` and `unique_id` (`bizseqno`
+    /// and `uniqueid` extensions for CloudEvents) before the first call and
+    /// reuse them on retries. The SDK generates missing IDs on each call.
+    ///
     /// CloudEvents use the event's own `specversion` as the `protocolversion`
     /// header. The EventMesh HTTP command `version` stays at 1.0.
     /// A missing or blank `bizseqno` falls back to the gRPC `seqnum`.

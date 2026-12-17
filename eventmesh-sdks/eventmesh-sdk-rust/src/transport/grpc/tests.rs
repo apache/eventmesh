@@ -610,6 +610,83 @@ async fn shutdown_bounds_the_wait_for_reply_stream_completion() {
     );
 }
 
+async fn assert_sibling_reply_survives_failure(concurrency: usize) {
+    let frames = [delivery("ok", true), delivery("err", true)].concat();
+    // A late rejection must not hide the handler error that stopped dispatch.
+    let (channel, server) = reply_peer(frames, true).await;
+    let failed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let consumer = GrpcStreamConsumer::open_requests(
+        channel,
+        GrpcConsumerOptions::new("consumer").with_max_concurrent_handlers(concurrency),
+        [Subscription::new("orders")],
+        move |message: Message| {
+            let failed = failed.clone();
+            async move {
+                if message.into_event_mesh()?.content() == "err" {
+                    failed.notify_one();
+                    return Err(Error::InvalidMessage("handler failed".into()));
+                }
+                if concurrency > 1 {
+                    // Keep the successful handler in flight until its sibling fails.
+                    failed.notified().await;
+                }
+                Ok(EventMeshMessage::new("orders", "x".repeat(100_000))?.into())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(matches!(result, Err(Error::InvalidMessage(reason)) if reason == "handler failed"));
+    let reply = timeout(TEST_LIMIT, server).await.unwrap().unwrap();
+    assert_eq!(
+        codec::get_text_data(reply.data).unwrap(),
+        "x".repeat(100_000)
+    );
+}
+
+#[tokio::test]
+async fn serial_failure_preserves_previous_reply() {
+    assert_sibling_reply_survives_failure(1).await;
+}
+
+#[tokio::test]
+async fn concurrent_failure_preserves_in_flight_reply() {
+    assert_sibling_reply_survives_failure(2).await;
+}
+
+#[tokio::test]
+async fn decode_failure_preserves_previous_reply() {
+    let mut bad = PbCloudEvent::default();
+    bad.attributes
+        .insert(ProtocolKey::UNIQUE_ID.into(), attr_str("bad"));
+    bad.attributes
+        .insert(ProtocolKey::PROTOCOL_TYPE.into(), attr_str("unknown"));
+    let frames = [delivery("ok", true), frame(&bad)].concat();
+    let (channel, server) = reply_peer(frames, false).await;
+    let consumer = GrpcStreamConsumer::open_requests(
+        channel,
+        GrpcConsumerOptions::new("consumer"),
+        [Subscription::new("orders")],
+        |_: Message| async { Ok(EventMeshMessage::new("orders", "x".repeat(100_000))?.into()) },
+    )
+    .await
+    .unwrap();
+    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
+    assert!(matches!(
+        result,
+        Err(Error::Protocol {
+            transport: "grpc",
+            ..
+        })
+    ));
+    let reply = timeout(TEST_LIMIT, server).await.unwrap().unwrap();
+    assert_eq!(
+        codec::get_text_data(reply.data).unwrap(),
+        "x".repeat(100_000)
+    );
+}
+
 #[tokio::test]
 async fn group_validation_only_requires_a_reply_group_for_request_handlers() {
     let channel = GrpcChannel::connect_lazy(config(10205)).unwrap();
@@ -735,6 +812,13 @@ type ControlRequests = mpsc::UnboundedReceiver<(String, PbCloudEvent)>;
 // A successful unary gRPC response can still carry a Runtime rejection.
 // Capture the requested method and message to check replay and cleanup.
 async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel, ControlRequests) {
+    control_peer_with_config(codes, config).await
+}
+
+async fn control_peer_with_config<const N: usize>(
+    codes: [ControlReply; N],
+    config: impl FnOnce(u16) -> GrpcConfig,
+) -> (GrpcChannel, ControlRequests) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1394,6 +1478,24 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
     advance_heartbeat(30).await;
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Server { code: 17, .. })));
+}
+
+#[tokio::test]
+async fn short_heartbeat_period_applies_to_the_first_and_subsequent_ticks() {
+    let (channel, mut requests) = control_peer_with_config([Code("0"); 4], |port| {
+        config(port).with_heartbeat_interval(Duration::from_secs(4))
+    })
+    .await;
+    let consumer = GrpcWebhookConsumer::new(channel, "consumer").unwrap();
+    let items = [Subscription::new("orders")];
+    consumer.subscribe(items.clone(), CALLBACK).await.unwrap();
+    expect_webhook_request(&mut requests, "subscribe", &items).await;
+    for _ in 0..2 {
+        advance_heartbeat(4).await;
+        expect_webhook_request(&mut requests, "heartbeat", &items).await;
+    }
+    consumer.close().await.unwrap();
+    expect_webhook_request(&mut requests, "unsubscribe", &items).await;
 }
 
 #[tokio::test]

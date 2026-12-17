@@ -168,6 +168,8 @@ pub enum Error {
     },
 
     /// The EventMesh server returned a non-success response code.
+    /// Interpret it in the context of the protocol and operation. For example,
+    /// HTTP publish code 15 can precede a successful Runtime retry.
     #[error("server error: code={code} message={message}")]
     Server {
         /// EventMesh server response code.

@@ -174,7 +174,8 @@ impl TcpProducer {
     }
 
     /// Signal the connection to stop and cancel any in-flight push handler.
-    /// Await [`Self::join`] to finish shutdown and observe terminal errors.
+    /// Await [`Self::join`] to finish shutdown and observe terminal errors,
+    /// including a completed handler's failure when reconnect is disabled.
     /// An idle socket gets up to 100 ms or the control timeout, whichever
     /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
     pub fn shutdown(&self) {
@@ -230,8 +231,10 @@ fn spawn_response_driver(
                     }
                     continue;
                 }
-                warn!(%error, "publisher push delivery failed, recovering without ACK");
-                connection.request_reconnect(generation, error).await;
+                warn!(%error, "publisher push delivery failed without ACK");
+                if let Err(error) = connection.request_reconnect(generation, error).await {
+                    break Err(error);
+                }
             }
         };
         connection.shutdown();

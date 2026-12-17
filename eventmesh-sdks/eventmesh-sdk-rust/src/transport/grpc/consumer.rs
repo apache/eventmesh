@@ -312,9 +312,12 @@ impl GrpcStreamConsumer {
     /// Runtime rejection of a subscription or reply. It waits for handlers
     /// already running. Each reply has up to the configured request timeout
     /// to enter the outbound queue, including during shutdown. If any reply
-    /// was queued, local shutdown then allows one more request timeout for
-    /// the Runtime to finish the stream. A rejection or timeout reaches
-    /// `join()`. This does not bound handler time or confirm broker delivery.
+    /// was queued and the response stream is still open, the driver allows
+    /// one more request timeout for the Runtime to finish the stream. This
+    /// also applies after a handler or decoding failure. During this wait
+    /// no new deliveries are dispatched. An earlier failure takes precedence
+    /// over a late rejection or timeout. This does not bound handler time
+    /// or confirm broker delivery.
     ///
     /// Cancelling this wait preserves task ownership and pending results. Call
     /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
@@ -506,6 +509,14 @@ fn task_result(task: &mut BackgroundTask<Result<()>>, name: &str) -> Result<()> 
 // Stream receive-loop driver (spawned, not public)
 // ---------------------------------------------------------------------------
 
+// A local decision to stop dispatching leaves a readable response stream,
+// even when a handler failed or a received frame could not be decoded.
+enum StreamExit {
+    Local(Result<()>),
+    RemoteEof { during_shutdown: bool },
+    TransportFailure(Error),
+}
+
 /// Stop reading when the set is full. A completed task still counts against
 /// the limit until its result has been checked, so a serial handler failure
 /// cannot release a slot for the next delivery.
@@ -526,28 +537,22 @@ fn spawn_stream_driver<
         let options = Arc::new(options);
         let mut handlers = JoinSet::new();
         let mut reply_queued = false;
-        let mut local_shutdown = false;
-        let mut remote_eof = false;
-        let mut result = loop {
+        let exit = loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => {
-                    local_shutdown = true;
-                    break Ok(());
-                }
+                _ = shutdown.cancelled() => break StreamExit::Local(Ok(())),
                 Some(completed) = handlers.join_next(), if !handlers.is_empty() => {
                     if let Err(error) = handler_result(completed, &mut reply_queued) {
-                        break Err(error);
+                        break StreamExit::Local(Err(error));
                     }
                 }
                 frame = stream.message(), if handlers.len() < options.max_concurrent_handlers() => {
                     let event = match frame {
                         Ok(Some(event)) => event,
-                        Ok(None) => {
-                            remote_eof = !shutdown.is_cancelled();
-                            break Ok(());
-                        }
-                        Err(status) => break Err(Error::from(status)),
+                        Ok(None) => break StreamExit::RemoteEof {
+                            during_shutdown: shutdown.is_cancelled(),
+                        },
+                        Err(status) => break StreamExit::TransportFailure(status.into()),
                     };
                     // Decoding consumes the frame. Only request-capable streams
                     // need to preserve wire attributes for a possible reply.
@@ -568,7 +573,7 @@ fn spawn_stream_driver<
                             ));
                         }
                         Ok(None) => debug!("received stream control frame"),
-                        Err(error) => break Err(error),
+                        Err(error) => break StreamExit::Local(Err(error)),
                     }
                 }
             }
@@ -577,19 +582,31 @@ fn spawn_stream_driver<
         // Stop the heartbeat and new subscriptions before draining outstanding
         // work. Dropping the consumer still aborts this task and its JoinSet.
         shutdown.cancel();
+        let mut pending = Ok(());
         while let Some(completed) = handlers.join_next().await {
-            result = result.and(handler_result(completed, &mut reply_queued));
+            pending = pending.and(handler_result(completed, &mut reply_queued));
         }
         // The last sender lets tonic finish the request body. Dropping the
         // response stream now could reset HTTP/2 before queued replies flush.
         drop(reply_tx);
-        if local_shutdown && reply_queued {
-            result = result.and(finish_replies(&mut stream, config.request_timeout()).await);
-        }
-        // Preserve a specific handler failure over a generic disconnect.
-        if remote_eof && result.is_ok() {
-            result = subscriptions.check_stream_eof().await;
-        }
+        let result = match exit {
+            StreamExit::Local(result) => {
+                let result = result.and(pending);
+                if reply_queued {
+                    let flushed = finish_replies(&mut stream, config.request_timeout()).await;
+                    result.and(flushed)
+                } else {
+                    result
+                }
+            }
+            // Never poll a terminated stream again. A specific handler
+            // failure takes precedence over a generic disconnect.
+            StreamExit::RemoteEof {
+                during_shutdown: false,
+            } if pending.is_ok() => subscriptions.check_stream_eof().await,
+            StreamExit::RemoteEof { .. } => pending,
+            StreamExit::TransportFailure(error) => Err(error),
+        };
         subscriptions.stop_stream();
         result
     })

@@ -27,8 +27,7 @@ use tracing::warn;
 use super::subscription::{StreamSubscriptions, WebhookSubscriptions};
 use crate::error::{Error, Result};
 
-const HEARTBEAT_INITIAL_DELAY: Duration = Duration::from_secs(10);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_INITIAL_DELAY: Duration = Duration::from_secs(10);
 
 fn retryable(error: &Error) -> bool {
     match error {
@@ -68,18 +67,20 @@ impl Subscriptions {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             Error::Config("gRPC consumer construction requires an active Tokio runtime".into())
         })?;
-        let first_tick = tokio::time::Instant::now() + HEARTBEAT_INITIAL_DELAY;
-        Ok(runtime.spawn(self.run(first_tick)))
+        Ok(runtime.spawn(self.run(tokio::time::Instant::now())))
     }
 
-    async fn run(self, first_tick: tokio::time::Instant) -> Result<()> {
+    async fn run(self, started: tokio::time::Instant) -> Result<()> {
         // A terminal error must also stop a stream driver waiting on input.
-        let shutdown = match &self {
-            Self::Stream(stream) => &stream.control.shutdown,
-            Self::Webhook(webhooks) => &webhooks.control.shutdown,
+        let control = match &self {
+            Self::Stream(stream) => &stream.control,
+            Self::Webhook(webhooks) => &webhooks.control,
         };
+        let shutdown = &control.shutdown;
         let _stop_driver = shutdown.clone().drop_guard();
-        let mut interval = tokio::time::interval_at(first_tick, HEARTBEAT_INTERVAL);
+        let period = control.channel.config.heartbeat_interval();
+        let mut interval =
+            tokio::time::interval_at(started + period.min(MAX_INITIAL_DELAY), period);
         loop {
             tokio::select! {
                 biased;

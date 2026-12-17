@@ -24,6 +24,9 @@
 /// Container for all well-known attribute key constants.
 pub struct ProtocolKey;
 impl ProtocolKey {
+    pub const PROTOCOL_TYPE: &str = "protocoltype";
+    pub const PROTOCOL_VERSION: &str = "protocolversion";
+    pub const PROTOCOL_DESC: &str = "protocoldesc";
     pub const TTL: &str = "ttl";
     #[cfg(any(
         feature = "grpc",
@@ -43,13 +46,6 @@ impl ProtocolKey {
     pub const USERNAME: &str = "username";
     pub const PASSWD: &str = "passwd";
     pub const LANGUAGE: &str = "language";
-
-    // ---- protocol descriptors ----
-    pub const PROTOCOL_TYPE: &str = "protocoltype";
-    pub const PROTOCOL_VERSION: &str = "protocolversion";
-    pub const PROTOCOL_DESC: &str = "protocoldesc";
-    #[cfg(feature = "cloud_events")]
-    pub const CLOUD_EVENTS_PROTOCOL_NAME: &str = "cloudevents";
 
     // ---- message routing ----
     pub const SEQ_NUM: &str = "seqnum";

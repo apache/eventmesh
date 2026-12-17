@@ -2391,3 +2391,81 @@ async fn assert_redirect(reconnect: ReconnectPolicy) {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_prevents_reconnect_while_draining_a_handler() {
+    shutdown_during_socket_loss(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_reconnect_hello_while_draining_a_handler() {
+    shutdown_during_socket_loss(true).await;
+}
+
+async fn shutdown_during_socket_loss(during_hello: bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        let client = crate::TcpClient::new(
+            TcpConfig::new(endpoint).with_reconnect(short_reconnect_policy()),
+        )
+        .unwrap();
+        let (started, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (consumer, mut first) = tokio::join!(
+            client.consumer("g", move |_| {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                started.send(release).unwrap();
+                async move {
+                    wait.await.unwrap();
+                    Ok(())
+                }
+            }),
+            accept_consumer(&listener)
+        );
+        let consumer = consumer.unwrap();
+        let (subscribed, _) = tokio::join!(
+            consumer.subscribe(Subscription::new("orders")),
+            confirm_request(
+                &mut first,
+                Command::SubscribeRequest,
+                Command::SubscribeResponse
+            )
+        );
+        subscribed.unwrap();
+        let push = message::build_message_package(
+            EventMeshMessage::new("orders", "payload").unwrap(),
+            Command::AsyncMessageToClient,
+        )
+        .unwrap();
+        first.send(push).await.unwrap();
+        let release = seen.recv().await.unwrap();
+        if during_hello {
+            drop(first);
+            let mut socket = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
+            let hello = socket.next().await.unwrap().unwrap();
+            assert_eq!(hello.header.cmd, Command::HelloRequest);
+            consumer.shutdown();
+            assert!(
+                socket.next().await.is_none(),
+                "shutdown must interrupt HELLO"
+            );
+        } else {
+            consumer.shutdown();
+            drop(first);
+        }
+        // The original handler is still blocked. Wait for the supervisor to
+        // exit independently, without granting the handler a new connection.
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("new connection during shutdown"),
+            _ = consumer.conn.cancelled() => {}
+        }
+        release.send(()).unwrap();
+        assert!(matches!(
+            consumer.join().await,
+            Err(Error::ChannelClosed(_))
+        ));
+    })
+    .await
+    .expect("shutdown must stop reconnect while the handler drains");
+}

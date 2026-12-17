@@ -24,7 +24,9 @@
 | `ProducerOptions::new(group)`、`ConsumerOptions::new(group)` | 直接向角色构造函数传 `group`。gRPC 流保留 `GrpcConsumerOptions::new(group)` |
 | `notification_handler(...)`、`request_handler(...)` | 直接传异步函数或标注参数类型的闭包，例如 `\|message: Message\| async move { log(message).await }` |
 | HTTP `consumer.subscribe(item)`、`consumer.unsubscribe(item)` | `consumer.subscribe_all([item])`、`consumer.unsubscribe_all()`，整批退订后保留回调服务 |
-| HTTP `registration.subscribe(item, url)`、`registration.unsubscribe(item, url)` | `registration.subscribe_all([item], url)`、`registration.unsubscribe_all(url)`，按 URL 管理整个批次 |
+| HTTP `client.webhook_registration(group)?` | `client.webhook_registration(group, url)?`，创建时校验并绑定回调 URL，每个 URL 单独持有句柄 |
+| HTTP `registration.subscribe(item, url)`、`registration.subscribe_all(items, url)` | `registration.subscribe_all(items)`，单个主题传 `[item]` |
+| HTTP `registration.unsubscribe(item, url)`、`registration.unsubscribe_all(url)`、`registration.resubscribe(url)` | 同一句柄上调用 `unsubscribe_all()` 或 `resubscribe()`，操作整个批次 |
 | TCP `producer.shutdown().await` | `producer.shutdown(); producer.join().await?;` |
 | `config.with_options(ClientOptions::default().with_request_timeout(d))` | `config.with_request_timeout(d)`，用 `config.request_timeout()` 读取 |
 | `policy.with_enabled(false)` | `policy.with_max_retries(0)`，用 `policy.max_retries() > 0` 判断是否启用 |
@@ -132,6 +134,11 @@ HTTP 客户端拒绝 `127.1` 等会被 URL 解析器转换成其他写法的数�
 | gRPC 用户名 / 密码 | `username` / `password` | `username` / `passwd` |
 | 生产组 / 消费组 | `DefaultProducerGroup` / `DefaultConsumerGroup` | 创建角色时显式传入 |
 | gRPC 发布请求超时 | 配置存有 `5000` ms，但旧 publish/batch 路径没有应用它 | publish/batch/request-reply 默认实际使用 5 秒 |
+| gRPC 消费者心跳 | 每轮等待 20 秒 | 与 Java SDK 一致，默认首次在 10 秒后，随后每 30 秒一次。流和 webhook 均可用 `GrpcConfig::with_heartbeat_interval` 调整 |
+
+升级前核对 Runtime 的 `eventMesh.server.session.expiredInMills`（默认 60000 毫秒）。
+如果会话过期时间不超过 30 秒，须显式缩短心跳周期。周期须大于零，并为网络和调度延迟留出余量。例如过期时间为 25 秒时，
+可在连接前设置 `config.with_heartbeat_interval(Duration::from_secs(10))`。周期短于 10 秒时，首次心跳也会提前到一个周期后。
 
 如果部署依赖旧环境、系统、分组或密码，迁移时显式填入原值。`with_credentials` 会替换整个认证对象，
 不会补上默认的用户名和密码。Runtime 即使关闭鉴权也验证 gRPC 用户名和密码非空。
@@ -375,9 +382,9 @@ gRPC 流没有单条业务 ACK。Runtime 可能在 handler 完成前推进消费
 
 gRPC handler 默认串行执行；用 `GrpcConsumerOptions::with_max_concurrent_handlers(n)` 启用有界并发时，
 完成及回复顺序可能改变。串行模式先检查上一个 handler 的执行结果，再分派下一条消息。
-停机时等待已开始的 handler，每条回复入队最多等待一次请求超时。业务代码的执行时间需由应用自行限制。
-如果该流有过回复入队，SDK 随后关闭发送端，再等待 Runtime 结束响应流，最多再等一次请求超时。
-请检查 `join()` 返回的超时或拒绝错误。流正常结束也不能保证 broker 已投递回复。
+主动停机、handler 失败或本地解码失败时，SDK 停止分派并等待已开始的 handler，每条回复入队最多等待一次请求超时。
+业务代码的执行时间需由应用自行限制。若有回复入队，SDK 会关闭发送端，再等待 Runtime 结束响应流，最多再等一次请求超时。
+已有处理或解码错误时，`join()` 保留最初的错误。远端已关闭的流无法补发回复，流正常结束也不能保证 broker 已投递回复。
 HTTP 回调可并发执行，TCP 按角色串行分发，不应跨协议假定相同顺序。
 
 ### 当前 gRPC 流订阅限制
@@ -446,7 +453,7 @@ use eventmesh::Error;
 fn report_error(error: &Error) {
     match error {
         Error::Timeout(duration) => eprintln!("timeout after {duration:?}"),
-        Error::Server { code, message } => eprintln!("server rejected: {code}, {message}"),
+        Error::Server { code, message } => eprintln!("Runtime error {code} ({message})"),
         Error::InvalidArgument(message) | Error::InvalidMessage(message) => {
             eprintln!("invalid input: {message}");
         }
@@ -460,6 +467,11 @@ fn report_error(error: &Error) {
 例如 `Error::Grpc { code: 14, .. }` 表示 gRPC UNAVAILABLE。`Error::Server` 保留 Runtime 业务错误码。
 未收到响应时 HTTP 传输失败返回 `Error::HttpTransport`，收到响应后可从 `Error::Http` 读取实际状态码。
 `Error::TcpReplay { operation, source }` 将失败操作和原始 SDK 错误分开保存。`Subscribe` 自带主题，`Listen` 无需主题。
+
+**HTTP 发布返回 `Error::Server { code: 15, .. }` 时，投递结果仍未确定。** Java Runtime 可能在报错 10 秒后
+向 broker 重试一次。首次发送前就给原生消息设置稳定的 `unique_id` 和 `biz_seq_no`，CloudEvent 使用
+`uniqueid` 和 `bizseqno` 扩展。应用重试时复用这两个值，并在消费端去重。留空时 SDK 每次发布都会重新生成缺失的 ID。
+状态码含义取决于协议和操作，不能把这一规则套到 gRPC 的同号错误上。
 
 启用 `grpc,http-client,tcp` 后，可以直接按状态码和操作匹配。下面的示例只对错误分类。是否重试还要看请求能否幂等处理。
 
@@ -531,6 +543,7 @@ gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 re
 
 旧版原生 `application/protobuf` 编码把字符串字节放入 `Any.value`。新版要求正文包含完整的序列化
 `google.protobuf.Any`。任意二进制数据无法无损地通过原生 `String` 表达，请用支持二进制数据的 CloudEvent，并与接收方联调。
+在线消息、积压和重试都受影响，见[原生 Protobuf 切换步骤](#原生-protobuf-切换步骤)。
 
 `subject` 提供目标 topic。SDK 按接收帧解析 CloudEvent 标准属性、业务扩展和数据类型。
 经过 RocketMQ 后，整数和布尔扩展可能变成字符串。请按业务约定解析，迁移时验证真实存储链路。
@@ -601,7 +614,8 @@ HTTP 发布的原生消息和 CloudEvent 都可能在发布成功后无法投递
 托管 HTTP 消费者的 `close().await` 会等待正在处理的回调。直接 drop 会通知 SDK 取消回调 future，
 无法撤回已产生的副作用，也无法停止应用自行启动的任务。
 HTTP 关闭开始后继续修改订阅会返回 `ChannelClosed`。
-HTTP 托管消费者从提交订阅开始接收对应主题。成功退订后，旧主题的新回调会返回 RETRY，
+HTTP 托管消费者从提交订阅开始接收对应主题。注册失败时，SDK 会先取消仍在执行的回调，在连接可用时返回 RETRY，
+再尝试清理可能生效的注册。取消无法撤销已执行的业务操作。成功退订后，旧主题的新回调会返回 RETRY，
 已经进入 handler 的请求可以继续完成。独立 `WebhookServer` 由应用自行筛选主题。
 HTTP 心跳遇到 ACL 拒绝等永久错误时，托管服务器也会停止。`join()` 返回原始错误，随后还需调用 `close()` 清理远端。
 网络故障、超时或过载会等下一次心跳再尝试。
@@ -623,25 +637,30 @@ HTTP consumer 启动 future 被取消时会清理本地服务器和心跳，但�
 | broadcast 操作 | 无公开方法 | 无公开方法 | 支持；等待本地 socket 写完，不等待 Runtime ACK |
 | 默认业务请求超时 | 5 秒 | 15 秒 | 20 秒；另有连接 1 秒、控制操作 20 秒 |
 | 连接与重连 | channel 克隆共享连接；流结束不自动重建消费 | client 克隆及角色共享连接池和端点选择器 | 每个角色建立独立 session；自动重连并重放已确认订阅 |
-| 取消订阅 | 流只支持整体退订 | 托管服务用 `unsubscribe_all()`，外部回调用 `unsubscribe_all(url)` | 会话级 `unsubscribe_all()` |
+| 取消订阅 | 流只支持整体退订 | 托管和外部回调都用 `unsubscribe_all()` | 会话级 `unsubscribe_all()` |
 
 `HttpConfig::new` 可接收单个 `Endpoint` 或非空 `EndpointSet`，支持权重、TLS 和代理配置。
-用 `HttpClient::consumer` 或 `WebhookRegistration::subscribe_all` 一次注册一个回调的所有主题。
-同一节点上分次注册可能使已有消费者停止收消息，部分退订可能删除整个组。
-已确认的批次按主题和模式比较，顺序不影响结果。重复提交相同批次在本地直接成功。同一消费组在不同节点订阅不同主题会造成漏投。
-同一 URL 上用 `subscribe_all` 追加主题、提交子集或变更模式都会返回 `Error::Unsupported`。
-更换订阅时先调用 `unsubscribe_all`，再用 `subscribe_all` 提交完整批次。托管服务会保持监听，两次操作之间可能中断投递。
-外部回调的退订仅清理指定 URL。最终用 `close()` 清理剩余注册并停止本地任务。
-第二个回调 URL 需要空闲节点和完全相同的主题及模式集合。使用独立消费组管理需要分别增删的主题。
-心跳、退订和重试沿用接受注册的节点。通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
-注册或退订超时、请求发送后被取消，或响应无法确认结果时，SDK 保留批次并暂停该批次心跳。
-清理前，同一句柄再次注册会返回 `Error::Unsupported`。请重试整批退订或调用 `close().await`。
+每次发布独立选择节点。每个 HTTP 注册句柄只管理一个回调 URL，首次通过本地校验的订阅按负载均衡策略选择一个 Runtime 节点。
+此后即使首次请求失败或退订后重新注册，句柄也沿用该节点。心跳、退订和清理重试同样如此。
+通过代理连接时请配置会话保持，直接配置最终地址。HTTP 3xx 会返回 `Error::Http`。
+
+如果曾用一个 2.0 开发版句柄注册多个 URL，请为每个 URL 分别调用 `client.webhook_registration(group, url)?`，
+分别用 `join()` 监测任务错误，退出时逐个调用 `close()`。各句柄独立维护心跳，彼此不协调选址，也不校验其他句柄的订阅。
+建议每个句柄使用独立消费组。若需共享一个 RocketMQ 消费组，请为每个句柄用 `HttpConfig::new(endpoint)`
+指定不同的实际节点，并确保所有节点订阅完全相同的主题和模式。同一节点重复注册同一组可能中断投递，跨节点订阅不一致可能漏投。
+
+用 `HttpClient::consumer` 或 `registration.subscribe_all(items)` 一次注册一个回调的所有主题。
+重复提交相同的已确认批次在本地直接成功，主题顺序不限。追加主题、提交子集或变更模式都会返回 `Error::Unsupported`。
+Runtime 部分退订可能删除整个组。更换主题时先调用 `unsubscribe_all()`，再用 `subscribe_all(items)` 提交完整批次。
+托管服务会保持监听，两次操作之间可能中断投递。注册或退订超时、请求发送后被取消，或响应无法确认结果时，
+SDK 保留批次并暂停心跳。清理前，同一句柄再次注册会返回 `Error::Unsupported`。请重试整批退订或调用 `close().await`。
+确认节点重启并丢失注册后，调用 `resubscribe().await?` 在原节点恢复整个批次。
+心跳和重复调用 `subscribe_all` 都无法恢复。请勿定期向健康节点重放订阅。
+
 HTTP 托管回调实现 `webhook::NotificationHandler`，可直接传入参数类型为 `Message`、返回 `Result<()>` 的异步闭包。
 `RequestHandler` 只用于 gRPC 流或 TCP。HTTP 和 gRPC 注册地址必须包含明确主机，显式端口范围为 1–65535。
 内置回调服务按表单编码后的请求体计算大小，默认上限 2 MiB。可用 `WebhookOptions::with_max_body_bytes`
 或独立服务器的 `WebhookServer::with_max_body_bytes` 调整。超限返回 HTTP 413，不调用 handler。
-确认节点重启并丢失注册后，调用 `consumer.resubscribe().await?` 或 `registration.resubscribe(url).await?`
-在原节点恢复整个批次。心跳和重复调用 `subscribe_all` 都无法恢复。请勿定期向健康节点重放订阅。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。如果反向代理改写路径，用 `with_local_path` 指定本地路由。
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
@@ -669,7 +688,7 @@ JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或�
 推送解码失败时不调用 handler，也不发送 ACK。若未启用重连或重连次数耗尽，`join()` 返回原始解码错误。
 非零状态的推送同样不调用 handler 或发送 ACK，错误保留为 `Error::Server`。
 TCP producer 的推送 handler 在重连期间可以继续执行。显式关闭或连接最终终止会取消尚未完成的 handler，不发送 ACK。
-通过 `join()` 获取重定向或重试耗尽等终止错误。
+已记录的终止错误（例如禁用重连时的推送处理失败）会保留到 `join()`，即使应用随后立即调用 `shutdown()`。
 
 Runtime 1.12.0 上的并发 TCP 发布可能超时或收到其他消息的 ACK。`publish()` 在处理成功或拒绝状态前核对 ACK 中可用的身份字段。
 原生消息用帧序号核对事件 ID，CloudEvent 逐项核对回显的 `source` 和 `id`。字段不匹配或重复时返回 `Error::Protocol`。
@@ -682,7 +701,8 @@ TCP 默认启用自动重连、重试次数上限为 `usize::MAX`，指数退避
 SDK 不给该投递发送 ACK/reply，并关闭失败 session；重连握手后先执行 LISTEN，再逐个重放已确认的订阅。
 生产者在 HELLO 成功后重置重试次数，消费者等到 LISTEN 和全部订阅恢复成功才重置。重放时断线仍消耗同一重试预算。禁用重试或重试耗尽时，`join()` 报告终止错误。
 重放订阅或 LISTEN 遭拒或超时会终止消费者，`join()` 返回 `Error::TcpReplay`。
-TCP 消费者在停机时等待已开始的 handler 完成，随后在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
+TCP 消费者在停机时立即停止重连，包括退避和正在进行的 HELLO。已开始的 handler 仍可完成，
+随后 SDK 在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
@@ -706,10 +726,24 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
    HTTP 的 `application/problem+json; charset=utf-8` 回调应保留原媒体类型和 JSON 值。
    HTTP 表单百分号解码或原生 gRPC 数据遇到非法 UTF-8 时，SDK 会在分派前报错。请单独处理这类样本。
 
-**上线与回滚顺序**
+### 原生 Protobuf 切换步骤
+
+如果 1.9 的 gRPC 生产者用 `datacontenttype=application/protobuf` 发布原生消息，请先处理这些主题。
+即使原文全是 ASCII，2.0 也可能读到不同的正文。五个 `A` 会变成 `\x12\x05AAAAA`，128 个 `A` 的长度字段
+含有非法 UTF-8 字节，消费流会在调用 handler 前停止，`join()` 返回 `Error::InvalidMessage`。
+启用 `cloud_events` 不会改变原生消息的解码方式。
+
+1. 停止旧格式写入，保留旧读取端处理积压、重试和死信。确认排空后再切换该主题的消费者。
+2. 无法排空时，将新版流量放到独立主题。转换旧记录时，用原始 UTF-8 字节填充 `Any.value`，保留旧版的空
+   `type_url`，将完整 `Any` 序列化成 CloudEvent 二进制数据，以 `application/protobuf` 通过 gRPC 发布。
+   复用业务流水号和去重键。不要依据字节能否解码为 `Any` 来猜测版本。
+3. 在新主题解码完整 `Any`，逐字节核对 `value` 与原文，同时核对两个 ID。回滚时保持主题隔离，
+   避免把新版二进制消息交给 1.9。可参考[转换与投递测试](interop/rust-1.9/upgrade.rs)。
+
+### 上线与回滚顺序
 
 1. 固定消费组、客户端身份、去重键和业务流水号。先用旧版生产者与新版消费者，再反向用新版生产者与旧版消费者验证原生 UTF-8 文本。收件端要核对正文与 ID。
-2. 先部署能处理 `cloud_events` 的新版消费者。1.9 的 gRPC 消费路径假定字节符合 UTF-8，混部期间保持原有文本格式。所有读取端升级并通过验证后再开启二进制生产。
+2. 对已排除旧版原生 Protobuf 的文本主题，先部署能处理 `cloud_events` 的新版消费者。1.9 的 gRPC 消费路径假定字节符合 UTF-8，混部期间保持原有文本格式。所有读取端升级并通过验证后再开启二进制生产。
 3. 切换协议前用积压消息实测。HTTP 消息直接投递到 gRPC 流可能失败，保留 `protocoldesc=http` 的原生消息也可能无法转换成 TCP 帧。必要时由应用按原协议消费后重新发布到新主题。
 4. 回滚时先停止新版格式的生产，处理完相关积压、重试和死信后再回退消费者。无法排空时保留兼容读取端。
 
@@ -724,7 +758,8 @@ cargo doc --features full --no-deps
 ```
 
 用下列命令分别运行新旧 Rust 客户端双向测试、现场集成和 Java 互通测试。
-首条命令从本地 Git 历史读取重写前的 1.9 版本，检查两个方向的 UTF-8 正文、主题、业务流水号和去重键。
+首条命令从本地 Git 历史读取重写前的 1.9 版本，检查两个方向的 UTF-8 正文、主题、业务流水号和去重键，
+并验证原生 Protobuf 混部边界和转换到新主题后的字节与 ID。
 
 ```bash
 bash interop/rust-1.9/verify.sh

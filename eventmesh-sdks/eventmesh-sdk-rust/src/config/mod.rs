@@ -29,6 +29,6 @@ pub(crate) use client::validate_group;
 pub use client::{
     Credentials, Endpoint, EndpointSet, GrpcConfig, GrpcConsumerOptions, HttpConfig, Identity,
     LoadBalance, ReconnectPolicy, TcpConfig, DEFAULT_GRPC_REQUEST_TIMEOUT,
-    DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_TCP_CONNECT_TIMEOUT, DEFAULT_TCP_CONTROL_TIMEOUT,
-    DEFAULT_TCP_REQUEST_TIMEOUT,
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_TCP_CONNECT_TIMEOUT,
+    DEFAULT_TCP_CONTROL_TIMEOUT, DEFAULT_TCP_REQUEST_TIMEOUT,
 };

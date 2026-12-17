@@ -28,7 +28,8 @@ use eventmesh::{
 
 use crate::harness::{
     ensure_topic, free_port, http_client, http_producer, http_warm_topic, http_warm_topic_as,
-    let_stream_settle, unique_topic, wait_for_client_group, CollectingListener,
+    let_stream_settle, start_webhook_server, unique_topic, wait_for_client_group,
+    CollectingListener,
 };
 use crate::require_runtime;
 use crate::runtime::webhook_host;
@@ -95,6 +96,49 @@ async fn http_subscribe_and_receive() {
         "after-registration-attempts"
     );
     consumer.close().await.expect("close HTTP consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_external_callbacks_have_independent_lifetimes() {
+    require_runtime!();
+    let topic = unique_topic("http-external");
+    ensure_topic(&topic).await;
+    let client = http_client();
+    let (first_server, mut first_rx) = start_webhook_server().await;
+    let (second_server, mut second_rx) = start_webhook_server().await;
+    let first_group = unique_topic("http-first");
+    let second_group = unique_topic("http-second");
+    let first = client
+        .webhook_registration(&first_group, first_server.webhook_url())
+        .unwrap();
+    let second = client
+        .webhook_registration(&second_group, second_server.webhook_url())
+        .unwrap();
+    for handle in [&first, &second] {
+        handle
+            .subscribe_all([Subscription::new(&topic)])
+            .await
+            .unwrap();
+    }
+    let_stream_settle().await;
+    let producer = http_producer();
+    producer
+        .publish(EventMeshMessage::new(&topic, "both").unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut first_rx).await.content(), "both");
+    assert_eq!(receive(&mut second_rx).await.content(), "both");
+
+    first.close().await.unwrap();
+    wait_for_client_group("http", &first_group, false).await;
+    wait_for_client_group("http", &second_group, true).await;
+    producer
+        .publish(EventMeshMessage::new(&topic, "remaining").unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut second_rx).await.content(), "remaining");
+    second.close().await.unwrap();
+    wait_for_client_group("http", &second_group, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

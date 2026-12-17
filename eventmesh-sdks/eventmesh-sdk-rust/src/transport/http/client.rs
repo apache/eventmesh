@@ -32,12 +32,6 @@ const DEFAULT_POOL_SIZE: usize = 30;
 /// Default idle connection eviction (seconds).
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 10;
 
-/// The selected Runtime base URL, distinct from an application's webhook URL.
-/// Use the same URL representation for registration keys and outgoing POSTs so
-/// DNS case and equivalent IPv6 spellings cannot reserve a second batch.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct RuntimeEndpoint(Arc<reqwest::Url>);
-
 /// Whether a failed control operation can have changed Runtime state.
 /// Keep this distinction private, preserving the original public error.
 pub(super) enum RequestFailure {
@@ -67,7 +61,7 @@ struct Inner {
     client: Client,
     config: HttpConfig,
     selector: LoadBalanceSelector,
-    endpoints: Box<[RuntimeEndpoint]>,
+    endpoints: Box<[reqwest::Url]>,
 }
 
 impl HttpClient {
@@ -96,7 +90,7 @@ impl HttpClient {
             {
                 return Err(Error::Config("ambiguous HTTP endpoint host".into()));
             }
-            endpoints.push(RuntimeEndpoint(Arc::new(url)));
+            endpoints.push(url);
         }
         let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
         let mut builder = Client::builder()
@@ -130,16 +124,8 @@ impl HttpClient {
         })
     }
 
-    fn select_endpoint(&self) -> &RuntimeEndpoint {
+    pub(super) fn select_endpoint(&self) -> &reqwest::Url {
         &self.inner.endpoints[self.inner.selector.select()]
-    }
-
-    /// Prefer the shared selector's choice. If this consumer already uses that
-    /// endpoint, consider the other configured nodes without spinning the selector.
-    pub(super) fn registration_candidates(&self) -> impl Iterator<Item = RuntimeEndpoint> + '_ {
-        std::iter::once(self.select_endpoint())
-            .chain(self.inner.endpoints.iter())
-            .cloned()
     }
 
     /// Send a POST with form-urlencoded body and extra headers. Returns the
@@ -158,13 +144,13 @@ impl HttpClient {
 
     pub(super) async fn post_form_to(
         &self,
-        endpoint: &RuntimeEndpoint,
+        endpoint: &reqwest::Url,
         path: &str,
         body: &[(String, String)],
         headers: &[(&str, String)],
         timeout: Duration,
     ) -> std::result::Result<String, RequestFailure> {
-        let mut url = (*endpoint.0).clone();
+        let mut url = endpoint.clone();
         url.set_path(path);
         tracing::debug!("HTTP POST {} (timeout={:?})", url, timeout);
 
@@ -244,26 +230,6 @@ mod tests {
         for host in ["LOCALHOST", "127.0.0.1", "[::1]", "::1"] {
             assert!(HttpClient::new(config(host)).is_ok());
         }
-    }
-
-    #[test]
-    fn registration_keys_use_canonical_hosts_and_distinguish_ports() {
-        let endpoints = EndpointSet::new([
-            Endpoint::new("RUNTIME.Example", 10105).unwrap(),
-            Endpoint::new("runtime.example", 10105)
-                .unwrap()
-                .with_weight(2)
-                .unwrap(),
-            Endpoint::new("runtime.example", 10106).unwrap(),
-            Endpoint::new("[2001:0DB8:0:0:0:0:0:1]", 10105).unwrap(),
-            Endpoint::new("2001:db8::1", 10105).unwrap(),
-        ])
-        .unwrap();
-        let client = HttpClient::new(HttpConfig::new(endpoints)).unwrap();
-        let candidates = client
-            .registration_candidates()
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(candidates.len(), 3);
     }
 
     async fn start_node(

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 #[cfg(any(feature = "http-client", feature = "tcp"))]
 use crate::common::metadata::{classify, WireAttribute};
 use crate::common::metadata::{is_reserved_property, is_sensitive};
+use crate::common::ProtocolKey;
 use crate::DeliveryContext;
 
 // The codec selects the order. Both spellings denote one business sequence,
@@ -44,9 +45,9 @@ impl DeliveryContext {
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
     pub(crate) fn take_from(attributes: &mut HashMap<String, String>) -> Self {
         let mut context = Self {
-            protocol_type: attributes.remove("protocoltype"),
-            protocol_version: attributes.remove("protocolversion"),
-            protocol_description: attributes.remove("protocoldesc"),
+            protocol_type: attributes.remove(ProtocolKey::PROTOCOL_TYPE),
+            protocol_version: attributes.remove(ProtocolKey::PROTOCOL_VERSION),
+            protocol_description: attributes.remove(ProtocolKey::PROTOCOL_DESC),
             attributes: HashMap::new(),
         };
         attributes.retain(|key, value| {
@@ -79,13 +80,13 @@ impl DeliveryContext {
     #[cfg(any(feature = "http-client", feature = "tcp"))]
     pub(crate) fn insert_missing(&mut self, key: &str, value: String) {
         match key {
-            "protocoltype" => {
+            ProtocolKey::PROTOCOL_TYPE => {
                 self.protocol_type.get_or_insert(value);
             }
-            "protocolversion" => {
+            ProtocolKey::PROTOCOL_VERSION => {
                 self.protocol_version.get_or_insert(value);
             }
-            "protocoldesc" => {
+            ProtocolKey::PROTOCOL_DESC => {
                 self.protocol_description.get_or_insert(value);
             }
             _ if !is_sensitive(key) && classify(key) != WireAttribute::Other => {
@@ -136,7 +137,7 @@ pub(super) fn apply_native_fields(
     [preferred, alias]: [&str; 2],
 ) -> crate::Result<()> {
     let ttl = attributes
-        .remove(crate::common::ProtocolKey::TTL)
+        .remove(ProtocolKey::TTL)
         .map(|value| {
             value.parse().map_err(|_| {
                 crate::Error::InvalidMessage(

@@ -48,9 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::status_code::RequestCode;
 #[cfg(feature = "cloud_events")]
 use crate::common::util::generate_business_id;
-#[cfg(any(test, feature = "cloud_events"))]
-use crate::common::ProtocolKey;
-use crate::common::{DEFAULT_MESSAGE_TTL, SDK_LANGUAGE};
+use crate::common::{ProtocolKey, DEFAULT_MESSAGE_TTL, SDK_LANGUAGE};
 use crate::config::{Credentials, Identity};
 use crate::error::{Error, Result};
 use crate::message::Message;
@@ -217,7 +215,7 @@ impl PushMessageRequestBody {
     /// ```
     pub fn to_message(&self, headers: &HeaderMap) -> Result<Message> {
         let header_protocol_type = headers
-            .get("protocoltype")
+            .get(ProtocolKey::PROTOCOL_TYPE)
             .map(|value| {
                 value.to_str().map_err(|error| Error::Protocol {
                     transport: "http",
@@ -226,7 +224,9 @@ impl PushMessageRequestBody {
             })
             .transpose()?;
         let extensions = self.extensions()?;
-        let extension_protocol_type = extensions.get("protocoltype").map(String::as_str);
+        let extension_protocol_type = extensions
+            .get(ProtocolKey::PROTOCOL_TYPE)
+            .map(String::as_str);
 
         if let (Some(header), Some(extension)) = (header_protocol_type, extension_protocol_type) {
             if header != extension {
@@ -253,10 +253,10 @@ impl PushMessageRequestBody {
             #[cfg(feature = "cloud_events")]
             {
                 let grpc_push = headers
-                    .get("protocoldesc")
+                    .get(ProtocolKey::PROTOCOL_DESC)
                     .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT)
                     || extensions
-                        .get("protocoldesc")
+                        .get(ProtocolKey::PROTOCOL_DESC)
                         .is_some_and(|value| value == ProtocolKey::PROTOCOL_DESC_GRPC_CLOUD_EVENT);
                 // The data can itself be a CloudEvent. Do not mistake a
                 // nested event for the missing outer envelope.
@@ -406,9 +406,12 @@ pub fn build_headers(
         ("passwd", credentials.password().to_string()),
         ("language", SDK_LANGUAGE.to_string()),
         ("version", HTTP_COMMAND_VERSION.to_string()),
-        ("protocoltype", protocol_type.as_str().to_string()),
-        ("protocolversion", protocol_version.to_string()),
-        ("protocoldesc", "http".to_string()),
+        (
+            ProtocolKey::PROTOCOL_TYPE,
+            protocol_type.as_str().to_string(),
+        ),
+        (ProtocolKey::PROTOCOL_VERSION, protocol_version.to_string()),
+        (ProtocolKey::PROTOCOL_DESC, "http".to_string()),
     ];
     if let Some(token) = credentials.token() {
         headers.push(("token", token.to_string()));

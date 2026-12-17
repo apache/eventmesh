@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 
+/// Default heartbeat period shared by all three transports, matching the Java SDK.
+pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Default timeout for short gRPC operations.
 pub const DEFAULT_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for HTTP requests.
@@ -413,6 +415,7 @@ pub enum LoadBalance {
 pub struct GrpcConfig {
     endpoint: Endpoint,
     request_timeout: Duration,
+    heartbeat_interval: Duration,
     identity: Identity,
     credentials: Credentials,
 }
@@ -428,6 +431,7 @@ impl GrpcConfig {
         Self {
             endpoint,
             request_timeout: DEFAULT_GRPC_REQUEST_TIMEOUT,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             identity: Identity::default(),
             credentials: Credentials::new().with_basic("username", "passwd"),
         }
@@ -436,6 +440,16 @@ impl GrpcConfig {
     /// Set the timeout for individual requests.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Set the heartbeat period for stream and webhook consumers on this channel.
+    ///
+    /// The default is 30 seconds. The first tick is after 10 seconds or one
+    /// period, whichever is shorter. Use a nonzero period below Runtime's
+    /// session expiry and leave time for network and scheduling delays.
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
         self
     }
 
@@ -461,6 +475,11 @@ impl GrpcConfig {
         self.request_timeout
     }
 
+    /// Return the gRPC subscription heartbeat period.
+    pub const fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
     /// Return the request identity.
     pub const fn identity(&self) -> &Identity {
         &self.identity
@@ -483,6 +502,7 @@ impl GrpcConfig {
             ));
         }
         self.identity.validate_decimal_pid()?;
+        validate_non_zero_duration("gRPC heartbeat interval", self.heartbeat_interval)?;
         validate_non_zero_duration("request timeout", self.request_timeout)
     }
 }
@@ -695,7 +715,7 @@ impl TcpConfig {
             credentials: Credentials::default(),
             reconnect: ReconnectPolicy::default(),
             serialized_publish: false,
-            heartbeat_interval: Duration::from_secs(30),
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             connect_timeout: DEFAULT_TCP_CONNECT_TIMEOUT,
             control_timeout: DEFAULT_TCP_CONTROL_TIMEOUT,
             max_event_size: None,
@@ -738,7 +758,7 @@ impl TcpConfig {
         self
     }
 
-    /// Override the interval between TCP heartbeat probes. Each connection
+    /// Override the 30-second interval between TCP heartbeat probes. Each connection
     /// has at most one outstanding probe. A rejection or two consecutive
     /// control timeouts triggers the configured recovery policy.
     pub fn with_heartbeat_interval(mut self, heartbeat_interval: Duration) -> Self {
@@ -1021,6 +1041,17 @@ mod tests {
                 .request_timeout(),
             timeout
         );
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn grpc_heartbeat_matches_java_by_default_and_cannot_be_zero() {
+        let config = GrpcConfig::new(Endpoint::new("localhost", 10_205).unwrap());
+        assert_eq!(config.heartbeat_interval(), Duration::from_secs(30));
+        assert!(config
+            .with_heartbeat_interval(Duration::ZERO)
+            .validate()
+            .is_err());
     }
 
     #[cfg(feature = "grpc")]

@@ -97,7 +97,7 @@ impl TcpConsumer {
         let user_agent = UserAgent::from_role(&config, group, "sub")?;
         let (conn, inbound_rx, reconnect_rx) = TcpConnection::connect(config, user_agent).await?;
 
-        let shutdown = CancellationToken::new();
+        let shutdown = conn.stop_reconnect_token();
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
         let pending = watch::Sender::new(Pending::None);
 
@@ -210,7 +210,7 @@ impl TcpConsumer {
         Ok(())
     }
 
-    /// Signal the receive-loop driver to stop.
+    /// Stop reconnecting and signal the receive-loop driver to stop.
     ///
     /// An active handler can finish. The driver waits up to one control
     /// timeout for its reply and ACK to flush locally on the original socket.
@@ -355,7 +355,7 @@ fn spawn_driver(
                     let generation = delivery.generation;
                     if let Err(error) = dispatch(delivery, &conn, &handlers, ack).await {
                         if let DeliveryFailure::Permanent(error) = error {
-                            if conn.is_generation_active(generation).await {
+                            if conn.is_generation_active(generation).await || shutdown.is_cancelled() {
                                 break Err(error);
                             }
                             continue;
@@ -364,7 +364,10 @@ fn spawn_driver(
                             break Err(error.into_error());
                         }
                         warn!(%error, "failed TCP delivery, closing its session without ACK");
-                        recovering_generation = Some(conn.request_reconnect(generation, error).await);
+                        match conn.request_reconnect(generation, error).await {
+                            Ok(next) => recovering_generation = Some(next),
+                            Err(error) => break Err(error),
+                        }
                     }
                 }
             }

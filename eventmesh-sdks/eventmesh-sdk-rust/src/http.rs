@@ -29,9 +29,7 @@ pub mod codec {
 
 #[cfg(feature = "http-server")]
 use crate::combine_cleanup_results;
-#[cfg(feature = "http-server")]
-use crate::error::Error;
-use crate::error::Result;
+use crate::error::{Error, Result};
 #[cfg(feature = "http-server")]
 use crate::subscription::Subscription;
 #[cfg(feature = "http-server")]
@@ -45,6 +43,13 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+fn prepare_consumer(group: &str) -> Result<tokio::runtime::Handle> {
+    crate::config::validate_group("consumer", group)?;
+    tokio::runtime::Handle::try_current().map_err(|_| {
+        Error::Config("HTTP consumer construction requires an active Tokio runtime".into())
+    })
+}
+
 impl HttpClient {
     /// Create a publishing role for the given producer group.
     pub fn producer(&self, group: impl Into<String>) -> Result<HttpProducer> {
@@ -54,7 +59,7 @@ impl HttpClient {
     /// Start an SDK-managed HTTP consumer.
     ///
     /// The callback socket is bound before subscriptions are registered. The
-    /// returned consumer owns the axum server, runtime registrations, and
+    /// returned consumer owns the axum server, one Runtime registration, and
     /// heartbeat task as one lifecycle.
     /// Requires the `http-server` feature (also included by `http`).
     /// Pass a [`NotificationHandler`] or an async callback returning `Result<()>`.
@@ -66,9 +71,11 @@ impl HttpClient {
     /// deliveries for those topics while registration is in progress, and
     /// requests redelivery for other topics without invoking the handler.
     ///
-    /// If registration fails after a possible remote change, startup attempts
-    /// to unregister before returning. A second failure is reported through
-    /// [`Error::Cleanup`]. Cancelling startup stops local tasks only.
+    /// If registration fails, the SDK cancels pending callbacks and requests
+    /// redelivery where the connection remains available. If the registration
+    /// may have taken effect, startup also attempts to unregister before
+    /// returning. A second failure is reported through [`Error::Cleanup`].
+    /// Cancelling startup stops local tasks only.
     /// A registration already accepted by the runtime is not rolled back by
     /// cancellation.
     #[cfg(feature = "http-server")]
@@ -83,24 +90,33 @@ impl HttpClient {
         H: NotificationHandler,
     {
         let path = webhook.managed_route()?;
+        let group = group.into();
+        let runtime = prepare_consumer(&group)?;
         let subscriptions: Vec<_> = subscriptions.into_iter().collect();
         let lifecycle = CancellationToken::new();
-        let mut registration =
-            WebhookRegistration::new(self.clone(), group.into(), lifecycle.clone())?;
+        // Binding resolves an ephemeral port before we fix the callback URL.
+        let (topics, receiver) = tokio::sync::watch::channel(Default::default());
         let abort_handlers = CancellationToken::new();
         let server = WebhookServer::bind_with_abort(
             webhook,
             handler,
             abort_handlers.clone(),
-            Some(registration.watch_topics()),
+            Some(receiver),
         )
         .await?;
-        let webhook_url = server.url();
+        let mut registration = WebhookRegistration::new(
+            self.clone(),
+            group,
+            server.url(),
+            lifecycle.clone(),
+            &runtime,
+        )?;
+        registration.callback_topics = Some(topics);
         let server = server.with_graceful_shutdown(lifecycle.clone().cancelled_owned());
 
         // Stop heartbeats on every server exit, including panic and cancellation.
         let stop_on_exit = lifecycle.clone().drop_guard();
-        let server_handle = tokio::spawn(async move {
+        let server_handle = runtime.spawn(async move {
             let _guard = stop_on_exit;
             server.serve(&path).await
         });
@@ -108,13 +124,15 @@ impl HttpClient {
         // runs the same Drop cleanup as a fully constructed consumer.
         let consumer = HttpConsumer {
             registration,
-            webhook_url,
             lifecycle,
             abort_handlers,
             server_handle: Mutex::new(BackgroundTask::new(server_handle)),
         };
 
         if let Err(error) = consumer.subscribe_all(subscriptions).await {
+            // Early callbacks may depend on the caller finishing startup.
+            // Cancel them before close waits for the server to drain.
+            consumer.abort_handlers.cancel();
             return combine_cleanup_results(Err(error), consumer.close().await);
         }
 
@@ -129,10 +147,27 @@ impl HttpClient {
         Ok(consumer)
     }
 
-    /// Create a registration manager for an application-owned HTTP endpoint.
-    /// Register multiple topics together with [`WebhookRegistration::subscribe_all`].
-    pub fn webhook_registration(&self, group: impl Into<String>) -> Result<WebhookRegistration> {
-        WebhookRegistration::new(self.clone(), group.into(), CancellationToken::new())
+    /// Manage one application-owned HTTP(S) callback. Use an absolute URL
+    /// reachable by Runtime. Invalid URLs return [`crate::Error::InvalidArgument`].
+    ///
+    /// The first [`WebhookRegistration::subscribe_all`] selects a Runtime node
+    /// for the lifetime of this handle. To choose the node explicitly, create
+    /// the client with a single [`crate::config::Endpoint`]. Publishing still
+    /// uses the client's load balancer.
+    pub fn webhook_registration(
+        &self,
+        group: impl Into<String>,
+        webhook_url: impl Into<String>,
+    ) -> Result<WebhookRegistration> {
+        let group = group.into();
+        let runtime = prepare_consumer(&group)?;
+        WebhookRegistration::new(
+            self.clone(),
+            group,
+            webhook_url.into(),
+            CancellationToken::new(),
+            &runtime,
+        )
     }
 }
 
@@ -145,7 +180,6 @@ impl HttpClient {
 #[must_use = "dropping the consumer stops the callback server and heartbeats without unregistering"]
 pub struct HttpConsumer {
     registration: WebhookRegistration,
-    webhook_url: String,
     lifecycle: CancellationToken,
     abort_handlers: CancellationToken,
     server_handle: Mutex<BackgroundTask<Result<()>>>,
@@ -165,9 +199,7 @@ impl HttpConsumer {
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
     ) -> Result<()> {
-        self.registration
-            .subscribe_all(subscriptions, &self.webhook_url)
-            .await
+        self.registration.subscribe_all(subscriptions).await
     }
 
     /// Restore all topics on the original Runtime node without restarting
@@ -176,7 +208,7 @@ impl HttpConsumer {
     /// for the group. See [`WebhookRegistration::resubscribe`] for retry and
     /// cleanup behavior.
     pub async fn resubscribe(&self) -> Result<()> {
-        self.registration.resubscribe(&self.webhook_url).await
+        self.registration.resubscribe().await
     }
 
     /// Remove all topics while keeping the callback server running.
@@ -186,12 +218,12 @@ impl HttpConsumer {
     /// to register another batch. If no batch is registered this returns
     /// [`Error::InvalidArgument`]. Use [`Self::close`] to stop the server too.
     pub async fn unsubscribe_all(&self) -> Result<()> {
-        self.registration.unsubscribe_all(&self.webhook_url).await
+        self.registration.unsubscribe_all().await
     }
 
     /// Return the URL registered with EventMesh.
     pub fn webhook_url(&self) -> &str {
-        &self.webhook_url
+        self.registration.webhook_url()
     }
 
     /// Signal heartbeat and callback serving to stop.

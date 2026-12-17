@@ -74,6 +74,65 @@ pub(super) struct ConnectionSupervisor {
     pub(super) reconnect_tx: watch::Sender<u64>,
     pub(super) state: Arc<Mutex<ConnectionState>>,
     pub(super) cancel: CancellationToken,
+    pub(super) stop_reconnect: CancellationToken,
+}
+
+#[derive(Debug)]
+enum ExitDecision {
+    Stop(Result<()>),
+    Reconnect(Option<Error>),
+}
+
+/// A shutdown can race with cancellation of a failed socket. Preserve a
+/// terminal failure already recorded on that socket, but allow the caller to
+/// stop an incomplete recovery without reporting its provisional error.
+fn on_socket_exit(
+    reason: IoExitReason,
+    delivery: Option<DeliveryFailure>,
+    previous_failure: Option<Error>,
+    attempt: usize,
+    max_retries: usize,
+    stopping: bool,
+) -> ExitDecision {
+    let heartbeat = match reason {
+        IoExitReason::Terminal(error) => return ExitDecision::Stop(Err(error)),
+        IoExitReason::AllSendersDropped => return ExitDecision::Stop(Ok(())),
+        // Only an interrupted socket is a clean stop. EOF or I/O failure on
+        // the last replay socket has already exhausted the recovery budget.
+        IoExitReason::Cancelled if stopping && delivery.is_none() => {
+            return ExitDecision::Stop(Ok(()));
+        }
+        IoExitReason::HeartbeatFailed(error) => Some(error),
+        IoExitReason::Cancelled
+        | IoExitReason::IoError
+        | IoExitReason::ServerClosed
+        | IoExitReason::SlowConsumer => None,
+    };
+    let failure = match delivery {
+        Some(error) if max_retries == 0 => {
+            return ExitDecision::Stop(Err(error.without_reconnect()))
+        }
+        Some(DeliveryFailure::Permanent(error)) => return ExitDecision::Stop(Err(error)),
+        Some(DeliveryFailure::Decode(error))
+        | Some(DeliveryFailure::Processing(error @ Error::Handler(_))) => Some(error),
+        _ => heartbeat,
+    };
+    let failure = previous_failure.or(failure);
+    if attempt < max_retries {
+        return if stopping {
+            ExitDecision::Stop(Ok(()))
+        } else {
+            ExitDecision::Reconnect(failure)
+        };
+    }
+    let error = failure.unwrap_or_else(|| {
+        if max_retries == 0 {
+            Error::ChannelClosed("TCP session ended with reconnect disabled".into())
+        } else {
+            Error::Tcp("TCP reconnect attempts exhausted".into())
+        }
+    });
+    ExitDecision::Stop(Err(error))
 }
 
 impl ConnectionSupervisor {
@@ -172,54 +231,24 @@ impl ConnectionSupervisor {
                 inbound.discard_pending();
             }
 
-            let heartbeat_failure = match reason {
-                IoExitReason::Terminal(error) => return Err(error),
-                IoExitReason::Cancelled if !self.cancel.is_cancelled() => {
-                    debug!("socket closed for consumer recovery");
-                    None
-                }
-                IoExitReason::Cancelled | IoExitReason::AllSendersDropped => {
-                    debug!(?reason, "connection task exiting");
-                    return Ok(());
-                }
-                IoExitReason::HeartbeatFailed(error) => Some(error),
-                IoExitReason::IoError | IoExitReason::ServerClosed | IoExitReason::SlowConsumer => {
-                    None
-                }
+            failure = match on_socket_exit(
+                reason,
+                delivery_failure,
+                failure,
+                attempt,
+                reconnect.max_retries(),
+                self.stop_reconnect.is_cancelled(),
+            ) {
+                ExitDecision::Stop(result) => return result,
+                ExitDecision::Reconnect(failure) => failure,
             };
-
-            if self.cancel.is_cancelled() {
-                return Ok(());
-            }
-            failure = failure.or(match delivery_failure {
-                Some(DeliveryFailure::Decode(error))
-                | Some(DeliveryFailure::Processing(error @ Error::Handler(_))) => Some(error),
-                Some(DeliveryFailure::Processing(error)) if reconnect.max_retries() == 0 => {
-                    Some(Error::ChannelClosed(format!(
-                        "TCP session ended with reconnect disabled: {error}"
-                    )))
-                }
-                _ => heartbeat_failure,
-            });
-            if reconnect.max_retries() == 0 {
-                return Err(failure.unwrap_or_else(|| {
-                    Error::ChannelClosed("TCP session ended with reconnect disabled".into())
-                }));
-            }
-
-            // Losing the last socket before replay completes exhausts the budget.
-            if attempt >= reconnect.max_retries() {
-                warn!(attempts = attempt, "TCP reconnect attempts exhausted");
-                return Err(failure
-                    .unwrap_or_else(|| Error::Tcp("TCP reconnect attempts exhausted".into())));
-            }
 
             loop {
                 attempt += 1;
                 debug!(attempt, ?backoff, "reconnect backoff");
                 tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => {
+                    _ = self.stop_reconnect.cancelled() => {
                         debug!("cancelled during reconnect backoff");
                         return Ok(());
                     }
@@ -229,7 +258,7 @@ impl ConnectionSupervisor {
 
                 let result = tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => {
+                    _ = self.stop_reconnect.cancelled() => {
                         debug!("cancelled during reconnect attempt");
                         return Ok(());
                     }
@@ -238,13 +267,16 @@ impl ConnectionSupervisor {
 
                 match result {
                     Ok(new_framed) => {
-                        info!(attempt, peer = %self.config.endpoint().authority(), "TCP reconnected");
                         let generation = {
                             let mut state = self.state.lock().await;
+                            if self.stop_reconnect.is_cancelled() {
+                                return Ok(());
+                            }
                             state.socket_cancel = self.cancel.child_token();
                             state.phase = SocketPhase::Connected;
                             state.generation
                         };
+                        info!(attempt, peer = %self.config.endpoint().authority(), "TCP reconnected");
                         // Retain the newest generation even if the consumer
                         // is still handling a delivery from an older socket.
                         self.reconnect_tx.send_replace(generation);
@@ -264,5 +296,64 @@ impl ConnectionSupervisor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_distinguishes_terminal_delivery_failures_from_interrupted_recovery() {
+        let failed = || {
+            Some(DeliveryFailure::Processing(Error::handler(
+                "handler failed",
+            )))
+        };
+        let exit = |delivery, retries| {
+            on_socket_exit(IoExitReason::Cancelled, delivery, None, 0, retries, true)
+        };
+        assert!(matches!(exit(None, 0), ExitDecision::Stop(Ok(()))));
+        assert!(matches!(exit(failed(), 1), ExitDecision::Stop(Ok(()))));
+        assert!(matches!(
+            exit(failed(), 0),
+            ExitDecision::Stop(Err(Error::Handler(_)))
+        ));
+    }
+
+    #[test]
+    fn shutdown_only_interrupts_recovery_while_the_last_socket_is_alive() {
+        let stop =
+            |reason| on_socket_exit(reason, None, Some(Error::handler("original")), 1, 1, true);
+        assert!(matches!(
+            stop(IoExitReason::Cancelled),
+            ExitDecision::Stop(Ok(()))
+        ));
+        for reason in [
+            IoExitReason::ServerClosed,
+            IoExitReason::IoError,
+            IoExitReason::SlowConsumer,
+        ] {
+            assert!(matches!(
+                stop(reason),
+                ExitDecision::Stop(Err(Error::Handler(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_the_first_failure_until_the_last_socket_is_lost() {
+        let decode = DeliveryFailure::Decode(Error::InvalidMessage("malformed push".into()));
+        let ExitDecision::Reconnect(failure) =
+            on_socket_exit(IoExitReason::Cancelled, Some(decode), None, 0, 1, false)
+        else {
+            panic!("the first failure must allow one retry");
+        };
+        let heartbeat =
+            IoExitReason::HeartbeatFailed(Error::Timeout(std::time::Duration::from_secs(1)));
+        assert!(matches!(
+            on_socket_exit(heartbeat, None, failure, 1, 1, false),
+            ExitDecision::Stop(Err(Error::InvalidMessage(_)))
+        ));
     }
 }

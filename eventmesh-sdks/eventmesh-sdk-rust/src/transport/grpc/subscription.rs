@@ -442,7 +442,8 @@ impl WebhookSubscriptions {
     }
 
     pub(super) async fn subscribe(&self, items: Vec<Subscription>, url: String) -> Result<()> {
-        crate::webhook::validate_registration(&items, &url)?;
+        crate::webhook::validate_webhook_subscriptions(&items)?;
+        crate::webhook::validate_webhook_url(&url)?;
         validate_distinct_topics(&items)?;
         let mut batches = self.batches.lock().await;
         self.control.ensure_active()?;

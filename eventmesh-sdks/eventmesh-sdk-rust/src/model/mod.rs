@@ -32,7 +32,7 @@ pub use response::PublishResponse;
 pub use subscription::HeartbeatItem;
 
 /// Wire protocol the SDK advertises to the server (`protocoltype` attribute).
-#[cfg(any(feature = "grpc", feature = "http-client"))]
+#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventMeshProtocolType {
     /// Native CloudEvents (`io.cloudevents`).
@@ -41,9 +41,9 @@ pub enum EventMeshProtocolType {
     EventMeshMessage,
 }
 
-#[cfg(any(feature = "grpc", feature = "http-client"))]
+#[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 impl EventMeshProtocolType {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::CloudEvents => "cloudevents",
             Self::EventMeshMessage => "eventmeshmessage",

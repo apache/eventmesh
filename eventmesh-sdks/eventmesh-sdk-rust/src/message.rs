@@ -92,7 +92,8 @@ impl std::fmt::Debug for Message {
 
 /// Confirmation returned by a successful EventMesh publish operation.
 ///
-/// EventMesh reports explicit rejections as [`crate::Error::Server`].
+/// EventMesh reports nonzero status codes as [`crate::Error::Server`].
+/// An HTTP publish error 15 can still be followed by a Runtime retry.
 /// For gRPC batch publishes this confirms that the Runtime accepted the
 /// batch. Individual broker writes can still fail asynchronously.
 #[derive(Debug, Clone, PartialEq, Eq)]

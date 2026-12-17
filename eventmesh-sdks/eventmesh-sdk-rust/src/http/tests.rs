@@ -123,11 +123,30 @@ fn webhook_registration_returns_error_without_a_tokio_runtime() {
     let endpoint = crate::config::Endpoint::new("127.0.0.1", 10_104).unwrap();
     let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
 
-    let result = client.webhook_registration("consumer-group");
+    let result = client.webhook_registration("consumer-group", "http://127.0.0.1:8080/callback");
 
     assert!(matches!(
         result,
         Err(Error::Config(message)) if message.contains("active Tokio runtime")
+    ));
+}
+
+#[test]
+fn managed_consumer_checks_for_tokio_before_binding() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let endpoint = crate::config::Endpoint::new("127.0.0.1", 10_104).unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
+    let consumer = std::pin::pin!(client.consumer(
+        "consumer-group",
+        WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+        [Subscription::new("orders")],
+        |_| async { Ok(()) },
+    ));
+    assert!(matches!(
+        consumer.poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(Error::Config(message))) if message.contains("active Tokio runtime")
     ));
 }
 
@@ -875,56 +894,43 @@ async fn cancelled_startup_releases_callback_server() {
 }
 
 #[tokio::test]
-async fn same_node_registration_changes_do_not_interrupt_delivery() {
+async fn registration_keeps_its_url_and_rejects_changes_to_an_active_batch() {
     use crate::common::status_code::RequestCode;
     use crate::subscription::DeliveryMode;
 
     let (client, codes, runtime) = mock_runtime(0, 0).await;
-    let registration = client.webhook_registration("consumer-group").unwrap();
     let url = "http://127.0.0.1:30001/orders";
+    let registration = client.webhook_registration("consumer-group", url).unwrap();
+    assert_eq!(registration.webhook_url(), url);
     let orders = Subscription::new("orders");
-    registration
-        .subscribe_all([orders.clone()], url)
-        .await
-        .unwrap();
-    registration
-        .subscribe_all([orders.clone()], url)
-        .await
-        .unwrap();
+    registration.subscribe_all([orders.clone()]).await.unwrap();
+    registration.subscribe_all([orders.clone()]).await.unwrap();
     assert!(matches!(
         registration
-            .subscribe_all(
-                [orders.clone().with_delivery_mode(DeliveryMode::Broadcast)],
-                url
-            )
+            .subscribe_all([orders.clone().with_delivery_mode(DeliveryMode::Broadcast)])
             .await,
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(
         registration
-            .subscribe_all([orders.clone(), Subscription::new("payments")], url)
+            .subscribe_all([orders.clone(), Subscription::new("payments")])
             .await,
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(
         registration
-            .subscribe_all(
-                [Subscription::new("payments")],
-                "http://127.0.0.1:30002/payments"
-            )
+            .subscribe_all([Subscription::new("payments")])
             .await,
         Err(Error::Unsupported(_))
     ));
     assert_eq!(*codes.lock().await, [RequestCode::SUBSCRIBE]);
 
-    registration.unsubscribe_all(url).await.unwrap();
-    registration
-        .subscribe_all([orders.clone()], url)
-        .await
-        .unwrap();
+    registration.unsubscribe_all().await.unwrap();
+    assert_eq!(registration.webhook_url(), url);
+    registration.subscribe_all([orders.clone()]).await.unwrap();
     registration.close().await.unwrap();
     assert!(matches!(
-        registration.subscribe_all([orders], url).await,
+        registration.subscribe_all([orders]).await,
         Err(Error::ChannelClosed(_))
     ));
     assert_eq!(
@@ -936,5 +942,76 @@ async fn same_node_registration_changes_do_not_interrupt_delivery() {
             RequestCode::UNSUBSCRIBE,
         ]
     );
+    runtime.abort();
+}
+
+#[tokio::test]
+async fn failed_startup_cancels_blocked_callback_and_requests_redelivery() {
+    use crate::common::status_code::RequestCode;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let limit = Duration::from_secs(2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        crate::config::Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let (operations, mut incoming) = mpsc::unbounded_channel();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let callback_entered = entered.clone();
+    let app = Router::new().route(
+        "/",
+        post(
+            move |headers: HeaderMap, Form(data): Form<HashMap<String, String>>| {
+                let entered = entered.clone();
+                let code = headers["code"].to_str().unwrap().parse::<i32>().unwrap();
+                operations.send((code, data["url"].clone())).unwrap();
+                async move {
+                    match code {
+                        RequestCode::SUBSCRIBE => {
+                            entered.notified().await;
+                            r#"{"retCode":19,"retMsg":"failure after registration"}"#
+                        }
+                        RequestCode::UNSUBSCRIBE => r#"{"retCode":0}"#,
+                        _ => panic!("unexpected operation {code}"),
+                    }
+                }
+            },
+        ),
+    );
+    let runtime = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Simulate a bounded queue that the application reads once startup returns.
+    let (tx, _rx) = mpsc::channel(1);
+    tx.send("backlog").await.unwrap();
+    let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();
+    let startup = client.consumer(
+        "group",
+        WebhookOptions::new("127.0.0.1:0".parse().unwrap()),
+        [Subscription::new("orders")],
+        move |_| {
+            let tx = tx.clone();
+            let entered = callback_entered.clone();
+            async move {
+                entered.notify_one();
+                tx.send("delivery").await.unwrap();
+                Ok(())
+            }
+        },
+    );
+    let callback = async {
+        let (subscribe, url) = incoming.recv().await.unwrap();
+        assert_eq!(subscribe, RequestCode::SUBSCRIBE);
+        assert_eq!(push_ack(&url, "orders").await, 2);
+        assert_eq!(
+            incoming.recv().await.unwrap(),
+            (RequestCode::UNSUBSCRIBE, url)
+        );
+    };
+    let (result, ()) = timeout(limit, async { tokio::join!(startup, callback) })
+        .await
+        .expect("failed registration waited for a blocked callback");
+    assert!(matches!(
+        result,
+        Err(Error::Server { code: 19, message }) if message == "failure after registration"
+    ));
     runtime.abort();
 }

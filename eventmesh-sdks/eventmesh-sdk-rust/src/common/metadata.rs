@@ -17,6 +17,8 @@
 
 //! Classification of reserved EventMesh wire attributes.
 
+use super::ProtocolKey;
+
 /// Runtime supplies this field on HTTP deliveries. Java TCP producers also
 /// set it explicitly on new messages, independently of the reply route.
 pub(crate) const MSG_TYPE: &str = "msgtype";
@@ -42,7 +44,7 @@ pub(crate) enum WireAttribute {
 // Match exact names so business keys such as "requestid" remain available.
 pub(crate) fn classify(key: &str) -> WireAttribute {
     match key {
-        "protocoltype" | "protocolversion" | "protocoldesc" | "code" | "version" | "env"
+        ProtocolKey::PROTOCOL_TYPE | ProtocolKey::PROTOCOL_VERSION | ProtocolKey::PROTOCOL_DESC | "code" | "version" | "env"
         | "idc" | "ip" | "pid" | "sys" | "username" | "language"
         // Runtime reads timeout as the HTTP push deadline, independently of ttl.
         | "producergroup" | "timeout" => WireAttribute::Transport,
@@ -119,7 +121,7 @@ pub(crate) fn is_reserved_property(key: &str) -> bool {
     classify(key) != WireAttribute::Other
         || matches!(
             key,
-            "ttl"
+            ProtocolKey::TTL
                 | "seqnum"
                 | "bizseqno"
                 | "uniqueid"

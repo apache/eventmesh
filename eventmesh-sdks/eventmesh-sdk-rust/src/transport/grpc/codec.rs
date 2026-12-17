@@ -587,7 +587,7 @@ pub(crate) fn to_cloudevent(
         cloud_event.source
     };
     let ty = if cloud_event.r#type.is_empty() {
-        ProtocolKey::CLOUD_EVENTS_PROTOCOL_NAME.to_string()
+        EventMeshProtocolType::CloudEvents.as_str().to_owned()
     } else {
         cloud_event.r#type
     };

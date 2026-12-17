@@ -59,10 +59,10 @@ async fn main() -> eventmesh::Result<()> {
     let config = HttpConfig::new(endpoint)
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
-    let consumer = client.webhook_registration("test-consumerGroup")?;
+    let registration = client.webhook_registration("test-consumerGroup", webhook_url)?;
     let operation: eventmesh::Result<()> = async {
-        consumer
-            .subscribe_all([Subscription::new("test-topic-rust-sdk")], webhook_url)
+        registration
+            .subscribe_all([Subscription::new("test-topic-rust-sdk")])
             .await?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut server = axum::serve(listener, app)
@@ -72,7 +72,7 @@ async fn main() -> eventmesh::Result<()> {
             .into_future();
         let result = tokio::select! {
             result = &mut server => return result.map_err(Error::from),
-            result = consumer.join() => result,
+            result = registration.join() => result,
             signal = tokio::signal::ctrl_c() => signal.map_err(Error::from),
         };
         // Drain in-flight callbacks on either Ctrl-C or heartbeat failure.
@@ -82,5 +82,5 @@ async fn main() -> eventmesh::Result<()> {
     .await;
 
     // Runtime may have registered the callback even if subscribe returned an error.
-    combine_cleanup_results(operation, consumer.close().await)
+    combine_cleanup_results(operation, registration.close().await)
 }
