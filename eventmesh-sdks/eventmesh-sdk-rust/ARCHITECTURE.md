@@ -209,12 +209,12 @@ The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/
 Each SUBSCRIBE, UNSUBSCRIBE and HEARTBEAT request uses a fresh connection to the pinned endpoint. In Runtime 1.12.0, a processor can schedule a response through `AsyncContext.onComplete` and mark the operation complete before `AbstractHTTPServer` checks it. The dispatcher then sends a second response, which a client could attribute to the next request on that connection. This can also happen when a publish callback completes early. Successive publishes share the same HTTP `code` header.
 
 The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
-can replace invalid bytes. For structured HTTP CloudEvents it temporarily
-normalizes JSON media types for the CloudEvents deserializer, then restores
-the exact label, including parameters. For explicit Base64 with a missing or
-non-JSON media type it temporarily supplies `application/octet-stream` to
-prevent JSON inference from prefixes such as `application/json-seq`. It then
-restores the original or absent type. Native callbacks record four Runtime
+can replace invalid bytes. For structured HTTP CloudEvents the decoder temporarily
+maps declared media types to `application/json` or `application/octet-stream`
+using the SDK's JSON rules. This keeps `application/json-seq` text as a string
+and explicit Base64 as binary. With no declared type, only Base64 data gets
+the temporary binary type. The decoder then restores the original media type,
+including parameters, or leaves it absent. Native callbacks record four Runtime
 headers (`eventmeshcluster`, `eventmeship`, `eventmeshenv`, `eventmeshidc`)
 in the delivery context. The same names in the body remain business data.
 

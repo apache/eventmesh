@@ -194,9 +194,9 @@ impl PushMessageRequestBody {
     /// with the same names in `extFields` remain business data.
     ///
     /// Decoding structured HTTP CloudEvents requires the `cloud_events` feature.
-    /// Explicit Base64 data with a non-JSON media type (such as
-    /// `application/json-seq`) or no media type stays binary, even when the
-    /// bytes happen to form a valid JSON document.
+    /// For a non-JSON media type such as `application/json-seq`, a plain
+    /// `data` string stays text and explicit Base64 data stays binary.
+    /// Base64 data without a media type also stays binary.
     /// CloudEvents sent to a gRPC webhook return [`crate::Error::Unsupported`]
     /// even with that feature enabled. The Runtime sends only the event data
     /// and omits the original event ID, source, type and spec version.
@@ -375,7 +375,7 @@ fn decode_cloud_event(content: &str) -> Result<cloudevents::Event> {
         Some(Value::String(media)) if crate::transport::validation::is_json_content_type(media) => {
             Some(std::mem::replace(media, "application/json".into()))
         }
-        Some(Value::String(media)) if base64 => {
+        Some(Value::String(media)) => {
             Some(std::mem::replace(media, "application/octet-stream".into()))
         }
         _ => None,
@@ -1148,6 +1148,33 @@ mod tests {
         }
         let push = parse_push_body("topic=t&content=%E4%B8%AD+%EF%BF%BD%2B\u{fffd}").unwrap();
         assert_eq!(push.content, "中 \u{fffd}+\u{fffd}");
+    }
+
+    #[cfg(feature = "cloud_events")]
+    #[test]
+    fn structured_webhook_preserves_json_sequence_text_for_both_versions() {
+        use cloudevents::{AttributesReader, Data};
+
+        let sequence = "\x1e1\n\x1e2\n";
+        for version in ["0.3", "1.0"] {
+            for media in [
+                "application/json-seq",
+                "application/json-seq; charset=utf-8",
+            ] {
+                let content = serde_json::json!({
+                    "specversion": version, "id": "1", "type": "created", "source": "urn:orders",
+                    "datacontenttype": media, "data": sequence,
+                });
+                let event = decode_cloud_event(&content.to_string()).unwrap();
+                assert_eq!(event.datacontenttype(), Some(media));
+                let data = event.data().unwrap();
+                assert!(matches!(data, Data::String(_)), "{data:?}");
+                assert_eq!(
+                    Vec::<u8>::try_from(data.clone()).unwrap(),
+                    sequence.as_bytes()
+                );
+            }
+        }
     }
 
     #[cfg(feature = "cloud_events")]
