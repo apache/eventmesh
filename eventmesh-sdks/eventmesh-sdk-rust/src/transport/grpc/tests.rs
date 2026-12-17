@@ -1610,7 +1610,6 @@ async fn stream_replays_on_the_original_sender_and_reports_heartbeat_rejection()
         codec::get_text_data(replay.data).unwrap()
     );
     assert!(!replay.attributes.contains_key(ProtocolKey::URL));
-    // Stream enqueue is not a confirmed webhook replay.
     advance_heartbeat(30).await;
     for expected in ["heartbeat", "subscribeStream"] {
         let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
@@ -1640,21 +1639,69 @@ async fn short_heartbeat_period_applies_to_the_first_and_subsequent_ticks() {
 }
 
 #[tokio::test]
-async fn webhook_repeated_replay_request_stops_heartbeat() {
-    let (consumer, mut requests) =
-        registered_webhook([Code("0"), Code("30"), Code("0"), Code("30"), Code("0")]).await;
-    advance_heartbeat(10).await;
-    for method in ["heartbeat", "subscribe"] {
-        expect_webhook_request(&mut requests, method, &[Subscription::new("orders")]).await;
+async fn webhook_replays_on_each_consecutive_resubscribe_heartbeat() {
+    let (consumer, mut requests) = registered_webhook([
+        Code("0"),
+        Code("30"),
+        Code("0"),
+        Code("30"),
+        Code("0"),
+        Code("0"),
+        Code("0"),
+    ])
+    .await;
+    let orders = [Subscription::new("orders")];
+    for seconds in [10, 30] {
+        advance_heartbeat(seconds).await;
+        expect_webhook_request(&mut requests, "heartbeat", &orders).await;
+        expect_webhook_request(&mut requests, "subscribe", &orders).await;
     }
     advance_heartbeat(30).await;
-    let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
-    assert!(matches!(result, Err(Error::Server { code: 30, .. })));
-    let result = crate::combine_cleanup_results(result, consumer.close().await);
-    assert!(matches!(result, Err(Error::Server { code: 30, .. })));
-    for method in ["heartbeat", "unsubscribe"] {
-        assert_eq!(requests.try_recv().unwrap().0, method);
+    expect_webhook_request(&mut requests, "heartbeat", &orders).await;
+    consumer.close().await.unwrap();
+    expect_webhook_request(&mut requests, "unsubscribe", &orders).await;
+    consumer.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn webhook_replay_uses_only_the_remaining_url_after_unsubscribe() {
+    let (consumer, mut requests) = registered_webhook([
+        Code("0"),
+        Code("0"),
+        Code("30"),
+        Code("0"),
+        Code("0"),
+        Code("0"),
+        Code("30"),
+        Code("0"),
+        Code("0"),
+    ])
+    .await;
+    let other = "http://127.0.0.1:8081/other";
+    let returns = [Subscription::new("returns")];
+    consumer.subscribe(returns.clone(), other).await.unwrap();
+    assert_eq!(requests.try_recv().unwrap().0, "subscribe");
+
+    advance_heartbeat(10).await;
+    let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(method, "heartbeat");
+    let mut replayed = Vec::new();
+    for _ in 0..2 {
+        let (method, event) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(method, "subscribe");
+        replayed.push(attr_as_str(&event.attributes[ProtocolKey::URL]));
     }
+    replayed.sort_unstable();
+    assert_eq!(replayed, [CALLBACK, other]);
+    consumer.unsubscribe(returns, other).await.unwrap();
+    assert_eq!(requests.try_recv().unwrap().0, "unsubscribe");
+
+    let orders = [Subscription::new("orders")];
+    advance_heartbeat(30).await;
+    expect_webhook_request(&mut requests, "heartbeat", &orders).await;
+    expect_webhook_request(&mut requests, "subscribe", &orders).await;
+    consumer.close().await.unwrap();
+    expect_webhook_request(&mut requests, "unsubscribe", &orders).await;
 }
 
 #[tokio::test]

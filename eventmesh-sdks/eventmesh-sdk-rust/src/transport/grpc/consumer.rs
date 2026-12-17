@@ -469,9 +469,9 @@ impl GrpcWebhookConsumer {
     ///
     /// A Runtime refusal, permanent gRPC status (such as permission denied)
     /// or invalid response during heartbeat or replay ends the task.
-    /// Status 30 triggers a replay. If Runtime accepts that replay but the
-    /// very next heartbeat gets status 30 again, this returns [`Error::Server`]
-    /// with code 30. Verify group ownership before cleaning up with [`Self::close`].
+    /// Each heartbeat with status 30 logs a warning and replays the active
+    /// subscriptions once per URL. Repeated requests keep the task running.
+    /// If they persist, check for an old client identity on the same callback URL.
     /// Transient transport failures and timeouts retry on the next tick.
     ///
     /// Only the first completed `join()`, including the one inside [`Self::close`],

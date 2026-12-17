@@ -615,10 +615,10 @@ gRPC 的每批主题须唯一。活动主题变更模式或投递类型时返回
 同一客户端身份的同一主题若注册多个回调，Runtime 的心跳可能只刷新首项，建议拆分消费组。
 同一个 `GrpcChannel` 及其克隆会拒绝第二条流占用同组同主题，改变模式也会返回 `Error::Unsupported`。
 不同连接请显式区分 IP 和 PID 的组合，否则 Runtime 可能覆盖原有流。流和 webhook 也应分组。
-更换 webhook 实例前应注销旧地址。Runtime 1.12 可能保留该地址关联的旧 IP 和 PID。
-第一次心跳返回 30 会重放注册，重放成功后若下一次心跳仍返回 30，
-`join()` 将返回 `Error::Server { code: 30, .. }`。
-请检查消费组归属，调用 `close()` 清理残留注册，重建角色并验证实际投递。
+与 Java SDK 一样，Rust 在每次 gRPC webhook 心跳返回 30（`CLIENT_RESUBSCRIBE`）时按 URL 分组重放订阅。
+Rust 会记录警告，只重放当前活动订阅。连续收到 30 时仍按心跳周期重放。
+更换 webhook 实例前应注销旧地址。Runtime 1.12 可能保留该地址关联的旧 IP 和 PID，导致重放成功后心跳仍返回 30。
+若警告持续出现，请检查消费组归属，调用 `close()` 清理残留注册，重建角色并验证实际投递。
 gRPC 心跳或重订阅遇到拒绝、无效响应或 `PermissionDenied`、`Unauthenticated` 等永久错误时，`join()` 返回错误。网络错误或超时后仍会尝试下一次心跳。
 调用 `unsubscribe(items, url).await` 时需要提供原始 URL、主题、模式和投递类型。
 gRPC 注册超时、在途取消或收到可能部分生效的错误后，原句柄保留新主题，不发心跳，禁止更换地址。关闭前通常可以用原参数重试。

@@ -145,7 +145,10 @@ under its own lock. `Control` shares RPC construction and deadlines.
 The default period is 30 seconds, matching Java’s `EventMeshCommon.HEARTBEAT`.
 The first tick occurs after the shorter of ten seconds and one period. On
 `CLIENT_RESUBSCRIBE`, replay uses the same submit path as an explicit registration.
-If the next webhook heartbeat after a successful replay returns status 30 again for unchanged registrations, the SDK stops the task and `join()` reports `Error::Server { code: 30, .. }`. A successful heartbeat or a transport failure breaks that sequence. Runtime can refresh an existing URL without replacing its former client's identity. A stream replay only queues a request, so this rule applies to webhook RPCs.
+Each webhook heartbeat with status 30 triggers one replay of the active topics
+grouped by URL. The SDK logs a warning and keeps the heartbeat schedule
+even if the previous replay succeeded. Runtime can refresh a URL while retaining
+the previous client's identity, so a successful replay can still lead to another 30.
 An invalid or rejected control response stops the consumer and reaches `join()`.
 Permanent gRPC status failures stop the task. Transport failures, timeouts and retryable gRPC statuses allow another tick. Enqueueing a stream request
 does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control

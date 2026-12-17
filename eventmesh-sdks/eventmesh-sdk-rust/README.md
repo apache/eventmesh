@@ -254,7 +254,9 @@ When a slow handler stops a stream from reading, HTTP/2 connection flow control 
 
 See [gRPC stream behavior](ARCHITECTURE.md#grpc-stream-subscription-limitations) for the corresponding Runtime and Java SDK paths.
 
-Before replacing a webhook instance, close the old registration. Runtime 1.12 can retain the old IP and PID for a reused URL. A heartbeat requesting resubscription (code 30) triggers one replay. If the next heartbeat also requests replay for the same webhook registrations, `join()` reports `Error::Server { code: 30, .. }`. Check ownership, remove stale registrations with `close()`, then register again and verify delivery to the whole group.
+Each time a gRPC webhook heartbeat returns code 30 (`CLIENT_RESUBSCRIBE`), the SDK replays active subscriptions by callback URL and emits a `tracing` warning with the fields `group` and `code`. Repeated requests trigger one replay per heartbeat and leave the consumer running.
+
+Before replacing a webhook instance, close the old registration. Runtime 1.12 can retain the old IP and PID for a reused URL, causing repeated replay requests even when registration succeeds. If the warnings persist, check group ownership, remove stale registrations with `close()`, then register again and verify delivery to the whole group.
 
 Use `GrpcWebhookConsumer::close().await` to unregister confirmed subscriptions by callback URL and stop the heartbeat. You can retry failed removals with `close()`. Use `unsubscribe(items, url)` to remove selected webhook subscriptions while keeping the handle active. Use the original URL, mode and delivery type. Neither `shutdown()` nor dropping the handle unregisters remote subscriptions.
 

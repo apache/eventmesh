@@ -174,7 +174,7 @@ impl Control {
         codec::build_heartbeat(&self.channel.config, &self.group, items)
     }
 
-    async fn needs_replay(&self, event: Option<PbCloudEvent>, replayed: bool) -> Result<bool> {
+    async fn needs_replay(&self, event: Option<PbCloudEvent>) -> Result<bool> {
         let Some(event) = event else {
             return Ok(false);
         };
@@ -183,19 +183,11 @@ impl Control {
         }
         let response = self.timed(self.channel.heartbeat(event)).await?;
         let response = codec::to_response(&response);
-        if response.code != Some(i64::from(StatusCode::CLIENT_RESUBSCRIBE)) {
-            response.ensure_success("heartbeat failed")?;
-            return Ok(false);
+        if response.code == Some(i64::from(StatusCode::CLIENT_RESUBSCRIBE)) {
+            return Ok(true);
         }
-        // A webhook replay might refresh an older client's URL without
-        // replacing its identity. Repeating that RPC can keep it alive forever.
-        if replayed {
-            let message = "Runtime requested webhook replay again after a successful replay. \
-                           Verify the group, callback URL, and client identity";
-            tracing::warn!(group = self.group, "{message}");
-            response.ensure_success(message)?;
-        }
-        Ok(true)
+        response.ensure_success("heartbeat failed")?;
+        Ok(false)
     }
 }
 
@@ -331,9 +323,8 @@ impl StreamSubscriptions {
             return Ok(());
         };
         let items = stream.items.iter().map(|item| (item.topic.as_str(), None));
-        // Stream enqueues do not signal confirmed registration.
         let request = self.control.heartbeat_event(items)?;
-        if self.control.needs_replay(request, false).await? {
+        if self.control.needs_replay(request).await? {
             self.enqueue(stream, &stream.items).await?;
         }
         Ok(())
@@ -378,12 +369,10 @@ struct Registration {
 #[derive(Default)]
 struct WebhookBatch {
     topics: BTreeMap<String, Registration>,
-    replayed: bool,
 }
 
 impl WebhookBatch {
     fn activate(&mut self, items: Vec<Subscription>) {
-        self.replayed = false;
         for item in items {
             self.topics.insert(
                 item.topic.clone(),
@@ -559,7 +548,6 @@ impl WebhookSubscriptions {
         for item in items {
             batch.topics.remove(&item.topic);
         }
-        batch.replayed = false;
         if batch.topics.is_empty() {
             batches.remove(&url);
         }
@@ -606,28 +594,23 @@ impl WebhookSubscriptions {
     }
 
     pub(super) async fn heartbeat(&self) -> Result<()> {
-        let mut batches = self.batches.lock().await;
-
-        let replayed = batches
-            .values()
-            .all(|batch| batch.replayed || batch.active().next().is_none());
-        // A transport failure can indicate another Runtime restart. Fail on
-        // consecutive replay requests only for unchanged, confirmed batches.
-        for batch in batches.values_mut() {
-            batch.replayed = false;
-        }
+        let batches = self.batches.lock().await;
         let items = batches.iter().flat_map(|(url, batch)| {
             batch
                 .active()
                 .map(move |item| (item.topic.as_str(), Some(url.as_str())))
         });
         let request = self.control.heartbeat_event(items)?;
-        if self.control.needs_replay(request, replayed).await? {
-            for (url, batch) in &mut *batches {
+        if self.control.needs_replay(request).await? {
+            tracing::warn!(
+                group = self.control.group,
+                code = StatusCode::CLIENT_RESUBSCRIBE,
+                "Runtime requested gRPC webhook replay. If this persists, verify the group, callback URL and client identity"
+            );
+            for (url, batch) in &*batches {
                 let active: Vec<_> = batch.active().cloned().collect();
                 if !active.is_empty() {
                     self.submit(url, &active).await?;
-                    batch.replayed = true;
                 }
             }
         }
