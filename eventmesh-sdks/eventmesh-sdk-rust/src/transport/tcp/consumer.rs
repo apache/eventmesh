@@ -52,8 +52,8 @@ use crate::{NotificationHandler, RequestHandler};
 /// 或通过 [`crate::tcp::TcpClient::consumer_with_requests`] 同时处理两类消息。
 ///
 /// 断线重连后，只有等 `LISTEN` 和订阅重放全部成功，订阅变更接口才会恢复可用。
-/// Consumer 被 drop，或显式调用 [`shutdown`](Self::shutdown) / [`join`](Self::join)
-/// 时，后台任务会停止。
+/// 调用 [`shutdown`](Self::shutdown) 可通知后台任务停止。随后调用 [`join`](Self::join)
+/// 等待任务结束并获取结果。单独调用 `join()` 不会发出停止信号。直接 drop 消费者会取消后台任务。
 ///
 /// 注意：Java Runtime 的 TCP 清理线程会在投递发出 3 秒后自动确认未 ACK 的消息
 /// （哪怕消息本身设了更长的 `ttl`），且这 3 秒包含在本地排队等待其他 handler 的时间。

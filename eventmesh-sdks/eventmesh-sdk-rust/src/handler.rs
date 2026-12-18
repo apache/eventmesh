@@ -23,7 +23,7 @@ use crate::{Message, Result};
 
 /// 处理单向通知消息（不发送业务回复）。
 ///
-/// HTTP Webhook、异步 TCP 投递、TCP 生产者收到的未匹配响应以及纯通知类型的 gRPC 流
+/// HTTP Webhook、异步 TCP 投递、TCP 生产者收到的未匹配成功响应以及纯通知类型的 gRPC 流
 /// 都遵循此契约。处理完成后返回 `Ok(())`：
 /// - HTTP 返回错误时会通知服务端重新投递；
 /// - TCP 仅在返回 `Ok(())` 时发送 ACK；

@@ -44,8 +44,8 @@ use crate::NotificationHandler;
 /// [`Error::InvalidArgument`]，不会影响其他在途请求，也不会关闭 socket。
 /// 原生消息中空白的业务序列号和唯一 ID 会从线协议 header 和 body 中省去。
 ///
-/// 若为 Producer 配置了通知 handler，未匹配任何挂起请求的响应会被当作通知交给它处理；
-/// 处理成功后只回发 ACK，不再额外回复消息。该 handler 会在断线重连后继续工作，
+/// 若为 Producer 配置了通知 handler，只有未匹配到挂起请求的成功响应会交给它处理。
+/// 未匹配的错误响应会被丢弃。通知处理成功后只回发 ACK。该 handler 在断线重连后继续工作，
 /// 但一旦显式 shutdown 或遇到终态连接故障，正在执行的 handler 会被取消且不发 ACK。
 #[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
@@ -136,8 +136,9 @@ impl TcpProducer {
     /// 会关闭，但只要仍在原超时截止时间内，调用方依然能拿到这条已经收到的响应。
     ///
     /// 回复缺失或包含未知 `protocoltype` 返回 [`Error::Protocol`]；未开启 `cloud_events` feature
-    /// 却收到 CloudEvent 返回 [`Error::Unsupported`]；JSON 解析失败保留原始错误于 [`Error::Codec`]；
-    /// 非预期的帧体类型或非法原生字段返回 [`Error::InvalidMessage`]。
+    /// 却收到 CloudEvent 返回 [`Error::Unsupported`]。JSON 反序列化失败（如原生消息的 `body` 是数字）
+    /// 返回 [`Error::Codec`] 并保留原始错误。帧体类型不符、原生消息缺少 `body` 或 `ttl` 字符串
+    /// 无法解析时返回 [`Error::InvalidMessage`]。
     pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {
         self.request_reply_with_timeout(message, self.request_timeout)
             .await

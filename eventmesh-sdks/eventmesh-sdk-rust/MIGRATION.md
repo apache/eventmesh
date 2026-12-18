@@ -527,7 +527,8 @@ fn report_error(error: &Error) {
 
 `Error` 带 `non_exhaustive`，保留兜底分支。`Error::Grpc` 使用数字状态码和独立的消息字符串，
 例如 `Error::Grpc { code: 14, .. }` 表示 gRPC UNAVAILABLE。`Error::Server` 保留 Runtime 业务错误码。
-未收到响应时 HTTP 传输失败返回 `Error::HttpTransport`，收到响应后可从 `Error::Http` 读取实际状态码。
+HTTP 收到响应头前的传输错误返回 `Error::HttpTransport`，超时则返回 `Error::Timeout`。读取 2xx 响应体超时也返回 `Error::Timeout`。
+非 2xx 响应和其他响应体读取错误返回 `Error::Http`，即使读取非 2xx 响应体超时也能拿到状态码。
 `Error::TcpReplay { operation, source }` 将失败操作和原始 SDK 错误分开保存。`Subscribe` 自带主题，`Listen` 无需主题。
 
 **HTTP 发布返回 `Error::Server { code: 15, .. }` 时，投递结果仍未确定。** Java Runtime 可能在报错 10 秒后
@@ -604,7 +605,8 @@ Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[�
 gRPC 将 URI、URI 引用、时间戳和有效 UTF-8 字节扩展解码为字符串。时间戳扩展使用纳秒精度的 RFC 3339，标准 `time` 字段保持时间类型。
 非 UTF-8 字节扩展会使消费流在调用 handler 前终止，`join()` 报告 `Error::InvalidMessage`。二进制扩展请由发送方先编码成 Base64 字符串。
 
-gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 request/reply 时，显式的 `ttl` 扩展
+gRPC 保留 CloudEvents 0.3 与 1.0 的版本。对端未设置 Protobuf `data` 时，解码后的事件会丢失 schema 和内容类型，详见 [gRPC 发布](README.md#grpc-发布)。
+发起 request/reply 时，显式的 `ttl` 扩展
 必须是 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。它和客户端等待回复的时限分别生效。
 普通发布也请使用十进制毫秒数。Java webhook 超时检查会按有符号 64 位整数解析 `ttl`。
 扩展名与标准属性或载荷字段重名时，编码返回 `Error::InvalidMessage`。例如，请使用 `.subject(...)` 设置主题，避免再添加名为 `subject` 的扩展。
@@ -621,7 +623,7 @@ gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 re
 回复的已知路由属性来自当前请求，业务扩展和内容类型由回复决定。请求中独有的业务扩展不会自动加入新回复。
 gRPC 和 TCP 都可从请求补齐缺失的 `subject`。TCP 还会补齐缺失的业务流水号、唯一 ID 和 TTL。gRPC 为缺失的 ID 生成新值，TTL 默认 4000 毫秒。
 新建 gRPC 回复时请显式设置属于回复的 `statuscode`、`responsemessage`、`time` 和 `dataschema`。
-带投递 ID 和 `submessagetype=subscription_reply` 的一元业务回复允许携带业务状态码。
+一元回复带有 `submessagetype=subscription_reply` 且 `seqnum` 或 `uniqueid` 至少一个非空时，CloudEvent 可将 `statuscode` 和 `responsemessage` 用作业务扩展。原生回复的这两个字段保存在 `DeliveryContext` 中。
 Java 把纯文本回复标成 `application/json` 时，这类回复的非 JSON 文本保留为 `Data::String`，标签仍为收到的值。
 回复或再次发布错标的纯文本前，引入 `cloudevents::AttributesWriter` 并调用 `event.set_datacontenttype(Some("text/plain"))`。
 gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文本必须是合法 JSON，否则本地返回 `Error::InvalidMessage`。
@@ -784,7 +786,8 @@ TCP 发布、广播和请求的完整帧（含两个长度字段）若超过 4 M
 以上两种情况下，若已保留更早的投递或心跳错误，`join()` 优先返回该错误。
 TCP 请求回复按收到的 `protocoltype` 解码。协议标记缺失或未知时返回 `Error::Protocol`，
 未启用 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。
-JSON 反序列化错误保留在 `Error::Codec` 中，消息体类型不符或原生字段校验失败返回 `Error::InvalidMessage`。
+JSON 反序列化失败（如原生消息的 `body` 是数字）返回 `Error::Codec` 并保留原始错误。
+帧体类型不符、原生消息缺少 `body` 或 `ttl` 字符串无法解析时返回 `Error::InvalidMessage`。
 推送解码失败时不调用 handler，也不发送 ACK。若未启用重连或重连次数耗尽，`join()` 返回原始解码错误。
 非零状态的推送同样不调用 handler 或发送 ACK，错误保留为 `Error::Server`。
 TCP producer 的推送 handler 在重连期间可以继续执行。显式关闭或连接最终终止会取消尚未完成的 handler，不发送 ACK。

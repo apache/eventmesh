@@ -66,8 +66,8 @@ fn encode_message(
 /// gRPC 流式消费者。
 ///
 /// 建立双向 gRPC 流，将推送过来的消息分发给回调处理器，并在后台维护心跳。
-/// 底层流、接收循环和心跳全部运行在后台 Tokio 任务中；消费者被 drop，或显式调用
-/// [`shutdown`](Self::shutdown) / [`join`](Self::join) 时会自动停止。
+/// 调用 [`shutdown`](Self::shutdown) 可通知后台任务停止。随后调用 [`join`](Self::join)
+/// 等待任务结束并获取结果。单独调用 `join()` 不会发出停止信号。直接 drop 消费者会取消后台任务。
 ///
 /// [`GrpcConsumerOptions::with_max_concurrent_handlers`] 用于限制同一时间并发派发给
 /// 处理器的消息数。默认值为 1，与 Java SDK 的串行处理及按序回复语义保持一致。
@@ -80,6 +80,8 @@ fn encode_message(
 ///
 /// 开启 `cloud_events` feature 后，推送消息会保留 CloudEvents 0.3 和 1.0 的原始版本；
 /// 遇到未知版本时会以 [`Error::Unsupported`] 终止当前流。
+/// 若对端未设置 Protobuf 的 `data`，解码后 `data()`、`dataschema()` 和
+/// `datacontenttype()` 均为 `None`，即使对端传入了 schema 和内容类型。
 /// 如果对端会把纯文本错标成 JSON，可在开启 `cloud_events` 时配置
 /// `GrpcConsumerOptions::with_json_text_fallback(true)`。回发这类消息前，请先把
 /// content type 改成 `text/plain`，否则携带非法 JSON 文本的回复会让流以
@@ -233,7 +235,8 @@ impl GrpcStreamConsumer {
     ///
     /// 返回 `Ok(())` 只表示订阅请求已经顺利入队，不代表 Runtime 已经接受；
     /// 与 [`open`](Self::open) 一样，Runtime 拒绝会在 [`join`](Self::join) 中体现。
-    /// 如果流已关闭或写通道被背压阻塞，这里会直接返回错误。
+    /// 写队列已满时会等待可用容量，等待超过 `request_timeout` 返回 [`Error::Timeout`]。
+    /// 流已关闭时返回 [`Error::ChannelClosed`]。
     /// 不支持修改已订阅 Topic 的消费模式或投递类型。新增 Topic 复用原流的处理器。
     pub async fn subscribe(&self, subscription: Subscription) -> Result<()> {
         self.subscriptions.subscribe(subscription).await

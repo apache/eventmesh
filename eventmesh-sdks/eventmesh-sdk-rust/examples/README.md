@@ -39,7 +39,7 @@
 
 `grpc_request_reply` 和 `tcp_request_reply` 需要搭配 RocketMQ 单独运行。它们内部各自会起一个应答端，运行成功会打印 `reply: pong`。如果 Broker 不会自动建 Topic，请提前创建 `rust-sdk-grpc-requests` 或 `rust-sdk-tcp-requests`。这两个示例特意使用了独立的请求 Topic 和消费者组，防止普通的通知消费者抢走请求。TCP 示例会额外等待 45 秒以完成路由刷新。
 
-两个 HTTP 消费示例分别监听 8080（内置服务）和 8081（自定义端点）端口，对外上报的地址默认是 `host.docker.internal`，方便仓库自带的 Docker Runtime 回调。如果你连接的是其他环境里的 Runtime，请把上报 URL 改成 Runtime 实际能访问到的地址。如果要同时运行 `grpc_webhook_consumer`，记得通过环境变量 `EVENTMESH_WEBHOOK_URL` 换个回调地址，因为它默认也占用了 8080 端口。
+两个 HTTP 消费示例分别监听 8080（内置服务）和 8081（自定义端点）端口，对外上报的地址默认是 `host.docker.internal`，方便仓库自带的 Docker Runtime 回调。如果你连接的是其他环境里的 Runtime，请把上报 URL 改成 Runtime 实际能访问到的地址。`grpc_webhook_consumer` 只注册回调 URL，默认地址与内置 HTTP 服务相同。同时运行时，请通过 `EVENTMESH_WEBHOOK_URL` 指向另一个已启动的回调端点。
 
 离线示例 `migrate_v1` 运行后会打印 `2 migrated, 12 quarantined`。它会放行标准的原生消息，以及应用明确知道属于原生格式的无标记记录；同时隔离掉被 1.9 消费者落盘的 CloudEvent，以及所有旧版 `application/protobuf` 记录（不管看起来像不像合法 Protobuf）。重放历史落盘数据前，请先阅读 [迁移指南](../MIGRATION.md)。
 
@@ -53,7 +53,9 @@
 
 自定义 HTTP Webhook 通过 `PushMessageRequestBody::to_message` 结合请求头来识别消息方言（原生消息或 CloudEvent）。想要同时接收 CloudEvent，请用 `cargo run --example http_consumer_custom --features http-server,cloud_events` 运行。
 
-如果你想复用内置服务、又想自己握着注册句柄方便在失败时重试清理，可以参考 [独立 `WebhookServer` 示例](../src/transport/http/server.rs)。它先绑定回调服务，哪怕订阅失败或被取消，注册句柄依然还在手里。每个注册句柄请独占一个回调 URL。注意，对 CloudEvent 而言，独立服务的回调拿不到外层表单里的 Topic 和投递组；如果需要自动路由校验，请直接用托管 Consumer，或者参考自定义端点示例，在调用 `to_message` 之前先检查 `push.topic` 以及 `push.extfields` 中的 `rsp0group` 字段。
+如果你想复用内置服务、又想自己握着注册句柄方便在失败时重试清理，可以参考 [独立 `WebhookServer` 示例](../src/transport/http/server.rs)。它先绑定回调服务，哪怕订阅失败或被取消，注册句柄依然还在手里。每个注册句柄请独占一个回调 URL。
+
+如需自动校验 CloudEvent 的投递路由，请使用托管 Consumer。独立 `WebhookServer` 的回调拿不到外层表单中的 Topic 和投递组。[自定义端点示例](http/consumer_custom.rs) 调用 `to_message` 解码消息，没有实现路由校验。自行校验时，请在调用 `to_message` 前核对 `push.topic`。若 `push.extfields` 中的 JSON 包含 `rsp0group`，还需检查它与订阅组是否一致。解码后还要核对 CloudEvent 的 `subject` 与外层 Topic。
 
 运行 `grpc_webhook_consumer` 前，请先自己起好 HTTP 回调服务。这个示例只负责把 URL 注册上去并维持心跳，默认使用 `http://host.docker.internal:8080/eventmesh/callback`（适配仓库自带的 Docker Runtime）。其他环境请通过 `EVENTMESH_WEBHOOK_URL` 指定 Runtime 能连上的地址——注意在容器里 `127.0.0.1` 指向的是容器自身。另外，接收 CloudEvent 请改用 gRPC 流消费，因为 Runtime 在 gRPC Webhook 回调里会丢掉 CloudEvent 属性。
 

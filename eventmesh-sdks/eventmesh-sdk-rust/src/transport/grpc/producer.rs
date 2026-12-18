@@ -30,8 +30,8 @@ use crate::transport::validation::validate_nonempty_publish;
 
 /// 复用共享通道的 gRPC 消息发布端。
 ///
-/// 开启 `cloud_events` feature 后可发布 CloudEvents 0.3 和 1.0 事件，gRPC 传输层会
-/// 完整保留事件声明的版本与 schema。
+/// 开启 `cloud_events` feature 后可发布 CloudEvents 0.3 和 1.0 事件。
+/// 编码时保留事件声明的版本，分别使用 `schemaurl` 和 `dataschema` 传递 schema。
 /// `seqnum` 缺失或为空白时会回退读取 HTTP 侧的 `bizseqno`；未声明 media type 的二进制数据
 /// 会继续保持无类型状态；超出有符号 32 位整数范围的扩展值请改用十进制字符串。
 /// 单条发布、批量发布和 Request/Reply 在真正发 RPC 前都会校验 JSON 数据合法性，
@@ -100,8 +100,12 @@ impl GrpcProducer {
     ///
     /// 返回的枚举变体由回复消息自身在协议上携带的格式决定，与请求变体相互独立；
     /// 若回复是 CloudEvent，需要开启 `cloud_events` feature。
-    /// 在带回复标记的业务响应里，`statuscode` 和 `responsemessage` 会按普通业务属性保留。
-    /// Java 侧有时会把纯文本回复错标为 JSON，这种情况下 SDK 会原样保留 CloudEvent 的类型标注和文本。
+    /// 业务回复需带有 `submessagetype=subscription_reply`，且 `seqnum` 和 `uniqueid` 至少一个非空。
+    /// 此时 CloudEvent 将 `statuscode` 和 `responsemessage` 保留为业务扩展，原生消息则将它们
+    /// 保存在 `DeliveryContext` 中。其他一元响应中的 `statuscode` 会按 Runtime 状态码检查。
+    /// 如果 Java 把这类 CloudEvent 业务回复中的纯文本错标为 `application/json`，
+    /// SDK 会保留原标签，并将无法解析为 JSON 的文本保留为 `Data::String`。
+    /// 对端未设置 Protobuf `data` 时，解码后的 CloudEvent 不含正文、schema 和内容类型。
     /// 如果显式设置了原生或 CloudEvent 的 `ttl`，必须是 `1..=i32::MAX` 范围内的整数毫秒值；
     /// 该字段控制 Runtime 侧的请求超时，与调用方传入的 deadline 相互独立。
     pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {

@@ -203,7 +203,7 @@ TCP 收到请求后，会先把完整的回复帧和 ACK 帧都准备妥当再�
 
 **TCP Request/Reply 有两个独立的超时时间。** Runtime 1.12.0 默认只给 Broker 请求 3 秒，想延长得通过消息的 `ttl`（毫秒）传给服务端；而 SDK 本地默认等 20 秒，`request_reply_with_timeout` 只改这个本地等待上限。[TCP Request/Reply 示例](examples/tcp/request_reply.rs) 演示了服务端 15 秒 TTL 搭配本地 20 秒等待的写法。
 
-TCP `request_reply()` 会把回复的解码错误直接返回给调用方：缺少或不支持 `protocoltype` 报 `Error::Protocol`；没开 `cloud_events` 却收到 CloudEvent 报 `Error::Unsupported`；JSON 解析失败报 `Error::Codec`（保留底层错误）；正文不符预期或 `ttl` 等原生字段非法报 `Error::InvalidMessage`。
+TCP `request_reply()` 直接返回回复解码错误。缺少 `protocoltype` 或协议未知时返回 `Error::Protocol`，未开启 `cloud_events` 却收到 CloudEvent 时返回 `Error::Unsupported`。JSON 语法错误或字段类型不符（如原生消息的 `body` 是数字）会返回 `Error::Codec` 并保留底层错误。帧体类型不符、原生消息缺少 `body` 或 `ttl` 字符串无法解析时返回 `Error::InvalidMessage`。
 
 收到匹配上的请求回复时，驱动会在解码正文前先尝试写回 ACK。哪怕写 ACK 失败把旧 socket 拆了，只要还没超时，调用方依然能拿到这份回复。而对于 Consumer 和 Producer 的推送，解码失败会跳过回调和 ACK，直接触发会话恢复；如果禁用了重连或重试耗尽，`join()` 会返回原始解码错误（恢复成功则清掉）。帧头损坏一律按连接故障处理。
 
@@ -288,7 +288,9 @@ Java 发布端和 Runtime 在 gRPC 流上并没有可靠的逐条“是否请求
 
 HTTP 和 gRPC 的 Webhook 注册都会在发请求前拒绝包含 `DeliveryType::Sync` 的订阅（返回 `Error::Unsupported`），同步请求请用 gRPC 流或 TCP。gRPC 回复的消息类型可以和请求不同，请按收到的 `Message` 分支处理，需要收 CloudEvent 回复时记得开启 `cloud_events`。
 
-在 gRPC 下，带有 `submessagetype=subscription_reply` 标记且可识别的 CloudEvent 回复，可以携带业务自己的 `statuscode` 和 `responsemessage` 扩展（新建回复时需显式设置）。由于 Java 端有时会把纯文本错标成 `application/json`，如果这种已打标回复里的文本不是合法 JSON，SDK 会保留原标签并返回 `Data::String`。普通 CloudEvent 的 JSON 文本默认严格要求合法 JSON；如果你的流需要兼容其他发送方标错类型的普通文本，可开启 `GrpcConsumerOptions::with_json_text_fallback(true)`，让非法 JSON 保留为 `Data::String`（合法 JSON 依然解成 `Data::Json`）。回复使用的 Producer 组可通过 `with_reply_producer_group("orders-replies")` 指定，默认是 `DefaultProducerGroup`。
+SDK 通过回复标记和投递 ID 识别 gRPC 一元业务回复。回复必须带有 `submessagetype=subscription_reply`，且 `seqnum` 和 `uniqueid` 至少一个非空。此时 CloudEvent 的 `statuscode` 和 `responsemessage` 会作为业务扩展保留，原生消息的这两个字段则保存在 `DeliveryContext` 中。其余一元响应如有 `statuscode`，SDK 会按 Runtime 状态码检查。
+
+由于 Java 端有时会把纯文本错标成 `application/json`，如果这类 CloudEvent 业务回复里的文本不是合法 JSON，SDK 会保留原标签并返回 `Data::String`。普通 CloudEvent 的 JSON 文本默认严格要求合法 JSON；如果你的流需要兼容其他发送方标错类型的普通文本，可开启 `GrpcConsumerOptions::with_json_text_fallback(true)`，让非法 JSON 保留为 `Data::String`（合法 JSON 依然解成 `Data::Json`）。回复使用的 Producer 组可通过 `with_reply_producer_group("orders-replies")` 指定，默认是 `DefaultProducerGroup`。
 
 如果你要把标错类型的纯文本再转发或作为回复发出去，请先通过 `cloudevents::AttributesWriter` 调用 `event.set_datacontenttype(Some("text/plain"))` 纠正标签。所有出站 gRPC CloudEvents 只要标了 JSON 文本就必须合法，哪怕流开了文本回退也不例外——不合法会报 `Error::InvalidMessage`，回调返回非法回复会直接停掉整条流。
 
@@ -303,16 +305,19 @@ HTTP 和 gRPC 的 Webhook 注册都会在发请求前拒绝包含 `DeliveryType:
 - `publish_batch` 接收非空集合或拥有所有权的迭代器，例如 `producer.publish_batch([first, second]).await?`。同一批次里必须全是原生消息，或者全是 CloudEvents（哪怕传入的是 `Message` 集合，SDK 也会逐条检查方言是否一致）。
 - `publish_batch` 返回成功只代表 Runtime 受理了这个批次，背后逐条写 Broker 仍可能异步失败；需要每条消息的独立回执请逐条调用 `publish`。
 - 给 Java SDK 1.12 原生消费者发 JSON 时，内容类型请填纯 `application/json`。加上 `; charset=utf-8` 会让它落到二进制分支，Java 原生消费者读出来会变成空字符串（`application/octet-stream` 也是如此）。传任意二进制字节请用 CloudEvents 搭配兼容消费端。
-- gRPC 同时保留 CloudEvents 0.3 和 1.0 及其各自的 schema 属性。普通发布时把 `ttl` 写成十进制毫秒数即可（Java Webhook 超时逻辑按有符号 64 位整数解析）；CloudEvent Request/Reply 显式填 `ttl` 时，必须是 `1..=2147483647` 毫秒范围内的整数或十进制整数字符串。调用方的 RPC 超时与消息 TTL 相互独立，像 `Duration::MAX` 这种超出协议表示范围的超时会在本地直接拒绝。
+- gRPC 支持 CloudEvents 0.3 和 1.0，分别用 `schemaurl` 和 `dataschema` 传递 schema。Runtime 1.12.0 发布时会拒绝缺少正文的事件，文本正文也不能是空字符串。
+- **解码无正文的 CloudEvent 时会丢失 schema 和内容类型。** 如果对端没有设置 Protobuf 的 `data`，SDK 会保留事件版本，但 `data()`、`dataschema()` 和 `datacontenttype()` 都返回 `None`。显式传入空字符串属于已设置 `data` 的情况。
+- 普通发布时把 `ttl` 写成十进制毫秒数即可（Java Webhook 超时逻辑按有符号 64 位整数解析）；CloudEvent Request/Reply 显式填 `ttl` 时，必须是 `1..=2147483647` 毫秒范围内的整数或十进制整数字符串。调用方的 RPC 超时与消息 TTL 相互独立，像 `Duration::MAX` 这种超出协议表示范围的超时会在本地直接拒绝。
 
 ### 消息类型与元数据
 
 `Message` 用来区分原生消息和 CloudEvent，底层 Protobuf、HTTP 表单或 TCP 帧编码全由各传输层自己搞定。对 CloudEvent 调用 `Message::into_event_mesh()` 会返回 `Error::Unsupported`。拿到原生消息后，用 `content()` 借用文本，或用 `into_content()` 零拷贝拿走里面的 `String`。
 
-各协议下发送 CloudEvents 时请注意这些统一规则：
+发送 CloudEvents 时，各协议对正文和元数据有以下要求。
 
 - `source` 必须是合法的 URI 引用，支持 `/orders` 这类相对路径，空格要转义成 `%20`。
-- 发送 JSON 对象请用 `.data("application/json", serde_json::json!({"id": 42}))`（TCP 线格式固定走 `application/cloudevents+json`）。只要标了 JSON 类型，传入的字符串或字节缓冲就必须是完整合法的 JSON 文档——想发一个 JSON 字符串字面量请写 `serde_json::json!("hello")`。非法 JSON 会在本地直接失败，包括阻止用非法回复去 ACK 一条 TCP 请求。
+- 发送 JSON 对象时，HTTP 和 gRPC 可用 `.data("application/json", serde_json::json!({"id": 42}))`。TCP 发布、广播和回复都要求 `datacontenttype` 为 `application/cloudevents+json`，例如 `.data("application/cloudevents+json", serde_json::json!({"id": 42}))`。TCP 消息缺少该字段或值不符时，SDK 会在本地返回 `Error::InvalidMessage`。
+- 只要标了 JSON 类型，传入的字符串或字节缓冲就必须是完整合法的 JSON 文档——想发一个 JSON 字符串字面量请写 `serde_json::json!("hello")`。非法 JSON 会在本地直接失败，包括阻止用非法回复去 ACK 一条 TCP 请求。
 - 转发 JSON 时，缩进排版、键顺序可能变化，重复键会被去重。默认配置下，`serde_json` 会对高精度小数以及小于 `i64::MIN` 或大于 `u64::MAX` 的整数做舍入，Java Runtime 同样会舍入大数；涉及大整数 ID 或精确金额时请用十进制字符串。
 - 传任意二进制字节优先用 gRPC CloudEvents + 兼容消费端（未设媒体类型的二进制数据会保持类型缺失）；TCP 侧建议约定一个 JSON 包装（比如在对象里放 Base64 字段）。
 - [HTTP 发布](#http-发布) 二进制数据时务必声明媒体类型。如果收到的回调带了显式 Base64 且没有媒体类型、或媒体类型不是 JSON（如 `application/json-seq`），解码器会保留为 `Data::Binary`；非 JSON 媒体类型的纯文本只要没被 Runtime 转成 Base64，就保持 `Data::String`。
@@ -414,13 +419,14 @@ fn main() -> eventmesh::Result<()> {
 处理错误时直接对 `eventmesh::Error` 做模式匹配，并用 `..` 忽略不需要关心的诊断字段即可（[迁移指南](MIGRATION.md) 里有完整示例）：
 
 - `Error::Grpc { code: 14, .. }` 表示 gRPC `UNAVAILABLE`；`Error::GrpcTransport(_)` 表示底层 channel 故障；`Error::Server` 携带 EventMesh 自己的错误码，具体含义随协议和操作而定。
-- `Error::Http { status: 503, .. }` 表示收到了非 2xx HTTP 响应；连响应都没收到就失败则返回 `Error::HttpTransport(_)`；SDK 侧超时统一是 `Error::Timeout(duration)`。
+- 收到 HTTP 响应头之前，超时返回 `Error::Timeout(duration)`，其他传输失败返回 `Error::HttpTransport(_)`。
+- 收到非 2xx 状态码后，即使读取响应体超时，SDK 也会返回带状态码的 `Error::Http`（如 `Error::Http { status: 503, .. }`）。读取 2xx 响应体时，超时返回 `Error::Timeout(duration)`，其他读取错误返回 `Error::Http`。
 - 已建立的 TCP 连接故障且没有重试机会时，`join()` 会保留原始的 I/O、帧解码或写超时错误；最后一次建连或 `HELLO` 失败返回 `Error::TcpReconnect { attempts, source }`。无论哪种情况，先前保留的投递错误或心跳错误优先级都更高。
 - `Error::TcpReplay { operation, source }` 保留了底层 SDK 错误，可以用 `source.as_ref()` 继续匹配 `Error::Server { code, .. }` 或 `Error::Timeout(_)`。
 
 在业务回调里可以用 `.map_err(eventmesh::Error::handler)?` 把应用错误包进 `Error::Handler` 并保留原始 `source()`。打消费日志建议只记 `message.kind()`——`Message` 和 `PushMessageRequestBody` 的 `Debug` 实现刻意省略了正文和扩展值，请避免直接打印底层 `cloudevents::Event` 或原始回调正文。
 
-排查根因可以直接顺着 `std::error::Error::source()` 查，不需要去正则解析错误字符串就能拿到原始 gRPC 状态、channel 错误或 HTTP 传输错误。完整收到的 HTTP 错误响应没有底层传输错误，读响应体失败则会挂上读取原因。注意任何瞬时错误都可能发生在 Runtime 已经受理之后，重试前务必确认业务幂等。
+排查根因可以直接顺着 `std::error::Error::source()` 查，不需要去正则解析错误字符串就能拿到原始 gRPC 状态、channel 错误或 HTTP 传输错误。`Error::Http` 的 `source()` 在响应体读取失败时保留底层错误，完整读完时返回 `None`。注意任何瞬时错误都可能发生在 Runtime 已经受理之后，重试前务必确认业务幂等。
 
 - 从旧版 `master` Rust SDK 升级，请看 [Rust SDK 迁移指南（1.9 → 2.0）](MIGRATION.md)。
 - 从 Java SDK 迁移，请看 [从 Java SDK 迁移到 Rust SDK](MIGRATING_FROM_JAVA.md)。

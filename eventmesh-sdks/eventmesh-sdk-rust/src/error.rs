@@ -88,7 +88,8 @@ pub enum Error {
     #[error("http transport error: {0}")]
     HttpTransport(#[source] BoxError),
 
-    /// 收到失败的 HTTP 响应。
+    /// 收到非 2xx 响应，或读取 2xx 响应体时发生超时以外的错误。
+    /// 读取非 2xx 响应体超时仍保留 HTTP 状态码，读取 2xx 响应体超时返回 [`Error::Timeout`]。
     #[error("http error: status {status}: {message}")]
     Http {
         /// HTTP 响应状态码。

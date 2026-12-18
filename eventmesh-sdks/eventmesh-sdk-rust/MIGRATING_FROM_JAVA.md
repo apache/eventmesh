@@ -590,8 +590,9 @@ Java 的 `SubStreamHandler` 会把纯文本回复也标成 `application/json`。
 回送或转发错标的纯文本前，引入 `cloudevents::AttributesWriter` 并调用 `event.set_datacontenttype(Some("text/plain"))`。
 SDK 对出站 gRPC CloudEvent 的 JSON 文本进行校验，非法内容返回 `Error::InvalidMessage`。
 
-在 gRPC 一元请求的带标记业务回复中，`statuscode` 与 `responsemessage` 可作为业务扩展。
-未标记的一元响应仍会检查服务端状态。订阅流中带标记和状态的帧表示 Runtime 对回复的处理结果。
+gRPC 一元业务回复需要 `submessagetype=subscription_reply` 标记和投递 ID（`seqnum` 或 `uniqueid` 至少一个非空）。
+此时 CloudEvent 的 `statuscode` 和 `responsemessage` 可作为业务扩展，原生消息的这两个字段则保存在 `DeliveryContext` 中。
+缺少标记或投递 ID 时，SDK 会按服务端状态检查一元响应中的 `statuscode`。订阅流中带标记和状态的帧表示 Runtime 对回复的处理结果。
 新回复不隐式继承请求的状态、时间或 schema，需要这些值时请显式设置。
 RocketMQ 的回复可能使用专用回复主题，不能假定它与请求主题一致。
 gRPC 按声明的内容类型选择 protobuf 数据字段。UTF-8 字节可以作为文本或 JSON 发送。`application/protobuf` 的数据必须是完整序列化的 `google.protobuf.Any`。非法 UTF-8 文本和无法解码的 Any 在本地返回错误。Rust 重新编码 Any 时会丢弃未知字段，需逐字节保留时请使用双方约定的二进制类型。

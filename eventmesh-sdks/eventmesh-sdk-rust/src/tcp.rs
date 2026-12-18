@@ -53,10 +53,10 @@ impl TcpClient {
         TcpProducer::connect(self.config.clone(), group, None::<NoHandler>).await
     }
 
-    /// 创建一个能够处理未匹配服务端推送响应的 TCP 生产者。
+    /// 创建带通知回调的 TCP 生产者。
     ///
-    /// 正常的 Request/Reply 响应仍归发起请求的 Future 所有，未匹配到挂起请求的推送才会交由此回调处理；
-    /// 语义对应 Java TCP 客户端的 `registerPubBusiHandler`。
+    /// 匹配到挂起请求的响应由相应的 Future 处理。对于未匹配的响应，SDK 将成功响应交给回调，
+    /// 丢弃错误响应。此回调的语义对应 Java TCP 客户端的 `registerPubBusiHandler`。
     pub async fn producer_with_handler(
         &self,
         group: impl Into<String>,

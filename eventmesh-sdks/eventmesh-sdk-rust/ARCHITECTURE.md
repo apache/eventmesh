@@ -25,7 +25,11 @@ flowchart TD
 
 ## 错误边界
 
-`Error` 把数值型的 gRPC 状态码、HTTP 状态码和 EventMesh 业务状态码分开暴露。底层传输库错误藏在 `dyn std::error::Error + Send + Sync` 后面，调用方直接走标准的 `source()` 链就能排查根因，无需在业务项目里引入 tonic、reqwest 等传输层 crate。收到完整但非 2xx 的 HTTP 响应时，错误携带状态码和响应正文；如果读响应正文时出错，则携带状态码与读取错误。SDK 侧超时统一表现为 `Error::Timeout(Duration)`。对于 gRPC 一元调用返回的 `CANCELLED`，只有当其 `source()` 链里包含 `tonic::TimeoutExpired` 时，才视为本地超时。
+`Error` 把数值型的 gRPC 状态码、HTTP 状态码和 EventMesh 业务状态码分开暴露。底层传输库错误藏在 `dyn std::error::Error + Send + Sync` 后面，调用方直接走标准的 `source()` 链就能排查根因，无需在业务项目里引入 tonic、reqwest 等传输层 crate。
+
+HTTP 在收到响应头前或读取 2xx 响应体时超时，返回 `Error::Timeout(Duration)`。一旦收到非 2xx 状态码，即使读取响应体超时也返回 `Error::Http`，以便心跳重试策略按状态码判断。`Error::Http` 保留状态码和响应正文，正文读取失败时通过 `source()` 保留读取错误。
+
+对于 gRPC 一元调用返回的 `CANCELLED`，只有当其 `source()` 链里包含 `tonic::TimeoutExpired` 时，才视为本地超时。
 
 ## 生成的 Protobuf 代码
 
@@ -61,7 +65,7 @@ flowchart TD
 
 出站 CloudEvents 遵循与原生消息一致的元数据归属原则：新操作会过滤已知的传输和投递扩展，并从目标客户端配置填入身份与凭据；其余所有扩展（包括存储插件属性）均以回调返回的消息为准。如果回调返回的是另一条外部事件，它的路由会被当前请求的路由整体替换（当前请求里没有的路由键也会被清掉）。
 
-gRPC 回复打标时保持内容类型和载荷不变，Protobuf `oneof` 分支严格对齐 Runtime 的 `ProtoSupport`：文本和 JSON 类型走 UTF-8 文本，`application/protobuf` 走序列化的 `google.protobuf.Any`，其余走原始字节。非法 UTF-8 文本或损坏的 `Any` 会在本地被拦截。标准 `subject` 在解码和跨协议转发中始终保持为单个属性。与 Java 的兼容差异详见 [MIGRATING_FROM_JAVA.md](MIGRATING_FROM_JAVA.md)。
+gRPC 回复打标时保持内容类型和载荷不变，Protobuf `oneof` 分支严格对齐 Runtime 的 `ProtoSupport`：`text/*`、`application/json`、`application/xml` 以及以 `+json` 或 `+xml` 结尾的类型走 UTF-8 文本，`application/protobuf` 走序列化的 `google.protobuf.Any`，其余走原始字节。匹配时保留媒体类型参数，因此 `application/json; charset=utf-8` 走原始字节。非法 UTF-8 文本或损坏的 `Any` 会在本地被拦截。标准 `subject` 在解码和跨协议转发中始终保持为单个属性。与 Java 的兼容差异详见 [MIGRATING_FROM_JAVA.md](MIGRATING_FROM_JAVA.md)。
 
 `transport/metadata.rs` 把 `seqnum` 和 `bizseqno` 视作别名。原生解码器同时消费两者，并按协议优先级取第一个非空白值：gRPC 和 TCP 优先 `seqnum`；HTTP 先看表单 `bizseqno`，再看 `extFields`（同样优先 `bizseqno`）。发送时 gRPC 和 HTTP 会为缺失的业务 ID 自动补值，TCP 帧关联则用自己的 `seq`。gRPC 回复编码器总会填好序号；TCP 回复只有在两个别名都缺失或为空白时才从请求继承。
 
@@ -100,6 +104,8 @@ HTTP 和 gRPC 用 CloudEvent 版本号填充 `protocolversion`，而 HTTP 命令
 
 gRPC 编码器会按值消耗每条消息（含回复和批次元素），原生文本和二进制数据直接 move 进 Protobuf `oneof`；`Event::take_data` 一次性取出内容类型、schema 和载荷，随后校验信封并按版本写入对应的 schema 键。
 
+gRPC 解码器仅在 Protobuf `data` 有值时调用 `data` 或 `data_with_schema` 构造事件。`data` 未设置时，解码器会保留事件版本和正文缺失的状态。此时 schema 和 `datacontenttype` 不会写入事件，也不会作为扩展保留。
+
 同一个 channel 的所有克隆共享一张 `(group, topic)` 租约表（因为它们对外报的都是同一组 IP 和 PID）。表在首次建流时做冲突防护，新增订阅时等到出站队列有空位才占坑；正在退订的 RPC 也会一直握着同一份租约，直到 RPC 返回或 future 被 drop。只有最后一个引用释放时才会清掉对应 Topic，防止延迟清理误伤后来新建的替代流。注意这张表只覆盖共享同一连接的克隆，看不到跨独立连接或跨进程的订阅。
 
 `grpc/subscription.rs` 将流订阅和 Webhook 订阅的状态分开维护：`StreamSubscriptions` 追踪单条流的 Topic 集合、租约和弱发送端（强发送端归驱动持有，用来在退出时关闭请求流；流 URL 占位符只在线协议编解码层才补上）。`WebhookSubscriptions` 按 URL 各维护一个 `WebhookBatch`，并在内部记录每个 Topic 的状态。由于 Runtime 心跳对同一客户端身份只刷新匹配到的第一个 Topic，单个 Webhook 句柄会拒绝为已活跃的 Topic 绑定第二个 URL；同时 Runtime 注销时除了 Topic 和客户端外还会匹配投递模式，因此两种角色都不允许在活跃 Topic 上直接修改模式或投递类型。
@@ -118,7 +124,9 @@ Webhook 状态精确到每个 Topic：变更其中一个 Topic 时，同组已�
 
 驱动通过暂停读取流来限制回调并发度。如果几条流同时积压，可能吃满整条 HTTP/2 连接的接收窗口，连带拖慢同 channel 克隆上的发布响应；对发布延迟敏感的场景，应单独 `GrpcChannel::connect` 隔离生产与消费的流控。此外，gRPC 流没有 TCP 那种逐帧请求命令，Runtime 的流订阅路径也不强制校验订阅的投递类型：专用流会把所有业务消息交给构造时指定的通知或请求回调；混合流则把解码后的 `Message` 交给单个异步回调，业务解析一次就能按需决定要不要回复（哪怕都在同一个 Topic 下）——返回 `Ok(Some(reply))` 自动带上当前消息的回复元数据，返回 `Ok(None)` 不发回复，返回错误则停止分派。控制帧不会进入业务回调。
 
-在一元 Request/Reply RPC 中，应答端会给回复打上 `submessagetype=subscription_reply` 标记；带投递 ID 的已标记回复可以携带业务自己的状态字段。而 Runtime 报错时可能会把整个未打标的请求原样回显（同样带着 ID），这类响应上的状态码仍会被检查。在订阅流上，同样的标记搭配状态码表示一条回复被 Runtime 拒绝。新建回复不会隐式继承原请求的 status、event time 或 schema。默认情况下，Java 文本回退（把非法 JSON 文本保留为 `Data::String`）只针对带投递 ID 且打了回复标记的 `application/json` 回复；流消费者如需兼容其他发送方标错类型的普通消息，可显式开启 `with_json_text_fallback(true)`。所有出站 gRPC CloudEvents（含回调回复）在编码阶段都会严格校验 JSON 文本。转发消息时会自动清掉原来的回复标记，应答流使用自己配置的回复生产组。
+一元 Request/Reply RPC 通过 `submessagetype=subscription_reply` 标记和投递 ID（`seqnum` 或 `uniqueid` 至少一个非空）识别业务回复。此时 `statuscode` 和 `responsemessage` 在 CloudEvent 中是业务扩展，在原生消息中归入 `DeliveryContext`。Runtime 报错时可能会把整个未打标的请求原样回显（同样带着 ID），这类响应上的状态码仍会被检查。在订阅流上，同样的标记搭配状态码表示一条回复被 Runtime 拒绝。
+
+新建回复不会隐式继承原请求的 status、event time 或 schema。默认情况下，Java 文本回退（把非法 JSON 文本保留为 `Data::String`）只针对带投递 ID 且打了回复标记的 `application/json` 回复；流消费者如需兼容其他发送方标错类型的普通消息，可显式开启 `with_json_text_fallback(true)`。所有出站 gRPC CloudEvents（含回调回复）在编码阶段都会严格校验 JSON 文本。转发消息时会自动清掉原来的回复标记，应答流使用自己配置的回复生产组。
 
 `codec::decode_message` 对流投递和一元回复统一按收到的 `protocoltype` 选择解码器，解码过程直接消耗 Protobuf 帧。只有支持回复的流才会把回复元数据随消息一起留下来，纯通知流直接跳过这份拷贝。Timestamp 扩展转成 Rust CloudEvents 模型支持的 RFC 3339 字符串。驱动每次读下一帧前都会先收割已完成的回调结果，并把“运行中 + 待收割”的任务一并计入并发上限，防止串行模式下上一条的失败和下一条的分派发生竞态。请求超时用来限制回复入队以及整个一元 RPC future，不限制订阅流本身的存活时间或业务回调的执行时间。
 
@@ -180,13 +188,13 @@ socket 驱动在每个连接世代（generation）内按接收顺序给消费推
 
 Runtime 会一直沿用某个 Topic 上的首次订阅设置，并影响到同组的其他会话；要改模式必须等该组所有会话都离开这个 Topic。消费者只有在当前连接世代处于就绪态时，才会在本地直接短路重复订阅或空 `unsubscribe_all`。重连时必须先发 `LISTEN` 再逐个重放 `SUBSCRIBE`，好让 Runtime 在真正开始消费前先挑中这条会话；刚完成 `HELLO` 还没就绪的 socket 上不允许执行用户订阅变更。用户订阅变更一旦入队，就会挂上取消守卫：只要遇到超时、取消或拒绝，就立刻淘汰当前 socket（只有拿到明确成功状态才撤防），因为远端可能已经部分生效。消费者始终保留最近一次已确认的订阅集用于重放，重放期的控制 RPC 都绑定在该世代上。失败时 `Error::TcpReplay` 会记录 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen` 以及底层错误；如果驱动和连接双双报错，则由 `Error::Cleanup` 同时保留两者。
 
-`tcp/message.rs` 负责给请求回复、消费投递和 Producer 推送解码业务消息。它会先检查帧状态码——因为被拒绝的推送可能只有命令、错误码和描述；状态正常后再看声明的协议：缺失或未知协议返回 `Error::Protocol`，没开 `cloud_events` feature 却收到 CloudEvent 返回 `Error::Unsupported`，JSON 错误带着原始错误返回 `Error::Codec`，原生字段校验失败或正文类型不对返回 `Error::InvalidMessage`。
+`tcp/message.rs` 负责给请求回复、消费投递和 Producer 推送解码业务消息。它会先检查帧状态码——因为被拒绝的推送可能只有命令、错误码和描述；状态正常后再看声明的协议：缺失或未知协议返回 `Error::Protocol`，没开 `cloud_events` feature 却收到 CloudEvent 返回 `Error::Unsupported`，JSON 反序列化失败（含字段类型不符）返回带原始错误的 `Error::Codec`。帧体类型不符或原生字段校验失败（如缺少 `body`、`ttl` 字符串无法解析）返回 `Error::InvalidMessage`。
 
 socket 驱动把帧格式损坏（如魔数不对、包头畸形）一律当连接故障处理。对于匹配上在途请求的 `RESPONSE_TO_CLIENT`，驱动直接就地写 ACK（如果排进自己的出站队列会死锁）；写 ACK 失败会淘汰 socket，但驱动仍会把收到的帧交给等待中的 future——只要赶在超时前到达，调用方就能照常检查状态并解码正文，正文出错只影响那一条请求。消费推送则必须等解码和回调全部成功之后才会发 ACK。
 
 Runtime 的 `MessageAckProcessor` 只看当前会话、ACK 命令和原始 `seq`。因此 Rust 构造所有 `*_TO_CLIENT_ACK` 时只带全新包头（默认状态、空属性）和零字节正文，不像 Java SDK 1.12 的 `MessageUtils.getPackage` 那样把原始正文再拷回去——既避免回调期间一直捏着原始大消息，又能防止接近 4 MiB 上限的消息在回 ACK 时超限。只有响应 `SERVER_GOODBYE_REQUEST` 时才保留收到的原帧。
 
-只有 `REQUEST_TO_CLIENT` 会采集回复元数据并调用请求回调；异步推送、广播和未匹配的 Producer 响应统一走通知回调。如果活跃连接上收到了当前没有对应回调的命令，消费者直接不发 ACK、也不重连，直接以 `Error::Unsupported` 停止（重连重放一遍同样的订阅和回调还是无解）。
+只有 `REQUEST_TO_CLIENT` 会采集回复元数据并调用请求回调；异步推送、广播和Producer 收到的未匹配成功响应统一走通知回调。Producer 会丢弃未匹配的错误响应。如果活跃连接上收到了当前没有对应回调的命令，消费者直接不发 ACK、也不重连，直接以 `Error::Unsupported` 停止（重连重放一遍同样的订阅和回调还是无解）。
 
 `tcp/delivery.rs` 负责请求元数据继承与回调分派，`tcp/message.rs` 负责编码出站消息与回复。把请求交给回调前只截取回复元数据，不复制整个载荷。`catch_unwind` 边界同时包住回调 future 的构造和每次 poll。解码、回调或 socket 写入失败都会触发会话恢复；回调 panic 走相同的回调失败路径。如果回调本身成功了，但后面的回复校验或帧编码报错，消费者会直接带着原始错误终止——回复和 ACK 只要准备阶段出错，两帧一概不发。SDK 无法帮应用恢复回调内部状态。Producer 通过 `BackgroundTask` 持有自己的响应任务。
 

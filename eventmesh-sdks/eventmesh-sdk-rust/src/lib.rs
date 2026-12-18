@@ -42,7 +42,7 @@
 //!
 //! [`NotificationHandler`] 返回 `Result<()>`，[`RequestHandler`] 返回 `Result<Message>`，
 //! 两者均支持直接传入异步闭包。混合模式的 gRPC 流接收单个返回 `Result<Option<Message>>` 的回调，
-//! 由调用方按消息决定是否发送业务回复。HTTP Webhook 以及 TCP 生产者收到的未匹配响应仅支持
+//! 由调用方按消息决定是否发送业务回复。HTTP Webhook 以及 TCP 生产者收到的未匹配成功响应仅支持
 //! 单向通知语义。
 //! 消费者和 TCP 生产者通过 `shutdown` 发出停止信号，通过 `join` 等待后台任务结束并获取错误。
 //! 由 SDK 托管的 HTTP 消费者，以及 HTTP / gRPC 的 Webhook 注册句柄，还额外提供 `close`：
