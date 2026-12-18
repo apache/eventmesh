@@ -60,6 +60,11 @@ impl HttpProducer {
     /// strings. Text and bytes labeled as JSON must be complete documents.
     /// Use `serde_json::json!("hello")` for a literal JSON string.
     ///
+    /// Set a media type for binary CloudEvent data before publishing over HTTP.
+    /// For opaque bytes use `.data("application/octet-stream", bytes)`. The SDK
+    /// leaves a missing type unset. Runtime 1.12 can then treat the bytes as
+    /// JSON and change the value or produce an invalid webhook body.
+    ///
     /// Runtime maps business properties to CloudEvents extensions. Names must
     /// contain only lowercase ASCII letters and digits. Invalid names return
     /// [`crate::Error::InvalidMessage`] before contacting Runtime. HTTP preserves
@@ -82,7 +87,7 @@ impl HttpProducer {
                     crate::transport::validate_extension_name(key)?;
                 }
                 (
-                    codec::encode_publish(message, &self.group),
+                    codec::encode_publish(message, &self.group)?,
                     headers_for(
                         EventMeshProtocolType::EventMeshMessage,
                         codec::NATIVE_PROTOCOL_VERSION,

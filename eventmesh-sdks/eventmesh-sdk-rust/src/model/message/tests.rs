@@ -18,6 +18,15 @@
 use super::*;
 
 #[test]
+fn into_content_reuses_the_payload_buffer() {
+    let message = EventMeshMessage::new("orders", "订单已创建 📦").unwrap();
+    let buffer = message.content().as_ptr();
+    let content = message.into_content();
+    assert_eq!(content, "订单已创建 📦");
+    assert_eq!(content.as_ptr(), buffer);
+}
+
+#[test]
 fn forwarding_moves_business_fields_and_drops_the_delivery_context() {
     let mut message = EventMeshMessage::new("orders", "created")
         .unwrap()

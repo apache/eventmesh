@@ -145,9 +145,24 @@ impl EventMeshMessage {
         &self.topic
     }
 
-    /// Return the text payload.
+    /// Borrow the text payload. Use [`Self::into_content`] to take ownership.
     pub fn content(&self) -> &str {
         &self.content
+    }
+
+    /// Consume the message and return its text payload without copying it.
+    /// The remaining fields, including the delivery context, are dropped.
+    ///
+    /// ```
+    /// use eventmesh::EventMeshMessage;
+    ///
+    /// let message = EventMeshMessage::new("orders", "created")?;
+    /// let body: String = message.into_content();
+    /// assert_eq!(body, "created");
+    /// # Ok::<(), eventmesh::Error>(())
+    /// ```
+    pub fn into_content(self) -> String {
+        self.content
     }
 
     /// Return the optional business sequence number. Native gRPC and TCP

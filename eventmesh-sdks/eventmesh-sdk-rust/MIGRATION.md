@@ -22,6 +22,7 @@
 | --- | --- |
 | 原生 UTF-8 文本 | [双向验证正文和 ID](#上线与回滚顺序)，混部期间保持原有格式 |
 | 1.9 原生 `application/protobuf` | 用旧读取端排空，或[转换后发到独立主题](#原生-protobuf-切换步骤) |
+| 1.9 gRPC CloudEvents | [核对实际入库和收件记录](#核对旧版-cloudevents-的投递结果)，按原业务键补发缺失事件 |
 | 应用保存的 1.9 消息 JSON | [检查协议标记](#原生消息模型变化)，隔离被旧消费者转成原生结构的 CloudEvent |
 | 切换传输协议的主题积压 | [保留原协议读取端](#跨协议迁移积压消息)，验证重发后的实际投递 |
 
@@ -236,6 +237,7 @@ async fn main() -> eventmesh::Result<()> {
 | `with_create_time` | 需要审计时，在应用中单独保存原始 `createTime` |
 | `add_prop(key, value)` | `message.with_property(key, value)?` / `message.set_prop(key, value)?` |
 | `get_prop(...) -> Option<&String>` | `get_prop(...) -> Option<&str>` |
+| 读取原生消息正文 | `content()` 借用 `&str`，`into_content()` 消费消息并直接取出 `String`，无需复制 |
 | `remove_prop_if_present` | `message.remove_prop(key) -> Option<String>` 返回原值，其他属性、业务 ID、TTL 和投递上下文不变 |
 | 直接 serde 序列化/反序列化 `EventMeshMessage` | 不再实现 serde；持久化或接口交换使用应用自己的 DTO，协议序列化交给 SDK |
 | 未填或全空白的业务 ID | gRPC 和 HTTP 生成新值，TCP 从帧头和正文中省略。需要稳定幂等键时请显式设置 |
@@ -453,6 +455,9 @@ gRPC 每条入站 protobuf 消息默认上限为 8 MiB，包含 Runtime 及存�
   独立连接无法互相检查。用相同身份建第二条流可能覆盖第一条流，旧流却仍然存活。
   需要同时接收广播时，给独立连接配置不同的 `Identity::with_process_id` 或 `with_ip`。
   同一主题上的流和 webhook 应使用不同的消费组。
+- 同组同主题的 gRPC 订阅者应使用相同的 `DeliveryMode`。Runtime 1.12 的每个节点沿用首次注册的模式。
+  若旧实例使用 `Cluster`，新实例即使以独立身份成功注册 `Broadcast`，也可能只收到部分消息。
+  切换模式前让该组所有实例退出这个主题并确认旧注册已清除，或使用新消费组并单独规划消费起点和去重。
 - Runtime 1.12 的 gRPC 广播优先发给同组同主题中 IDC 与本节点匹配的订阅者，只有无人匹配时才广播到全部 IDC。
   匹配区分大小写。随附 Runtime 使用 `DEFAULT`，Rust 和 Java 客户端默认使用 `default`。
   逐台切换前请统一规划同组的 `Identity::with_idc` 设置，以免先切换的实例独占广播。
@@ -595,7 +600,10 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 目标字段缺失时回退到另一名称。若两者冲突，请在转发前明确选定值。发出的整数扩展需落在 i32 范围内，
 更大的标识请显式传十进制字符串。此限制仅针对扩展。
 
-gRPC 的时间戳扩展解码为纳秒精度的 RFC 3339 字符串，转发时仍是字符串。标准 `time` 字段保持时间类型。
+Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-extension-types)。
+gRPC 将 URI、URI 引用、时间戳和有效 UTF-8 字节扩展解码为字符串。时间戳扩展使用纳秒精度的 RFC 3339，标准 `time` 字段保持时间类型。
+非 UTF-8 字节扩展会使消费流在调用 handler 前终止，`join()` 报告 `Error::InvalidMessage`。二进制扩展请由发送方先编码成 Base64 字符串。
+
 gRPC 保留 CloudEvents 0.3 与 1.0 的版本和对应 schema 字段。发起 request/reply 时，显式的 `ttl` 扩展
 必须是 `1..=i32::MAX` 毫秒的整数或十进制整数字符串。它和客户端等待回复的时限分别生效。
 普通发布也请使用十进制毫秒数。Java webhook 超时检查会按有符号 64 位整数解析 `ttl`。
@@ -625,9 +633,11 @@ gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文
 转发时空白、键顺序和重复键可能变化。默认配置下，`serde_json` 可能舍入高精度小数以及小于 `i64::MIN` 或大于 `u64::MAX` 的整数。
 Java Runtime 转换 JSON 时也可能舍入。大整数 ID 和精确金额请使用十进制字符串。
 CloudEvent 的 `source` 需要合法的 URI 引用，可使用 `/orders`，空格应写为 `%20`。
-gRPC 能保留无媒体类型的二进制数据。HTTP 回调解码器收到显式 Base64 的 0.3 或 1.0 事件时，
-若媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型，则保留 `Data::Binary` 和原始媒体类型。
-Runtime 可能在生成回调前改写正文，请通过 gRPC 传输需要逐字节保真的数据。
+gRPC 能保留无媒体类型的二进制数据。通过 Rust HTTP 发布或转发 `Data::Binary` 时，请自行设置媒体类型。
+没有更具体的类型时使用 `application/octet-stream`，见[转发示例](README.md#http-publishing)。SDK 不会自动补齐。
+对 CloudEvents 0.3 和 1.0，Runtime 1.12 可能把缺省类型的字节当成 JSON，导致值改变或回调无法解码。
+若回调仍使用显式 Base64 编码，在媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型时，解码器会保留 `Data::Binary`。
+
 TCP 要求 `protocoltype=cloudevents`、`datacontenttype=application/cloudevents+json` 以及合法 JSON 数据。
 任意字节请约定 JSON 包装方式，或改用支持二进制的 gRPC CloudEvents。
 参见 [TCP CloudEvents 示例](examples/tcp/producer_cloud_events.rs)。
@@ -744,6 +754,8 @@ HTTP 托管回调实现 `webhook::NotificationHandler`，可直接传入参数�
 或独立服务器的 `WebhookServer::with_max_body_bytes` 调整。超限返回 HTTP 413，不调用 handler。
 使用 RocketMQ 时显式配置非空 basic 凭据；即使关闭鉴权，存储客户端也不接受空用户名/密码属性。托管 consumer 需要 Runtime 能访问的 callback URL，
 默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。如果反向代理改写路径，用 `with_local_path` 指定本地路由。
+内置服务按字面路径匹配。请对路径段中的非 ASCII 字符做百分号编码，避免重复斜杠。
+Runtime 1.12 会把 `/orders//events` 改为 `/orders/events`，注册成功后仍应验证实际回调。
 应用自己承接 HTTP 回调时可用 `http-client` 的 `parse_push_body(body)?.to_message(&headers)?` 和 `WebhookReply`。
 注册和注销期间都要保持服务可用。丢弃独立 `WebhookServer` 的服务 future 会取消待完成的回调，并阻止旧连接继续分派。
 HTTP 响应 JSON 语法错误返回 `Error::Codec`，合法 JSON 缺少 `retCode` 或该字段不是有符号 32 位整数时返回 `Error::Protocol`。
@@ -794,6 +806,7 @@ TCP 消费者需要排空队列时，依次执行 `unsubscribe_all().await`、`d
 随后 SDK 在同一个控制超时内将回复和 ACK 写入原 socket。失败由 `join()` 报告。
 空闲 TCP 连接关闭时会尝试写出 GOODBYE，最多等待控制超时和 100 毫秒中的较短者，不等待服务端回复。
 TCP 请求发送时会将 CloudEvent 整数 TTL 转成十进制字符串，原始事件保持不变。Runtime 未提供业务回复的处理确认，成功写入本地 socket 无法证明请求方已收到回复。
+收到非零状态的 `RESPONSE_TO_SERVER` 时，SDK 记录 WARN 日志，包含回复帧的 `seq`、状态码和服务端描述。SDK 不会自动重发回复或撤回原投递的 ACK。
 Runtime 1.12.0 用请求的 `ttl` 设置上行 broker 请求期限，缺省为 3 秒。`request_reply_with_timeout` 只改变调用方的本地等待时间。
 [TCP 示例](examples/tcp/request_reply.rs) 分别设置 15 秒 TTL 和 20 秒本地等待。
 TCP CloudEvent 必须有 data 和非空白 subject。新建回复省略 subject 时，SDK 从当前请求补齐。
@@ -817,6 +830,21 @@ HTTP handler 的错误通过回调失败响应反映；不能把 TCP 的恢复�
    同时包含 `seqnum` 和 `bizseqno` 时，发送副本会移除空白别名，非空的两个值均保留。
    HTTP 的 `application/problem+json; charset=utf-8` 回调应保留原媒体类型和 JSON 值。
    HTTP 表单百分号解码或原生 gRPC 流数据遇到非法 UTF-8 时，SDK 会在分派前报错。请单独处理这类样本。
+
+### 核对旧版 CloudEvents 的投递结果
+
+Rust SDK 1.9 的 gRPC 生产者默认把 CloudEvent 标为 `text/plain`。Runtime 1.12 据此检查 `text_data`。
+旧版还会用 `status_code` 读取实际名为 `statuscode` 的响应字段，发布返回 `Ok` 不能证明消息已写入存储。
+
+| 1.9 应用传入的正文 | 旧版发送行为及影响 |
+| --- | --- |
+| `Data::Json` | 省略正文，无法通过 Runtime 的正文校验 |
+| `Data::Binary` | 字节写入 `proto_data` 的 `Any.value`，与默认的 `text/plain` 不匹配，Runtime 拒绝发布 |
+| `Data::String` | 正文写入 `text_data`，即使应用声明了 JSON，新消费者也可能收到 `text/plain` 字符串 |
+
+切换前，从业务库、发件箱或源事件存档列出应投递的事件。按原业务 ID 核对实际存储和消费记录，结合留存期限确认哪些事件确实缺失。
+从原始数据重建缺失事件，显式指定正文类型，沿用[原去重键](#7-保留-cloudevents-类型)并核对收件结果。
+未写入存储的正文无法从积压消息中恢复。旧文本是否应解析为 JSON 由业务约定决定。
 
 ### 原生 Protobuf 切换步骤
 
@@ -850,7 +878,7 @@ Runtime 1.12.0 按存储记录中的 `protocoldesc` 选择投递格式。原生�
 ### 上线与回滚顺序
 
 1. 固定消费组、客户端身份、去重键和业务流水号。先用旧版生产者与新版消费者，再反向用新版生产者与旧版消费者验证原生 UTF-8 文本。收件端要核对正文与 ID。
-   对 gRPC CloudEvent，用一条 1.9 记录和同一事件的 2.0 重发记录验证[去重和路由](#7-保留-cloudevents-类型)，确认业务只处理一次。
+   对 gRPC CloudEvent，先[核对历史投递结果](#核对旧版-cloudevents-的投递结果)，再用一条已收到的 1.9 记录和同一事件的 2.0 重发记录验证[去重和路由](#7-保留-cloudevents-类型)，确认业务只处理一次。
 2. 对已排除旧版原生 Protobuf 的文本主题，先部署能处理 `cloud_events` 的新版消费者。1.9 的 gRPC 消费路径假定字节符合 UTF-8，混部期间保持原有文本格式。所有读取端升级并通过验证后再开启二进制生产。
 3. 切换协议时，按[跨协议迁移积压消息](#跨协议迁移积压消息)验证旧消息在新消费者上的实际投递结果。
 4. 回滚时先停止新版格式的生产，处理完相关积压、重试和死信后再回退消费者。无法排空时保留兼容读取端。

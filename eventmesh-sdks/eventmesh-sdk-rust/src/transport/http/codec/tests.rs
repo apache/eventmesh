@@ -179,7 +179,7 @@ fn encode_publish_round_trip() {
     let msg = EventMeshMessage::new("test-topic", "hello")
         .unwrap()
         .with_biz_seq_no("seq-1");
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let encoded = form_encode(&fields);
     assert!(encoded.contains("topic=test-topic"));
     assert!(encoded.contains("bizseqno=seq-1"));
@@ -192,7 +192,7 @@ fn encode_publish_round_trip() {
 #[test]
 fn encode_publish_auto_generates_ids_when_missing() {
     let msg = EventMeshMessage::new("t", "c").unwrap();
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     let biz = map
         .get("bizseqno")
@@ -212,7 +212,7 @@ fn encode_publish_keeps_caller_supplied_ids() {
         .unwrap()
         .with_biz_seq_no("my-seq")
         .with_unique_id("my-uid");
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     assert_eq!(map.get("bizseqno"), Some(&"my-seq".to_string()));
     assert_eq!(map.get("uniqueid"), Some(&"my-uid".to_string()));
@@ -221,7 +221,7 @@ fn encode_publish_keeps_caller_supplied_ids() {
 #[test]
 fn encode_publish_keeps_identity_out_of_body() {
     let msg = EventMeshMessage::new("t", "c").unwrap();
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let encoded = form_encode(&fields);
     // Identity must be in headers, not body.
     assert!(!encoded.contains("env="));
@@ -238,7 +238,7 @@ fn encode_publish_includes_ext_fields() {
         .unwrap()
         .with_property("key2", "val2")
         .unwrap();
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     let ext = map.get("extFields").expect("extFields should be present");
     let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
@@ -266,6 +266,7 @@ fn delivery_timeout_is_never_forwarded_as_a_business_property() {
     );
     assert_eq!(message.ttl_millis(), None);
     assert!(!encode_publish(message, "group")
+        .unwrap()
         .iter()
         .any(|(k, _)| k == "extFields"));
 }
@@ -287,7 +288,7 @@ fn encode_publish_filters_reserved_keys_from_ext_fields() {
     msg.props.insert("content".into(), "stale-content".into());
     msg.props
         .insert("producergroup".into(), "stale-group".into());
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     let ext = map.get("extFields").expect("extFields should be present");
     let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
@@ -309,7 +310,7 @@ fn encode_publish_omits_ext_fields_when_all_props_filtered() {
     // Exercise the encoder guard against malformed crate-private state.
     msg.props.insert("ttl".into(), "99000".into());
     msg.props.insert("bizseqno".into(), "stale".into());
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     // All props were reserved keys → no extFields field should be emitted.
     assert!(!fields.iter().any(|(k, _)| k == "extFields"));
 }
@@ -317,7 +318,7 @@ fn encode_publish_omits_ext_fields_when_all_props_filtered() {
 #[test]
 fn encode_publish_omits_ext_fields_when_empty() {
     let msg = EventMeshMessage::new("t", "c").unwrap();
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     assert!(!fields.iter().any(|(k, _)| k == "extFields"));
 }
 
@@ -326,7 +327,7 @@ fn encode_publish_defaults_ttl_when_unset() {
     // The runtime's SendSyncMessageProcessor rejects a blank TTL with
     // EVENTMESH_PROTOCOL_BODY_ERR, so encode_publish must always emit one.
     let msg = EventMeshMessage::new("t", "c").unwrap();
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     let ttl = map.get("ttl").expect("ttl should always be present");
     assert_eq!(ttl, &DEFAULT_MESSAGE_TTL.to_string());
@@ -337,7 +338,7 @@ fn encode_publish_keeps_caller_supplied_ttl() {
     let msg = EventMeshMessage::new("t", "c")
         .unwrap()
         .with_ttl_millis(30_000);
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     assert_eq!(map.get("ttl"), Some(&"30000".to_string()));
 }
@@ -348,7 +349,7 @@ fn encode_publish_ignores_ttl_prop_when_field_unset() {
     let mut msg = EventMeshMessage::new("t", "c").unwrap();
     // Exercise the encoder guard against malformed crate-private state.
     msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     assert_eq!(map.get("ttl"), Some(&DEFAULT_MESSAGE_TTL.to_string()));
 }
@@ -360,7 +361,7 @@ fn encode_publish_typed_ttl_takes_precedence_over_prop() {
         .with_ttl_millis(7_000);
     // Exercise the encoder guard against malformed crate-private state.
     msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
-    let fields = encode_publish(msg, "DefaultProducerGroup");
+    let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
     assert_eq!(map.get("ttl"), Some(&"7000".to_string()));
 }

@@ -281,6 +281,17 @@ impl SocketDriver<'_> {
             // A late rejection can be header-only. It is an RPC status,
             // never a business push or a reason to reconnect the session.
             Command::ResponseToClient if self.is_producer && package.header.code == 0 => {}
+            // Replies have no pending RPC. Runtime can still reject one
+            // after its local flush, independently of the delivery ACK.
+            Command::ResponseToServer if package.header.code != 0 => {
+                warn!(
+                    seq = package.header.seq.as_deref(),
+                    code = package.header.code,
+                    desc = package.header.desc.as_deref(),
+                    "Runtime rejected TCP reply (RESPONSE_TO_SERVER)"
+                );
+                return None;
+            }
             cmd => {
                 debug!(?cmd, "dropping unmatched TCP response");
                 return None;

@@ -578,6 +578,77 @@ async fn ready_ack_and_heartbeat_make_progress_with_a_full_write_queue() {
 }
 
 #[tokio::test]
+async fn rejected_reply_warns_without_interrupting_consumer_deliveries() {
+    use std::collections::HashMap;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    struct Warnings(mpsc::UnboundedSender<HashMap<&'static str, String>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().level() == &tracing::Level::WARN {
+                let mut fields = HashMap::new();
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        fields.insert(field.name(), format!("{value:?}"));
+                    },
+                );
+                self.0.send(fields).unwrap();
+            }
+        }
+    }
+
+    let (tx, mut warnings) = mpsc::unbounded_channel();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings(tx)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let config =
+        TcpConfig::new(endpoint).with_reconnect(ReconnectPolicy::default().with_max_retries(0));
+    let role = UserAgent::from_role(&config, "g", "sub").unwrap();
+    let (connected, mut socket) = tokio::join!(
+        TcpConnection::connect(config, role),
+        accept_hello(&listener)
+    );
+    let (conn, inbound, _) = connected.unwrap();
+
+    for (cmd, code) in [
+        (Command::ResponseToClient, 1),
+        (Command::ResponseToServer, 0),
+        (Command::ResponseToServer, 1),
+    ] {
+        let mut header = Header::new(cmd, "reply-seq");
+        header.code = code;
+        header.desc = Some("Tps overload, global flow control".into());
+        header.set_property("passwd", "private-password");
+        socket
+            .feed(Package::new(header).with_body(PackageBody::Text("private-body".into())))
+            .await
+            .unwrap();
+    }
+    socket
+        .send(message::package(Command::RequestToClient))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.package.header.cmd, Command::RequestToClient);
+    conn.mark_flushed(next.generation, next.position).await;
+    conn.shutdown();
+    conn.wait_for_shutdown().await.unwrap();
+
+    let warning = warnings.try_recv().unwrap();
+    assert_eq!(warning["seq"], r#""reply-seq""#);
+    assert_eq!(warning["code"], "1");
+    assert!(warning["desc"].contains("Tps overload"));
+    assert!(warning["message"].contains("RESPONSE_TO_SERVER"));
+    assert!(!warning.values().any(|value| value.contains("private-")));
+    assert!(warnings.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn publisher_ignores_late_rejection_and_only_acks_orphan_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();

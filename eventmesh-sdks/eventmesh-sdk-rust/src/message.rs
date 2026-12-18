@@ -61,6 +61,12 @@ pub enum Message {
     EventMesh(EventMeshMessage),
     /// A native CloudEvent.
     ///
+    /// The Rust model supports string, boolean and integer extensions directly.
+    /// gRPC decodes URI, URI-reference, timestamp and UTF-8 byte extensions as
+    /// strings. Other byte extensions cause [`Error::InvalidMessage`] and stop
+    /// a subscription stream. Agree on a Base64 string for binary extensions.
+    /// This restriction does not apply to the event payload.
+    ///
     /// Incoming events omit `passwd` and `token`. Sends strip EventMesh transport
     /// and delivery metadata and blank `seqnum` and `bizseqno` aliases. Replies
     /// restore routing from the current request. Storage plugin extensions pass

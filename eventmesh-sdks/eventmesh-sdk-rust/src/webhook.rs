@@ -54,8 +54,10 @@ impl WebhookOptions {
     /// This is normally required when binding to `0.0.0.0` or when EventMesh
     /// runs in a container or on another host. Use an absolute HTTP(S) URL
     /// with a reachable host and an optional port in `1..=65535`.
-    /// The server listens on the advertised path unless you override it
-    /// with [`Self::with_local_path`] for a rewriting proxy.
+    /// The server matches the advertised path literally. Percent-encode
+    /// non-ASCII characters and avoid repeated slashes. Runtime 1.12 can
+    /// rewrite both before delivery. Use [`Self::with_local_path`] if the
+    /// incoming request uses a different path, for example behind a proxy.
     pub fn with_advertise_url(mut self, url: impl Into<String>) -> Self {
         self.advertise_url = Some(url.into());
         self

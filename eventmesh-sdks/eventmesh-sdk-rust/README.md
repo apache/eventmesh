@@ -107,6 +107,22 @@ For example, Runtime can fail to convert TCP records before a gRPC stream receiv
 
 ### HTTP publishing
 
+**Set `datacontenttype` before publishing binary CloudEvents over HTTP.** Use the actual media type or `.data("application/octet-stream", bytes)` for opaque bytes. The SDK leaves a missing type unset. For both CloudEvents 0.3 and 1.0, Runtime 1.12 can treat untyped bytes as JSON when generating a callback. A successful publish of `b"42"` can deliver a JSON number, while `b"abc"` can produce invalid JSON and trigger retries.
+
+When forwarding a CloudEvent received over gRPC, fill in the type only for untyped binary data.
+
+```rust
+use cloudevents::{AttributesReader, AttributesWriter, Data, Event};
+use eventmesh::{http::HttpProducer, PublishReceipt, Result};
+
+async fn forward(producer: &HttpProducer, mut event: Event) -> Result<PublishReceipt> {
+    if event.datacontenttype().is_none() && matches!(event.data(), Some(Data::Binary(_))) {
+        event.set_datacontenttype(Some("application/octet-stream"));
+    }
+    producer.publish(event).await
+}
+```
+
 Producers created from the same `HttpClient` or its clones share a connection pool by default. Each HTTP subscribe, unsubscribe and heartbeat request opens a fresh connection to the registration's selected node.
 
 **For synchronous storage callbacks, use `HttpConfig::new(endpoint).with_publish_connection_reuse(false)`.** Runtime 1.12.0 can send two responses to one publish when a callback completes before the request processor returns. This can happen with standalone storage and RabbitMQ. On a reused connection, the next publish can then appear to succeed even if Runtime rejects it. Disabling reuse opens a new connection for each publish, adding TCP and any TLS handshake costs. If you use a proxy, check its connection reuse policy toward Runtime separately.
@@ -121,7 +137,9 @@ An HTTP publish returning `Error::Server { code: 15, .. }` has an uncertain outc
 
 `HttpClient::consumer` (requires `http-server` or `http`) binds its callback socket before registration and owns the server, heartbeat and registration lifecycle. Managed HTTP callbacks implement `webhook::NotificationHandler`. Pass a closure such as `|message: Message| async move { log(message).await }`. The return type is `Result<()>` because HTTP callbacks cannot send a business reply. An error requests redelivery. Register distinct topics with asynchronous delivery. A startup error triggers a cleanup attempt if registration might have taken effect. Cancelling the startup future stops local work only.
 
-For both HTTP and gRPC registrations, advertise an absolute HTTP(S) URL with a reachable host and a valid port (1–65535 if specified). A server may bind to `0.0.0.0` or `[::]`, but its advertised address must identify a host. Percent-encode reserved characters in path segments. Java can reject a malformed path such as `/cb%zz` at delivery time.
+For both HTTP and gRPC registrations, advertise an absolute HTTP(S) URL with a reachable host and a valid port (1–65535 if specified). A server may bind to `0.0.0.0` or `[::]`, but its advertised address must identify a host. Java can reject a malformed path such as `/cb%zz` at delivery time.
+
+**Use the path Runtime will actually request.** Percent-encode non-ASCII and reserved characters within path segments and avoid repeated slashes. Runtime 1.12 sends `/回调` as `/%E5%9B%9E%E8%B0%83` and `/orders//events` as `/orders/events`. The built-in server matches the path literally, so registration can succeed while callbacks return 404.
 
 The built-in server listens on `/eventmesh/callback` by default. Setting `with_advertise_url("https://example.org/orders")` also selects `/orders` locally. If a proxy rewrites that path, use `with_local_path("/internal/orders")` on `WebhookOptions` or `WebhookServer` to match its local target. Only the local path is served. Query parameters stay in the registered URL.
 
@@ -191,9 +209,11 @@ The driver attempts to acknowledge a matched reply before body decoding. An ACK 
 
 Rust sends header-only TCP delivery ACKs (`*_TO_CLIENT_ACK`) with the ACK command and original `seq`. Java SDK 1.12 echoes the delivery body. Runtime 1.12 accepts both forms. Custom proxies should correlate by session, command and sequence. Business replies (`RESPONSE_TO_SERVER`) still carry the reply payload.
 
+If Runtime explicitly rejects a `RESPONSE_TO_SERVER` frame, the SDK logs a warning with the reply frame's sequence, status code and description. The original delivery may already be acknowledged. Runtime sends no success receipt for a business reply, and the SDK does not retry it.
+
 The SDK checks a pushed frame's status before decoding its body. A rejected push follows the same recovery path and preserves the server code and description in `Error::Server`, even for an empty frame.
 
-Only `REQUEST_TO_CLIENT` invokes a request handler. Async pushes, broadcasts and unmatched successful responses received by `producer_with_handler` use a `NotificationHandler`. Matched replies go to the requesting future. Late error responses are discarded. TCP CloudEvents require data and a nonblank subject. A fresh reply may omit the subject to inherit it from the current request.
+Only `REQUEST_TO_CLIENT` invokes a request handler. Async pushes, broadcasts and unmatched successful responses received by `producer_with_handler` use a `NotificationHandler`. Matched replies go to the requesting future. Late `RESPONSE_TO_CLIENT` errors are discarded. TCP CloudEvents require data and a nonblank subject. A fresh reply may omit the subject to inherit it from the current request.
 
 An in-flight producer push handler can continue during reconnect. Explicit shutdown or a terminal connection failure cancels it without an ACK. Await `TcpProducer::join()` to observe the terminal error, including a redirect or exhausted retries.
 
@@ -245,6 +265,7 @@ does not limit the lifetime of an established stream.
 **Use distinct identities for independent streams on the same group and topic.** Runtime identifies a subscriber by IP and PID. Opening or extending another stream for the same group and topic on a cloned or shared channel returns `Error::Unsupported`, even across delivery modes. Separate connections cannot detect conflicts. Reusing the default identity on a new connection can silently replace an existing subscriber.
 
 - To run simultaneous broadcast subscribers, use separate connections with distinct `Identity::with_process_id` or `Identity::with_ip` settings. Give streams and webhooks different groups on the same topic.
+- **Keep one delivery mode per group and topic.** Each Runtime 1.12 node uses the first registration's mode. A `Broadcast` subscriber joining a `Cluster` group can register successfully and receive only a share of the messages. To change modes, remove all subscribers for that group and topic first, or use a new group and plan its starting offsets.
 - **Check the IDC before relying on gRPC broadcast.** For streams and webhooks, Runtime 1.12 broadcasts to subscribers matching its own IDC. Only when none match does it include all IDCs. The bundled Runtime uses `DEFAULT` and both Java and Rust clients default to `default`. Matching is case-sensitive. Coordinate `Identity::with_idc` across the group before changing one client. Use separate groups when each IDC needs an independent copy.
 - To replace a stream, wait for any pending unsubscribe and then await `join()`. An in-flight unsubscribe keeps its topics reserved even after local shutdown. A cancelled or timed-out removal may still take effect on Runtime. Verify delivery after reopening.
 
@@ -293,7 +314,7 @@ Publish via gRPC for stream delivery. For HTTP or TCP topics, see [Changing tran
 
 ### Message types and metadata
 
-`Message` distinguishes the two message types. The selected transport owns protobuf, HTTP form, or TCP frame serialization. With `cloud_events`, CloudEvents remain CloudEvents; `Message::into_event_mesh()` does not silently flatten them into the native EventMesh model.
+`Message` distinguishes the two message types. The selected transport owns protobuf, HTTP form, or TCP frame serialization. `Message::into_event_mesh()` returns `Error::Unsupported` for a CloudEvent. For a native message, use `content()` to borrow the text or `into_content()` to take its `String` without copying it.
 
 When sending CloudEvents, follow these rules across transports.
 
@@ -301,13 +322,24 @@ When sending CloudEvents, follow these rules across transports.
 - For JSON objects, use `.data("application/json", serde_json::json!({"id": 42}))`. TCP requires `application/cloudevents+json`. A string or byte buffer labeled as JSON must contain a complete JSON document. Use `serde_json::json!("hello")` for a literal JSON string. Invalid JSON fails locally, including before acknowledging a TCP request with an invalid reply.
 - Forwarding JSON can change formatting, reorder keys and drop duplicate keys. By default, `serde_json` may round high-precision decimals and integers below `i64::MIN` or above `u64::MAX`. The Java Runtime can also round numbers. Use decimal strings for large IDs and exact amounts.
 - For arbitrary bytes, use gRPC CloudEvents with a compatible consumer. Binary data without a content type keeps the type absent. On TCP, agree on a JSON envelope such as an object with a Base64 field.
-- For HTTP CloudEvents 0.3 and 1.0 with a non-JSON media type such as `application/json-seq`, the decoder preserves plain strings as `Data::String` and explicit Base64 as `Data::Binary`. Base64 without a media type also stays binary. Runtime may convert text to Base64 before sending the callback.
+- For [HTTP publishing](#http-publishing), set a media type on binary data. If the callback still contains explicit Base64 with a missing or non-JSON media type such as `application/json-seq`, the decoder preserves it as `Data::Binary`. Plain text with a non-JSON media type stays `Data::String` unless Runtime converts it to Base64.
 - Use signed 32-bit integers for numeric extensions. Encode wider business IDs explicitly as decimal strings. The SDK checks the final wire extensions after transport filtering and operation-specific TTL conversion.
 - A gRPC publish prefers a nonblank `seqnum` and HTTP prefers `bizseqno`. Each falls back to the other spelling before generating a value. If both are present, align them before forwarding. Set a stable `uniqueid` separately for deduplication.
 
 `EventMeshMessage` is a business model without a stable serde JSON contract. Topic, content, message IDs, TTL, and payload content type have dedicated fields. Use `EventMeshMessage::new(topic, content)?` with a nonblank topic. Chain `with_ttl_millis` and `with_data_content_type` to set the optional TTL and media type. Native decoders preserve any TTL that parses as `i64`. New publishes, broadcasts, and requests require a positive TTL in milliseconds when supplied. Only gRPC request/reply limits it to `i32::MAX`. gRPC and TCP reject zero-byte native messages on these operations and preserve whitespace.
 
-CloudEvents retain their standard attributes and business extensions on receive. Typed gRPC timestamp extensions become RFC 3339 strings with nanosecond precision. Forwarding preserves the instant as a string. gRPC selects the protobuf data field from the declared content type, so the Rust `Data` variant may be normalized on receive.
+#### CloudEvent extension types
+
+The Rust CloudEvents model directly supports `String`, `Boolean` and `Integer` extensions. Support for other extension types is limited. Storage plugins can also change types. For example, RocketMQ can turn booleans and integers into strings.
+
+| Incoming gRPC extension | Rust value and forwarding behavior |
+| --- | --- |
+| URI or URI reference | String, forwarded as text |
+| Timestamp | RFC 3339 string with nanosecond precision, forwarded as text |
+| Bytes containing valid UTF-8 | String, forwarded as text |
+| Bytes containing invalid UTF-8 | `Error::InvalidMessage`. A subscription stream stops before calling the handler and reports the error through `join()`. |
+
+For a binary extension such as a digest, agree on a Base64 **string** at the producer and decode it in the application. The SDK does not apply Base64 automatically. These limits concern extensions. The standard `time` attribute remains a timestamp, and gRPC selects the payload field from `datacontenttype`.
 
 #### Which properties travel with a message?
 
@@ -368,7 +400,9 @@ fn main() -> eventmesh::Result<()> {
 
 `retarget` consumes the message, checks that the new topic is nonblank and clears the previous delivery context. The payload, all remaining properties, IDs, TTL and media type move with the message. Set new IDs explicitly if the new publish represents a different event.
 
-For upgrades from 1.9, drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Choose `open`, `open_requests` or `open_mixed` for the gRPC consumer before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
+For upgrades from 1.9, [verify past gRPC CloudEvent deliveries](MIGRATION.md#核对旧版-cloudevents-的投递结果) against storage or consumer records. The old producer could report success when Runtime rejected a JSON or binary payload.
+
+Drain or isolate [legacy native Protobuf messages](MIGRATION.md#原生-protobuf-切换步骤) before switching consumers. The old body is the value inside `Any`. Reading the full envelope as native text can change the body or stop the stream. Choose `open`, `open_requests` or `open_mixed` for the gRPC consumer before sending binary data. Replace `add_prop` with `with_property(...)?` or `set_prop(...)?` for business properties. Use typed accessors for message fields and `delivery_context()` for routing. See the [migration guide](MIGRATION.md).
 
 ## Configuration and errors
 

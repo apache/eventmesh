@@ -331,6 +331,10 @@ async fn main() -> eventmesh::Result<()> {
 | `SubscriptionMode.CLUSTERING` / `BROADCASTING` | `DeliveryMode::Cluster` / `Broadcast`，通过 `with_delivery_mode` 设置 |
 | `SubscriptionType.ASYNC` / `SYNC` | `DeliveryType::Async` / `Sync`，通过 `with_delivery_type` 设置 |
 
+同组同主题的 Java 和 Rust gRPC 订阅者需要使用相同的投递模式。Runtime 1.12 的每个节点沿用首次注册的模式。
+例如，Java 先注册了集群消费，随后注册广播的 Rust 实例即使使用独立身份、注册成功，也可能只收到部分消息。
+切换模式前先清除该组在此主题上的全部旧注册，或使用新消费组并规划消费起点和去重。
+
 gRPC 流和 webhook 的广播范围由 Runtime 决定。Runtime 1.12 优先在本节点的 IDC 内广播，找不到匹配的订阅者时才回退到全部 IDC。
 Java 和 Rust 客户端的 IDC 默认值都是 `default`，随附 Runtime 的 `eventMesh.server.idc` 为 `DEFAULT`。匹配区分大小写。
 如果仅把 Rust 的 `Identity::with_idc` 改成 `DEFAULT`，同组仍用 `default` 的 Java 客户端可能收不到广播。
@@ -440,6 +444,8 @@ async fn main() -> eventmesh::Result<()> {
 
 回调 URL 必须从 Runtime 所在网络可达；容器中的 `127.0.0.1` 不指向宿主机应用。
 托管方式用 `WebhookOptions::with_advertise_url` 设置可达地址。默认监听上报 URL 的路径，未设置时使用 `/eventmesh/callback`。
+Rust 内置服务按字面路径匹配。请对路径段中的非 ASCII 字符做百分号编码，避免重复斜杠。
+例如，Runtime 1.12 会将 `/orders//events` 改成 `/orders/events`，注册成功后回调仍可能返回 404。
 若代理将 `/orders` 改写为 `/internal`，同时配置 `with_local_path("/internal")`，对外地址仍保留 `/orders`。
 内置服务对编码后的完整表单默认限制为 2 MiB，超限返回 HTTP 413。按需用
 `WebhookOptions::with_max_body_bytes` 或 `WebhookServer::with_max_body_bytes` 调整，计算时要计入百分号转义和元数据。
@@ -468,7 +474,7 @@ HTTP 发布的 CloudEvent 仍从 HTTP 回调的 `content` 解码。即使 HTTP �
 
 Java 生产者会先调用回调再完成已匹配的请求。Rust 将匹配的回复直接交给请求 future。
 把正常回复的业务操作移到 `request_reply().await?` 后。迟到的成功回复可由 `producer_with_handler` 处理，
-迟到的拒绝响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。
+迟到的 `RESPONSE_TO_CLIENT` 错误响应直接丢弃。新请求头的 `seq` 是 UUID，按不透明字符串处理。
 
 **TCP 投递 ACK 的正文有变化。** Java SDK 1.12 的 [`MessageUtils`](../eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/tcp/common/MessageUtils.java) 会复制收到的正文。
 Rust 对异步、广播、请求和响应这四类 `*_TO_CLIENT_ACK` 都发送空正文，使用对应的 ACK 命令和原始 `seq`，不复制投递属性。
@@ -548,10 +554,16 @@ Java HTTP 消费者注册应用自己的回调地址，接收端自行决定保�
 同名正文属性仍可用 `get_prop` 读取。路由属性 `cluster` 和实例头 `eventmeshcluster` 含义不同。
 百分号解码后含非法 UTF-8 的表单会在进入 handler 前被拒绝。带参数的 `+json` 回调保留原媒体类型与 JSON 值。
 Java 1.12 的 HTTP CloudEvent 生产者根据 `datacontenttype` 查找整个事件的序列化器。
-在默认配置下直接发送 `application/problem+json` 可能在构包时失败，请分别验证生产和回调两端。
+在默认配置下，省略媒体类型或使用 `application/octet-stream`、`application/problem+json` 都可能在发出 POST 前失败。
+请分别验证 Java 和 Rust 发送端以及接收端。
 
-CloudEvents 接收时保留标准属性、数据和业务扩展。发送过滤不修改原始事件。
-Java gRPC 的 CloudEvent 时间戳扩展在 Rust 中以 RFC 3339 字符串保留纳秒精度，转发时仍为字符串。标准 `time` 字段保持时间类型。
+Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-extension-types)。
+Java gRPC 发来的 URI、URI 引用和有效 UTF-8 字节扩展会转成字符串，时间戳扩展转成纳秒精度的 RFC 3339 字符串。
+转发时这些扩展仍为字符串。标准 `time` 字段保持时间类型。
+若非 UTF-8 的 `ce_bytes` 扩展到达 Rust 消费流，流会在调用 handler 前终止，`join()` 返回 `Error::InvalidMessage`。
+需要传递二进制扩展时，两端请约定使用 Base64 字符串。此限制不适用于 gRPC 二进制正文。
+
+发送过滤不修改原始事件。
 新发送会去掉空白的流水号别名，避免有效 ID 旁边的空 `seqnum` 或 `bizseqno` 导致 Runtime 拒绝整条消息。
 Java HTTP CloudEvent 生产者会重新生成 `bizseqno` 和 `uniqueid`，Java gRPC CloudEvent 生产者只补缺失的
 `seqnum` 和 `uniqueid`。混部时请在收件端核对实际 ID。发送方已经覆盖的值无法在下游还原。
@@ -600,7 +612,9 @@ HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
 CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。
 Rust 默认的 `serde_json` 和 Java Runtime 在转换 JSON 时都可能舍入数字。大整数 ID 和精确金额请使用十进制字符串。
-对于 0.3 和 1.0 结构化 HTTP 回调，显式 Base64 在媒体类型缺省或使用 `application/json-seq` 等非单个 JSON 文档类型时按二进制解码。Runtime 可能在推送前改变这类正文，需要保留任意字节时建议使用 gRPC。
+用 Rust HTTP 发布二进制正文时，请自行设置媒体类型，包括[从 gRPC 转发](README.md#http-publishing)的场景。
+没有更具体的类型时可用 `application/octet-stream`。若省略类型，Runtime 1.12 可能将字节当作 JSON，改变正文或生成无法解析的回调。
+对于 0.3 和 1.0 结构化 HTTP 回调，若正文仍使用显式 Base64 编码，在媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型时，Rust 按二进制解码。
 RocketMQ 可将布尔和整数扩展转成字符串。
 
 **TCP CloudEvents 仍受 Java Runtime codec 限制：** `datacontenttype` 必须为 `application/cloudevents+json`。
@@ -610,6 +624,7 @@ Rust 会在发送前验证；通常意义上的 `application/json` 或 `text/pla
 任意字节可由应用约定 Base64 字段，或通过 gRPC CloudEvent 发送。gRPC 二进制数据未声明媒体类型时，Rust 和 Java 都保留缺省状态。
 TCP CloudEvent 必须提供 data。新建回复省略 subject 时会沿用请求主题，空白 subject 会被拒绝。
 回复编码失败时不会向 Runtime 发送成功 ACK。回复写入成功只代表本地写出，Runtime 未提供业务回复的处理确认。
+Rust 收到非零状态的 `RESPONSE_TO_SERVER` 时记录 WARN 日志，包含回复帧的 `seq`、状态码和服务端描述，不会自动重发。
 空闲连接关闭时 Rust 最多用 100 毫秒或更短的控制超时写入 GOODBYE，Java 客户端还会等待响应。
 
 ## 8. 显式关闭资源并观察失败

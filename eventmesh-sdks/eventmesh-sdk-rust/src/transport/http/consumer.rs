@@ -230,14 +230,7 @@ impl WebhookRegistration {
                 "cannot change an active HTTP registration. Call unsubscribe_all() first".into(),
             ));
         }
-        // Record intent before yielding. Runtime may deliver callbacks before
-        // the POST returns, even if the caller later cancels this future.
-        let topics = Arc::new(topics);
-        #[cfg(feature = "http-server")]
-        if let Some(callback) = &self.callback_topics {
-            callback.send_replace(topics.clone());
-        }
-        self.submit(&mut slot, topics, &items).await
+        self.submit(&mut slot, Arc::new(topics), &items).await
     }
 
     /// Restore the complete batch after a confirmed loss of registration,
@@ -248,7 +241,10 @@ impl WebhookRegistration {
     /// requires cleanup with [`Self::unsubscribe_all`] or [`Self::close`].
     pub async fn resubscribe(&self) -> Result<()> {
         let mut slot = self.for_subscribe().await?;
-        let topics = slot.as_ref().ok_or_else(not_registered)?.topics.clone();
+        let batch = slot.as_mut().ok_or_else(not_registered)?;
+        // The caller confirmed the loss even if encoding the replay fails.
+        batch.state = BatchState::NeedsResubscribe;
+        let topics = batch.topics.clone();
         let items: Vec<_> = topics
             .iter()
             .map(|(topic, &mode)| Subscription::new(topic).with_delivery_mode(mode))
@@ -263,9 +259,15 @@ impl WebhookRegistration {
         items: &[Subscription],
     ) -> Result<()> {
         let registration = &self.registration;
-        let body = codec::encode_subscribe(items, &registration.url, &registration.group);
+        let body = codec::encode_subscribe(items, &registration.url, &registration.group)?;
         // Only a replay has a prior batch to retain on definitive rejection.
         let replay = slot.is_some();
+        // Record intent before yielding. Runtime may deliver callbacks before
+        // the POST returns, even if the caller later cancels this future.
+        #[cfg(feature = "http-server")]
+        if let (false, Some(callback)) = (replay, &self.callback_topics) {
+            callback.send_replace(topics.clone());
+        }
         let batch = slot.insert(Batch {
             topics,
             state: BatchState::Unconfirmed,
@@ -353,7 +355,7 @@ impl WebhookRegistration {
         let batch = slot.as_mut().ok_or_else(not_registered)?;
         let registration = &self.registration;
         let topics: Vec<_> = batch.topics.keys().map(String::as_str).collect();
-        let body = codec::encode_unsubscribe(&topics, &registration.url, &registration.group);
+        let body = codec::encode_unsubscribe(&topics, &registration.url, &registration.group)?;
         let previous = std::mem::replace(&mut batch.state, BatchState::Unconfirmed);
         match registration.request(RequestCode::UNSUBSCRIBE, &body).await {
             Ok(()) => {
@@ -440,7 +442,7 @@ fn spawn_heartbeat(
                 batch.topics.keys().map(String::as_str),
                 &registration.url,
                 &registration.group,
-            );
+            )?;
             let result = registration
                 .request(RequestCode::HEARTBEAT, &body)
                 .await

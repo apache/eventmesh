@@ -82,6 +82,10 @@ impl fmt::Display for Subscription {
 }
 
 /// Consumer distribution mode.
+///
+/// Keep the mode consistent across gRPC subscribers in the same group and
+/// topic. Each Runtime 1.12 node uses the first registration's mode until
+/// the last subscriber leaves, even if a later client requests another mode.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeliveryMode {

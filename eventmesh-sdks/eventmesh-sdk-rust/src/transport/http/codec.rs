@@ -442,7 +442,10 @@ pub fn build_headers(
 /// [`build_headers`]. Only the message-specific fields (`producergroup`,
 /// `topic`, `content`, `ttl`, `bizseqno`, `uniqueid`) go in the body, matching
 /// `SendMessageRequestBody` on the Java side.
-pub fn encode_publish(msg: EventMeshMessage, producer_group: &str) -> Vec<(String, String)> {
+pub fn encode_publish(
+    msg: EventMeshMessage,
+    producer_group: &str,
+) -> Result<Vec<(String, String)>> {
     // Use the same outbound TTL default as the Rust gRPC codec. The Java
     // HTTP SDK leaves an absent TTL blank and relies on Runtime defaulting.
     let ttl = msg.ttl.unwrap_or(i64::from(DEFAULT_MESSAGE_TTL));
@@ -467,12 +470,9 @@ pub fn encode_publish(msg: EventMeshMessage, producer_group: &str) -> Vec<(Strin
         extensions.insert("datacontenttype".into(), content_type);
     }
     if !extensions.is_empty() {
-        fields.push((
-            "extFields".into(),
-            serde_json::to_string(&extensions).unwrap_or_default(),
-        ));
+        fields.push(("extFields".into(), serde_json::to_string(&extensions)?));
     }
-    fields
+    Ok(fields)
 }
 
 // Runtime 1.12 uses cloudevents-json-jackson 3.0.0. Its JSON matcher is
@@ -550,15 +550,12 @@ pub fn encode_subscribe(
     items: &[Subscription],
     url: &str,
     consumer_group: &str,
-) -> Vec<(String, String)> {
-    vec![
+) -> Result<Vec<(String, String)>> {
+    Ok(vec![
         ("consumerGroup".into(), consumer_group.to_string()),
-        (
-            "topic".into(),
-            serde_json::to_string(items).unwrap_or_default(),
-        ),
+        ("topic".into(), serde_json::to_string(items)?),
         ("url".into(), url.to_string()),
-    ]
+    ])
 }
 
 /// Encode unsubscribe body fields.
@@ -566,15 +563,12 @@ pub fn encode_unsubscribe(
     topics: &[&str],
     url: &str,
     consumer_group: &str,
-) -> Vec<(String, String)> {
-    vec![
+) -> Result<Vec<(String, String)>> {
+    Ok(vec![
         ("consumerGroup".into(), consumer_group.to_string()),
-        (
-            "topic".into(),
-            serde_json::to_string(topics).unwrap_or_default(),
-        ),
+        ("topic".into(), serde_json::to_string(topics)?),
         ("url".into(), url.to_string()),
-    ]
+    ])
 }
 
 /// Encode heartbeat body fields.
@@ -582,18 +576,18 @@ pub(super) fn encode_heartbeat<'a>(
     topics: impl Iterator<Item = &'a str>,
     url: &str,
     consumer_group: &str,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>> {
     use crate::model::HeartbeatItem;
 
     let entities: Vec<_> = topics.map(|topic| HeartbeatItem { topic, url }).collect();
-    vec![
+    Ok(vec![
         ("consumerGroup".into(), consumer_group.to_string()),
         ("clientType".into(), "2".into()), // SUB
         (
             "heartbeatEntities".into(),
-            serde_json::to_string(&entities).unwrap_or_default(),
+            serde_json::to_string(&entities)?,
         ),
-    ]
+    ])
 }
 
 /// Decode a Runtime response object, keeping JSON syntax errors distinct from

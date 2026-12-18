@@ -62,6 +62,7 @@ fn decode_java_message(protocol: &str, ttl: Option<&str>) -> Result<EventMeshMes
 fn assert_outbound_ttl(message: &EventMeshMessage) {
     let expected = message.ttl_millis().unwrap_or(4000).to_string();
     let http_fields: HashMap<_, _> = http::codec::encode_publish(message.clone(), "group")
+        .unwrap()
         .into_iter()
         .collect();
     assert_eq!(http_fields.get("ttl"), Some(&expected));

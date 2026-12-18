@@ -33,6 +33,7 @@ fn http_and_grpc_generate_missing_native_ids_and_omit_tcp_msgtype() {
     let config = GrpcConfig::new(Endpoint::new("127.0.0.1", 10205).unwrap());
     let grpc = grpc::codec::from_event_mesh_message(message.clone(), &config, "group").unwrap();
     let http: HashMap<_, _> = http::codec::encode_publish(message, "group")
+        .unwrap()
         .into_iter()
         .collect();
     for id in [
@@ -112,6 +113,7 @@ fn native_forwarding_separates_eventmesh_delivery_fields_from_plugin_properties(
     let response: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(response["properties"]["correlation99id"], "route");
     let http: HashMap<_, _> = http::codec::encode_publish(message.clone(), "group")
+        .unwrap()
         .into_iter()
         .collect();
     let fields: HashMap<String, String> = serde_json::from_str(&http["extFields"]).unwrap();
@@ -192,6 +194,7 @@ fn forwarding_rebuilds_transport_metadata_without_changing_the_received_message(
     .collect();
     let http_fields: HashMap<_, _> =
         http::codec::encode_publish(received.clone(), "destination-group")
+            .unwrap()
             .into_iter()
             .collect();
     // Java's resolver applies extFields after the request's own metadata.
