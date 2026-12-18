@@ -31,7 +31,7 @@ async fn failed_ack_retires_the_socket_but_preserves_the_matched_reply() {
     let addr = listener.local_addr().unwrap();
     let mut socket = TcpStream::connect(addr).await.unwrap();
     let _peer = listener.accept().await.unwrap();
-    // Fail the ACK locally without racing a remote disconnect.
+    // 在本地主动关闭写端使 ACK 发送必然失败，避免和对端断连产生竞态。
     socket.shutdown().await.unwrap();
 
     let mut dispatcher = RpcDispatcher::new();

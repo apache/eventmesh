@@ -16,8 +16,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Keep the 1.9 dependency graph out of every normal 2.x build. Unpack the
-# precise pre-rewrite revision and use the working tree for the current SDK.
+# 避免 1.9 的旧依赖树污染正常的 2.x 构建：把重写前的精确版本解压到临时目录，
+# 同时直接复用当前工作区的 2.x SDK 代码来跑互通测试。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 revision=da665d1d386f30e03e9138f0128e815b339f5f32

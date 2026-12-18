@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Private transport implementations and wire codecs.
+//! 内部传输层实现与协议编解码器。
 //!
-//! Public clients delegate to concrete producer and consumer types. Each
-//! transport exposes only the operations supported by its wire protocol.
+//! 对外暴露的客户端会委托给具体的 Producer 和 Consumer 实现。
+//! 每种传输协议只暴露其底层协议真正支持的操作。
 
 pub(crate) mod task;
 

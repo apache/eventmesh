@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Real Rust 1.9 and 2.x clients sharing a Runtime. Run via verify.sh.
+//! 让真实的 Rust 1.9 客户端和当前 2.x 客户端共用同一个 Runtime 做互通验证。通过 verify.sh 运行。
 use std::time::Duration;
 
 use cloudevents::{Data, EventBuilder, EventBuilderV10};
@@ -114,7 +114,7 @@ async fn current_to_rust_1_9_preserves_text_and_ids() {
         .await
         .unwrap();
     let received = timeout(DELIVERY_TIMEOUT, rx.recv()).await.unwrap().unwrap();
-    // The old fields were private and had a public serde contract.
+    // 旧版字段都是私有的，但对外暴露了 serde 序列化契约。
     let stored = serde_json::to_value(received).unwrap();
     assert_eq!(stored["topic"], topic);
     assert_eq!(stored["content"], "订单已出库 🚚");
@@ -139,14 +139,14 @@ async fn rust_1_9_native_protobuf_is_not_a_text_rolling_upgrade() {
             .add_prop("datacontenttype".into(), "application/protobuf".into())
     };
 
-    // 1.9 puts the string in Any.value. The 2.x native contract includes
-    // the field key and length even when the whole envelope is valid UTF-8.
+    // 1.9 会把字符串直接塞进 Any.value；而 2.x 原生解码会把整个 Protobuf 字节（含字段 tag 和长度前缀）
+    // 当作正文，即便整段数据恰好是合法的 UTF-8，读出来的内容也已经变了。
     producer.publish(legacy(5, "short")).await.unwrap();
     let received = timeout(DELIVERY_TIMEOUT, rx.recv()).await.unwrap().unwrap();
     assert_eq!(received.data_content_type(), Some("application/protobuf"));
     assert_eq!(received.content().as_bytes(), b"\x12\x05AAAAA");
 
-    // The length 128 encodes as 0x80 0x01, invalid UTF-8 on a native stream.
+    // 长度 128 的 varint 编码是 0x80 0x01，不是合法 UTF-8，原生 gRPC 流会直接拒绝解码。
     producer.publish(legacy(128, "long")).await.unwrap();
     let result = timeout(DELIVERY_TIMEOUT, consumer.join()).await.unwrap();
     assert!(
@@ -175,7 +175,7 @@ async fn rust_1_9_protobuf_replay_preserves_value_and_ids_on_a_new_topic() {
     .unwrap();
     harness::let_stream_settle().await;
 
-    // Start from the original 1.9 string, before any attempted 2.x decoding.
+    // 从原始的 1.9 字符串出发构造数据，不要经过 2.x 的原生解码。
     let content = "A".repeat(128);
     let envelope = Any {
         type_url: String::new(),

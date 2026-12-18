@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Request-response correlation for the TCP transport.
+//! TCP 传输层的请求-响应关联（correlation）调度器。
 
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
@@ -27,8 +27,8 @@ use crate::error::{Error, Result};
 use super::super::codec::EncodedFrame;
 use super::super::frame::{Command, Package};
 
-/// Responses match by generation, command and sequence. Cancellation also
-/// checks the allocation identity to distinguish callers with identical keys.
+/// 响应按连接代际（generation）、命令类型和序列号（`seq`）进行匹配。
+/// 取消挂起请求时还会核对 `Arc` 指针身份，以区分 key 相同的不同调用方。
 pub(super) type PendingKey = Arc<(u64, Command, String)>;
 
 pub(super) enum OutboundCommand {
@@ -43,8 +43,8 @@ pub(super) enum OutboundCommand {
     },
 }
 
-/// Owns all pending requests. It is driven exclusively by `SocketDriver`, so
-/// request correlation never requires a shared map or an asynchronous lock.
+/// 持有所有在途（pending）请求。由于完全由 `SocketDriver` 独占驱动，
+/// 请求-响应匹配不需要共享 map，也无需加异步锁。
 pub(super) struct RpcDispatcher {
     pending: HashMap<PendingKey, oneshot::Sender<Result<Package>>>,
 }
@@ -56,9 +56,8 @@ impl RpcDispatcher {
         }
     }
 
-    /// Register a request immediately before the driver writes it. A caller
-    /// cancelled while its command was queued is detected without touching the
-    /// socket.
+    /// 在 driver 真正写出帧之前注册挂起请求。如果调用方在排队期间就已取消，
+    /// 这里会直接跳过，不会去碰 socket。
     pub(super) fn register(
         &mut self,
         key: PendingKey,
@@ -105,8 +104,8 @@ impl RpcDispatcher {
     }
 }
 
-/// Emits a non-blocking cancellation command when an `io()` future is
-/// dropped. The dispatcher remains the only owner of the pending map.
+/// 当 `io()` future 被 drop 时发送一条非阻塞取消通知，
+/// 保持 pending map 始终由 dispatcher 独占。
 pub(super) struct PendingCancellation {
     key: Option<PendingKey>,
     cancel_tx: mpsc::UnboundedSender<PendingKey>,

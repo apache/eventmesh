@@ -25,7 +25,7 @@ const TOPIC: &str = "rust-sdk-tcp-requests";
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // Match eventMesh.server.maxEventSize in the bundled Runtime configuration.
+    // 与自带 Runtime 配置里的 eventMesh.server.maxEventSize 保持一致。
     let config = TcpConfig::new(Endpoint::new("127.0.0.1", 10_000)?).with_max_event_size(1000);
     let client = TcpClient::new(config)?;
     let consumer = client
@@ -39,11 +39,10 @@ async fn main() -> eventmesh::Result<()> {
         .await?;
     let producer = client.producer("rust-sdk-tcp-requesters").await?;
 
-    // The stock EventMesh runtime refreshes TCP subscription routes
-    // periodically, so wait for the first refresh before sending a request.
+    // 默认配置的 EventMesh Runtime 会定期刷新 TCP 订阅路由，因此先等待首轮刷新完成后再发请求。
     tokio::time::sleep(Duration::from_secs(45)).await;
 
-    // Give the broker request 15 seconds and allow extra time locally for network delays.
+    // 给 Broker 侧请求留 15 秒 TTL，本地等待超时适当放宽到 20 秒以覆盖网络延迟。
     let request = EventMeshMessage::new(TOPIC, "ping")?.with_ttl_millis(15_000);
     let reply = producer
         .request_reply_with_timeout(request, Duration::from_secs(20))

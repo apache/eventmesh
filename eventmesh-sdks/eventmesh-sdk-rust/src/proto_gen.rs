@@ -15,16 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Crate-private generated gRPC stubs, type aliases, and attribute helpers.
+//! crate 内部使用的 gRPC 生成代码、类型别名及 CloudEvent 属性辅助函数。
 
-// Generated tonic signatures return tonic::Status by value. Keep this lint
-// exception at the generated-code boundary rather than changing those APIs.
+// tonic 生成的接口会按值返回 tonic::Status，把 lint 豁免限制在生成代码边界内，不改动其签名。
 #[allow(clippy::enum_variant_names, clippy::result_large_err)]
 pub(crate) mod pb {
     tonic::include_proto!("org.apache.eventmesh.cloudevents.v1");
 }
 
-// ---- convenience aliases used throughout the gRPC transport ----
+// ---- gRPC 传输层常用的内部类型别名 ----
 pub(crate) use pb::cloud_event::cloud_event_attribute_value::Attr as PbAttr;
 pub(crate) use pb::cloud_event::CloudEventAttributeValue as PbCloudEventAttributeValue;
 pub(crate) use pb::cloud_event::Data as PbData;
@@ -34,23 +33,22 @@ pub(crate) use pb::publisher_service_client::PublisherServiceClient;
 pub(crate) use pb::CloudEvent as PbCloudEvent;
 pub(crate) use pb::CloudEventBatch as PbCloudEventBatch;
 
-/// Build a string-valued CloudEvent attribute.
+/// 构造字符串类型的 CloudEvent 属性值。
 pub(crate) fn attr_str(value: impl Into<String>) -> PbCloudEventAttributeValue {
     PbCloudEventAttributeValue {
         attr: Some(PbAttr::CeString(value.into())),
     }
 }
 
-/// Build an int32-valued CloudEvent attribute.
+/// 构造 32 位整数类型的 CloudEvent 属性值。
 pub(crate) fn attr_int(value: i32) -> PbCloudEventAttributeValue {
     PbCloudEventAttributeValue {
         attr: Some(PbAttr::CeInteger(value)),
     }
 }
 
-/// Read an attribute's value as a string. EventMesh only ever uses the
-/// string/uri/uri-ref variants for its protocol attributes, but we handle the
-/// others defensively (no `unsafe`).
+/// 将 CloudEvent 属性值读取为字符串。EventMesh 协议属性本身只使用字符串/URI/URI-Ref 变体，
+/// 这里对其余变体做防御性兼容（全程无 `unsafe`）。
 pub(crate) fn attr_as_str(value: &PbCloudEventAttributeValue) -> String {
     match &value.attr {
         Some(PbAttr::CeString(s)) | Some(PbAttr::CeUri(s)) | Some(PbAttr::CeUriRef(s)) => s.clone(),

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Message, subscription and response types.
+//! 内部消息、订阅及服务端响应模型。
 
 pub(crate) mod delivery;
 pub mod message;
@@ -31,13 +31,13 @@ pub use response::PublishResponse;
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub use subscription::HeartbeatItem;
 
-/// Wire protocol the SDK advertises to the server (`protocoltype` attribute).
+/// SDK 向服务端通告的线级协议类型（对应 `protocoltype` 属性）。
 #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventMeshProtocolType {
-    /// Native CloudEvents (`io.cloudevents`).
+    /// 原生 CloudEvents 协议（`io.cloudevents`）。
     CloudEvents,
-    /// The SDK's lightweight `EventMeshMessage`.
+    /// SDK 轻量级原生消息模型 `EventMeshMessage`。
     EventMeshMessage,
 }
 

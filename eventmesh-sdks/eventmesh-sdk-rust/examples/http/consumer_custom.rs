@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Host an EventMesh webhook in an application-owned axum router.
+//! 在应用自己管理的 axum 路由中托管 EventMesh Webhook 回调接口。
 
 use std::future::IntoFuture;
 
@@ -47,15 +47,15 @@ async fn webhook(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // Docker resolves this callback through host.docker.internal; use a reachable host
-    // address when running EventMesh elsewhere.
+    // Docker 环境默认通过 host.docker.internal 访问宿主机回调；如果 EventMesh
+    // 部署在其他环境，请换成 Runtime 实际可达的主机地址。
     let address: std::net::SocketAddr = "0.0.0.0:8081".parse().expect("valid bind address");
     let webhook_url = "http://host.docker.internal:8081/eventmesh/callback";
     let listener = tokio::net::TcpListener::bind(address).await?;
     let app = Router::new().route("/eventmesh/callback", post(webhook));
 
     let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
-    // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
+    // 这里使用的是自带 Docker Compose Runtime 的默认凭据，正式部署请替换。
     let config = HttpConfig::new(endpoint)
         .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"));
     let client = HttpClient::new(config)?;
@@ -67,7 +67,7 @@ async fn main() -> eventmesh::Result<()> {
         })
         .into_future();
 
-    // Runtime can deliver a callback before the subscription RPC returns.
+    // Runtime 有可能在订阅 RPC 还没返回时就先推送回调，因此必须先让服务跑起来。
     let result = tokio::select! {
         result = &mut server => {
             return combine_cleanup_results(result.map_err(Error::from), registration.close().await);
@@ -81,7 +81,7 @@ async fn main() -> eventmesh::Result<()> {
         } => result,
     };
 
-    // Keep serving during unregister, even after a failed or cancelled startup.
+    // 取消订阅期间继续保持 HTTP 服务运行，哪怕是启动失败或被中途取消也一样。
     let unregister = async {
         let cleanup = registration.close().await;
         let _ = stop.send(());

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! gRPC channel and role API.
+//! gRPC 通道及生产者/消费者角色 API。
 
 pub use crate::transport::grpc::{
     GrpcChannel, GrpcProducer, GrpcStreamConsumer, GrpcWebhookConsumer,

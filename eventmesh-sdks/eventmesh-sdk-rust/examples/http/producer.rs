@@ -25,7 +25,7 @@ async fn main() -> eventmesh::Result<()> {
     let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
     let client = HttpClient::new(
         HttpConfig::new(endpoint)
-            // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
+            // 这里使用的是自带 Docker Compose Runtime 的默认凭据，正式部署请替换。
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh")),
     )?;
     let producer = client.producer("rust-sdk-http-producer")?;

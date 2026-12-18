@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! End-to-end HTTP webhook registration, delivery and batch changes.
+//! 端到端测试：HTTP Webhook 注册、消息投递以及整批订阅变更。
 
 use std::time::Duration;
 
@@ -221,7 +221,7 @@ async fn http_requires_a_complete_batch_and_unregisters_both_topics() {
         .expect("remove both topics");
     wait_for_client_group("http", &consumer_group, false).await;
 
-    // Reuse the same callback and group after fully removing the original batch.
+    // 把原先整批订阅彻底清掉后，复用同一个回调服务和消费组注册新订阅。
     let replacement = unique_topic("http-replacement");
     ensure_topic(&replacement).await;
     consumer

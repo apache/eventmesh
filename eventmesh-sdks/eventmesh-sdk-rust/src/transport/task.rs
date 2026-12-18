@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Owned task state retained across cancelled lifecycle waits.
+//! 在生命周期等待被取消时仍能安全保留的后台任务状态。
 
 use tokio::task::{JoinError, JoinHandle};
 
@@ -32,9 +32,9 @@ impl<T> BackgroundTask<T> {
         }
     }
 
-    /// Borrow the handle while waiting and retain its output until all cleanup
-    /// is complete. Cancelling this future never detaches the task or loses a
-    /// completed result, and a completed handle is never polled twice.
+    /// 等待期间只借用句柄，并把结果缓存起来，直到所有清理步骤都完成。
+    /// 即使中途取消这个 future，也不会导致任务脱离管理或丢掉已经完成的结果，
+    /// 并且同一个已完成的句柄不会被重复 poll。
     pub(crate) async fn wait(&mut self) {
         if let Some(handle) = self.handle.as_mut() {
             self.result = Some(handle.await);
@@ -42,7 +42,7 @@ impl<T> BackgroundTask<T> {
         }
     }
 
-    /// Consume the result only after the last cancellation point in the caller.
+    /// 仅在调用方越过最后一个取消点之后再取走结果。
     pub(crate) fn take_result(&mut self) -> Option<std::result::Result<T, JoinError>> {
         self.result.take()
     }

@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! HTTP client API (`http-client`, also included by `http`).
+//! HTTP 客户端 API（对应 `http-client` Feature，也包含在 `http` 中）。
 //!
-//! Producers, external webhook registration, and codec helpers are independent
-//! of a server framework. `http-server` adds the SDK-managed axum consumer.
+//! 生产者、外部 Webhook 注册以及编解码辅助函数都不绑定特定 Web 框架；
+//! 启用 `http-server` 后会额外提供由 SDK 托管的 axum 消费者。
 
-/// Framework-independent helpers for custom webhook endpoints.
+/// 与具体 Web 框架无关的辅助工具，用于搭建自定义 Webhook 回调端点。
 pub mod codec {
     pub use crate::transport::http::codec::{
         parse_push_body, PushMessageRequestBody, WebhookReply,
@@ -51,40 +51,32 @@ fn prepare_consumer(group: &str) -> Result<tokio::runtime::Handle> {
 }
 
 impl HttpClient {
-    /// Create a publishing role for the given producer group.
+    /// 为指定生产者组创建一个发布角色句柄。
     pub fn producer(&self, group: impl Into<String>) -> Result<HttpProducer> {
         HttpProducer::new(self.clone(), group.into())
     }
 
-    /// Start an SDK-managed HTTP consumer.
+    /// 启动一个由 SDK 托管的 HTTP 消费者。
     ///
-    /// The callback socket is bound before subscriptions are registered. The
-    /// returned consumer owns the axum server, one Runtime registration, and
-    /// heartbeat task as one lifecycle.
-    /// Requires the `http-server` feature (also included by `http`).
-    /// Pass a [`NotificationHandler`] or an async callback returning `Result<()>`.
-    /// An error requests redelivery. Webhooks cannot deliver a business reply.
+    /// 方法会先绑定本地回调端口，再向服务端注册订阅。返回的消费者句柄把内置 axum 服务、
+    /// 一份 Runtime 订阅注册以及后台心跳任务作为一个整体生命周期来管理。
+    /// 此接口需要启用 `http-server` Feature（也包含在 `http` 中）。
+    /// 回调可传入 [`NotificationHandler`] 或返回 `Result<()>` 的异步闭包；返回错误时会要求
+    /// Runtime 重新投递，因为 Webhook 通道不支持发送业务回复。
     ///
-    /// Register all topics for this group together. Runtime can stop delivering
-    /// to the group if it receives a second registration on the same node.
-    /// Use a dedicated consumer group per handle. The managed server accepts
-    /// deliveries for those topics while registration is in progress. It
-    /// requests redelivery without invoking the handler for other topics or
-    /// when the form's `extFields.rsp0group` names a different consumer group.
-    /// Callbacks without this field still use the topic check.
+    /// 请把该消费组需要订阅的所有 Topic 一次性注册：同一个 Runtime 节点如果对同一消费组收到
+    /// 第二次注册请求，可能会导致该组停止接收消息。每个句柄应使用独立的消费组。
+    /// 托管服务在注册进行期间就会开始接受目标 Topic 的投递；遇到非目标 Topic，或者表单中
+    /// `extFields.rsp0group` 指向其他消费组时，会直接要求重投而不进入业务回调（若回调未携带
+    /// `rsp0group`，仍会按 Topic 白名单过滤）。
     ///
-    /// If registration fails, the SDK cancels pending callbacks and requests
-    /// redelivery where the connection remains available. If the registration
-    /// may have taken effect, startup also attempts to unregister before
-    /// returning. A second failure is reported through [`Error::Cleanup`]
-    /// without a consumer handle. To retain control of cleanup retries,
-    /// bind a [`WebhookServer`](crate::webhook::WebhookServer) separately
-    /// and keep the handle from [`Self::webhook_registration`].
-    /// Startup cleanup waits for active connections, including requests
-    /// still reading the body, with no SDK deadline on that wait.
-    /// Cancelling startup stops local tasks only.
-    /// A registration already accepted by the runtime is not rolled back by
-    /// cancellation.
+    /// 如果启动阶段的订阅注册失败，SDK 会取消挂起的回调并在连接仍可用时返回重投响应；
+    /// 若注册在服务端可能已经生效，还会尝试自动注销后再返回。如果清理过程也失败，会通过
+    /// [`Error::Cleanup`] 一并上报且不返回消费者句柄。若你希望自行掌控清理与重试策略，
+    /// 请单独绑定 [`WebhookServer`](crate::webhook::WebhookServer) 并持有
+    /// [`Self::webhook_registration`] 返回的注册句柄。
+    /// 启动失败后的清理会等待当前活跃连接（包括仍在读取请求体的连接）结束，且 SDK 不对该等待设超时。
+    /// 取消本次启动 Future 只会停止本地任务，已被 Runtime 受理的注册不会因取消而自动回滚。
     #[cfg(feature = "http-server")]
     pub async fn consumer<H>(
         &self,
@@ -101,7 +93,7 @@ impl HttpClient {
         let runtime = prepare_consumer(&group)?;
         let subscriptions: Vec<_> = subscriptions.into_iter().collect();
         let lifecycle = CancellationToken::new();
-        // Binding resolves an ephemeral port before we fix the callback URL.
+        // 先绑定端口以确定临时端口（ephemeral port），再敲定最终回调 URL。
         let (topics, receiver) = tokio::sync::watch::channel(Default::default());
         let abort_handlers = CancellationToken::new();
         let server = WebhookServer::bind_with_abort(
@@ -124,14 +116,14 @@ impl HttpClient {
         registration.callback_topics = Some(topics);
         let server = server.with_graceful_shutdown(lifecycle.clone().cancelled_owned());
 
-        // Stop heartbeats on every server exit, including panic and cancellation.
+        // 无论服务任务以何种方式退出（正常结束、panic 或被取消），都确保同步停止心跳任务。
         let stop_on_exit = lifecycle.clone().drop_guard();
         let server_handle = runtime.spawn(async move {
             let _guard = stop_on_exit;
             server.serve(&path).await
         });
-        // Own the tasks before the next await so cancellation during startup
-        // runs the same Drop cleanup as a fully constructed consumer.
+        // 在下一个 await 之前就把任务所有权交由 consumer 托管，
+        // 这样即使启动中途 Future 被取消，也会触发与完整消费者一致的 Drop 清理逻辑。
         let consumer = HttpConsumer {
             registration,
             lifecycle,
@@ -140,8 +132,8 @@ impl HttpClient {
         };
 
         if let Err(error) = consumer.subscribe_all(subscriptions).await {
-            // Early callbacks may depend on the caller finishing startup.
-            // Cancel them before close waits for the server to drain.
+            // 提前到达的回调可能依赖调用方完成启动初始化；
+            // 在 close 等待服务排空前先取消这些回调，避免死锁或卡住。
             consumer.abort_handlers.cancel();
             return combine_cleanup_results(Err(error), consumer.close().await);
         }
@@ -157,13 +149,12 @@ impl HttpClient {
         Ok(consumer)
     }
 
-    /// Manage one application-owned HTTP(S) callback. Use an absolute URL
-    /// reachable by Runtime. Invalid URLs return [`crate::Error::InvalidArgument`].
+    /// 管理一个由业务方自行托管的 HTTP(S) 回调注册。请传入 Runtime 可达的绝对 URL，
+    /// 非法 URL 会返回 [`crate::Error::InvalidArgument`]。
     ///
-    /// The first [`WebhookRegistration::subscribe_all`] selects a Runtime node
-    /// for the lifetime of this handle. To choose the node explicitly, create
-    /// the client with a single [`crate::config::Endpoint`]. Publishing still
-    /// uses the client's load balancer.
+    /// 首次调用 [`WebhookRegistration::subscribe_all`] 时会选定一个 Runtime 节点，并在该句柄的
+    /// 整个生命周期内固定使用它。如需显式指定节点，可构造只包含单个 [`crate::config::Endpoint`]
+    /// 的客户端；消息发布仍会继续走客户端的负载均衡策略。
     pub fn webhook_registration(
         &self,
         group: impl Into<String>,
@@ -181,11 +172,10 @@ impl HttpClient {
     }
 }
 
-/// An SDK-managed HTTP consumer with an embedded axum callback server.
+/// 由 SDK 托管、内置 axum 回调服务的 HTTP 消费者。
 ///
-/// [`Self::close`] drains running callbacks. Dropping the consumer cancels
-/// pending handler futures and requests redelivery where the connection
-/// remains available. It cannot undo side effects or stop detached work.
+/// 调用 [`Self::close`] 会平滑排空正在执行的回调；直接 drop 消费者则会取消挂起的回调 Future，
+/// 并在连接仍可用时返回重投响应，但无法撤销已经产生的副作用或终止被 detach 出去的后台任务。
 #[cfg(feature = "http-server")]
 #[must_use = "dropping the consumer stops the callback server and heartbeats without unregistering"]
 pub struct HttpConsumer {
@@ -197,14 +187,12 @@ pub struct HttpConsumer {
 
 #[cfg(feature = "http-server")]
 impl HttpConsumer {
-    /// Register a complete set of topics on the running callback server.
+    /// 在运行中的回调服务上注册一整批 Topic 订阅。
     ///
-    /// The initial batch is registered by [`HttpClient::consumer`]. Repeating
-    /// a confirmed batch succeeds locally. A different set of topics or
-    /// modes returns [`Error::Unsupported`] until [`Self::unsubscribe_all`]
-    /// succeeds. These two operations are independent and can leave a gap
-    /// in delivery.
-    /// Use [`Self::resubscribe`] to recover a lost registration.
+    /// 初始订阅已由 [`HttpClient::consumer`] 完成注册。重复提交与当前已确认集合完全一致的批次
+    /// 会在本地直接成功；若 Topic 集合或模式有变化，则在 [`Self::unsubscribe_all`] 成功之前会返回
+    /// [`Error::Unsupported`]。先退订再重新订阅是两个独立操作，中间可能产生消息投递空窗。
+    /// 若只是服务端丢失了注册状态需要恢复，请调用 [`Self::resubscribe`]。
     pub async fn subscribe_all(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
@@ -212,45 +200,41 @@ impl HttpConsumer {
         self.registration.subscribe_all(subscriptions).await
     }
 
-    /// Restore all topics on the original Runtime node without restarting
-    /// the callback server. Only call this after confirming the Runtime lost
-    /// the registration. Repeating a healthy registration can stop delivery
-    /// for the group. See [`WebhookRegistration::resubscribe`] for retry and
-    /// cleanup behavior.
+    /// 在不重启回调服务的前提下，向原 Runtime 节点重新恢复全部已记录的 Topic 订阅。
+    /// 请仅在确认 Runtime 已丢失注册状态后调用；对健康注册重复发起订阅可能导致该消费组停止收消息。
+    /// 重试与清理行为详见 [`WebhookRegistration::resubscribe`]。
     pub async fn resubscribe(&self) -> Result<()> {
         self.registration.resubscribe().await
     }
 
-    /// Remove all topics while keeping the callback server running.
+    /// 退订全部 Topic，同时保持本地回调服务继续运行。
     ///
-    /// After success, late deliveries request a retry without entering the
-    /// handler. Already running handlers may finish. Call [`Self::subscribe_all`]
-    /// to register another batch. If no batch is registered this returns
-    /// [`Error::InvalidArgument`]. Use [`Self::close`] to stop the server too.
+    /// 退订成功后，后续晚到的投递会直接要求服务端重试，不再进入业务回调（已在执行中的回调仍可跑完）。
+    /// 之后可再次调用 [`Self::subscribe_all`] 注册新的批次。若当前没有任何已注册批次，
+    /// 会返回 [`Error::InvalidArgument`]。如需连同回调服务一并停止，请使用 [`Self::close`]。
     pub async fn unsubscribe_all(&self) -> Result<()> {
         self.registration.unsubscribe_all().await
     }
 
-    /// Return the URL registered with EventMesh.
+    /// 返回已向 EventMesh 注册的回调 URL。
     pub fn webhook_url(&self) -> &str {
         self.registration.webhook_url()
     }
 
-    /// Signal heartbeat and callback serving to stop.
+    /// 发出停止信号，通知心跳任务和本地回调服务退出。
     pub fn shutdown(&self) {
         self.lifecycle.cancel();
     }
 
-    /// Wait until the callback server exits and report background task failure.
+    /// 等待回调服务退出，并上报后台任务的执行结果。
     ///
-    /// A permanent heartbeat rejection stops the server and reports the
-    /// original error here. Call [`Self::close`] to unregister remotely.
+    /// 如果心跳遭遇永久性拒绝，回调服务也会随之停止，原始错误会在这里返回；
+    /// 如需同时向服务端注销订阅，请调用 [`Self::close`]。
     ///
-    /// Only the first completed `join()`, including the one inside [`Self::close`],
-    /// receives the task results. Other concurrent or later `join()` calls return
-    /// `Ok(())` even if the server or heartbeat failed.
-    /// Cancelling this wait preserves task ownership and pending results. Call
-    /// `join()` again to finish waiting, or drop the consumer to abort its tasks.
+    /// 只有第一个完成的 `join()`（包括 [`Self::close`] 内部发起的那次）会拿到后台任务的真实结果；
+    /// 其他并发或后续调用即使之前发生过错误，也都会返回 `Ok(())`。
+    /// 取消等待不会丢失任务所有权或尚未取出的结果：再次调用 `join()` 可继续等待，
+    /// 直接 drop 消费者则会中止后台任务。
     pub async fn join(&self) -> Result<()> {
         let mut server = self.server_handle.lock().await;
         server.wait().await;
@@ -263,14 +247,13 @@ impl HttpConsumer {
         combine_cleanup_results(server_result, heartbeat_result)
     }
 
-    /// Drain a submitted heartbeat, stop scheduling, unregister, and join.
+    /// 排空在途心跳、停止后续心跳调度、向服务端注销订阅并回收后台任务。
     ///
-    /// Subscription changes are rejected once closing begins. Failed remote
-    /// unregisters remain tracked and can be retried by calling `close` again.
+    /// 一旦开始关闭，后续的订阅变更请求都会被拒绝。如果远端注销失败，失败状态仍会保留，
+    /// 之后再次调用 `close` 可以继续重试注销。
     ///
-    /// This calls [`Self::join`] and reports any server or heartbeat failure still
-    /// pending. Cancelling the wait leaves the task results available. After a
-    /// completed join, `close()` reports only the outcome of this cleanup attempt.
+    /// 该方法内部会调用 [`Self::join`]，并一并上报尚未被取走的服务或心跳错误。
+    /// 取消等待不会丢失任务结果；在 `join` 已完成后再次调用 `close()`，则只返回本次清理尝试的结果。
     pub async fn close(&self) -> Result<()> {
         let unregister_result = self.registration.stop_and_unregister().await;
         self.shutdown();
@@ -282,8 +265,8 @@ impl HttpConsumer {
 #[cfg(feature = "http-server")]
 impl Drop for HttpConsumer {
     fn drop(&mut self) {
-        // Axum runs each connection in its own task. Aborting the listener
-        // alone would leave in-flight callbacks running after the owner drops.
+        // axum 会为每个连接单独 spawn 任务；只中止 listener 无法停掉在途回调，
+        // 必须同时取消 abort_handlers，避免所有者销毁后回调仍在后台跑。
         self.abort_handlers.cancel();
         self.shutdown();
     }

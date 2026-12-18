@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2E: recover TCP subscriptions after server disconnects and handler
-//! failures, including real unacknowledged-message redelivery and TTL expiry.
+//! 端到端测试：服务端断开连接及处理函数失败后的 TCP 订阅恢复，
+//! 覆盖真实场景下未确认消息的重投以及 TTL 过期行为。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -108,8 +108,8 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     assert_eq!(failed.unique_id(), original.unique_id());
     assert_eq!(failed.ttl_millis(), Some(60_000));
 
-    // Add the other session after the first handler has received the message,
-    // so the failure is deterministic while Runtime still has a retry target.
+    // 等第一个处理函数已经收到消息后再加入第二个会话，这样既能确定性地触发失败，
+    // 又能保证 Runtime 手头有可用的重试投递目标。
     let (listener, mut redelivered_rx) = CollectingListener::new();
     let peer = client
         .consumer(group, listener)
@@ -130,9 +130,8 @@ async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_f
     assert_eq!(redelivered.unique_id(), original.unique_id());
     assert_eq!(redelivered.ttl_millis(), Some(60_000));
 
-    // The failed session has been removed before redelivery. Two sessions now
-    // means it has reconnected and replayed its subscription; the second topic
-    // also verifies that every confirmed subscription is restored.
+    // 失败的会话在重投前已被移除。现在会话数回到 2，说明它已经重连并重放了订阅；
+    // 校验第二个 Topic 可以进一步确认所有已生效的订阅都已完整恢复。
     wait_for_tcp_session_count(&topic, 2).await;
     wait_for_tcp_session_count(&other_topic, 1).await;
     peer.shutdown();
@@ -174,9 +173,9 @@ async fn tcp_handler_error_redelivers_and_recovers_subscriptions() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "Runtime 1.12.0 and master da665d1d3 ignore lowercase ttl for TCP delivery expiry"]
 async fn tcp_explicit_ttl_keeps_delivery_unacked_past_default_timeout() {
-    // A Runtime that reads "TTL" instead of "ttl" expires the delivery after
-    // 3 seconds. Allow two full 5-second cleaner periods before disconnecting,
-    // well within the 60-second TTL confirmed on the original delivery.
+    // 如果 Runtime 只认大写 "TTL" 而不认小写 "ttl"，投递会在 3 秒后过期。
+    // 这里在断开前故意等待超过两个完整的 5 秒清理周期（14 秒），该时长远小于
+    // 原始投递已确认携带的 60 秒 TTL。
     handler_failure_redelivers_and_recovers(HandlerFailure::Panic, Duration::from_secs(14)).await;
 }
 
@@ -205,10 +204,9 @@ async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
     let_tcp_subscription_settle().await;
 
     reject_tcp_subsystem(&subsystem).await;
-    // Runtime sends SERVER_GOODBYE_REQUEST first and closes the session with a
-    // 30-second safety timer after the client ACK. Wait past that existing
-    // server behavior, then allow reconnect + subscription replay + broker
-    // rebalance to settle.
+    // Runtime 会先发 SERVER_GOODBYE_REQUEST，收到客户端 ACK 后还要经过一个 30 秒的
+    // 兜底定时器才会真正关闭会话。先等过这段既有的服务端行为，再留出重连、订阅重放
+    // 和 Broker Rebalance 的稳定时间。
     tokio::time::sleep(Duration::from_secs(32)).await;
     let_tcp_subscription_settle().await;
 

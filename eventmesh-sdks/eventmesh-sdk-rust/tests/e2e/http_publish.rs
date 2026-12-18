@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: HTTP producer operations through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 HTTP 生产者操作。
 
 use eventmesh::EventMeshMessage;
 
@@ -64,8 +64,8 @@ async fn http_publish_single() {
     assert_eq!(delivery.get_prop("tenant"), Some("sales"));
     assert_eq!(delivery.get_prop("url"), Some("/orders"));
     assert!(delivery.get_prop("uniq99key").is_some());
-    // Runtime 1.12 forwards only extensions for native callbacks. A Runtime
-    // that includes the standard media type must preserve its value.
+    // Runtime 1.12 在原生回调里只透传扩展属性。如果某个 Runtime 版本
+    // 也回传了标准媒体类型，它的值必须保持原样。
     if let Some(media_type) = delivery.data_content_type() {
         assert_eq!(media_type, "text/plain");
     }

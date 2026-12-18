@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: bounded concurrent gRPC handler dispatch through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 gRPC 有界并发回调分发。
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

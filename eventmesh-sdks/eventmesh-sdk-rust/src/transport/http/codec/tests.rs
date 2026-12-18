@@ -19,7 +19,7 @@ use super::*;
 use crate::common::status_code::RequestCode;
 use crate::config::{Credentials, Identity};
 
-/// Form-encode a list of `(key, value)` pairs into a URL-encoded body string.
+/// 将 `(key, value)` 列表按表单格式编码为 URL-encoded 请求体字符串。
 fn form_encode(fields: &[(String, String)]) -> String {
     serde_urlencoded::to_string(fields).unwrap_or_default()
 }
@@ -183,8 +183,8 @@ fn encode_publish_round_trip() {
     let encoded = form_encode(&fields);
     assert!(encoded.contains("topic=test-topic"));
     assert!(encoded.contains("bizseqno=seq-1"));
-    // content should be the raw content string, NOT the whole message
-    // serialized as JSON (matches the Java SDK's EventMeshMessageProducer).
+    // content 应为原始消息内容字符串，而非把整条消息序列化成 JSON
+    // （与 Java SDK 的 EventMeshMessageProducer 保持一致）。
     assert!(encoded.contains("content=hello"));
     assert!(!encoded.contains("biz_seq_no"));
 }
@@ -223,7 +223,7 @@ fn encode_publish_keeps_identity_out_of_body() {
     let msg = EventMeshMessage::new("t", "c").unwrap();
     let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let encoded = form_encode(&fields);
-    // Identity must be in headers, not body.
+    // 身份信息必须放在 HTTP 请求头里，不能出现在请求体中。
     assert!(!encoded.contains("env="));
     assert!(!encoded.contains("username="));
     assert!(!encoded.contains("passwd="));
@@ -280,7 +280,7 @@ fn encode_publish_filters_reserved_keys_from_ext_fields() {
         .with_unique_id("my-uid")
         .with_property("key1", "val1")
         .unwrap();
-    // Exercise the encoder guard against malformed crate-private state.
+    // 测试当 crate 内部状态被写入非法保留键时，编码器的兜底防护逻辑。
     msg.props.insert("ttl".into(), "99000".into());
     msg.props.insert("bizseqno".into(), "stale-seq".into());
     msg.props.insert("uniqueid".into(), "stale-uid".into());
@@ -292,10 +292,10 @@ fn encode_publish_filters_reserved_keys_from_ext_fields() {
     let map: HashMap<String, String> = fields.into_iter().collect();
     let ext = map.get("extFields").expect("extFields should be present");
     let props: HashMap<String, String> = serde_json::from_str(ext).unwrap();
-    // Non-reserved keys survive.
+    // 非保留键正常保留。
     assert_eq!(props.get("key1"), Some(&"val1".to_string()));
-    // Reserved keys are filtered out — they are already emitted as typed
-    // form fields and must not reverse-overwrite via extFields.
+    // 保留键会被过滤掉——它们已经作为独立表单字段输出，不能再通过
+    // extFields 反向覆盖。
     assert!(!props.contains_key("ttl"));
     assert!(!props.contains_key("bizseqno"));
     assert!(!props.contains_key("uniqueid"));
@@ -307,11 +307,11 @@ fn encode_publish_filters_reserved_keys_from_ext_fields() {
 #[test]
 fn encode_publish_omits_ext_fields_when_all_props_filtered() {
     let mut msg = EventMeshMessage::new("t", "c").unwrap();
-    // Exercise the encoder guard against malformed crate-private state.
+    // 测试当 crate 内部状态被写入非法保留键时，编码器的兜底防护逻辑。
     msg.props.insert("ttl".into(), "99000".into());
     msg.props.insert("bizseqno".into(), "stale".into());
     let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
-    // All props were reserved keys → no extFields field should be emitted.
+    // 所有属性都是保留键，因此根本不应输出 extFields 字段。
     assert!(!fields.iter().any(|(k, _)| k == "extFields"));
 }
 
@@ -324,8 +324,8 @@ fn encode_publish_omits_ext_fields_when_empty() {
 
 #[test]
 fn encode_publish_defaults_ttl_when_unset() {
-    // The runtime's SendSyncMessageProcessor rejects a blank TTL with
-    // EVENTMESH_PROTOCOL_BODY_ERR, so encode_publish must always emit one.
+    // Runtime 的 SendSyncMessageProcessor 遇到空 TTL 会报
+    // EVENTMESH_PROTOCOL_BODY_ERR，因此 encode_publish 必须始终输出 TTL。
     let msg = EventMeshMessage::new("t", "c").unwrap();
     let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
@@ -345,9 +345,9 @@ fn encode_publish_keeps_caller_supplied_ttl() {
 
 #[test]
 fn encode_publish_ignores_ttl_prop_when_field_unset() {
-    // Generic properties never configure native-message TTL.
+    // 普通扩展属性永远不会用来设置原生消息的 TTL。
     let mut msg = EventMeshMessage::new("t", "c").unwrap();
-    // Exercise the encoder guard against malformed crate-private state.
+    // 测试当 crate 内部状态被写入非法保留键时，编码器的兜底防护逻辑。
     msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
     let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
@@ -359,7 +359,7 @@ fn encode_publish_typed_ttl_takes_precedence_over_prop() {
     let mut msg = EventMeshMessage::new("t", "c")
         .unwrap()
         .with_ttl_millis(7_000);
-    // Exercise the encoder guard against malformed crate-private state.
+    // 测试当 crate 内部状态被写入非法保留键时，编码器的兜底防护逻辑。
     msg.props.insert(ProtocolKey::TTL.into(), "99000".into());
     let fields = encode_publish(msg, "DefaultProducerGroup").unwrap();
     let map: HashMap<String, String> = fields.into_iter().collect();
@@ -683,11 +683,10 @@ fn native_webhook_keeps_runtime_headers_separate_from_business_properties() {
 
 #[test]
 fn push_body_to_message_with_json_content() {
-    // The Runtime puts the *business payload* in `content`, not a
-    // serialized EventMeshMessage.  A JSON payload that happens to
-    // contain a `create_time` field must NOT be misinterpreted as a
-    // full EventMeshMessage — it must be preserved verbatim and the
-    // form-level metadata (topic, bizseqno, extFields) must be applied.
+    // Runtime 放在 `content` 里的是“业务载荷”，而不是序列化后的
+    // EventMeshMessage。就算业务 JSON 碰巧带有 `create_time` 字段，也绝不能
+    // 误判为完整的 EventMeshMessage，而必须原样保留内容并正确应用表单层的
+    // 元数据（topic、bizseqno、extFields）。
     let business_json = r#"{"create_time":123,"order_id":"x"}"#;
     let body = form_encode(&[
         ("content".to_string(), business_json.to_string()),
@@ -746,7 +745,7 @@ fn push_body_preserves_empty_content_and_transport_specific_ttl() {
 
 #[test]
 fn push_body_decodes_ext_fields_camel_case() {
-    // The runtime sends extFields (camelCase) as a JSON-encoded map string.
+    // Runtime 会以驼峰命名的 extFields 发送 JSON 编码后的键值映射字符串。
     let props_json = r#"{"prop1":"val1","prop2":"val2"}"#;
     let body = form_encode(&[
         ("content".to_string(), "hello".to_string()),
@@ -783,6 +782,6 @@ fn push_body_invalid_ext_fields_returns_error() {
 fn form_encode_special_chars() {
     let fields = vec![("key".to_string(), "val ue".to_string())];
     let encoded = form_encode(&fields);
-    // serde_urlencoded encodes spaces as '+'.
+    // serde_urlencoded 会把空格编码为 '+'。
     assert!(encoded.contains("key=val+ue"));
 }

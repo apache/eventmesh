@@ -29,8 +29,8 @@ fn hello_preserves_representable_process_ids() {
     }
 }
 
-/// The Java runtime (Jackson default) serializes `Command` as its enum
-/// constant *name string*, not an ordinal. We must emit the same on the wire.
+/// Java Runtime（Jackson 默认行为）会把 `Command` 序列化为枚举常量的
+/// 名称字符串，而不是序号；我们在协议传输格式中必须保持完全一致。
 #[test]
 fn command_serializes_as_java_enum_name_string() {
     let header = Header::new(Command::HelloResponse, "seq-1");
@@ -45,8 +45,8 @@ fn command_serializes_as_java_enum_name_string() {
     );
 }
 
-/// The Java server's HELLO response arrives as `{"cmd":"HELLO_RESPONSE",...}`;
-/// the Rust client must be able to decode it.
+/// Java 服务端返回的 HELLO 响应形如 `{"cmd":"HELLO_RESPONSE",...}`，
+/// Rust 客户端必须能够正确解码。
 #[test]
 fn decodes_java_wire_format_string_cmd() {
     let json = r#"{"cmd":"HELLO_RESPONSE","code":0,"seq":"seq-1"}"#;
@@ -74,11 +74,10 @@ fn preserves_java_log_command_spelling() {
     }
 }
 
-/// Server-initiated frames (`SERVER_GOODBYE_REQUEST`, `REDIRECT_TO_CLIENT`)
-/// are built by the Java runtime with `seq = null`, which Jackson omits on
-/// the wire. We must accept those frames rather than rejecting them for a
-/// missing required field before `handle_inbound` can send the
-/// `SERVER_GOODBYE_RESPONSE`.
+/// 服务端主动发起的帧（`SERVER_GOODBYE_REQUEST`、`REDIRECT_TO_CLIENT`）在
+/// Java Runtime 中构造时 `seq = null`，Jackson 序列化时会直接省略该字段。
+/// 我们必须兼容缺少 `seq` 的帧，不能在 `handle_inbound` 回发
+/// `SERVER_GOODBYE_RESPONSE` 之前就因缺少必填字段而直接拒收。
 #[test]
 fn accepts_missing_seq_for_server_initiated_frames() {
     for cmd_name in ["SERVER_GOODBYE_REQUEST", "REDIRECT_TO_CLIENT"] {
@@ -90,14 +89,14 @@ fn accepts_missing_seq_for_server_initiated_frames() {
     }
 }
 
-/// A header with a seq still round-trips it as `Some`.
+/// 携带 `seq` 的 Header 仍应正常往返解码为 `Some`。
 #[test]
 fn present_seq_decodes_as_some_and_is_omitted_when_none() {
     let with_seq = r#"{"cmd":"HELLO_RESPONSE","code":0,"seq":"seq-1"}"#;
     let header: Header = serde_json::from_str(with_seq).unwrap();
     assert_eq!(header.seq.as_deref(), Some("seq-1"));
-    // Serializing a None-seq header must omit the field (matches Java
-    // JsonUtils, which skips nulls).
+    // 序列化 `seq` 为 None 的 Header 时必须省略该字段
+    // （与 Java JsonUtils 跳过 null 的行为一致）。
     let none_seq = Header {
         cmd: Command::ServerGoodbyeRequest,
         code: 0,
@@ -112,11 +111,10 @@ fn present_seq_decodes_as_some_and_is_omitted_when_none() {
     );
 }
 
-/// `RedirectInfo` must carry `ip`/`port` (the Java
-/// `org.apache.eventmesh.common.protocol.tcp.RedirectInfo` wire shape), not
-/// a synthetic `redirect_to`. The runtime serializes it via Jackson with
-/// these exact field names; any other shape would make serde silently drop
-/// the redirect target on decode.
+/// `RedirectInfo` 必须使用 `ip`/`port` 字段（对齐 Java
+/// `org.apache.eventmesh.common.protocol.tcp.RedirectInfo` 的传输结构），
+/// 而非自定义的 `redirect_to`。Runtime 通过 Jackson 按这两个精确字段名
+/// 序列化，换用其他结构会导致 serde 解码时静默丢弃重定向目标。
 #[test]
 fn redirect_info_round_trips_java_wire_shape() {
     let java_json = r#"{"ip":"10.0.0.5","port":10000}"#;
@@ -124,7 +122,7 @@ fn redirect_info_round_trips_java_wire_shape() {
     assert_eq!(ri.ip, "10.0.0.5");
     assert_eq!(ri.port, 10000);
 
-    // Re-serialize and ensure the field names match the Java wire format.
+    // 重新序列化，确认字段名与 Java 协议格式完全一致。
     let out = serde_json::to_string(&ri).unwrap();
     assert!(
         out.contains("\"ip\":\"10.0.0.5\""),
@@ -140,8 +138,8 @@ fn redirect_info_round_trips_java_wire_shape() {
     );
 }
 
-/// Missing `ip`/`port` default (mirrors Jackson populating `null`/`0` for
-/// an absent field rather than rejecting the frame).
+/// 缺失 `ip`/`port` 时回退到默认值（与 Jackson 对缺省字段填充 `null`/`0`
+/// 而不直接拒绝整帧的行为一致）。
 #[test]
 fn redirect_info_defaults_missing_fields() {
     let ri: RedirectInfo = serde_json::from_str("{}").expect("decode empty RedirectInfo");

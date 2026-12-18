@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Exercise the client against a local HTTP/2 peer that can withhold the
-//! response body or stop reading replies without closing the connection.
+//! 使用本地 HTTP/2 模拟对端测试 gRPC 客户端，该对端可按需扣住响应体，
+//! 或在不关闭连接的前提下停止读取客户端发出的回复。
 
 use std::time::Duration;
 
@@ -51,14 +51,14 @@ fn delivery(content: &str, with_sequence: bool) -> Vec<u8> {
 }
 
 fn frame(event: &PbCloudEvent) -> Vec<u8> {
-    // gRPC uncompressed frame prefix followed by the protobuf message.
+    // 5 字节的 gRPC 未压缩帧前缀，后面紧跟 Protobuf 消息体。
     let mut bytes = vec![0];
     bytes.extend_from_slice(&(event.encoded_len() as u32).to_be_bytes());
     event.encode(&mut bytes).unwrap();
     bytes
 }
 
-// HTTP/2 DATA chunks can split or combine gRPC frames.
+// HTTP/2 DATA 分片可能会把 gRPC 帧拆包或粘包。
 fn take_frame(data: &mut Vec<u8>) -> Option<PbCloudEvent> {
     let end = 5 + u32::from_be_bytes(data.get(1..5)?.try_into().unwrap()) as usize;
     let event = PbCloudEvent::decode(data.get(5..end)?).unwrap();
@@ -94,7 +94,7 @@ async fn peer_with_config(
             trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
             stream.send_trailers(trailers).unwrap();
         }
-        // Drive HTTP/2 without releasing the request stream's flow-control window.
+        // 持续驱动 HTTP/2 连接，但不释放请求流的流控窗口。
         while connection.accept().await.is_some() {}
     });
     GrpcChannel::connect(config(port)).await.unwrap()
@@ -102,7 +102,7 @@ async fn peer_with_config(
 
 #[tokio::test]
 async fn default_receive_limit_leaves_room_for_delivery_metadata() {
-    // A 4 MiB payload plus its protobuf envelope exceeds tonic's own default.
+    // 4 MiB 载荷加上 Protobuf 外层封装会超过 tonic 默认的接收大小上限。
     assert_eq!(config(10205).max_decoding_message_size(), 8 * 1024 * 1024);
     let size = 4 * 1024 * 1024;
     let response = delivery(&"x".repeat(size), true);
@@ -137,7 +137,7 @@ async fn default_receive_limit_leaves_room_for_delivery_metadata() {
 #[tokio::test]
 async fn custom_receive_limit_checks_each_protobuf_envelope() {
     let response = delivery("reply", true);
-    // The five-byte gRPC prefix is outside the configured limit.
+    // 5 字节的 gRPC 帧前缀不计入配置的大小上限。
     let size = response.len() - 5;
     let smaller = |port| config(port).with_max_decoding_message_size(size - 1);
     let exact = |port| config(port).with_max_decoding_message_size(size);
@@ -188,7 +188,7 @@ async fn missing_stream_headers_report_the_open_timeout() {
         let (socket, _) = listener.accept().await.unwrap();
         let mut connection = h2::server::handshake(socket).await.unwrap();
         let _pending = connection.accept().await;
-        // Keep the call open without sending response headers.
+        // 保持调用处于打开状态，不发送响应头。
         std::future::pending::<()>().await;
     });
     let channel = GrpcChannel::connect(config(port)).await.unwrap();
@@ -202,8 +202,8 @@ async fn missing_stream_headers_report_the_open_timeout() {
         )
     };
     {
-        // A pending open excludes duplicates, then releases its reservation
-        // when its caller abandons the future.
+        // 正在进行中的 open 会排斥重复调用；若调用方丢弃该 future，
+        // 占位会被正确释放。
         let pending = open();
         tokio::pin!(pending);
         tokio::select! {
@@ -305,7 +305,7 @@ async fn only_cloud_event_requests_require_a_positive_int32_ttl() {
         ExtensionValue::Boolean(true),
     ] {
         let request = event(ttl);
-        // Publish and handler reply encoders can still forward the original extension.
+        // 发布路径和 handler 回复编码器仍可原样透传这个扩展属性。
         codec::from_cloudevent(request.clone(), &config(10205), "producer").unwrap();
         assert!(matches!(
             producer.request_reply(request).await,
@@ -360,7 +360,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
         .build()
         .unwrap();
     let mut wire = codec::from_cloudevent(event, &config(10205), "producer").unwrap();
-    // Java SubStreamHandler overrides the label without changing textData.
+    // Java 侧的 SubStreamHandler 会覆写内容类型标签，但不会改动 textData。
     codec::mark_as_reply(&mut wire);
     wire.attributes
         .insert("datacontenttype".into(), attr_str("application/json"));
@@ -379,7 +379,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
         reply.extension("responsemessage").unwrap().to_string(),
         "created"
     );
-    // New publishes drop the reply marker. Ordinary consumers require valid JSON.
+    // 新发起的 publish 会去掉回复标记；普通消费者则要求载荷是合法 JSON。
     let (channel, mut requests) = control_peer([Code("0")]).await;
     let forwarder = GrpcProducer::new(channel, "forwarder").unwrap();
     let result = forwarder.publish(reply).await;
@@ -388,7 +388,7 @@ async fn java_text_reply_preserves_mislabeled_payload_and_business_status() {
         "a mislabeled JSON payload must be rejected before publish: {result:?}"
     );
     assert!(requests.try_recv().is_err());
-    // The same frame on the responder's stream indicates a rejected reply.
+    // 同样的一帧若出现在响应方流上，表示回复已被服务端拒绝。
     assert!(matches!(
         codec::decode_stream_frame(wire, false),
         Err(Error::Server { code: 201, .. })
@@ -477,8 +477,8 @@ async fn mixed_stream_replies_only_on_some_and_drains_before_reporting_failure()
         .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
     let notice = EventMeshMessage::new("orders", "notice").unwrap();
     let mut notice = codec::from_event_mesh_message(notice, &config(10205), "p").unwrap();
-    // A Java publisher can supply these keys on a notification. A request
-    // from a different storage backend may have neither.
+    // Java 发布端发出的通知消息里也可能带上这两个 key；而来自其他
+    // 存储后端的请求消息可能两个都不带。
     notice
         .attributes
         .insert("correlation99id".into(), attr_str("id"));
@@ -605,13 +605,13 @@ async fn blocked_reply_sender_does_not_prevent_shutdown() {
     )
     .await
     .unwrap();
-    // The peer never reads the request, so the reply channel eventually fills.
+    // 对端一直不读取请求流，因此回复通道最终会被塞满。
     let result = timeout(TEST_LIMIT, consumer.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Timeout(value)) if value == DEADLINE));
 }
 
-// Like Runtime, finish the response only after the client half-closes.
-// Read through the HTTP/2 window so even a large reply can reach the peer.
+// 与 Runtime 行为一致：等客户端半关闭流后再结束响应。
+// 持续推进 HTTP/2 接收窗口，确保大体积回复也能顺利送到对端。
 async fn reply_peer(
     deliveries: Vec<u8>,
     reject: bool,
@@ -760,7 +760,7 @@ async fn shutdown_bounds_the_wait_for_reply_stream_completion() {
 
 async fn assert_sibling_reply_survives_failure(concurrency: usize) {
     let frames = [delivery("ok", true), delivery("err", true)].concat();
-    // A late rejection must not hide the handler error that stopped dispatch.
+    // 晚到的服务端拒绝不能盖掉最初导致分发中止的 handler 错误。
     let (channel, server) = reply_peer(frames, true).await;
     let failed = std::sync::Arc::new(tokio::sync::Notify::new());
     let consumer = GrpcStreamConsumer::open_requests(
@@ -775,7 +775,7 @@ async fn assert_sibling_reply_survives_failure(concurrency: usize) {
                     return Err(Error::InvalidMessage("handler failed".into()));
                 }
                 if concurrency > 1 {
-                    // Keep the successful handler in flight until its sibling fails.
+                    // 让这个会成功的 handler 先挂住，等并行的另一个 handler 报错后再继续。
                     failed.notified().await;
                 }
                 Ok(EventMeshMessage::new("orders", "x".repeat(100_000))?.into())
@@ -912,8 +912,8 @@ async fn stream_unregisters_every_topic_in_one_rpc() {
     )
     .await
     .unwrap();
-    // Repeating a subscription queues it again without duplicating the
-    // topic in the set tracked for unsubscribe and heartbeat replay.
+    // 重复订阅会再次发送订阅请求，但不会让用于取消订阅和心跳重放的
+    // 本地 Topic 集合里出现重复项。
     for item in &items {
         consumer.subscribe(item.clone()).await.unwrap();
     }
@@ -950,8 +950,8 @@ use ControlReply::{Code, Missing, Pending};
 
 type ControlRequests = mpsc::UnboundedReceiver<(String, PbCloudEvent)>;
 
-// A successful unary gRPC response can still carry a Runtime rejection.
-// Capture the requested method and message to check replay and cleanup.
+// 即使是一次成功的 unary gRPC 响应，其业务体中仍可能包含 Runtime 拒绝码。
+// 记录收到的方法名和消息体，便于校验重放和清理逻辑。
 async fn control_peer<const N: usize>(codes: [ControlReply; N]) -> (GrpcChannel, ControlRequests) {
     control_peer_with_config(codes, config).await
 }
@@ -990,7 +990,7 @@ async fn control_peer_with_config<const N: usize>(
                 continue;
             }
             let code = codes.next().expect("unexpected control RPC");
-            // Runtime closes the shared emitter before the unsubscribe RPC completes.
+            // Runtime 会在 unsubscribe RPC 返回前就关闭共享的事件流 emitter。
             if method == "unsubscribe" && code != ControlReply::PendingWithoutEof {
                 if let Some(mut stream) = subscription_streams.pop() {
                     let mut trailers = http::HeaderMap::new();
@@ -1052,7 +1052,7 @@ async fn registered_webhook<const N: usize>(
     (consumer, requests)
 }
 
-// Jump between ticks while leaving time running for real network I/O.
+// 快进心跳定时器的间隔，同时保持真实网络 I/O 期间时钟正常运行。
 async fn advance_heartbeat(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;
@@ -1082,7 +1082,7 @@ async fn channel_clones_exclude_overlapping_streams_and_release_their_topics() {
             Err(Error::Unsupported(_))
         ));
     }
-    // The rejected batch did not retain its non-conflicting topic.
+    // 被整批拒绝的订阅请求不应残留其中不冲突的 Topic。
     let second = open("group", vec![bills.clone()]).await.unwrap();
     assert!(matches!(
         second.subscribe(orders).await,
@@ -1160,7 +1160,7 @@ async fn abandoned_unsubscribe_cannot_hide_eof_or_block_join() {
                 assert_eq!(request.unwrap().unwrap().0, "unsubscribe");
             }
         }
-        // An unpolled future retains the control lock and cannot time itself out.
+        // 未被轮询的 future 会一直占着控制锁，且无法自行触发超时。
         if cancelled {
             drop(removal);
         }
@@ -1238,7 +1238,7 @@ async fn failed_webhook_change_preserves_heartbeat_and_cleanup_for_other_urls() 
         let (_, event) = requests.try_recv().unwrap();
         assert_eq!(attr_as_str(&event.attributes[ProtocolKey::URL]), other);
 
-        // The other callback still needs heartbeats and cleanup.
+        // 另一个回调地址仍需正常维持心跳和后续清理。
         advance_heartbeat(10).await;
         expect_webhook_request(&mut requests, "heartbeat", &orders).await;
         consumer.unsubscribe(returns.clone(), other).await.unwrap();
@@ -1505,7 +1505,7 @@ async fn webhook_close_retries_only_failed_urls_and_reuses_the_original_modes() 
         consumer.subscribe([item.clone()], url).await.unwrap();
         assert_eq!(requests.try_recv().unwrap().0, "subscribe");
     }
-    // Stopping local work should leave remote cleanup possible.
+    // 停止本地任务后，仍应能够向远端执行清理注销。
     consumer.shutdown();
     assert!(matches!(
         consumer.close().await,
@@ -1793,8 +1793,8 @@ async fn transient_webhook_replay_failure_allows_other_urls_and_preserves_termin
         .unwrap();
     assert_eq!(requests.try_recv().unwrap().0, "subscribe");
 
-    // The first URL fails on both ticks. The second succeeds once, then
-    // returns a Runtime rejection that must take precedence over Unavailable.
+    // 第一个 URL 两次心跳都失败；第二个先成功一次，随后返回 Runtime 拒绝，
+    // 且该拒绝错误必须优先于 Unavailable 上报。
     for seconds in [10, 30] {
         advance_heartbeat(seconds).await;
         let (method, _) = timeout(TEST_LIMIT, requests.recv()).await.unwrap().unwrap();
@@ -2047,7 +2047,7 @@ async fn webhook_validation_rejection_releases_only_new_reservations() {
         consumer.subscribe(orders.clone(), other).await,
         Err(Error::Unsupported(_))
     ));
-    // Unknown topics must not cause even a partial unregister.
+    // 遇到未知 Topic 时必须整批拒绝，不能发生部分退订。
     assert!(matches!(
         consumer.unsubscribe(mixed, CALLBACK).await,
         Err(Error::InvalidArgument(_))
@@ -2143,8 +2143,8 @@ async fn uncertain_webhook_removal_blocks_retry_even_if_registration_was_unconfi
         _ = expect_webhook_request(&mut requests, "unsubscribe", &topics[1..2]) => {}
     }
 
-    // A validation error rules out only this last request. Earlier removals
-    // for a and b may still arrive, while c can safely retry registration.
+    // 校验失败仅排除了最后这一次请求；之前发出的 a 和 b 退订仍可能生效，
+    // 而 c 依然可以安全地重新注册。
     assert!(matches!(
         consumer.unsubscribe(topics.clone(), CALLBACK).await,
         Err(Error::Server { code: 6, .. })

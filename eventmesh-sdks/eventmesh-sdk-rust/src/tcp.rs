@@ -15,12 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Native TCP client API.
+//! 原生 TCP 客户端 API。
 //!
-//! TCP delivery ACKs carry the ACK command and the incoming frame's exact
-//! sequence. The Java SDK 1.12 echoes the payload, while Rust sends an empty
-//! body and no delivery properties. Runtime correlates ACKs by session and
-//! sequence. A request handler's business reply travels in a separate frame.
+//! TCP 投递确认（ACK）帧会携带对应的 ACK 命令以及入站帧的原始序列号。
+//! Java SDK 1.12 会在 ACK 中回显消息体，而 Rust SDK 发送的是空消息体且不带投递属性——
+//! Runtime 仅凭会话与序列号即可关联 ACK。请求处理器的业务回复则通过独立的帧发回。
 
 use crate::config::TcpConfig;
 use crate::error::Result;
@@ -29,36 +28,35 @@ use crate::{NotificationHandler, RequestHandler};
 
 pub use crate::transport::tcp::{TcpConsumer, TcpProducer};
 
-/// A configured EventMesh TCP client.
+/// 已完成配置校验的 EventMesh TCP 客户端。
 ///
-/// Each role requires a nonblank group name. An empty or whitespace-only
-/// group returns [`crate::Error::Config`] before the connection opens.
+/// 每个生产者/消费者角色都需要一个非空白的组名；传入空串或纯空白组名会在建连前
+/// 直接返回 [`crate::Error::Config`]。
 ///
-/// A redirect during HELLO or the consumer's initial LISTEN returns
-/// [`crate::Error::TcpRedirect`] from the role factory. Later redirects end
-/// the session and surface through the role's `join()`. The SDK does not
-/// follow the advertised target.
+/// 如果在 `HELLO` 握手或消费者的初始 `LISTEN` 阶段收到服务端重定向，角色工厂方法会直接
+/// 返回 [`crate::Error::TcpRedirect`]；会话建立后收到的重定向会终止当前会话，并通过对应
+/// 角色的 `join()` 上报。SDK 不会自动跟随重定向到服务端通告的新地址。
 #[derive(Clone)]
 pub struct TcpClient {
     config: TcpConfig,
 }
 
 impl TcpClient {
-    /// Validate a TCP client configuration. Role factories open connections.
+    /// 校验 TCP 客户端配置；实际的网络连接会在调用各角色工厂方法时建立。
     pub fn new(config: TcpConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self { config })
     }
 
-    /// Connect a producer role to the TCP endpoint.
+    /// 连接到 TCP 节点并创建一个生产者角色。
     pub async fn producer(&self, group: impl Into<String>) -> Result<TcpProducer> {
         TcpProducer::connect(self.config.clone(), group, None::<NoHandler>).await
     }
 
-    /// Connect a producer that handles unmatched server response pushes.
+    /// 创建一个能够处理未匹配服务端推送响应的 TCP 生产者。
     ///
-    /// Normal request/reply responses remain owned by their originating futures.
-    /// This corresponds to Java TCP's `registerPubBusiHandler`.
+    /// 正常的 Request/Reply 响应仍归发起请求的 Future 所有，未匹配到挂起请求的推送才会交由此回调处理；
+    /// 语义对应 Java TCP 客户端的 `registerPubBusiHandler`。
     pub async fn producer_with_handler(
         &self,
         group: impl Into<String>,
@@ -67,7 +65,7 @@ impl TcpClient {
         TcpProducer::connect(self.config.clone(), group, Some(notifications)).await
     }
 
-    /// Connect a consumer for asynchronous deliveries and broadcasts.
+    /// 创建一个用于接收异步投递与广播消息的 TCP 消费者。
     pub async fn consumer(
         &self,
         group: impl Into<String>,
@@ -81,13 +79,11 @@ impl TcpClient {
         .await
     }
 
-    /// Connect a consumer for [`crate::DeliveryType::Sync`] subscriptions.
-    /// A successful handler must return a reply, which is sent before the ACK.
-    /// A reply that cannot be encoded stops the consumer without sending either
-    /// frame. [`TcpConsumer::join`] returns the original error, including
-    /// [`crate::Error::InvalidMessage`] for an empty native reply and
-    /// [`crate::Error::InvalidArgument`] for a reply exceeding
-    /// [`TcpConfig::with_max_event_size`] or the 4 MiB frame limit.
+    /// 创建一个用于处理 [`crate::DeliveryType::Sync`] 订阅的 TCP 消费者。
+    /// 回调成功时必须返回回复消息，SDK 会先发出业务回复帧再发送 ACK。
+    /// 如果回复消息无法编码，消费者会直接停止且两个帧都不会发送，原始错误通过 [`TcpConsumer::join`] 上报——
+    /// 例如原生回复内容为空会报 [`crate::Error::InvalidMessage`]，超出 [`TcpConfig::with_max_event_size`]
+    /// 或 4 MiB 单帧上限会报 [`crate::Error::InvalidArgument`]。
     pub async fn request_consumer(
         &self,
         group: impl Into<String>,
@@ -96,12 +92,10 @@ impl TcpClient {
         TcpConsumer::connect(self.config.clone(), group, Handlers::requests(requests)).await
     }
 
-    /// Connect a consumer for both notifications and synchronous requests.
+    /// 创建一个同时处理单向通知和同步请求的 TCP 消费者。
     ///
-    /// The incoming TCP command selects the handler. Only `REQUEST_TO_CLIENT`
-    /// calls the request handler, even if other consumers in the group
-    /// registered the topic with different settings. The same reply limit
-    /// and failure behavior as [`Self::request_consumer`] apply.
+    /// 具体派发到哪个回调由入站 TCP 命令决定：只有 `REQUEST_TO_CLIENT` 会调用请求处理器，
+    /// 即便同组其他消费者用不同模式注册过该 Topic 也是如此。回复大小限制与失败行为同 [`Self::request_consumer`]。
     pub async fn consumer_with_requests(
         &self,
         group: impl Into<String>,

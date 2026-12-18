@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Built-in webhook server (axum).
+//! 内置 Webhook 服务端（基于 axum）。
 //!
-//! Receives EventMesh pushes and dispatches them to [`NotificationHandler`]. The
-//! public [`crate::http::HttpClient::consumer`] API manages this server with
-//! its subscriptions, or applications can bind [`crate::webhook::WebhookServer`]
-//! separately. See `examples/http/consumer_server.rs` for the managed lifecycle.
+//! 接收 EventMesh Runtime 推送的消息并分发给 [`NotificationHandler`]。对外推荐的
+//! [`crate::http::HttpClient::consumer`] 会统一管理该服务端及其订阅生命周期；如果应用
+//! 需要更细粒度的控制，也可以单独绑定 [`crate::webhook::WebhookServer`]。托管生命周期的
+//! 完整用法参见 `examples/http/consumer_server.rs`。
 
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
@@ -40,35 +40,31 @@ use crate::transport::http::consumer::CallbackSubscription;
 use crate::transport::http::webhook::{WebhookHandler, WebhookState};
 use crate::webhook::{NotificationHandler, WebhookOptions};
 
-/// A built-in axum-based webhook server.
+/// 基于 axum 构建的内置 Webhook 服务端。
 ///
-/// Bind with [`WebhookServer::bind`], optionally call
-/// [`WebhookServer::with_graceful_shutdown`], then `.await` to run.
+/// 先通过 [`WebhookServer::bind`] 完成端口绑定，按需调用
+/// [`WebhookServer::with_graceful_shutdown`] 配置优雅停机信号，最后 `.await` 启动服务。
 ///
-/// Dropping the serving future signals cancellation of pending handlers and
-/// prevents further dispatch on existing connections. Callbacks request
-/// redelivery where the connection allows it. To let active handlers finish,
-/// trigger the graceful shutdown signal and keep awaiting the server.
+/// 直接丢弃（drop）正在运行的服务 Future 会向处理中的回调发出取消信号，并阻止已有连接上
+/// 继续分发新请求；在连接允许的情况下，被中断的回调会向 Runtime 请求重投。如果希望等待
+/// 正在执行的处理器自然结束，请触发优雅停机信号并继续 `.await` 该服务端。
 ///
-/// The server binds to `addr`, but the URL registered with the EventMesh
-/// runtime (via [`WebhookServer::url`]) must be reachable *from the runtime's
-/// perspective*. If the runtime runs in Docker and the consumer on the host,
-/// `0.0.0.0` is not a valid target — use [`WebhookServer::with_advertise_url`]
-/// to set a URL the runtime can actually POST to.
+/// 服务端监听在 `addr` 上，但向 EventMesh Runtime 注册的 URL（由 [`WebhookServer::url`]
+/// 返回）必须能*从 Runtime 所在网络视角*访问到。例如 Runtime 跑在 Docker 容器里、而消费者
+/// 跑在宿主机上时，`0.0.0.0` 无法作为有效回调地址，此时应通过
+/// [`WebhookServer::with_advertise_url`] 指定 Runtime 实际能 POST 到的 URL。
 ///
-/// # Keeping the registration after a failed subscription
+/// # 订阅失败后保留注册句柄
 ///
-/// Keep the [`WebhookRegistration`](crate::http::WebhookRegistration)
-/// outside the subscription future. If the request fails or is cancelled,
-/// the same handle can unregister the original batch on the selected node.
+/// 请将 [`WebhookRegistration`](crate::http::WebhookRegistration) 保留在订阅 Future
+/// 之外。这样即使订阅请求失败或被取消，依然可以用同一个句柄去原先选定的节点上执行退订。
 ///
-/// Use a dedicated URL for each registration. A standalone server passes only
-/// the decoded [`Message`](crate::Message) to the handler. For CloudEvents,
-/// the outer form's topic and delivery group are unavailable there. A group
-/// inside the event may refer to an earlier delivery. For automatic checks
-/// use [`HttpClient::consumer`](crate::http::HttpClient::consumer). To check
-/// the form yourself, host an endpoint and inspect the fields returned by
-/// [`parse_push_body`](crate::http::codec::parse_push_body) before conversion.
+/// 请为每次注册分配独立的回调 URL。独立运行的服务端只会把解码后的 [`Message`](crate::Message)
+/// 交给处理器，对于 CloudEvents 而言，此时无法访问外层表单里的 Topic 和投递组（事件内部
+/// 携带的组名可能来自更早一次投递）。如需自动校验，请使用
+/// [`HttpClient::consumer`](crate::http::HttpClient::consumer)；如需自行校验表单，
+/// 请自建端点并在转换消息前检查 [`parse_push_body`](crate::http::codec::parse_push_body)
+/// 返回的字段。
 ///
 /// ```no_run
 /// use std::future::{Future, IntoFuture};
@@ -101,7 +97,7 @@ use crate::webhook::{NotificationHandler, WebhookOptions};
 ///     };
 ///     let unregister = async {
 ///         let cleanup = registration.close().await;
-///         // Retry failed removal here while you still own the group.
+///         // 趁当前还持有消费者组归属权，可在此重试失败的退订操作。
 ///         let _ = shutdown.send(());
 ///         combine_cleanup_results(result, cleanup)
 ///     };
@@ -120,11 +116,9 @@ pub struct WebhookServer {
 }
 
 impl WebhookServer {
-    /// Bind `addr` before returning, so callers can safely register the webhook
-    /// URL without a connection-refused window.
+    /// 在返回前即完成 `addr` 的端口绑定，避免调用方注册 Webhook URL 后出现连接被拒的空窗期。
     ///
-    /// Webhooks only acknowledge deliveries. A handler returning a business
-    /// reply cannot be bound to a webhook server.
+    /// Webhook 只支持确认投递，因此无法绑定会返回业务回复内容的处理器。
     ///
     /// ```compile_fail
     /// use eventmesh::{webhook::WebhookServer, Message};
@@ -174,45 +168,42 @@ impl WebhookServer {
         })
     }
 
-    /// The full webhook URL that should be registered with the EventMesh runtime.
+    /// 返回应向 EventMesh Runtime 注册的完整 Webhook URL。
     ///
-    /// Returns the [`with_advertise_url`](Self::with_advertise_url) value if set;
-    /// otherwise derives `http://{addr}{path}` from the bind address. Note that
-    /// when bound to `0.0.0.0` the derived URL is unreachable from another host
-    /// (or a Docker container) — use `with_advertise_url` in those cases.
+    /// 如果设置了 [`with_advertise_url`](Self::with_advertise_url) 则直接返回该值；
+    /// 否则根据实际绑定的地址推导出 `http://{addr}{path}`。注意，当绑定到 `0.0.0.0` 时，
+    /// 推导出的地址无法从其他主机或 Docker 容器访问，这类场景请务必使用 `with_advertise_url`。
     pub fn url(&self) -> String {
         self.options.url(self.addr)
     }
 
-    /// Override the webhook URL returned by [`url`](Self::url).
+    /// 覆盖 [`url`](Self::url) 返回的对外通告 Webhook URL。
     ///
-    /// Use this when the bind address is not reachable from the EventMesh
-    /// runtime (e.g. bound to `0.0.0.0`, or the runtime is in a Docker
-    /// container). Example: `http://127.0.0.1:9090/eventmesh/callback`.
-    /// The advertised path also selects the route unless [`Self::with_local_path`] is set.
+    /// 当本地监听地址无法从 EventMesh Runtime 侧访问时（如绑定到 `0.0.0.0` 或 Runtime
+    /// 运行在 Docker 容器内）可使用此方法，例如 `http://127.0.0.1:9090/eventmesh/callback`。
+    /// 除非另行调用了 [`Self::with_local_path`]，否则通告 URL 中的路径也会同时用作本地路由。
     pub fn with_advertise_url(mut self, url: impl Into<String>) -> Self {
         self.options = self.options.with_advertise_url(url);
         self
     }
 
-    /// Set the literal local route when a proxy rewrites the advertised path.
-    /// Invalid paths cause the server future to return a configuration error.
+    /// 当反向代理改写了对外通告路径时，显式指定本地监听的字面路由路径。
+    /// 若路径不合法，服务端 Future 执行时会返回配置错误。
     pub fn with_local_path(mut self, path: impl Into<String>) -> Self {
         self.options = self.options.with_local_path(path);
         self
     }
 
-    /// Limit the complete form-encoded callback body in bytes (default 2 MiB).
-    /// Larger requests receive HTTP 413 before the handler runs. For a managed
-    /// consumer, use [`crate::webhook::WebhookOptions::with_max_body_bytes`].
+    /// 限制完整 form-urlencoded 回调请求体的最大字节数（默认 2 MiB）。
+    /// 超出限制的请求在进入处理器之前就会直接返回 HTTP 413。若使用托管消费者，
+    /// 请通过 [`crate::webhook::WebhookOptions::with_max_body_bytes`] 配置。
     pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
         self.options = self.options.with_max_body_bytes(bytes);
         self
     }
 
-    /// Attach a graceful shutdown signal. When `signal` resolves, the server
-    /// stops accepting new connections and drains active ones. This includes
-    /// requests still reading the body. The server sets no drain deadline.
+    /// 绑定优雅停机信号。当 `signal` 完成时，服务端停止接收新连接并排空当前活跃连接
+    /// （包括正在读取请求体的连接）。服务端本身不设排空超时上限。
     pub fn with_graceful_shutdown(
         mut self,
         signal: impl Future<Output = ()> + Send + 'static,
@@ -221,19 +212,19 @@ impl WebhookServer {
         self
     }
 
-    /// Serve the literal path validated by WebhookOptions.
+    /// 监听并服务经 `WebhookOptions` 校验后的字面路径。
     pub(crate) async fn serve(self, path: &str) -> Result<()> {
         info!("webhook server listening on http://{}", self.addr);
         let router = Router::new()
             .route(path, self.callback)
             .layer(DefaultBodyLimit::max(self.options.max_body_bytes));
-        // Axum dispatches callbacks on separate connection tasks. Keep the
-        // guard through graceful drain so only cancellation interrupts them.
+        // axum 会在独立的连接任务中派发回调；在整个优雅排空期间保持 guard 存活，
+        // 确保只有在被取消时才会中断正在执行的处理器。
         let _abort = self.abort_handlers.drop_guard();
         let serve = axum::serve(self.listener, router);
         let result = if let Some(signal) = self.shutdown {
-            // Axum also spawns its signal future. Tie that task to this
-            // listener even if the application signal never resolves.
+            // axum 同样会为停机信号单独 spawn 任务；即使应用层信号永远不触发，
+            // 也通过 oneshot 将该任务的生命周期绑定到当前监听服务上。
             let (_serving, dropped) = tokio::sync::oneshot::channel::<()>();
             serve
                 .with_graceful_shutdown(async move {
@@ -259,7 +250,7 @@ impl IntoFuture for WebhookServer {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            // Standalone builders can still change the path after binding.
+            // 独立构建模式下，调用方在绑定端口后仍可能继续修改路由路径。
             let path = self.options.route()?;
             self.serve(&path).await
         })

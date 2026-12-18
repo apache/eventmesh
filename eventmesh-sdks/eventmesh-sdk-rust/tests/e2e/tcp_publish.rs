@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: TCP producer operations through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 TCP 生产者操作。
 
 use eventmesh::{
     config::{Credentials, Endpoint, ReconnectPolicy, TcpConfig},
@@ -122,8 +122,8 @@ async fn tcp_broadcast_300() {
         .await
         .expect("open TCP producer without reconnect");
     let message = EventMeshMessage::new(topic, "broadcast").unwrap();
-    // Runtime sends an ACK for each broadcast. Pace the writes to give the
-    // driver time to read more ACKs than its 256-slot push queue could hold.
+    // Runtime 会给每条广播都回一个 ACK。稍微控制一下发送节奏，让驱动任务有时间
+    // 持续消费掉超过其 256 槽位推送队列容量的 ACK。
     for index in 1..=300 {
         producer
             .broadcast(message.clone())
@@ -131,7 +131,7 @@ async fn tcp_broadcast_300() {
             .unwrap_or_else(|error| panic!("broadcast #{index} failed: {error}"));
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
-    // A normal publish waits for its own ACK on the same connection.
+    // 普通 publish 会在同一条连接上等待属于自己的 ACK。
     producer
         .publish(message)
         .await

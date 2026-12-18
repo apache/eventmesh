@@ -25,19 +25,19 @@ use eventmesh::{
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // Docker resolves this callback through host.docker.internal; use a reachable host
-    // address when running EventMesh elsewhere.
+    // Docker 环境默认通过 host.docker.internal 访问宿主机回调；如果 EventMesh
+    // 部署在其他环境，请换成 Runtime 实际可达的主机地址。
     let endpoint = Endpoint::new("127.0.0.1", 10_105)?;
     let client = HttpClient::new(
         HttpConfig::new(endpoint)
-            // Credentials for the bundled Docker Compose runtime. Replace for your deployment.
+            // 这里使用的是自带 Docker Compose Runtime 的默认凭据，正式部署请替换。
             .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh")),
     )?;
     let consumer = client
         .consumer(
             "rust-sdk-http-managed",
             WebhookOptions::new("0.0.0.0:8080".parse().unwrap())
-                // Allow up to 4 MiB for the whole percent-encoded form.
+                // 整个 URL 百分号编码表单请求体的最大允许体积设为 4 MiB。
                 .with_max_body_bytes(4 * 1024 * 1024)
                 .with_advertise_url("http://host.docker.internal:8080/eventmesh/callback"),
             [Subscription::new("rust-sdk-http-events")],
@@ -51,6 +51,6 @@ async fn main() -> eventmesh::Result<()> {
         result = consumer.join() => result,
         signal = tokio::signal::ctrl_c() => signal.map_err(eventmesh::Error::from),
     };
-    // Unregister even if the callback server stopped before Ctrl-C.
+    // 即使回调服务在按下 Ctrl-C 前就提前退出了，也要执行反注册清理。
     combine_cleanup_results(result, consumer.close().await)
 }

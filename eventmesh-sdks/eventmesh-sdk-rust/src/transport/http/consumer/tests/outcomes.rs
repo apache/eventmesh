@@ -25,8 +25,8 @@ const URL: &str = "http://127.0.0.1:9090/callback";
 const SUCCESS: &str = r#"{"retCode":0}"#;
 type Request = (i32, HashMap<String, String>);
 
-// Consume the full POST before signalling the test. None simulates a
-// Runtime which receives the request but never sends a response.
+// 先读完整个 POST 请求再通知测试侧；None 用于模拟 Runtime 收到了请求
+// 却永远不回响应的场景。
 async fn peer<const N: usize>(
     replies: [Option<Response>; N],
 ) -> (Endpoint, mpsc::UnboundedReceiver<Request>) {
@@ -130,7 +130,7 @@ async fn http_heartbeats_follow_java_schedule_even_after_a_delayed_tick() {
             .is_err()
     );
 
-    // Delay the 30-second tick until t=40. The next one is still due at t=60.
+    // 把原本 30 秒触发的心跳延迟到 t=40，下一次触发点仍应保持在 t=60。
     let registration = handle.registration.batch.lock().await;
     advance_heartbeat(Duration::from_secs(20)).await;
     drop(registration);
@@ -169,7 +169,7 @@ async fn transient_heartbeat_errors_retry_until_a_permanent_failure() {
             .unwrap()
             .unwrap();
         assert_eq!(code, RequestCode::HEARTBEAT);
-        // The control lock is released after the heartbeat response.
+        // 心跳收到响应后，控制锁应已释放。
         drop(handle.registration.batch.lock().await);
     }
     assert!(matches!(
@@ -189,7 +189,7 @@ async fn heartbeat_body_timeout_preserves_http_failure_and_retry_policy() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node = Endpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         let handle = registration([node]);
-        // Keep the connection open after sending only part of the body.
+        // 只发了一部分响应体后就保持连接不断开。
         let (result, _connection) = tokio::join!(
             handle.registration.request(RequestCode::HEARTBEAT, &[]),
             async {
@@ -449,7 +449,7 @@ async fn explicit_rejection_allows_a_retry_on_the_same_node() {
 
 #[tokio::test]
 async fn unsent_requests_do_not_leave_a_batch_to_clean_up() {
-    // Hold a bound, non-listening socket so a connection cannot be established.
+    // 占用一个已绑定但未 listen 的端口，确保客户端必然建连失败。
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let node = Endpoint::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
@@ -503,8 +503,7 @@ async fn mismatched_response_code_cannot_confirm_a_publish_or_reject_a_subscript
         })
     ));
 
-    // A validation rejection for another command says nothing about
-    // whether this registration took effect. Keep it for cleanup.
+    // 另一条命令的校验失败无法证明本次注册没有生效，必须保留记录以便后续清理。
     let handle = client.webhook_registration("group", URL).unwrap();
     assert!(matches!(
         handle.subscribe_all([Subscription::new("orders")]).await,

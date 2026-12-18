@@ -15,33 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! HTTP transport for EventMesh.
+//! EventMesh 的 HTTP 传输层实现。
 //!
-//! Provides an HTTP-based [`HttpProducer`] and
-//! [`WebhookRegistration`] for webhook subscription, plus a built-in
-//! [`WebhookServer`] for receiving pushed messages from the EventMesh runtime.
+//! 提供基于 HTTP 的生产者 [`HttpProducer`]、用于注册 Webhook 订阅的
+//! [`WebhookRegistration`]，以及内置的 [`WebhookServer`]，用于接收来自
+//! EventMesh Runtime 推送的消息。
 //!
-//! # Wire format
+//! # 线格式（Wire format）
 //!
-//! All requests use `application/x-www-form-urlencoded` bodies with JSON
-//! payloads inside the `content` field, mirroring the Java SDK. The runtime
-//! pushes messages to the consumer's registered webhook URL in the same
-//! format, expecting a JSON reply `{"retCode": <int>}`.
+//! 所有请求体均采用 `application/x-www-form-urlencoded` 编码，业务 JSON 负载放在
+//! `content` 字段中，与 Java SDK 保持一致。Runtime 向消费者注册的 Webhook URL 推送
+//! 消息时也使用相同格式，并期望收到 `{"retCode": <int>}` 格式的 JSON 响应。
 //!
-//! # Receiving pushed messages
+//! # 接收推送消息
 //!
-//! The protocol-level HTTP consumer registers a webhook URL with the runtime
-//! and sends heartbeats. The public façade normally combines it with a bound,
-//! background axum server; applications that own their endpoint can use the
-//! registration API and these lower-level codec helpers.
+//! 协议层的 HTTP 消费者负责向 Runtime 注册 Webhook URL 并维持心跳。对外暴露的高层封装
+//! 通常会将其与一个已绑定端口的后台 axum 服务组合使用；如果应用希望自行托管回调端点，
+//! 也可以直接使用注册 API 和底层的编解码工具：
 //!
-//! 1. **Built-in server** — [`WebhookServer`] can bind before its URL is
-//!    registered, eliminating the callback startup race.
-//! 2. **Your own endpoint** — host any HTTP server (axum, actix, plain hyper,
-//!    …) and decode pushes with the framework-agnostic
-//!    [`codec`](crate::transport::http::codec) helpers
-//!    ([`codec::parse_push_body`], [`codec::PushMessageRequestBody::to_message`],
-//!    [`codec::WebhookReply`]). See the `http_consumer_custom` example.
+//! 1. **内置服务端** — [`WebhookServer`] 支持在注册 URL 之前先完成端口绑定，从而避免
+//!    回调尚未就绪就收到推送的启动竞态问题。
+//! 2. **自建端点** — 可以使用任意 HTTP 框架（axum、actix、原生 hyper 等）托管服务，
+//!    并借助框架无关的 [`codec`](crate::transport::http::codec) 工具
+//!    （[`codec::parse_push_body`]、[`codec::PushMessageRequestBody::to_message`]、
+//!    [`codec::WebhookReply`]）完成解码与应答。完整示例见 `http_consumer_custom`。
 
 pub mod client;
 pub mod codec;

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! TCP producer.
+//! TCP Producer 实现。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,22 +34,19 @@ use crate::transport::tcp::frame::{Command, UserAgent};
 use crate::transport::tcp::message;
 use crate::NotificationHandler;
 
-/// TCP-based producer.
+/// 基于 TCP 协议的 Producer。
 ///
-/// Created via [`crate::tcp::TcpClient::producer`], which opens a TCP connection, performs
-/// the HELLO handshake (role = pub), and starts the background heartbeat.
+/// 通过 [`crate::tcp::TcpClient::producer`] 创建：内部会建立 TCP 连接、完成 `HELLO` 握手
+/// （角色为 `pub`）并启动后台心跳任务。
 ///
-/// Publishing, broadcasting, and sending a request check both the optional
-/// [`TcpConfig::with_max_event_size`] content limit and the 4 MiB frame limit
-/// before queueing. Exceeding either returns [`Error::InvalidArgument`]
-/// without interrupting other requests or closing the socket.
-/// Native messages omit blank sequence numbers and unique IDs from the
-/// wire header and body.
+/// 发布、广播和 Request/Reply 在消息入队前都会同时检查可选的
+/// [`TcpConfig::with_max_event_size`] 内容上限以及 4 MiB 的单帧上限；超出任意限制都会直接返回
+/// [`Error::InvalidArgument`]，不会影响其他在途请求，也不会关闭 socket。
+/// 原生消息中空白的业务序列号和唯一 ID 会从线协议 header 和 body 中省去。
 ///
-/// A producer handler receives unmatched responses as notifications. A
-/// successful notification sends an ACK without sending another reply.
-/// The handler may continue across reconnects. Shutdown or a terminal
-/// connection failure cancels an in-flight handler without an ACK.
+/// 若为 Producer 配置了通知 handler，未匹配任何挂起请求的响应会被当作通知交给它处理；
+/// 处理成功后只回发 ACK，不再额外回复消息。该 handler 会在断线重连后继续工作，
+/// 但一旦显式 shutdown 或遇到终态连接故障，正在执行的 handler 会被取消且不发 ACK。
 #[must_use = "dropping the producer closes its TCP connection"]
 pub struct TcpProducer {
     conn: Arc<TcpConnection>,
@@ -58,10 +55,9 @@ pub struct TcpProducer {
 }
 
 impl TcpProducer {
-    /// Connect to the EventMesh TCP endpoint and perform the HELLO handshake.
+    /// 连接 EventMesh TCP 端点并完成 `HELLO` 握手。
     ///
-    /// The reconnect policy from the config controls automatic reconnection
-    /// after I/O failures (enabled by default).
+    /// 配置中的重连策略控制发生 I/O 失败后是否自动重连（默认开启）。
     pub(crate) async fn connect(
         config: TcpConfig,
         group: impl Into<String>,
@@ -81,27 +77,21 @@ impl TcpProducer {
         })
     }
 
-    /// Publish one message and wait for the server acknowledgement.
+    /// 发布一条消息并等待服务端 ACK。
     ///
-    /// [`TcpConfig::with_serialized_publish`] can limit this producer to one
-    /// outstanding publish. Waiting for a turn counts against the request
-    /// timeout. For both success and failure ACKs, the SDK checks the
-    /// echoed event ID against the native frame sequence or the CloudEvent's
-    /// ID. It also checks a CloudEvent's source when present. ACKs without
-    /// these fields rely on the frame sequence alone. Mismatched or duplicate
-    /// identity fields return [`Error::Protocol`]. In either case, or on a
-    /// timeout after sending, the outcome is uncertain. The SDK never retries automatically.
+    /// 可通过 [`TcpConfig::with_serialized_publish`] 将当前 Producer 限制为同时只允许一条在途发布，
+    /// 排队等待发送机会的时间会计入请求超时预算。无论服务端返回成功还是失败 ACK，SDK 都会校验
+    /// 回显的事件 ID 是否与原生帧序列号（或 CloudEvent 的 `id`）一致；若存在 CloudEvent `source`
+    /// 也会一并核对。未回显这些字段的 ACK 则仅依据帧序列号匹配。如果身份字段不匹配或重复，会返回
+    /// [`Error::Protocol`]；这种情况或发出后超时都会使投递结果处于不确定状态，SDK 绝不会自动重试。
     ///
-    /// To match the Java TCP examples, set `msgtype` to `persistent` as a
-    /// native property or CloudEvent extension. A forwarded CloudEvent keeps
-    /// this extension. A forwarded native message requires an explicit value.
+    /// 若希望与 Java TCP 示例行为保持一致，请将 `msgtype` 设为 `persistent`（原生属性或
+    /// CloudEvent 扩展均可）。转发 CloudEvent 时会自动保留该扩展，转发原生消息则需显式设置。
     ///
-    /// CloudEvents require a valid URI reference as the source, a nonblank
-    /// subject, JSON data and `datacontenttype = application/cloudevents+json`.
-    /// Text and byte payloads must contain a complete JSON document. Use
-    /// `serde_json::json!("created")` for a JSON string value. Integer
-    /// extensions must fit in `i32`. Use decimal strings for wider values.
-    /// Invalid payloads and out-of-range integers return [`Error::InvalidMessage`].
+    /// CloudEvents 必须提供合法的 URI 引用作为 `source`、非空白的 `subject`、合法 JSON 负载，
+    /// 以及 `datacontenttype = application/cloudevents+json`。文本和字节负载都必须是完整的
+    /// JSON 文档（例如 JSON 字符串值可使用 `serde_json::json!("created")`）。整数扩展必须能放进
+    /// `i32`，更大的整数请使用十进制字符串。非法负载或超范围整数会返回 [`Error::InvalidMessage`]。
     pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
         let message = message.into();
         let expected = message::PublishIdentity::from(&message);
@@ -118,11 +108,10 @@ impl TcpProducer {
         )
     }
 
-    /// Broadcast a message, waiting for its local socket write without a server ACK.
+    /// 广播一条消息，只等待其刷入本地 socket，不等待服务端 ACK。
     ///
-    /// Queueing and writing share the TCP control timeout. A write failure or
-    /// timeout does not establish whether the server received the message.
-    /// CloudEvents have the same requirements as [`Self::publish`].
+    /// 排队和写入共享 TCP 控制超时预算；写失败或超时无法确定服务端是否已经收到该消息。
+    /// CloudEvents 的格式要求与 [`Self::publish`] 相同。
     pub async fn broadcast(&self, message: impl Into<Message>) -> Result<()> {
         let package = message::encode_outbound(
             message.into(),
@@ -132,41 +121,34 @@ impl TcpProducer {
         self.conn.send_and_flush(package).await
     }
 
-    /// Send a message and await its reply using the configured request timeout.
+    /// 发送一条 Request/Reply 消息，并按配置的默认请求超时等待回复。
     ///
-    /// The SDK waits locally for up to 20 seconds by default. Runtime 1.12.0
-    /// uses the message's `ttl` in milliseconds for the broker request and
-    /// defaults to 3 seconds when it is absent. Set this independently with
-    /// [`crate::EventMeshMessage::with_ttl_millis`] or a CloudEvent `ttl` extension.
+    /// SDK 本地默认最多等待 20 秒；而 Runtime 1.12.0 会使用消息里的 `ttl`（毫秒）控制 broker
+    /// 请求超时，未设置时默认 3 秒。可通过 [`crate::EventMeshMessage::with_ttl_millis`] 或
+    /// CloudEvent 的 `ttl` 扩展单独配置。
     ///
-    /// The returned variant follows the reply's wire protocol, independently
-    /// of the request variant. CloudEvents have the same requirements as
-    /// [`Self::publish`] with one exception. An integer `ttl` can use the
-    /// full `i64` range because the SDK encodes it as a decimal string for
-    /// Java Runtime requests. A boolean or a string that cannot be parsed
-    /// as an `i64` millisecond count returns [`Error::InvalidMessage`].
+    /// 返回的 [`Message`] 变体取决于回复实际使用的线协议，与请求变体无关。CloudEvents 的要求与
+    /// [`Self::publish`] 一致，但有一处例外：整数类型的 `ttl` 可以使用完整的 `i64` 范围
+    /// （SDK 会将其转为十进制字符串再发给 Java Runtime）；布尔值或无法解析为 `i64` 毫秒数的字符串
+    /// 会返回 [`Error::InvalidMessage`]。
     ///
-    /// The driver attempts to acknowledge a matched response before handing
-    /// it to the caller. An ACK write failure closes that socket. The caller
-    /// can still receive the response within its original deadline.
+    /// driver 会在把匹配到的响应交给调用方之前先尝试回发 ACK。如果写 ACK 失败，对应 socket
+    /// 会关闭，但只要仍在原超时截止时间内，调用方依然能拿到这条已经收到的响应。
     ///
-    /// A reply with an absent or unknown `protocoltype` returns [`Error::Protocol`].
-    /// Receiving a CloudEvent without `cloud_events` returns [`Error::Unsupported`].
-    /// [`Error::Codec`] retains the original JSON error. An unexpected body or
-    /// invalid native field returns [`Error::InvalidMessage`].
+    /// 回复缺失或包含未知 `protocoltype` 返回 [`Error::Protocol`]；未开启 `cloud_events` feature
+    /// 却收到 CloudEvent 返回 [`Error::Unsupported`]；JSON 解析失败保留原始错误于 [`Error::Codec`]；
+    /// 非预期的帧体类型或非法原生字段返回 [`Error::InvalidMessage`]。
     pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {
         self.request_reply_with_timeout(message, self.request_timeout)
             .await
     }
 
-    /// Send a message and await its reply within a per-operation timeout.
+    /// 发送一条 Request/Reply 消息，并在单次调用指定的 `timeout` 内等待回复。
     ///
-    /// This overrides only the local wait. The broker request still uses
-    /// the message TTL as described in [`Self::request_reply`].
+    /// 该参数只覆盖本地等待时间，broker 侧的请求超时仍由消息 `ttl` 决定（详见 [`Self::request_reply`]）。
     ///
-    /// The reply preserves its wire dialect and payload without converting
-    /// between native messages and CloudEvents. A zero timeout is rejected.
-    /// CloudEvent requirements are the same as for [`Self::request_reply`].
+    /// 返回结果会原样保留回复的协议方言和负载，不会在原生消息与 CloudEvents 之间自动转换。
+    /// 不允许传入零超时；CloudEvents 的要求与 [`Self::request_reply`] 相同。
     pub async fn request_reply_with_timeout(
         &self,
         message: impl Into<Message>,
@@ -186,32 +168,28 @@ impl TcpProducer {
         message::decode_message(&response)
     }
 
-    /// Signal the connection to stop and cancel any in-flight push handler.
-    /// Await [`Self::join`] to finish shutdown and observe terminal errors,
-    /// including a completed handler's failure when reconnect is disabled.
-    /// An idle socket gets up to 100 ms or the control timeout, whichever
-    /// is shorter, to flush GOODBYE. Shutdown does not wait for a response.
+    /// 通知连接停止，并取消正在执行的推送通知 handler。
+    /// 如需等待清理完成并获取终态错误（包括禁用重连时已完成 handler 产生的失败），请再 `await`
+    /// [`Self::join`]。空闲 socket 会获得最多 `100 ms` 或控制超时（取较小值）来刷出 `GOODBYE`，
+    /// 不会等待服务端响应。
     pub fn shutdown(&self) {
         self.conn.shutdown();
     }
 
-    /// Wait for the connection and optional push handler to stop.
+    /// 等待底层连接及可选的推送通知 handler 彻底停止。
     ///
-    /// Only the first completed `join()` receives the terminal result. Other
-    /// concurrent or later calls return `Ok(())` even if the producer failed.
-    /// Cancelling this wait preserves any pending failures for the next `join()`.
+    /// 只有首个完成的 `join()` 会收到终态结果，其余并发或后续调用即便 Producer 已失败也都会返回
+    /// `Ok(())`。取消本次 `join()` 等待不会丢失待上报的错误，留给下一次 `join()` 返回。
     ///
-    /// A server redirect ends the session and reports the target in [`Error::TcpRedirect`].
-    /// If reconnect attempts fail during connection or HELLO, [`Error::TcpReconnect`]
-    /// preserves the last error unless a delivery or heartbeat failure takes precedence.
-    /// If an established socket fails with no retries left, this returns the original
-    /// I/O, frame decoding or write timeout error under the same precedence rule.
-    /// If a pushed response cannot be decoded and reconnect is disabled or
-    /// exhausted, this returns the original decoding error. Application
-    /// failures wrapped with [`Error::handler`] also retain their source.
-    /// A rejected heartbeat or two consecutive missing heartbeat responses
-    /// trigger recovery. If recovery is disabled or exhausted, this returns
-    /// [`Error::Server`] or [`Error::Timeout`] respectively.
+    /// 终态错误归类：
+    /// - 服务端重定向会结束会话，并在 [`Error::TcpRedirect`] 中返回目标地址。
+    /// - 重连在建连或 `HELLO` 阶段耗尽重试时，返回 [`Error::TcpReconnect`] 并保留最后一次错误
+    ///   （除非已有优先级更高的投递或心跳失败）。
+    /// - 已建立的 socket 在没有剩余重试次数时失败，按相同优先级返回原始 I/O、帧解码或写超时错误。
+    /// - 若禁用重连或重试耗尽，推送响应解码失败会返回原始解码错误，通过 [`Error::handler`]
+    ///   包装的应用错误也会保留原始 source。
+    /// - 心跳被拒绝或连续两次心跳无响应会触发重连；若重连被禁用或耗尽，则分别返回
+    ///   [`Error::Server`] 或 [`Error::Timeout`]。
     pub async fn join(&self) -> Result<()> {
         match &self.responses {
             Some(driver) => self.conn.join_driver(&mut *driver.lock().await).await,

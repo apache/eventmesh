@@ -197,7 +197,7 @@ fn forwarding_rebuilds_transport_metadata_without_changing_the_received_message(
             .unwrap()
             .into_iter()
             .collect();
-    // Java's resolver applies extFields after the request's own metadata.
+    // Java 侧的解析器会在请求自身的元数据之后再合并 extFields。
     let extensions: HashMap<String, String> =
         serde_json::from_str(&http_fields["extFields"]).unwrap();
     http_attributes.extend(extensions);

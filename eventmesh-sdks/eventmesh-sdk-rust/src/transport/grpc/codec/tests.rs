@@ -76,8 +76,8 @@ fn cloud_event_publish_reuses_binary_payload_allocation() {
 
 #[test]
 fn native_text_preserves_the_rust_1_9_grpc_wire_contract() {
-    // Rust 1.9.0 at da665d1d3 used string attributes for both IDs, TTL
-    // and subject. Its consumer required both IDs before dispatch.
+    // Rust SDK 1.9.0（commit da665d1d3）对两个 ID、TTL 和 subject 都使用
+    // 字符串属性，且其消费者在分发消息前要求两个 ID 必须同时存在。
     let fields = [
         ("protocoltype", "eventmeshmessage"),
         ("protocoldesc", "grpc-cloud-event"),
@@ -176,7 +176,7 @@ fn unary_status_requires_a_marked_delivery_to_be_a_business_extension() {
     )
     .unwrap();
     event.attributes.insert("statuscode".into(), attr_str("22"));
-    // Runtime failures can echo the entire request, including its IDs.
+    // Runtime 报错时可能会把整个请求（包括其中的 ID）原样回显回来。
     assert!(matches!(
         decode_request_reply(event.clone()),
         Err(Error::Server { code: 22, .. })
@@ -384,8 +384,8 @@ fn decodes_java_compatible_whitespace_content_and_unbounded_ttl() {
     let cfg = cfg();
     let msg = EventMeshMessage::new("test-topic", " \t").unwrap();
     let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
-    // A Java peer can send TTL values that Rust must preserve on receive
-    // even though they are rejected for a new outbound operation.
+    // Java 对端发来的某些 TTL 值虽会在 Rust 侧新建出站请求时被拒绝，
+    // 但接收解码时仍必须原样保留。
     wire.attributes
         .insert(ProtocolKey::TTL.into(), attr_str("2147483648"));
     let decoded = to_event_mesh_message(wire).unwrap();
@@ -415,7 +415,7 @@ fn builds_subscription_event_with_url() {
         ce.attributes.get("consumergroup").map(attr_as_str).unwrap(),
         "cg"
     );
-    // The topic list is carried as JSON in text_data.
+    // Topic 列表以 JSON 形式放在 text_data 中传递。
     assert!(get_text_data(ce.data).unwrap().contains("\"topic\":\"t\""));
 }
 
@@ -579,10 +579,10 @@ fn cloudevent_roundtrip_preserves_fields() {
     let cfg = cfg();
     let pb = from_cloudevent(original, &cfg, PRODUCER_GROUP).unwrap();
 
-    // id is preserved, not replaced with a random UUID.
+    // 保留原有的 id，而不是替换为随机 UUID。
     assert_eq!(pb.id, "my-ce-id");
 
-    // time is preserved as CeTimestamp.
+    // 保留 time，编码为 CeTimestamp。
     match pb
         .attributes
         .get(ProtocolKey::TIME)
@@ -592,7 +592,7 @@ fn cloudevent_roundtrip_preserves_fields() {
         other => panic!("expected CeTimestamp for time, got {other:?}"),
     }
 
-    // dataschema is preserved as CeUri.
+    // 保留 dataschema，编码为 CeUri。
     match pb
         .attributes
         .get(ProtocolKey::DATA_SCHEMA)
@@ -602,7 +602,7 @@ fn cloudevent_roundtrip_preserves_fields() {
         other => panic!("expected CeUri for dataschema, got {other:?}"),
     }
 
-    // Typed extensions preserve their wire types.
+    // 带类型的扩展属性在协议传输格式中保持原有类型。
     match pb.attributes.get("boolext").and_then(|v| v.attr.as_ref()) {
         Some(PbAttr::CeBoolean(true)) => {}
         other => panic!("expected CeBoolean(true) for boolext, got {other:?}"),
@@ -612,7 +612,7 @@ fn cloudevent_roundtrip_preserves_fields() {
         other => panic!("expected CeInteger(42) for intext, got {other:?}"),
     }
 
-    // Round-trip back to a native CE.
+    // 反向解码回原生 CloudEvent，验证往返一致。
     let back = to_cloudevent(pb, false).unwrap();
     assert_eq!(back.id(), "my-ce-id");
     assert_eq!(back.ty(), "com.example.event");
@@ -655,7 +655,7 @@ fn cloud_event_payload_uses_the_runtime_content_type_field() {
             PbData::BinaryData(b"hello".to_vec()),
         ),
         (
-            // Java ProtoSupport treats this parameterized type as binary.
+            // Java 的 ProtoSupport 会把这种带参数的 MIME 类型按二进制处理。
             "application/json; charset=utf-8",
             Data::Json(serde_json::json!({"value": 1})),
             PbData::BinaryData(json.to_vec()),
@@ -745,8 +745,8 @@ fn received_cloud_event_has_one_subject_when_rerouted_as_json() {
     assert_eq!(received.extension("subject"), None);
     received.set_subject(Some("forwarded-topic"));
 
-    // HTTP and TCP use CloudEvents JSON. A stale subject extension used to
-    // serialize after the standard attribute and overwrite the new route.
+    // HTTP 和 TCP 使用 CloudEvents JSON；过去残留的 subject 扩展属性会
+    // 排在标准属性之后序列化，从而把新的路由覆盖掉。
     let json = serde_json::to_string(&received).unwrap();
     assert_eq!(json.matches("\"subject\":").count(), 1);
     let forwarded: cloudevents::Event = serde_json::from_str(&json).unwrap();

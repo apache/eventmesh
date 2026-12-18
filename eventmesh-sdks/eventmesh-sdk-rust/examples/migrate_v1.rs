@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Read JSON persisted with eventmesh 1.9.0. Run with `cargo run --example migrate_v1`.
-//! The application owns the storage schema and decides which properties to republish.
+//! 读取并迁移通过 eventmesh 1.9.0 持久化的 JSON 数据，可执行 `cargo run --example migrate_v1` 运行。
+//! 存储结构由业务方自行定义，并由业务方决定哪些属性需要随消息重新发布。
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -37,13 +37,13 @@ struct StoredV1 {
 
 struct Migrated {
     message: EventMeshMessage,
-    // Keep the original creation time in the application for auditing.
+    // 在业务侧保留原始创建时间，方便后续审计追踪。
     original_create_time_ms: u64,
     delivery_metadata: HashMap<String, String>,
 }
 
-// The 1.9 gRPC decoder also copied attributes into prop. Never guess which
-// value to use if a stored field and its wire representation disagree.
+// 1.9 版本的 gRPC 解码器还会把标准字段拷贝一份放进 prop。如果持久化的字段值和
+// 协议层属性的值不一致，绝不能擅自猜一个，直接报错交给人工处理。
 fn merge(
     mut field: Option<String>,
     prop: &mut HashMap<String, String>,
@@ -69,7 +69,7 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         mut prop,
         create_time,
     } = serde_json::from_str(json)?;
-    // A flattened CloudEvent needs its original envelope to be replayed.
+    // 被拍平存储的 CloudEvent 需要原始信封信息才能重放，不能直接当原生消息处理。
     if prop
         .get("protocoltype")
         .is_some_and(|value| value != "eventmeshmessage")
@@ -92,26 +92,26 @@ fn migrate(json: &str) -> Result<Migrated, Box<dyn Error>> {
         message = message.with_ttl_millis(millis);
     }
     if let Some(media_type) = prop.remove("datacontenttype") {
-        // 1.9 wrapped the content in Any.value. Even if those bytes also
-        // parse as a complete Any, decoding them would change the payload.
+        // 1.9 版本直接把原始内容塞进了 Any.value。即便这些字节碰巧也能按完整的
+        // Any 结构解出来，盲目解码也会把原始负载给改坏。
         if media_type == "application/protobuf" {
             return Err("legacy Any.value needs an explicit protobuf conversion".into());
         }
         message = message.with_data_content_type(media_type);
     }
 
-    // This application's import policy keeps only known business properties.
-    // The SDK passes plugin fields through, so review unknowns before replay.
-    // RocketMQ can interpret delay, tran99msg and wait as broker settings.
+    // 这里演示的导入策略是白名单制：只保留已知的业务属性。
+    // SDK 会原样透传插件字段，因此重放前务必先排查未知属性。
+    // 比如 RocketMQ 可能会把 delay、tran99msg 和 wait 当成 Broker 控制参数来解析。
     let mut delivery_metadata = HashMap::new();
     for (key, value) in prop {
         let target = match key.as_str() {
             "order_id" | "orderid" => "orderid",
             "region" => "region",
-            // A stored 1.9 gRPC delivery can include the sender's credentials.
+            // 1.9 版本落盘的 gRPC 投递记录里可能夹带发送方的认证凭据，迁移时直接丢弃。
             "username" | "passwd" | "token" => continue,
-            // Keep the original delivery for auditing only. These are the
-            // fields seen on a normal Runtime 1.12 + RocketMQ delivery.
+            // 以下字段仅留作原始投递审计，不随消息重发。这些都是
+            // Runtime 1.12 + RocketMQ 正常投递中常见的系统元数据字段。
             "cluster"
             | "protocoldesc"
             | "protocoltype"
@@ -174,17 +174,17 @@ fn main() {
         r#"{"topic":"orders","content":"x","prop":{"delay":"2"},"createTime":8}"#,
         r#"{"topic":"orders","content":"x","prop":{"tran99msg":"true"},"createTime":9}"#,
         r#"{"topic":"orders","content":"x","prop":{"wait":"500"},"createTime":10}"#,
-        // These bytes parse as an Any with value "A". In 1.9 all three bytes
-        // were the value, so successful decoding would silently change the data.
+        // 这三个字节刚好能解码成一个值为 "A" 的 Any，但在 1.9 里这三个字节本身就是
+        // 原始值；如果直接解码成功，数据就会在不知不觉中被篡改。
         r#"{"topic":"orders","content":"\u0012\u0001A","prop":{"datacontenttype":"application/protobuf"},"createTime":11}"#,
         r#"{"topic":"orders","content":"hello","prop":{"datacontenttype":"application/protobuf"},"createTime":12}"#,
-        // The 1.9 listener also saved CloudEvents as EventMeshMessage.
+        // 1.9 的监听器也会把 CloudEvents 按 EventMeshMessage 的格式存下来。
         r#"{
           "topic":"orders", "content":"created", "createTime":13,
           "prop":{"protocoltype":"cloudevents", "protocoldesc":"grpc-cloud-event",
                   "subject":"orders", "datacontenttype":"text/plain", "uniqueid":"u1", "seqnum":"s1"}
         }"#,
-        // This application's own unmarked records are native messages.
+        // 未标记协议类型的记录属于业务方自己的原生消息。
         r#"{"topic":"orders","content":"shipped","prop":{},"createTime":14}"#,
     ];
     let mut migrated = Vec::new();
@@ -192,7 +192,7 @@ fn main() {
     for (index, record) in records.iter().enumerate() {
         match migrate(record) {
             Ok(row) => migrated.push(row),
-            // Refer back to the protected source instead of copying credentials.
+            // 仅记录隔离索引和原因，必要时回查受保护的原始数据源，避免复制敏感凭据。
             Err(reason) => quarantine.push((index, reason)),
         }
     }

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Registration and heartbeat lifecycle for one HTTP consumer role.
+//! 单个 HTTP 消费者角色的订阅注册与心跳生命周期管理。
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -47,11 +47,11 @@ struct Registration {
     client: HttpClient,
     group: String,
     url: String,
-    // The first SUBSCRIBE pins the node even if its response is lost.
-    // Removing a batch never resets the endpoint.
+    // 首次 SUBSCRIBE 就会把目标节点钉死，即使这次响应丢失也不例外；
+    // 退订一整批订阅也不会重置已绑定的节点。
     endpoint: OnceLock<reqwest::Url>,
-    // Hold through each POST and local commit, including heartbeats. A late
-    // heartbeat can otherwise recreate a client after a successful removal.
+    // 在每次控制面 POST 及本地状态提交期间（含心跳）持续持有锁。
+    // 否则迟到的心跳可能会在成功退订之后又把客户端重新注册回去。
     batch: Mutex<Option<Batch>>,
 }
 
@@ -63,9 +63,9 @@ struct Batch {
 #[derive(PartialEq, Eq)]
 enum BatchState {
     Confirmed,
-    // A lost registration can be replayed after a definitive rejection.
+    // 收到明确拒绝后，可对已丢失的注册重新发起订阅。
     NeedsResubscribe,
-    // A mutation is in flight or its outcome is unknown. Only cleanup is safe.
+    // 变更请求正在进行中或结果未明，此时只能执行清理操作。
     Unconfirmed,
 }
 
@@ -98,9 +98,8 @@ impl Registration {
         codec::parse_response(&text)
             .and_then(|response| response.ensure_success("HTTP control operation failed"))
             .map_err(|error| match error {
-                // These rejections precede mutation. SubscribeProcessor can
-                // return 19 after updating a batch and UnSubscribeProcessor
-                // can return 20 after removing it.
+                // 以下错误码均在状态变更前拒绝请求；而 SubscribeProcessor 在更新订阅后
+                // 仍可能返回 19，UnSubscribeProcessor 在移除订阅后也可能返回 20。
                 Error::Server {
                     code:
                         HttpRetCode::OVERLOAD
@@ -116,18 +115,17 @@ impl Registration {
     }
 }
 
-/// One HTTP callback URL, consumer group and Runtime node.
+/// 绑定单个 HTTP 回调 URL、消费者组和 Runtime 节点的注册句柄。
 ///
-/// The first heartbeat tick is 30 seconds after creation, then every 30 seconds.
-/// Only a confirmed subscription receives heartbeats. Use separate handles for
-/// independent callbacks. When sharing a group, configure distinct Runtime
-/// nodes and identical topic and delivery mode sets across all participants.
+/// 首次心跳在创建 30 秒后触发，之后每隔 30 秒发送一次，且仅对已确认的订阅发送心跳。
+/// 相互独立的回调端点应使用各自的注册句柄。如果多个实例共享同一个消费者组，请为各参与者
+/// 配置不同的 Runtime 节点，并确保它们的 Topic 与投递模式集合完全一致。
 #[must_use = "dropping the registration stops heartbeats without unregistering"]
 pub struct WebhookRegistration {
     registration: Arc<Registration>,
     shutdown: CancellationToken,
     heartbeat_handle: Mutex<BackgroundTask<Result<()>>>,
-    // Managed callbacks check topics without locking the registration during a POST.
+    // 托管回调服务通过 watch 通道检查已订阅 Topic，避免在控制面 POST 期间阻塞加锁。
     #[cfg(feature = "http-server")]
     pub(crate) callback_topics: Option<tokio::sync::watch::Sender<Topics>>,
 }
@@ -148,7 +146,7 @@ impl WebhookRegistration {
             endpoint: OnceLock::new(),
             batch: Mutex::new(None),
         });
-        // Graceful close stops heartbeats before it stops serving callbacks.
+        // 优雅关闭时会先停掉心跳，再停止接收回调请求。
         let shutdown = lifecycle.child_token();
         let heartbeat = spawn_heartbeat(runtime, registration.clone(), shutdown.clone(), lifecycle);
         Ok(Self {
@@ -160,7 +158,7 @@ impl WebhookRegistration {
         })
     }
 
-    /// The callback URL fixed when the handle was created.
+    /// 创建该句柄时锁定的回调 URL。
     pub fn webhook_url(&self) -> &str {
         &self.registration.url
     }
@@ -186,17 +184,16 @@ impl WebhookRegistration {
         Ok(batch)
     }
 
-    /// Register the complete set of distinct asynchronous topics in one POST.
+    /// 在单次 POST 中注册完整且不重复的异步 Topic 集合。
     ///
-    /// The first valid call selects a Runtime node for this handle, including
-    /// retries and new batches after [`Self::unsubscribe_all`]. A second
-    /// subscription on the same node can stop delivery for the whole group.
-    /// Repeating a confirmed set in any order succeeds locally. Changing it
-    /// requires a successful [`Self::unsubscribe_all`] first.
+    /// 首次合法调用会为当前句柄锁定一个 Runtime 节点，后续重试以及在
+    /// [`Self::unsubscribe_all`] 之后的新批次也会继续使用该节点。若在同一节点上重复发起
+    /// 第二次订阅，可能导致整个消费者组停止投递。以任意顺序重复提交已确认的相同集合会在本地
+    /// 直接返回成功；如需变更订阅集合，必须先成功调用 [`Self::unsubscribe_all`]。
     ///
-    /// Cancellation, a timeout or a Runtime error such as code 19 may leave
-    /// the subscription in place. An uncertain batch suspends heartbeats and
-    /// blocks registration until [`Self::unsubscribe_all`] or [`Self::close`].
+    /// 调用取消、请求超时或 Runtime 返回如 19 这类错误时，订阅可能已经在服务端生效。
+    /// 处于未确认状态的批次会暂停心跳，并阻止再次注册，直到调用 [`Self::unsubscribe_all`]
+    /// 或 [`Self::close`]。
     pub async fn subscribe_all(
         &self,
         subscriptions: impl IntoIterator<Item = Subscription>,
@@ -233,16 +230,16 @@ impl WebhookRegistration {
         self.submit(&mut slot, Arc::new(topics), &items).await
     }
 
-    /// Restore the complete batch after a confirmed loss of registration,
-    /// for example after a Runtime restart. Heartbeats alone cannot restore it.
-    /// Replaying a healthy registration can stop delivery for the entire group.
+    /// 在确认注册已丢失（例如 Runtime 重启）后，重新提交完整的订阅批次。
+    /// 仅靠心跳无法恢复丢失的注册；但注意不要对正常生效中的注册盲目重放，否则可能导致
+    /// 整个消费者组停止投递。
     ///
-    /// A definitive rejection allows another attempt. An uncertain result
-    /// requires cleanup with [`Self::unsubscribe_all`] or [`Self::close`].
+    /// 若本次重放收到明确拒绝，可以继续重试；若结果未确认，则需调用
+    /// [`Self::unsubscribe_all`] 或 [`Self::close`] 完成清理。
     pub async fn resubscribe(&self) -> Result<()> {
         let mut slot = self.for_subscribe().await?;
         let batch = slot.as_mut().ok_or_else(not_registered)?;
-        // The caller confirmed the loss even if encoding the replay fails.
+        // 即使后续编码重放请求失败，调用方也已确认原注册丢失，因此先切换状态。
         batch.state = BatchState::NeedsResubscribe;
         let topics = batch.topics.clone();
         let items: Vec<_> = topics
@@ -260,10 +257,10 @@ impl WebhookRegistration {
     ) -> Result<()> {
         let registration = &self.registration;
         let body = codec::encode_subscribe(items, &registration.url, &registration.group)?;
-        // Only a replay has a prior batch to retain on definitive rejection.
+        // 只有重放流程在遇到明确拒绝时才需要保留原有批次。
         let replay = slot.is_some();
-        // Record intent before yielding. Runtime may deliver callbacks before
-        // the POST returns, even if the caller later cancels this future.
+        // 在让出执行权之前先记录订阅意图：即便调用方稍后取消该 Future，
+        // Runtime 也可能在 POST 返回之前就已经开始推送回调。
         #[cfg(feature = "http-server")]
         if let (false, Some(callback)) = (replay, &self.callback_topics) {
             callback.send_replace(topics.clone());
@@ -289,22 +286,20 @@ impl WebhookRegistration {
         }
     }
 
-    /// Signal the heartbeat task to stop without unregistering remotely.
+    /// 通知心跳任务停止，但不会向远端发起退订。
     pub fn shutdown(&self) {
         self.shutdown.cancel();
     }
 
-    /// Wait for the heartbeat task to stop and report task failure.
+    /// 等待心跳任务退出并上报任务中的错误。
     ///
-    /// Transient transport errors and overload are retried on the next tick.
-    /// A permanent rejection, such as an ACL failure, ends the task and returns
-    /// the underlying error. Call [`Self::close`] to unregister the tracked batch.
+    /// 瞬时传输异常和服务端过载会在下一个周期自动重试；遇到永久性拒绝（例如 ACL 鉴权失败）
+    /// 时，心跳任务会终止并返回底层错误。如需向远端退订当前批次，请调用 [`Self::close`]。
     ///
-    /// Only the first completed `join()`, including the one inside [`Self::close`],
-    /// receives the task result. Other concurrent or later `join()` calls return
-    /// `Ok(())` even if the heartbeat failed.
-    /// Cancelling this wait preserves task ownership and pending results. Call
-    /// `join()` again to finish waiting, or drop the registration to abort its task.
+    /// 只有第一个完成的 `join()`（包括 [`Self::close`] 内部发起的那次）会拿到任务结果；
+    /// 其他并发或后续的 `join()` 调用即便在心跳失败的情况下也会返回 `Ok(())`。
+    /// 取消本次等待不会丢失任务所有权和待取结果——再次调用 `join()` 即可继续等待，或者
+    /// 直接 drop 该注册句柄以中止后台任务。
     pub async fn join(&self) -> Result<()> {
         let mut task = self.heartbeat_handle.lock().await;
         task.wait().await;
@@ -317,25 +312,23 @@ impl WebhookRegistration {
         }
     }
 
-    /// Remove all topics on the original Runtime node. Removing a single
-    /// topic can drop a whole group, so a partial removal is never submitted.
+    /// 在原先绑定的 Runtime 节点上移除全部订阅 Topic。
+    /// 由于仅移除单个 Topic 可能导致整个消费者组被摘除，本 SDK 不会提交部分退订请求。
     ///
-    /// The handle stays open for a new batch. An uncertain result pauses
-    /// heartbeats. Retry removal or call [`Self::close`] to finish cleanup.
+    /// 退订成功后句柄仍保持打开，可继续注册新批次。若结果未确认，心跳将被暂停，
+    /// 请重试退订或调用 [`Self::close`] 完成清理。
     pub async fn unsubscribe_all(&self) -> Result<()> {
         let mut slot = self.active().await?;
         self.unregister(&mut slot).await
     }
 
-    /// Drain a submitted heartbeat, stop scheduling, unregister, and join.
+    /// 等待已发出的心跳结束、停止后续调度、向远端退订并等待心跳任务退出。
     ///
-    /// Cleanup includes an unconfirmed batch. Failed removals can be retried
-    /// with another `close()`. A delayed registration can still arrive after
-    /// a successful removal.
+    /// 清理范围包含未确认状态的批次；如果退订失败，可以再次调用 `close()` 重试。
+    /// 注意：即使退订成功，延迟到达的旧注册请求仍有可能在其后生效。
     ///
-    /// This calls [`Self::join`] and reports any heartbeat failure still pending.
-    /// Cancelling the wait leaves the task result available. After a completed
-    /// join, `close()` reports only the outcome of this cleanup attempt.
+    /// 本方法内部会调用 [`Self::join`] 并上报尚未消费的心跳错误。若等待被取消，任务结果
+    /// 仍会保留；而在某次 `join()` 已经完成后，再次调用 `close()` 只会返回本次清理的结果。
     pub async fn close(&self) -> Result<()> {
         let unregister_result = self.stop_and_unregister().await;
         let join_result = self.join().await;
@@ -415,12 +408,12 @@ fn spawn_heartbeat(
     shutdown: CancellationToken,
     lifecycle: CancellationToken,
 ) -> JoinHandle<Result<()>> {
-    // A fatal error or panic must wake a managed consumer waiting for
-    // axum to exit. Normal close keeps serving until unregister finishes.
+    // 心跳遇到致命错误或 panic 时必须唤醒正在等待 axum 退出的托管消费者；
+    // 而正常关闭流程会继续维持回调服务，直到退订完成。
     let stop_on_failure = lifecycle.drop_guard();
     let first = tokio::time::Instant::now() + DEFAULT_HEARTBEAT_INTERVAL;
     runtime.spawn(async move {
-        // Keep the Java SDK's fixed rate even when a previous POST was slow.
+        // 即使上一次 POST 耗时较长，也保持与 Java SDK 一致的固定周期节拍。
         let mut interval = tokio::time::interval_at(first, DEFAULT_HEARTBEAT_INTERVAL);
         loop {
             tokio::select! {

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: TCP synchronous request/reply through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 TCP 同步 Request/Reply。
 
 use eventmesh::{
     message::EventMeshMessage,
@@ -34,9 +34,8 @@ async fn tcp_request_reply_roundtrip() {
     require_runtime!();
     let topic = unique_topic("tcp-req-reply");
     ensure_topic(&topic).await;
-    // Exercise a group migration without another broker rebalance wait.
-    // An individual unsubscribe leaves the group's original delivery type
-    // in effect until the last async session leaves the topic.
+    // 顺带验证消费组切换投递模式，避免额外再等一轮 Broker Rebalance。
+    // 单个会话退订时，消费组原有的投递模式会一直保留，直到最后一个异步会话离开该 Topic。
     let group = consumer_group();
     let mut old_sessions = Vec::new();
     for count in 1..=2 {
@@ -74,8 +73,8 @@ async fn tcp_request_reply_roundtrip() {
     let_tcp_subscription_settle().await;
 
     let producer = tcp_producer().await;
-    // A migrated record can carry blank IDs. Sending them to RocketMQ as
-    // user properties would reject this request before it reaches the handler.
+    // 历史迁移过来的记录可能带着空白 ID。如果把它们当成用户属性原样发给 RocketMQ，
+    // 请求还没到处理函数就会被直接拒掉。
     let request = EventMeshMessage::new(&topic, "ping")
         .unwrap()
         .with_biz_seq_no(" ")

@@ -22,7 +22,7 @@ use super::*;
 fn container_permissions_apply_to_private_copies_only() {
     use std::os::unix::fs::PermissionsExt;
 
-    // Use a second temporary directory as the checkout fixture.
+    // 用第二个临时目录模拟代码检出目录中的配置夹具。
     let source = Project::prepare(&config_source()).unwrap();
     let original = source.dir.join("broker.conf");
     fs::set_permissions(&original, fs::Permissions::from_mode(0o600)).unwrap();
@@ -70,7 +70,7 @@ fn failed_start_and_failed_readiness_clean_up_only_their_own_project() {
                 } else {
                     assert!(args.ends_with(&["down", "--volumes"]));
                     calls.push("down");
-                    false // Even a failed down must not leak the temporary files.
+                    false // 即使 down 命令失败，也不能泄漏宿主机上的临时文件。
                 }
             },
             || {

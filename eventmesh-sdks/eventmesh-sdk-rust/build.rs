@@ -15,12 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Compiles the EventMesh gRPC service protos (client stubs only).
+//! 编译 EventMesh gRPC 服务的 Protobuf 定义（仅生成客户端 stub）。
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Only generate when the grpc feature is enabled at build time. The protos
-    // are always present, but we skip codegen to avoid pulling tonic/prost when
-    // the consumer only wants the HTTP/TCP transports (added in later phases).
+    // 仅在启用 grpc feature 时才生成代码。虽然 proto 文件一直都在仓库里，
+    // 但如果调用方只需要 HTTP 或 TCP 传输层，就跳过代码生成，避免额外引入 tonic/prost。
     if !cfg!(feature = "grpc") {
         return Ok(());
     }

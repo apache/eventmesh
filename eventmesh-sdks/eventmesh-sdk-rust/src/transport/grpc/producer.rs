@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! gRPC producer.
+//! gRPC 生产者实现。
 
 use std::time::Duration;
 
@@ -28,30 +28,29 @@ use crate::message::{Message, PublishReceipt};
 use crate::proto_gen::{PbCloudEvent, PbCloudEventBatch};
 use crate::transport::validation::validate_nonempty_publish;
 
-/// gRPC publishing capability over a shared channel.
+/// 复用共享通道的 gRPC 消息发布端。
 ///
-/// Enable `cloud_events` to publish CloudEvents 0.3 and 1.0. The gRPC
-/// representation preserves each event's declared version and schema.
-/// A missing or blank `seqnum` falls back to the HTTP `bizseqno`. Binary data
-/// without a declared media type stays untyped. Use decimal strings for
-/// extension integers outside the signed 32-bit range.
-/// Publishing, batch publishing and requests reject invalid JSON data with
-/// [`Error::InvalidMessage`] before making an RPC. When forwarding a Java
-/// reply with mislabeled text, set its content type to `text/plain` first.
+/// 开启 `cloud_events` feature 后可发布 CloudEvents 0.3 和 1.0 事件，gRPC 传输层会
+/// 完整保留事件声明的版本与 schema。
+/// `seqnum` 缺失或为空白时会回退读取 HTTP 侧的 `bizseqno`；未声明 media type 的二进制数据
+/// 会继续保持无类型状态；超出有符号 32 位整数范围的扩展值请改用十进制字符串。
+/// 单条发布、批量发布和 Request/Reply 在真正发 RPC 前都会校验 JSON 数据合法性，
+/// 非法 JSON 会直接返回 [`Error::InvalidMessage`]。如果需要转发来自 Java 侧、
+/// 把纯文本错标成 JSON 的回复，请先将它的 content type 改为 `text/plain`。
 pub struct GrpcProducer {
     channel: GrpcChannel,
     group: String,
 }
 
 impl GrpcProducer {
-    /// Create a publishing role for a nonblank producer group over `channel`.
+    /// 基于 `channel` 为指定非空白生产者组创建一个发布端实例。
     pub fn new(channel: GrpcChannel, group: impl Into<String>) -> Result<Self> {
         let group = group.into();
         validate_group("producer", &group)?;
         Ok(Self { channel, group })
     }
 
-    /// Publish one event and wait for the EventMesh acknowledgement.
+    /// 发布单条事件并等待 EventMesh 确认回执。
     pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
         let message = message.into();
         let kind = message.kind();
@@ -63,13 +62,12 @@ impl GrpcProducer {
         Ok(receipt)
     }
 
-    /// Publish a non-empty, homogeneous batch through gRPC's batch RPC.
+    /// 通过 gRPC 批量接口发布一批非空且协议类型一致的消息。
     ///
-    /// EventMesh and CloudEvents cannot be mixed in one batch because the
-    /// Runtime selects one protocol adaptor for the entire batch.
-    /// A receipt confirms that the Runtime accepted the batch. Individual
-    /// broker sends may still fail asynchronously. Use [`Self::publish`] for
-    /// a separate acknowledgement per event.
+    /// EventMesh 原生消息与 CloudEvents 不能混在同一批里，因为 Runtime 会为整批消息
+    /// 选择单一协议适配器。
+    /// 返回回执只确认 Runtime 已接收该批次，底层投递到 Broker 时单条消息仍可能异步失败。
+    /// 若每条消息都需要独立确认结果，请使用 [`Self::publish`]。
     pub async fn publish_batch(
         &self,
         messages: impl IntoIterator<Item = impl Into<Message>>,
@@ -98,26 +96,24 @@ impl GrpcProducer {
         PublishReceipt::from_response(codec::to_response(&response), "batch publish failed")
     }
 
-    /// Send an event and await its reply using the configured request timeout.
+    /// 发送请求事件，并按配置的默认请求超时时间等待回复。
     ///
-    /// The returned variant follows the reply's wire protocol, independently
-    /// of the request variant. Receiving a CloudEvent requires `cloud_events`.
-    /// In a marked business reply, `statuscode` and `responsemessage` are
-    /// business attributes. Java may label plain text replies as JSON. In
-    /// that case the SDK preserves the CloudEvent's label and text.
-    /// An explicit native or CloudEvent `ttl` must be an integer number of milliseconds
-    /// in `1..=i32::MAX`. It controls the Runtime's request separately from
-    /// the caller's deadline.
+    /// 返回的枚举变体由回复消息自身在协议上携带的格式决定，与请求变体相互独立；
+    /// 若回复是 CloudEvent，需要开启 `cloud_events` feature。
+    /// 在带回复标记的业务响应里，`statuscode` 和 `responsemessage` 会按普通业务属性保留。
+    /// Java 侧有时会把纯文本回复错标为 JSON，这种情况下 SDK 会原样保留 CloudEvent 的类型标注和文本。
+    /// 如果显式设置了原生或 CloudEvent 的 `ttl`，必须是 `1..=i32::MAX` 范围内的整数毫秒值；
+    /// 该字段控制 Runtime 侧的请求超时，与调用方传入的 deadline 相互独立。
     pub async fn request_reply(&self, message: impl Into<Message>) -> Result<Message> {
         self.request_reply_with_timeout(message, self.channel.config.request_timeout())
             .await
     }
 
-    /// Send an event and await its reply with a per-operation gRPC deadline.
+    /// 发送请求事件，并用单次操作指定的 gRPC deadline 等待回复。
     ///
-    /// The reply is decoded as in [`Self::request_reply`]. Expiry is reported
-    /// as [`Error::Timeout`](crate::Error::Timeout).
-    /// A zero or unencodable gRPC timeout returns [`Error::InvalidArgument`].
+    /// 回复解码规则与 [`Self::request_reply`] 一致，超时会返回
+    /// [`Error::Timeout`](crate::Error::Timeout)。
+    /// 传入 0 或超出 gRPC 可编码范围的超时时间会返回 [`Error::InvalidArgument`]。
     pub async fn request_reply_with_timeout(
         &self,
         message: impl Into<Message>,
@@ -149,8 +145,7 @@ impl GrpcProducer {
     }
 }
 
-// The Runtime parses a request's TTL as a Java int. Regular publishing
-// and replies do not have this limit.
+// Runtime 会把请求的 TTL 按 Java `int` 解析；普通发布和回复不受这个范围限制。
 fn validate_request_ttl(message: &Message) -> Result<()> {
     #[cfg(feature = "cloud_events")]
     use cloudevents::event::ExtensionValue;

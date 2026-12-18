@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Binary wire codec for the TCP transport.
+//! TCP 传输层的二进制线协议编解码器。
 //!
-//! Frame layout (identical to the Java `Codec`):
+//! 帧结构与 Java 侧的 `Codec` 完全一致：
 //!
 //! ```text
 //! ┌─────────────┬──────────┬───────────────┬───────────────┬─────────┬────────┐
@@ -27,9 +27,8 @@
 //! └─────────────┴──────────┴───────────────┴───────────────┴─────────┴────────┘
 //! ```
 //!
-//! - **Package length** = `13 + header_len + body_len` (does not include the
-//!   two 4-byte length fields themselves).
-//! - All multi-byte integers are big-endian.
+//! - **Package length** = `13 + header_len + body_len`（不包含这两个 4 字节长度字段本身）。
+//! - 所有多字节整数均采用大端序（big-endian）。
 
 use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
@@ -39,19 +38,19 @@ use crate::error::{Error, Result};
 
 use super::frame::{Command, Header, Package, PackageBody, RedirectInfo, Subscription, UserAgent};
 
-/// Magic flag prefix (9 bytes).
+/// 魔数前缀（9 字节）。
 const MAGIC_FLAG: &[u8] = b"EventMesh";
 
-/// Protocol version (4 bytes).
+/// 协议版本号（4 字节）。
 const VERSION: &[u8] = b"0000";
 
-/// Length of magic + version (9 + 4 = 13).
+/// 魔数 + 版本号的总长度（9 + 4 = 13）。
 const PREFIX_LEN: usize = MAGIC_FLAG.len() + VERSION.len();
 
-/// Maximum frame size: 4 MiB.
+/// 单帧最大长度：4 MiB。
 const FRAME_MAX_LENGTH: usize = 1024 * 1024 * 4;
 
-/// Tokio codec for encoding/decoding EventMesh TCP frames.
+/// 用于编解码 EventMesh TCP 帧的 Tokio codec。
 #[derive(Debug, Default)]
 pub struct TcpCodec;
 
@@ -61,8 +60,8 @@ impl TcpCodec {
     }
 }
 
-/// Only fully encoded frames may enter the socket queue for a caller's
-/// request or write. A local encoding failure cannot leave a partial frame.
+/// 只允许已经完整编码好的帧进入 socket 发送队列，
+/// 避免本地编码失败时在流里留下半截帧。
 pub(super) struct EncodedFrame(BytesMut);
 
 impl EncodedFrame {
@@ -77,8 +76,8 @@ impl Encoder<EncodedFrame> for TcpCodec {
     type Error = Error;
 
     fn encode(&mut self, frame: EncodedFrame, buf: &mut BytesMut) -> Result<()> {
-        // Framed::send flushes each write, so the empty buffer can take
-        // ownership of the encoded bytes without copying them again.
+        // Framed::send 每次写入都会立即 flush，因此空的缓冲区可以直接接管
+        // 已编码字节的所有权，无需二次拷贝。
         buf.unsplit(frame.0);
         Ok(())
     }
@@ -88,10 +87,10 @@ impl Encoder<Package> for TcpCodec {
     type Error = Error;
 
     fn encode(&mut self, pkg: Package, buf: &mut BytesMut) -> Result<()> {
-        // --- Serialize header ---
+        // --- 序列化 header ---
         let header_bytes = serde_json::to_vec(&pkg.header)?;
 
-        // --- Serialize body ---
+        // --- 序列化 body ---
         let is_cloudevents = super::message::is_cloudevents(&pkg);
 
         let body_bytes = serialize_body(pkg.body, is_cloudevents)?;
@@ -100,8 +99,8 @@ impl Encoder<Package> for TcpCodec {
         let body_len = body_bytes.len();
         let total_len = PREFIX_LEN + header_len + body_len;
 
-        // Netty's LengthFieldBasedFrameDecoder checks the adjusted frame
-        // length, including both u32 fields omitted from the wire length.
+        // Netty 的 LengthFieldBasedFrameDecoder 会校验调整后的完整帧长，
+        // 其中包含线协议长度字段里未计入的两个 4 字节长度字段。
         let frame_len = total_len + 8;
         if frame_len > FRAME_MAX_LENGTH {
             return Err(Error::InvalidArgument(format!(
@@ -109,10 +108,10 @@ impl Encoder<Package> for TcpCodec {
             )));
         }
 
-        // Reserve enough space for the entire frame.
+        // 预先为整帧分配足够空间。
         buf.reserve(frame_len);
 
-        // Write frame.
+        // 写入整帧数据。
         buf.put_slice(MAGIC_FLAG);
         buf.put_slice(VERSION);
         buf.put_i32(total_len as i32);
@@ -131,13 +130,13 @@ impl Decoder for TcpCodec {
     type Error = Error;
 
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Package>> {
-        // We need at least the prefix + two length fields to know the frame size.
+        // 至少需要前缀加两个长度字段，才能确定整帧大小。
         let min_header = PREFIX_LEN + 4 + 4;
         if buf.len() < min_header {
             return Ok(None);
         }
 
-        // Peek at the lengths without consuming.
+        // 先预览头部校验魔数和版本，暂不消费缓冲区。
         let magic = &buf[..MAGIC_FLAG.len()];
         if magic != MAGIC_FLAG {
             return Err(Error::Tcp(format!(
@@ -156,7 +155,7 @@ impl Decoder for TcpCodec {
             )));
         }
 
-        // Read package length and header length.
+        // 读取整包长度和 header 长度。
         let total_len = (&buf[PREFIX_LEN..PREFIX_LEN + 4]).get_i32() as usize;
         let header_len = (&buf[PREFIX_LEN + 4..PREFIX_LEN + 8]).get_i32() as usize;
 
@@ -175,48 +174,45 @@ impl Decoder for TcpCodec {
                 ))
             })?;
 
-        // Total bytes on the wire = prefix + 4 (pkg len) + 4 (hdr len) + header + body.
+        // 线上的完整帧字节数 = 前缀 + 4 字节包长 + 4 字节头长 + header + body。
         let frame_bytes = PREFIX_LEN + 4 + 4 + header_len + body_len;
         if buf.len() < frame_bytes {
-            // Not enough data yet; wait for more.
+            // 数据还没收齐，继续等待后续字节。
             buf.reserve(frame_bytes - buf.len());
             return Ok(None);
         }
 
-        // Consume the frame.
+        // 切出整帧。
         let mut data = buf.split_to(frame_bytes);
 
-        // Skip past prefix + two length fields.
+        // 跳过前缀和两个长度字段。
         data.advance(PREFIX_LEN + 4 + 4);
 
-        // Read header.
+        // 读取 header。
         let header: Header = if header_len > 0 {
             let hdr_data = data.copy_to_bytes(header_len);
             serde_json::from_slice(&hdr_data)?
         } else {
-            // Java's `parseHeader` returns null when `headerLength <= 0`,
-            // then the inbound handler does `Preconditions.checkNotNull(header)`
-            // → exception → `ctx.close()`. We mirror that by erroring here.
-            // Returning `Ok(None)` would be wrong: this frame has already been
-            // consumed from `buf` via `split_to`, and `Ok(None)` means "need
-            // more bytes", so the next call would be fed the body bytes and
-            // fail with `invalid magic flag`, desyncing the stream.
+            // Java 侧的 `parseHeader` 在 `headerLength <= 0` 时返回 null，
+            // 随后入站 handler 的 `Preconditions.checkNotNull(header)` 会抛异常并触发 `ctx.close()`。
+            // 这里保持一致，直接返回错误。注意绝不能返回 `Ok(None)`：这帧数据已经通过
+            // `split_to` 从 `buf` 里切走了，返回 `Ok(None)` 会让编解码器误以为“还需要更多字节”，
+            // 下次调用就会把后面的 body 当成新帧头，报 `invalid magic flag` 导致流彻底错位。
             warn!("received frame with empty header");
             return Err(Error::Tcp("received frame with empty header".into()));
         };
 
-        // Only the body of this frame remains after the header.
+        // 切掉 header 后，剩余部分就是当前帧的 body。
         let body = deserialize_body(&header.cmd, &data);
 
         Ok(Some(Package { header, body }))
     }
 }
 
-/// Serialize a [`PackageBody`] to bytes.
+/// 将 [`PackageBody`] 序列化为字节数组。
 ///
-/// CloudEvents bodies (`Bytes` variant when `is_cloudevents` is true) are
-/// written as-is; everything else is JSON-serialized (or in the case of
-/// `Text`, returned as UTF-8).
+/// 当 `is_cloudevents` 为 true 时，`Bytes` 变体会原样写出；
+/// 其他情况则按 JSON 序列化（`Text` 变体直接转为 UTF-8 字节）。
 fn serialize_body(body: PackageBody, is_cloudevents: bool) -> Result<Vec<u8>> {
     Ok(match body {
         PackageBody::Empty => Vec::new(),
@@ -234,8 +230,7 @@ fn serialize_body(body: PackageBody, is_cloudevents: bool) -> Result<Vec<u8>> {
     })
 }
 
-/// Deserialize a body based on the header's command type (mirrors Java
-/// `Codec.deserializeBody`).
+/// 根据 header 中的命令类型反序列化 body（对应 Java 的 `Codec.deserializeBody`）。
 fn deserialize_body(cmd: &Command, body_bytes: &[u8]) -> PackageBody {
     if body_bytes.is_empty() {
         return PackageBody::Empty;
@@ -263,7 +258,7 @@ fn deserialize_body(cmd: &Command, body_bytes: &[u8]) -> PackageBody {
             Ok(ri) => PackageBody::RedirectInfo(ri),
             Err(_) => PackageBody::Text(body_str),
         },
-        // All message/ACK/response commands: defer to protocol layer as raw text.
+        // 所有业务消息、ACK 和响应命令都作为原始文本留给上层协议解析。
         _ => PackageBody::Text(body_str),
     }
 }

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! HTTP producer.
+//! HTTP 生产者。
 
 #[cfg(feature = "cloud_events")]
 use cloudevents::AttributesReader;
@@ -28,7 +28,7 @@ use crate::model::EventMeshProtocolType;
 use crate::transport::http::client::HttpClient;
 use crate::transport::http::codec;
 
-/// HTTP publishing capability created by [`HttpClient::producer`].
+/// 通过 [`HttpClient::producer`] 创建的 HTTP 消息发布能力。
 pub struct HttpProducer {
     client: HttpClient,
     group: String,
@@ -40,35 +40,32 @@ impl HttpProducer {
         Ok(Self { client, group })
     }
 
-    /// Publish one native EventMesh message or CloudEvent and await acceptance.
+    /// 发布一条原生 EventMesh 消息或 CloudEvent，并等待 Runtime 接收确认。
     ///
-    /// A conflicting HTTP `code` response header returns [`crate::Error::Protocol`].
-    /// The header identifies the command, so it cannot distinguish two publishes.
-    /// For deployments that can return duplicate responses, disable connection
-    /// reuse with [`HttpConfig::with_publish_connection_reuse`](crate::config::HttpConfig::with_publish_connection_reuse).
+    /// 如果 HTTP 响应头中的 `code` 与当前请求命令冲突，将返回 [`crate::Error::Protocol`]。
+    /// 由于该响应头只标识命令类型，无法区分两次不同的发布请求，在可能返回重复响应的部署环境中，
+    /// 请通过 [`HttpConfig::with_publish_connection_reuse`](crate::config::HttpConfig::with_publish_connection_reuse)
+    /// 关闭连接复用。
     ///
-    /// `Error::Server { code: 15, .. }` leaves delivery uncertain. The Java
-    /// Runtime can retry the broker send ten seconds after reporting this
-    /// error. For deduplication, set `biz_seq_no` and `unique_id` (`bizseqno`
-    /// and `uniqueid` extensions for CloudEvents) before the first call and
-    /// reuse them on retries. The SDK generates missing IDs on each call.
+    /// 收到 `Error::Server { code: 15, .. }` 时，消息是否投递成功是不确定的——Java Runtime
+    /// 可能在返回该错误 10 秒后重新向 Broker 发送。如需去重，请在首次发布前自行设置
+    /// `biz_seq_no` 和 `unique_id`（CloudEvents 对应 `bizseqno` 和 `uniqueid` 扩展属性），
+    /// 并在重试时复用它们；未提供时 SDK 会在每次调用时自动生成新 ID。
     ///
-    /// CloudEvents use the event's own `specversion` as the `protocolversion`
-    /// header. The EventMesh HTTP command `version` stays at 1.0.
-    /// A missing or blank `bizseqno` falls back to the gRPC `seqnum`.
-    /// Encode extension integers outside the signed 32-bit range as decimal
-    /// strings. Text and bytes labeled as JSON must be complete documents.
-    /// Use `serde_json::json!("hello")` for a literal JSON string.
+    /// 发布 CloudEvents 时，事件自身的 `specversion` 会作为 `protocolversion` 请求头发送，
+    /// 而 EventMesh HTTP 命令的 `version` 保持为 1.0。缺失或空白的 `bizseqno` 会回退到
+    /// gRPC 的 `seqnum`。超出有符号 32 位整数范围的扩展属性整数应编码为十进制字符串。
+    /// 标记为 JSON 的文本和字节内容必须是合法的完整 JSON 文档；若要发送纯 JSON 字符串字面量，
+    /// 请使用 `serde_json::json!("hello")`。
     ///
-    /// Set a media type for binary CloudEvent data before publishing over HTTP.
-    /// For opaque bytes use `.data("application/octet-stream", bytes)`. The SDK
-    /// leaves a missing type unset. Runtime 1.12 can then treat the bytes as
-    /// JSON and change the value or produce an invalid webhook body.
+    /// 通过 HTTP 发布二进制 CloudEvent 数据前，请务必设置媒体类型，例如普通字节流使用
+    /// `.data("application/octet-stream", bytes)`。SDK 不会自动补填缺失的媒体类型，
+    /// 而 Runtime 1.12 可能会把未标注类型的字节当成 JSON 解析，导致数据被篡改或生成非法的
+    /// Webhook 请求体。
     ///
-    /// Runtime maps business properties to CloudEvents extensions. Names must
-    /// contain only lowercase ASCII letters and digits. Invalid names return
-    /// [`crate::Error::InvalidMessage`] before contacting Runtime. HTTP preserves
-    /// an empty native payload on the wire, but RocketMQ rejects empty bodies.
+    /// Runtime 会将业务属性映射为 CloudEvents 扩展属性，因此属性名只能包含小写 ASCII 字母
+    /// 和数字；不合法的名称会在发往 Runtime 之前直接返回 [`crate::Error::InvalidMessage`]。
+    /// HTTP 线协议允许保留空的原生消息体，但 RocketMQ 存储层会拒绝空消息体。
     pub async fn publish(&self, message: impl Into<Message>) -> Result<PublishReceipt> {
         let config = self.client.config();
         let headers_for = |protocol_type, version: &str| {

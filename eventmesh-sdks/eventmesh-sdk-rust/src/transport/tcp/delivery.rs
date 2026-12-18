@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Session-bound handler execution and replies shared by TCP roles.
+//! 绑定到当前会话的 handler 执行与回复逻辑，供 TCP 各角色共用。
 
 use std::panic::AssertUnwindSafe;
 
@@ -33,8 +33,8 @@ use crate::message::Message;
 use crate::transport::metadata::SEQNUM_FIRST;
 use crate::{DeliveryType, NotificationHandler, RequestHandler};
 
-/// TCP also defaults missing reply IDs and TTL from the request. Keep only
-/// these fields, the route and a fallback topic while the handler runs.
+/// TCP 侧还会用请求里的 ID 和 TTL 作为回复的默认值。
+/// 在 handler 执行期间，只需保留这些字段、路由元数据以及兜底的 topic。
 pub(crate) enum RequestMetadata {
     Native {
         #[cfg(feature = "cloud_events")]
@@ -101,8 +101,8 @@ pub(crate) fn inherit_request_metadata(
         Message::CloudEvent(reply) => {
             use cloudevents::{AttributesReader, AttributesWriter};
 
-            // Java needs a topic before it can apply the broker reply route.
-            // Leave the handler's payload and explicit subject untouched.
+            // Java 侧需要先拿到 topic，才能套用 broker 的回复路由。
+            // 如果 handler 已经显式设置了 payload 或 subject，就保持原样。
             if reply.subject().is_none() {
                 let topic = match &request {
                     RequestMetadata::Native { topic, .. } => Some(topic.as_str()),
@@ -110,8 +110,8 @@ pub(crate) fn inherit_request_metadata(
                 };
                 reply.set_subject(topic);
             }
-            // A handler may return a previously received event. Remove all
-            // foreign delivery routing, including keys absent on this request.
+            // handler 可能会把之前收到的事件直接拿来复用，这里先把旧的路由扩展字段全部清掉，
+            // 哪怕当前请求里并没有带这些 key。
             let stale: Vec<_> = reply
                 .iter_extensions()
                 .filter(|(key, _)| classify(key) == WireAttribute::ReplyRoute)
@@ -120,8 +120,8 @@ pub(crate) fn inherit_request_metadata(
             for key in stale {
                 reply.remove_extension(&key);
             }
-            // A reply sequence owns both spellings, even when the request
-            // uses the other one. TCP does not generate a business sequence.
+            // 只要回复自己带了业务序列号，无论用的是哪种拼写（seqnum/bizseqno），
+            // 都不会再用请求里的另一种拼写去覆盖；TCP 侧本身不会自动生成业务序列号。
             let has_sequence =
                 crate::transport::metadata::cloud_event_sequence(reply, SEQNUM_FIRST).is_some();
             let mut inherit = |key: String, value: cloudevents::event::ExtensionValue| {
@@ -174,8 +174,8 @@ fn native_reply_attributes(
     attributes
 }
 
-/// Dispatch one delivery without acknowledging or replying on another socket.
-/// Both future construction and polling are covered by the unwind boundary.
+/// 分发单条服务端推送，并确保回复和 ACK 绝不会发到另一条 socket 上。
+/// future 的构造和轮询过程都包在 panic 捕获边界内。
 pub(super) async fn dispatch(
     mut delivery: InboundPackage,
     connection: &TcpConnection,
@@ -192,7 +192,7 @@ pub(super) async fn dispatch(
         DeliveryType::Async
     };
     check_handler(handlers.only(), kind).map_err(DeliveryFailure::Permanent)?;
-    // Release the raw payload before waiting on the application.
+    // 在等待业务 handler 执行前先释放原始帧数据，避免白占内存。
     let seq = delivery.package.header.seq.take();
     drop(delivery.package);
     let handled = AssertUnwindSafe(async {
@@ -217,16 +217,16 @@ pub(super) async fn dispatch(
             return Err(Error::Tcp(format!("TCP handler panicked: {reason}")).into());
         }
     };
-    // A handler may outlive its socket. Report the failed write even during
-    // shutdown, without closing a replacement session or sending on it.
+    // handler 的执行时间可能超过原 socket 的生命周期；即便正在关闭，
+    // 也要如实上报写入失败，而不能把新重连上的会话关掉或把 ACK 错发到新连接。
     if !connection.is_generation_active(delivery.generation).await {
         return Err(Error::ChannelClosed(
             "TCP delivery socket closed while handling message".into(),
         )
         .into());
     }
-    // Validate and encode both frames before queueing either. A new socket
-    // cannot fix an invalid reply or a frame exceeding the protocol limit.
+    // 先校验并编码好 reply 和 ACK 两帧，再往队列里放。
+    // 非法回复或超长帧换一条新 socket 也一样编不过，没必要重连。
     let reply = match reply {
         Some((mut reply, request)) => {
             inherit_request_metadata(&mut reply, request).map_err(DeliveryFailure::Permanent)?;

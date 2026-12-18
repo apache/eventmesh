@@ -15,24 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Public, pattern-matchable error type for the SDK.
+//! SDK 公开的、支持模式匹配的统一错误类型。
 
 use std::time::Duration;
 
-// Preserve the source chain without making transport crates part of the API.
+// 保留完整的底层错误链，同时避免把具体传输层 crate 暴露到公共 API 中。
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// Control operation a TCP consumer was restoring after reconnect.
+/// TCP 消费者在断线重连后正在恢复的控制操作。
 #[cfg(feature = "tcp")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TcpReplayOperation {
-    /// Restore a previously confirmed subscription.
+    /// 重新恢复一条之前已确认的订阅。
     Subscribe {
-        /// Topic of the subscription that failed.
+        /// 恢复失败的订阅 Topic。
         topic: String,
     },
-    /// Start listening before restoring subscriptions.
+    /// 在恢复订阅前重新发起监听（`LISTEN`）。
     Listen,
 }
 
@@ -46,173 +46,171 @@ impl std::fmt::Display for TcpReplayOperation {
     }
 }
 
-/// All errors produced by the EventMesh SDK.
+/// EventMesh SDK 产生的所有错误。
 ///
-/// The type is intentionally public and pattern-matchable.  Protocol adapters
-/// translate their implementation-specific failures into these variants so a
-/// caller never needs to depend on tonic, reqwest, or the TCP frame format.
+/// 该枚举对外公开且设计为可直接做模式匹配。各协议适配器会把底层实现相关的错误
+/// 统一转换为这些变体，调用方无需直接依赖 tonic、reqwest 或 TCP 帧格式。
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A client configuration problem (missing field, bad URL, ...).
+    /// 客户端配置有误（如缺少必填项、URL 非法等）。
     #[error("config error: {0}")]
     Config(String),
 
-    /// Application processing failed. The underlying error is available via
-    /// [`std::error::Error::source`]. Use [`Self::handler`] with `map_err`.
+    /// 业务回调处理失败。底层原始错误可通过 [`std::error::Error::source`] 获取，
+    /// 推荐搭配 `map_err` 与 [`Self::handler`] 使用。
     #[error("message handler failed: {0}")]
     Handler(#[source] BoxError),
 
-    /// The caller supplied an invalid message or argument.
+    /// 调用方传入了非法的消息或参数。
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// A gRPC status. Match the numeric code independently of the peer's text.
+    /// gRPC 状态错误。可直接按数字状态码匹配，无需依赖服务端返回的文本描述。
     #[cfg(feature = "grpc")]
     #[error("grpc error ({code}): {message}")]
     Grpc {
-        /// Numeric gRPC status code, e.g. 14 for UNAVAILABLE.
+        /// 数字形式的 gRPC 状态码（例如 `14` 表示 `UNAVAILABLE`）。
         code: i32,
-        /// Status description returned by the peer.
+        /// 对端返回的状态描述信息。
         message: String,
-        /// Original status, including details and any underlying transport error.
+        /// 原始状态对象，包含详细信息以及可能存在的底层传输错误。
         #[source]
         source: BoxError,
     },
 
-    /// A gRPC transport layer (channel/connect) error.
+    /// gRPC 传输层错误（如建连或 channel 故障）。
     #[cfg(feature = "grpc")]
     #[error("grpc transport error: {0}")]
     GrpcTransport(#[source] BoxError),
 
-    /// HTTP transport failure without an HTTP response.
+    /// HTTP 传输层失败，未收到任何 HTTP 响应。
     #[error("http transport error: {0}")]
     HttpTransport(#[source] BoxError),
 
-    /// A failed HTTP response.
+    /// 收到失败的 HTTP 响应。
     #[error("http error: status {status}: {message}")]
     Http {
-        /// HTTP response status code.
+        /// HTTP 响应状态码。
         status: u16,
-        /// Response body or explanation of why the body could not be read.
+        /// 响应体内容，或在无法读取响应体时的原因说明。
         message: String,
-        /// Body read failure, absent for a complete non-success response.
+        /// 读取响应体时的底层错误；若成功读完非 2xx 响应体则为 `None`。
         #[source]
         source: Option<BoxError>,
     },
 
-    /// A TCP transport error.
+    /// TCP 传输层错误。
     #[error("tcp error: {0}")]
     Tcp(String),
 
-    /// The server redirected this TCP session. The SDK does not follow redirects.
+    /// 服务端重定向了当前 TCP 会话；SDK 不会自动跟随重定向。
     #[cfg(feature = "tcp")]
     #[error("server redirected TCP session to {ip}:{port}")]
     TcpRedirect {
-        /// Server-advertised target address.
+        /// 服务端通告的目标地址。
         ip: String,
-        /// Server-advertised target port.
+        /// 服务端通告的目标端口。
         port: u16,
     },
 
-    /// TCP recovery exhausted its retries while connecting or exchanging HELLO.
-    /// An earlier delivery or heartbeat failure takes precedence when available.
+    /// TCP 自动恢复在建连或 `HELLO` 握手阶段耗尽了所有重试次数。
+    /// 如果之前已有投递或心跳失败，会优先上报更早发生的根因错误。
     #[cfg(feature = "tcp")]
     #[error("TCP reconnect failed after {attempts} attempts: {source}")]
     TcpReconnect {
-        /// Reconnect attempts since the last fully restored session.
+        /// 自上次会话完全恢复以来累计的重连尝试次数。
         attempts: usize,
-        /// Error from the last connection or HELLO attempt.
+        /// 最后一次建连或 `HELLO` 握手失败的具体错误。
         #[source]
         source: Box<Error>,
     },
 
-    /// A TCP consumer could not restore its subscriptions after reconnect.
+    /// TCP 消费者在重连后无法恢复其已有订阅。
     #[cfg(feature = "tcp")]
     #[error("TCP {operation} after reconnect failed: {source}")]
     TcpReplay {
-        /// Control operation being replayed, including the topic for SUBSCRIBE.
+        /// 重放失败的控制操作（若是 `SUBSCRIBE` 还会携带对应 Topic）。
         operation: TcpReplayOperation,
-        /// Original transport or server error.
+        /// 底层传输错误或服务端返回的错误。
         #[source]
         source: Box<Error>,
     },
 
-    /// The caller must resolve these gRPC webhook registrations explicitly.
+    /// gRPC Webhook 注册结果不明确，需要调用方显式处理（如手动注销或重试）。
     #[cfg(feature = "grpc")]
     #[error("gRPC webhook registration outcome unknown for topics {topics:?}")]
     UnconfirmedSubscriptions {
-        /// Topics for which a registration may have taken effect remotely.
+        /// 在服务端可能已经生效的 Topic 列表。
         topics: Vec<String>,
     },
 
-    /// Serialization / deserialization failure.
+    /// 序列化或反序列化失败。
     #[error("codec error: {0}")]
     Codec(#[from] serde_json::Error),
 
-    /// A message failed validation during construction, decoding, or sending.
+    /// 消息在构造、解码或发送前未通过校验。
     #[error("invalid message: {0}")]
     InvalidMessage(String),
 
-    /// An operation did not complete within its timeout.
+    /// 操作未在指定超时时间内完成。
     #[error("operation timed out after {0:?}")]
     Timeout(Duration),
 
-    /// A protocol adapter rejected or could not encode a wire-level value.
+    /// 协议适配器拒绝或无法编码某个线级（wire-level）字段值。
     #[error("{transport} protocol error: {message}")]
     Protocol {
-        /// The protocol that produced the error (for example `grpc` or `tcp`).
+        /// 产生该错误的协议名称（例如 `grpc` 或 `tcp`）。
         transport: &'static str,
-        /// A stable, human-readable explanation.
+        /// 稳定、易读的错误原因说明。
         message: String,
     },
 
-    /// The EventMesh server returned a non-success response code.
-    /// Interpret it in the context of the protocol and operation. For example,
-    /// HTTP publish code 15 can precede a successful Runtime retry.
+    /// EventMesh 服务端返回了非成功状态码。
+    /// 请结合具体协议与操作语境来解读该错误，例如 HTTP 发布返回状态码 `15` 时，
+    /// Runtime 后续仍可能通过重试完成投递。
     #[error("server error: code={code} message={message}")]
     Server {
-        /// EventMesh server response code.
+        /// EventMesh 服务端返回的错误码。
         code: i32,
-        /// Error description returned by the EventMesh server.
+        /// EventMesh 服务端返回的错误描述。
         message: String,
     },
 
-    /// Low-level I/O error.
+    /// 底层 I/O 错误。
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A channel (mpsc/oneshot) was closed, e.g. the connection task exited.
+    /// 内部通信通道（mpsc / oneshot）已关闭，通常是后台连接任务已经退出。
     #[error("channel closed: {0}")]
     ChannelClosed(String),
 
-    /// The operation is not supported by the active transport.
+    /// 当前启用的传输协议不支持该操作。
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
-    /// Both an operation and the subsequent shutdown failed.
+    /// 主操作和随后的清理关闭流程均发生了失败。
     ///
-    /// For example, an HTTP consumer may fail to unregister its remote
-    /// subscriptions and then also fail while joining a background task.
+    /// 例如 HTTP 消费者在向服务端注销订阅失败后，回收后台任务时又遇到了错误。
     #[error("cleanup failed: operation error: {operation}; shutdown error: {shutdown}")]
     Cleanup {
-        /// Primary failure, also available through the standard error chain.
+        /// 主操作失败的错误，同时也是标准错误链的 `source`。
         #[source]
         operation: Box<Error>,
-        /// Failure encountered while stopping or joining background work.
+        /// 停止或等待后台任务退出时遇到的错误。
         shutdown: Box<Error>,
     },
 }
 
-/// Convenience `Result` alias used throughout the SDK.
+/// SDK 全局通用的 `Result` 类型别名。
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Combine the result of an operation with the result of its cleanup.
+/// 合并主操作结果与后续清理结果。
 ///
-/// Pass both results after running cleanup, even when the operation failed.
-/// Successful cleanup preserves the operation's value or error. If both
-/// fail, [`Error::Cleanup`] retains the operation as its source and the
-/// cleanup failure as `shutdown`.
+/// 即使主操作失败，也应先执行清理再把两个结果传入此函数：
+/// 清理成功时，原样保留主操作的返回值或错误；
+/// 主操作成功而清理失败时，返回清理错误；
+/// 两者均失败时，返回 [`Error::Cleanup`]，并将主操作错误作为 `source`、清理错误作为 `shutdown`。
 pub fn combine_cleanup_results<T>(operation: Result<T>, shutdown: Result<()>) -> Result<T> {
     match (operation, shutdown) {
         (result, Ok(())) => result,
@@ -225,7 +223,7 @@ pub fn combine_cleanup_results<T>(operation: Result<T>, shutdown: Result<()>) ->
 }
 
 impl Error {
-    /// Wrap a business failure without classifying it as a transport failure.
+    /// 将业务层错误包装为 [`Error::Handler`]，避免被误判为传输层故障。
     ///
     /// ```
     /// use eventmesh::Error;

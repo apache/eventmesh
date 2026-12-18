@@ -557,7 +557,7 @@ Java 1.12 的 HTTP CloudEvent 生产者根据 `datacontenttype` 查找整个事�
 在默认配置下，省略媒体类型或使用 `application/octet-stream`、`application/problem+json` 都可能在发出 POST 前失败。
 请分别验证 Java 和 Rust 发送端以及接收端。
 
-Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-extension-types)。
+Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-扩展字段类型)。
 Java gRPC 发来的 URI、URI 引用和有效 UTF-8 字节扩展会转成字符串，时间戳扩展转成纳秒精度的 RFC 3339 字符串。
 转发时这些扩展仍为字符串。标准 `time` 字段保持时间类型。
 若非 UTF-8 的 `ce_bytes` 扩展到达 Rust 消费流，流会在调用 handler 前终止，`join()` 返回 `Error::InvalidMessage`。
@@ -612,7 +612,7 @@ HTTP 和 gRPC 新发送时会过滤它，回复使用当前请求的值。此字
 HTTP 发布时 `protocolversion` 取 CloudEvent 自身的 `specversion`，HTTP 命令头 `version` 保持 1.0。
 CloudEvent 的 `source` 需要合法的 URI 引用，可以使用相对路径。
 Rust 默认的 `serde_json` 和 Java Runtime 在转换 JSON 时都可能舍入数字。大整数 ID 和精确金额请使用十进制字符串。
-用 Rust HTTP 发布二进制正文时，请自行设置媒体类型，包括[从 gRPC 转发](README.md#http-publishing)的场景。
+用 Rust HTTP 发布二进制正文时，请自行设置媒体类型，包括[从 gRPC 转发](README.md#http-发布)的场景。
 没有更具体的类型时可用 `application/octet-stream`。若省略类型，Runtime 1.12 可能将字节当作 JSON，改变正文或生成无法解析的回调。
 对于 0.3 和 1.0 结构化 HTTP 回调，若正文仍使用显式 Base64 编码，在媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型时，Rust 按二进制解码。
 RocketMQ 可将布尔和整数扩展转成字符串。
@@ -720,14 +720,14 @@ Java 的不同调用路径可能抛异常、返回 `null`、返回非成功响�
 - **同组退订可能结束其他流。** Runtime 1.12.0 会影响同组、同主题、同模式的其他实例。Java 1.12 的完成回调只写日志，Rust 的 `join()` 对意外 EOF 返回 `Error::ChannelClosed`。请显式重建流并重新订阅。
 - **gRPC 流不支持部分退订。** Java Runtime 会在退订任一主题时结束共享流。
   需要独立控制时分开建流，或调用 `unsubscribe_all().await?` 和 `join().await?` 后再建立新流。
-- **切换协议前先验证积压消息。** Runtime 1.12.0 按记录里的 `protocoldesc` 转换投递格式。TCP 或 HTTP 发布的原生消息和 CloudEvent 可能无法直接投递到 gRPC 流或 gRPC webhook。请保留原协议读取端，必要时用稳定业务 ID 重发到新主题。见[直接投递兼容表](README.md#changing-transports-with-a-backlog)和[迁移步骤](MIGRATION.md#跨协议迁移积压消息)。
+- **切换协议前先验证积压消息。** Runtime 1.12.0 按记录里的 `protocoldesc` 转换投递格式。TCP 或 HTTP 发布的原生消息和 CloudEvent 可能无法直接投递到 gRPC 流或 gRPC webhook。请保留原协议读取端，必要时用稳定业务 ID 重发到新主题。见[直接投递兼容表](README.md#带积压消息切换传输协议)和[迁移步骤](MIGRATION.md#跨协议迁移积压消息)。
 - **TCP 不支持用长 TTL 保证慢处理失败后重投。** Runtime 下行清理器读取大写 `TTL` 而非消息中的 `ttl`，
   可能在默认 3 秒期限后确认仍在处理的消息。需要可靠恢复时请另行持久化处理进度。
 - **恢复连接不等于保证重投或恰好处理一次。** TCP 未 ACK 的消息是否重投取决于 Runtime、存储、
   订阅模式、可用会话和 TTL。重连、超时或广播完成都不能作为业务处理恰好一次的依据。
 
-实现依据与运行约束见 [ARCHITECTURE.md](ARCHITECTURE.md#grpc-stream-subscription-limitations) 和
-[README 的传输说明](README.md#transport-guide)。
+实现依据与运行约束见 [ARCHITECTURE.md](ARCHITECTURE.md#grpc-流订阅限制) 和
+[README 的传输说明](README.md#传输协议指南)。
 
 ## 10. 迁移验证与源码入口
 
@@ -750,7 +750,7 @@ cargo test --features interop_e2e --test e2e interop
 
 双向用例覆盖 gRPC、HTTP、TCP 原生消息发布与消费。Java peer 默认使用 Maven 的
 `org.apache.eventmesh:eventmesh-sdk-java:1.12.0-release`。要验证当前 Java SDK 源码，
-按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests) 运行 Gradle 任务构建测试对端，并通过
+按 [互操作测试步骤](CONTRIBUTING.md#端到端测试e2e) 运行 Gradle 任务构建测试对端，并通过
 `EVENTMESH_E2E_JAVA_CLASSPATH` 指定它。如需复用已启动的专用测试 Runtime，须设置 `EVENTMESH_E2E_EXTERNAL=1`。
 默认模式下管理端口被占用会导致测试失败。测试会创建主题并断开测试客户端。
 

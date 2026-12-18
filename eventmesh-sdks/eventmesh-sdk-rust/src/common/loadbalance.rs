@@ -15,17 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Load-balancing across multiple EventMesh nodes, used by the HTTP transport.
+//! 面向多 EventMesh 节点的负载均衡器（供 HTTP 传输层使用）。
 //!
-//! Ported from `org.apache.eventmesh.common.loadbalance`.
+//! 移植自 Java 端的 `org.apache.eventmesh.common.loadbalance`。
 
 use std::sync::Mutex;
 
 use crate::config::{EndpointSet, LoadBalance};
 
-/// Return indices in configuration order so the HTTP client can reuse parsed URLs.
-/// A slice of u32 weights sums to less than 2^96 even on a 64-bit target,
-/// leaving headroom for signed smooth round-robin counters.
+/// 按配置顺序返回选中节点的下标，方便 HTTP 客户端直接复用已解析好的 URL 列表。
+/// 即便在 64 位平台上，一组 `u32` 权重之和也远小于 `2^96`，用 `i128` 可以给
+/// 平滑加权轮询的有符号计数器留出充裕的防溢出空间。
 pub(crate) struct LoadBalanceSelector {
     endpoints: EndpointSet,
     strategy: LoadBalance,
@@ -72,7 +72,7 @@ impl LoadBalanceSelector {
         }
     }
 
-    // One ticket per unit of weight, without expanding the endpoint list.
+    // 每单位权重对应一张“票”，无需展开节点列表即可按权重抽样。
     fn select_weighted(&self, mut ticket: i128) -> usize {
         for (index, endpoint) in self.endpoints.endpoints().iter().enumerate() {
             ticket -= i128::from(endpoint.weight());

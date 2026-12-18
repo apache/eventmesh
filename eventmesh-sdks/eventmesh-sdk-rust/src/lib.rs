@@ -15,44 +15,39 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Apache EventMesh Rust SDK.
+//! Apache EventMesh Rust SDK。
 //!
-//! # API map
+//! # API 概览
 //!
-//! Start with a feature-gated transport handle: `GrpcChannel` (`grpc`),
-//! `HttpClient` (`http-client` or `http`), or `TcpClient` (`tcp`). A gRPC channel is
-//! connected inside its owning Tokio runtime and passed explicitly to gRPC
-//! producer and consumer roles. Producers accept [`EventMeshMessage`], [`Message`]
-//! and, with `cloud_events`, `cloudevents::Event` directly. Consumers always
-//! deliver a [`Message`]. Use [`config`] for endpoints, identity,
-//! credentials, timeouts, HTTP TLS, and reconnect settings; use
-//! [`Subscription`] to declare what a consumer receives.
+//! 使用前请先按需启用对应协议的 Feature，再创建传输层句柄：`GrpcChannel`（`grpc`）、
+//! `HttpClient`（`http-client` 或 `http`）或 `TcpClient`（`tcp`）。其中 gRPC channel
+//! 需要在其所属的 Tokio 运行时内完成连接，再显式传递给 gRPC 生产者或消费者角色。
+//! 生产者可以直接接收 [`EventMeshMessage`]、[`Message`]，启用 `cloud_events` 后也支持
+//! 直接传入 `cloudevents::Event`；消费者侧则统一投递 [`Message`]。节点地址、客户端身份、
+//! 鉴权凭据、超时、HTTP TLS 及重连策略都在 [`config`] 中配置；消费订阅关系通过
+//! [`Subscription`] 声明。
 //!
-//! `Message` preserves native EventMesh messages and, with `cloud_events`,
-//! `cloudevents::Event`. It is not a serialization format: gRPC protobuf,
-//! HTTP form, and TCP frame encoding remain transport implementation details.
+//! [`Message`] 负责完整保留原生的 EventMesh 消息，以及（启用 `cloud_events` 时）
+//! `cloudevents::Event`。它本身不是序列化格式：底层的 gRPC Protobuf、HTTP 表单
+//! 和 TCP 帧编解码都属于各传输层的内部实现细节。
 //!
-//! # Features
+//! # Feature 说明
 //!
-//! The default feature set is empty. Enable `grpc`, `http-client`, or `tcp` for a
-//! transport; `http-server` adds the managed axum callback server. The original
-//! `http` feature includes both HTTP features. `cloud_events` adds CloudEvents support. `full` enables every
-//! runtime feature. See the repository README and
-//! `examples/` for runnable programs.
+//! 默认不启用任何 Feature。按需开启 `grpc`、`http-client` 或 `tcp` 来引入对应传输层；
+//! `http-server` 会额外提供由 SDK 托管的 axum 回调服务，而传统的 `http` Feature 同时包含
+//! `http-client` 和 `http-server`。`cloud_events` 用于开启 CloudEvents 支持，`full` 则启用
+//! 全部运行时 Feature。可运行的完整示例见仓库根目录的 README 和 `examples/`。
 //!
-//! # Delivery and lifecycle
+//! # 投递与生命周期
 //!
-//! [`NotificationHandler`] returns `Result<()>`. [`RequestHandler`] returns
-//! `Result<Message>`. Both accept asynchronous closures. A mixed gRPC stream
-//! takes one callback returning `Result<Option<Message>>` to decide which
-//! deliveries receive a business reply. HTTP webhooks and
-//! unmatched TCP producer responses support notifications only.
-//! Consumers and TCP producers use `shutdown` to signal cancellation.
-//! `join` waits for background work and reports failures. Managed HTTP consumers
-//! and both HTTP and gRPC webhook registrations additionally expose `close` to
-//! drain in-flight heartbeats, stop further scheduling, attempt remote cleanup,
-//! and join local work.
-//! Unconfirmed gRPC webhook registrations require explicit removal.
+//! [`NotificationHandler`] 返回 `Result<()>`，[`RequestHandler`] 返回 `Result<Message>`，
+//! 两者均支持直接传入异步闭包。混合模式的 gRPC 流接收单个返回 `Result<Option<Message>>` 的回调，
+//! 由调用方按消息决定是否发送业务回复。HTTP Webhook 以及 TCP 生产者收到的未匹配响应仅支持
+//! 单向通知语义。
+//! 消费者和 TCP 生产者通过 `shutdown` 发出停止信号，通过 `join` 等待后台任务结束并获取错误。
+//! 由 SDK 托管的 HTTP 消费者，以及 HTTP / gRPC 的 Webhook 注册句柄，还额外提供 `close`：
+//! 它会等待在途心跳完成、停止后续调度、尝试向服务端注销订阅，并回收本地后台任务。
+//! 状态未确认的 gRPC Webhook 注册则需要调用方显式移除。
 
 #![deny(missing_docs, unsafe_code)]
 
@@ -71,15 +66,15 @@ mod proto_gen;
 #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
 mod transport;
 
-/// gRPC client API.
+/// gRPC 客户端 API。
 #[cfg(feature = "grpc")]
 pub mod grpc;
 
-/// HTTP client API.
+/// HTTP 客户端 API。
 #[cfg(feature = "http-client")]
 pub mod http;
 
-/// TCP client API.
+/// TCP 客户端 API。
 #[cfg(feature = "tcp")]
 pub mod tcp;
 

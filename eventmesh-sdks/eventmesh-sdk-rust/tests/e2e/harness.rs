@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Shared v2 e2e helpers.
+//! v2 端到端测试共用的辅助工具。
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,11 +46,10 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 static IDENTITY_SEQ: AtomicU64 = AtomicU64::new(1);
 static TCP_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Serializes TCP e2e cases against the shared EventMesh/RocketMQ runtime.
+/// 将访问共享 EventMesh/RocketMQ Runtime 的 TCP 端到端用例串行化。
 ///
-/// Unique topics isolate message data, but concurrent TCP subscriptions still
-/// compete in the runtime's asynchronous route refresh and RocketMQ rebalance
-/// cycles. Keep the guard alive for the complete test case.
+/// 虽然唯一 Topic 能隔离消息数据，但并发发起的 TCP 订阅仍然会在 Runtime 的异步路由刷新
+/// 和 RocketMQ Rebalance 周期中互相竞争。整个测试用例执行期间都需要持有该锁守卫。
 pub(crate) async fn serialize_tcp_e2e() -> tokio::sync::MutexGuard<'static, ()> {
     TCP_E2E_LOCK.lock().await
 }
@@ -72,8 +71,8 @@ fn identity() -> Identity {
         .with_env("env")
         .with_idc("idc")
         .with_system("sys")
-        // 198.18.0.0/15 is reserved for benchmarking. The address is only a
-        // logical gRPC subscriber identity and is never used as a route.
+        // 198.18.0.0/15 是基准测试专用保留网段。这里的 IP 只用作逻辑上的
+        // gRPC 订阅者标识，不会被当成实际路由地址。
         .with_ip(format!("198.18.{third_octet}.{fourth_octet}"))
 }
 
@@ -165,9 +164,9 @@ pub(crate) async fn ensure_topic(topic: &str) {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    // RocketMQ's admin call updates brokers before the new route is visible
-    // through NameServer. A consumer started in that gap logs "topic not
-    // exist" and may not rebalance again until after a short E2E timeout.
+    // RocketMQ 的管理接口会先更新 Broker，之后新路由才会同步到 NameServer 可见。
+    // 如果在同步窗口期内就启动消费者，日志里会报 "topic not exist"，而且在短 E2E 超时内
+    // 可能不会再次触发 Rebalance。
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(response) = client.get(&url).send().await {
@@ -188,10 +187,9 @@ pub(crate) async fn ensure_topic(topic: &str) {
     }
 }
 
-/// Ask the Runtime admin API to gracefully disconnect only TCP sessions whose
-/// HELLO `subsystem` matches `subsystem`. This exercises the same server-side
-/// disconnect path used by operational client management without restarting
-/// the shared Runtime container.
+/// 通过 Runtime 管理接口优雅断开 HELLO 阶段 `subsystem` 匹配的 TCP 会话。
+/// 这条路径和运维侧踢客户端下线走的是同一套服务端断开逻辑，同时无需重启共享的
+/// Runtime 容器。
 pub(crate) async fn reject_tcp_subsystem(subsystem: &str) {
     let url = format!(
         "http://{}:{ADMIN_PORT}/clientManage/rejectClientBySubSystem",
@@ -222,18 +220,16 @@ pub(crate) async fn let_stream_settle() {
     tokio::time::sleep(Duration::from_millis(800)).await;
 }
 
-/// The TCP Runtime acknowledges `SUBSCRIBE_REQUEST` before its RocketMQ push
-/// consumer has refreshed routes and sent the new subscription heartbeat.
-/// Route refresh and rebalance run on separate scheduled intervals, so allow
-/// enough time for both before publishing a message under test.
+/// TCP Runtime 会在底层的 RocketMQ Push Consumer 完成路由刷新并上报新订阅心跳之前，
+/// 就先返回 `SUBSCRIBE_REQUEST` 的确认。由于路由刷新和 Rebalance 各自按独立的定时周期
+/// 执行，发布测试消息前需要给两者都留足生效时间。
 pub(crate) async fn let_tcp_subscription_settle() {
     tokio::time::sleep(Duration::from_secs(45)).await;
 }
 
-/// Poll the Runtime's protocol-specific client inventory until `group` is
-/// present or absent. Unique E2E consumer groups make this an unambiguous
-/// server-side subscription assertion even though the current admin response
-/// does not include the topic.
+/// 轮询 Runtime 对应协议的客户端列表，直到 `group` 出现或消失。
+/// 尽管当前管理接口的响应里不带 Topic 字段，但每个 E2E 用例都使用全局唯一的消费组名，
+/// 因此足以明确断言服务端的订阅状态。
 pub(crate) async fn wait_for_client_group(protocol: &str, group: &str, expected: bool) {
     let path = match protocol {
         "http" => "/client/http",
@@ -275,12 +271,12 @@ pub(crate) async fn wait_for_client_group(protocol: &str, group: &str, expected:
     }
 }
 
-/// Tests using a single TCP session check its presence before publishing.
+/// 单 TCP 会话用例在发消息前，先确认该会话是否已登记在监听列表里。
 pub(crate) async fn wait_for_tcp_topic_listener(topic: &str, expected: bool) {
     wait_for_tcp_session_count(topic, usize::from(expected)).await;
 }
 
-/// Poll the Runtime's TCP topic inventory across all sessions in the group.
+/// 轮询 Runtime 的 TCP Topic 监听列表，检查该消费组下处于监听状态的会话总数。
 pub(crate) async fn wait_for_tcp_session_count(topic: &str, expected: usize) {
     let url = format!(
         "http://{}:{ADMIN_PORT}/clientManage/showListenClientByTopic",
@@ -368,8 +364,7 @@ async fn wait_for_listen(address: SocketAddr, timeout: Duration) {
     }
 }
 
-/// A standalone SDK webhook server for transports that own their registration
-/// lifecycle (notably gRPC webhook consumers).
+/// 独立的 SDK Webhook 服务端，供自行管理订阅注册生命周期的传输层（尤其是 gRPC Webhook 消费者）使用。
 pub(crate) struct WebhookServerHandle {
     webhook_url: String,
     server_task: JoinHandle<()>,

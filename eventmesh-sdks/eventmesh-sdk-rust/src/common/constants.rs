@@ -15,17 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Shared protocol/SDK constants.
+//! 跨协议共享的 SDK 常量定义。
 
-/// Default message TTL in milliseconds (mirrors the Java SDK).
+/// 默认消息过期时间 TTL（单位：毫秒，与 Java SDK 保持一致）。
 pub const DEFAULT_MESSAGE_TTL: i32 = 4_000;
 
-/// Placeholder URL recorded for stream-mode subscriptions (server treats the
-/// stream itself as the delivery channel).
+/// 流式订阅在注册时上报的占位 URL（服务端会把当前 gRPC 流本身当作投递通道）。
 #[cfg(feature = "grpc")]
 pub const SDK_STREAM_URL: &str = "grpc_stream";
 
-/// Common `datacontenttype` values.
+/// 常见的 `datacontenttype` 媒体类型常量。
 #[cfg(feature = "grpc")]
 pub struct DataContentType;
 #[cfg(feature = "grpc")]

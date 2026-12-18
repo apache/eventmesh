@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: gRPC CloudEvents publishing and stream delivery.
+//! 端到端测试：gRPC CloudEvents 发布与流式投递。
 
 use std::time::Duration;
 
@@ -52,8 +52,8 @@ async fn receive_cloud_event(
     consumer: &GrpcStreamConsumer,
     receiver: &mut mpsc::UnboundedReceiver<Event>,
 ) -> Event {
-    // Stream subscription is asynchronous. If Runtime rejected registration,
-    // report that status instead of a secondary channel-closed error.
+    // 流式订阅是异步生效的。如果 Runtime 拒绝了注册，这里直接暴露服务端返回的
+    // 真实错误状态，避免只看到通道被关闭的次生报错。
     tokio::time::timeout(Duration::from_secs(20), async {
         match receiver.recv().await {
             Some(event) => event,
@@ -326,7 +326,7 @@ impl RequestHandler for CloudEventReply {
             .ty("reply-type")
             .subject(request.subject().unwrap())
             .data(self.content_type, self.data.clone())
-            // Current request routing must override metadata from a foreign reply.
+            // 当前请求的路由信息必须覆盖掉外部回复里自带的路由元数据。
             .extension("correlation99id", "foreign-request")
             .extension("reply99to99client", "foreign-client")
             .build()
@@ -350,7 +350,7 @@ async fn cloud_event_request_reply(content_type: &'static str, data: Data) {
     .await
     .unwrap();
     let_stream_settle().await;
-    // No explicit credentials: exercise Java-compatible gRPC defaults on a real Runtime.
+    // 不显式传凭据，直接在真实 Runtime 上验证与 Java SDK 兼容的 gRPC 默认行为。
     let channel = GrpcChannel::connect(GrpcConfig::new(
         Endpoint::new(crate::runtime::host(), crate::runtime::GRPC_PORT).unwrap(),
     ))

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Cross-SDK gRPC, HTTP, and TCP interoperability with a Java SDK peer.
+//! 跨 SDK 互通测试：Rust SDK 与 Java SDK 在 gRPC、HTTP 和 TCP 协议上的互操作验证。
 
 use std::{path::PathBuf, process::Command, sync::OnceLock, time::Duration};
 
@@ -68,8 +68,8 @@ fn peer_jar() -> &'static PathBuf {
 async fn peer(operation: &str, topic: &str, argument: Option<&str>) -> tokio::process::Child {
     let mut command = TokioCommand::new("java");
     if let Some(classpath) = std::env::var_os("EVENTMESH_E2E_JAVA_CLASSPATH") {
-        // The checkout peer uses the SDK and transitive dependencies from Gradle.
-        // Keep the Maven release jar off this classpath, including on failure.
+        // 本地检出模式直接使用 Gradle 构建出来的 SDK 和传递依赖。
+        // 哪怕失败也不要把 Maven 发布的 jar 混进 classpath。
         command
             .arg("-cp")
             .arg(classpath)
@@ -128,7 +128,7 @@ async fn grpc_native_to_java(content: &str, content_type: Option<&str>) {
     let mut child = peer("grpc-consume", &topic, None).await;
     let mut lines = BufReader::new(child.stdout.take().expect("peer stdout")).lines();
     wait_for_line(&mut lines, "INTEROP_READY").await;
-    // Java's subscribe call returns before the Runtime registers the stream.
+    // Java 侧的 subscribe 调用会在 Runtime 真正注册完流之前就返回。
     wait_for_client_group("grpc", &format!("java-interop-{topic}-consumer"), true).await;
     let mut message = EventMeshMessage::new(&topic, content).unwrap();
     if let Some(content_type) = content_type {
@@ -179,7 +179,7 @@ async fn assert_java_reply<R: AsyncRead + Unpin>(
 ) {
     let reply = reply.into_event_mesh().expect("native Java reply");
     assert_eq!(reply.content(), "java-ping-from-rust");
-    // Keep the listener open until Java has sent the reply and Rust has received it.
+    // 等 Java 发出回复且 Rust 收到之后，再关闭标准输入放行监听器退出。
     drop(child.stdin.take());
     wait_for_line(lines, &format!("INTEROP_RECEIVED={topic}\tping-from-rust")).await;
     assert_peer_success(child).await;

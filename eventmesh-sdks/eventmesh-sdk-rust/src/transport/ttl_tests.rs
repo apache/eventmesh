@@ -119,8 +119,8 @@ fn native_ttl_is_decoded_into_one_field_on_every_transport() {
                 "{protocol}: {ttl}"
             );
         }
-        // A Java message received on any transport can be forwarded using
-        // each native encoder without losing its dedicated TTL.
+        // 从任意传输协议收到的 Java 消息，使用各协议的原生编码器转发时
+        // 都不能丢失其专属的 TTL 字段。
         assert_outbound_ttl(&decode_java_message(protocol, Some("7000")).unwrap());
     }
 }
@@ -135,10 +135,10 @@ fn native_encoders_ignore_generic_ttl_properties() {
         if let Some(ttl) = ttl {
             message = message.with_ttl_millis(ttl);
         }
-        // Defense in depth if crate-private code supplies a reserved key.
+        // 纵深防御：即使 crate 内部代码塞入了保留键，编码器也能兜住。
         message.props.insert("ttl".into(), "99000".into());
         assert_outbound_ttl(&message);
-        // Encoding borrows the model; it does not rewrite user properties.
+        // 编码过程只借用消息模型，不会篡改用户设置的属性。
         assert_eq!(message.get_prop("ttl"), Some("99000"));
         assert_eq!(message.ttl_millis(), ttl);
     }

@@ -15,22 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Typed notification and request callbacks.
+//! 强类型的通知回调与请求/回复回调定义。
 
 use std::future::Future;
 
 use crate::{Message, Result};
 
-/// Process a notification without sending a business reply.
+/// 处理单向通知消息（不发送业务回复）。
 ///
-/// HTTP webhooks, asynchronous TCP deliveries, unmatched TCP producer
-/// responses, and notification streams use this contract. Return `Ok(())`
-/// after processing. HTTP requests redelivery on failure. TCP sends its ACK
-/// only on success. A gRPC stream has no per-message ACK and stops on error.
-/// Use [`crate::Error::handler`] for application errors.
+/// HTTP Webhook、异步 TCP 投递、TCP 生产者收到的未匹配响应以及纯通知类型的 gRPC 流
+/// 都遵循此契约。处理完成后返回 `Ok(())`：
+/// - HTTP 返回错误时会通知服务端重新投递；
+/// - TCP 仅在返回 `Ok(())` 时发送 ACK；
+/// - gRPC 流没有逐条 ACK 机制，返回错误会直接终止当前订阅流。
 ///
-/// Async callbacks such as `|message: Message| async move { Ok(()) }` also
-/// implement this trait. HTTP and gRPC may dispatch concurrently.
+/// 业务层错误建议使用 [`crate::Error::handler`] 进行包装。
+///
+/// 形如 `|message: Message| async move { Ok(()) }` 的异步闭包会自动实现该 trait。
+/// 注意 HTTP 与 gRPC 可能会并发调度回调。
 ///
 /// ```compile_fail
 /// use eventmesh::{Message, NotificationHandler};
@@ -38,7 +40,7 @@ use crate::{Message, Result};
 /// notifications(|message: Message| async move { Ok(message) });
 /// ```
 pub trait NotificationHandler: Send + Sync + 'static {
-    /// Handle one notification.
+    /// 处理单条通知消息。
     fn notify(&self, message: Message) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -52,15 +54,13 @@ where
     }
 }
 
-/// Answer one request with a business message.
+/// 处理单条请求消息并返回业务回复。
 ///
-/// The SDK restores routing from the current request. Business properties
-/// come from the returned message. Copy selected properties into a fresh
-/// reply or return the request to echo it. Removed properties stay removed.
-/// A CloudEvent reply can omit its subject to use the request topic.
+/// SDK 会自动根据当前请求恢复路由上下文，业务扩展属性则以返回的回复消息为准。
+/// 你可以按需从请求中拷贝属性到新建的回复消息里，或者直接把原请求修改后作为回复返回；
+/// 已移除的属性不会被自动补回。如果回复是 CloudEvent，省略 `subject` 时会自动沿用请求的 Topic。
 ///
-/// An error stops the gRPC stream or fails the TCP delivery without an ACK.
-/// Redelivery depends on Runtime and storage.
+/// 返回错误会中止 gRPC 订阅流，或导致 TCP 投递失败且不发送 ACK；是否重投取决于 Runtime 与底层存储插件。
 ///
 /// ```
 /// use eventmesh::{EventMeshMessage, Message, RequestHandler};
@@ -83,7 +83,7 @@ where
 /// requests(|_: Message| async { Ok(()) });
 /// ```
 pub trait RequestHandler: Send + Sync + 'static {
-    /// Return the reply to send for this request.
+    /// 处理请求并返回要发回给调用方的回复消息。
     fn handle_request(&self, request: Message) -> impl Future<Output = Result<Message>> + Send;
 }
 
@@ -114,8 +114,8 @@ mod dispatch {
         Ok(())
     }
 
-    // The public constructors fix the available callbacks before starting
-    // the driver. The consumer handle itself stays non-generic.
+    // 公开构造函数在启动后台驱动任务之前就确定了可用回调类型，
+    // 从而让对外暴露的消费者句柄本身保持无泛型。
     pub(crate) struct Handlers<N, R> {
         pub(crate) notifications: N,
         pub(crate) requests: R,
@@ -156,8 +156,8 @@ mod dispatch {
         }
     }
 
-    // A TCP peer can send a frame inconsistent with the subscription.
-    // Fail that delivery instead of acknowledging a missing handler.
+    // TCP 对端有可能发来与当前订阅类型不匹配的帧；
+    // 遇到缺失对应回调的情况应直接报错，绝不能静默 ACK。
     pub(crate) struct NoHandler;
 
     impl NotificationHandler for NoHandler {

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Subscription declarations shared by all transports.
+//! 各传输层共用的订阅声明定义。
 
 use std::fmt;
 use std::str::FromStr;
@@ -24,22 +24,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-/// A requested subscription.
+/// 一条待注册的订阅配置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct Subscription {
-    /// The topic to receive.
+    /// 要订阅的 Topic 名称。
     pub topic: String,
-    /// How messages are distributed among consumers.
+    /// 消息在同组消费者之间的分发模式（集群或广播）。
     #[serde(rename = "mode")]
     pub delivery_mode: DeliveryMode,
-    /// Whether delivery is asynchronous or request/reply.
+    /// 消息投递语义（异步通知或同步 Request/Reply）。
     #[serde(rename = "type")]
     pub delivery_type: DeliveryType,
 }
 
 impl Subscription {
-    /// Create an asynchronous clustered subscription for `topic`.
+    /// 为指定 `topic` 创建一个默认的集群异步订阅。
     pub fn new(topic: impl Into<String>) -> Self {
         Self {
             topic: topic.into(),
@@ -48,13 +48,13 @@ impl Subscription {
         }
     }
 
-    /// Set the delivery mode.
+    /// 设置消费者分发模式。
     pub fn with_delivery_mode(mut self, delivery_mode: DeliveryMode) -> Self {
         self.delivery_mode = delivery_mode;
         self
     }
 
-    /// Set the delivery type.
+    /// 设置消息投递语义（同步/异步）。
     pub fn with_delivery_type(mut self, delivery_type: DeliveryType) -> Self {
         self.delivery_type = delivery_type;
         self
@@ -81,29 +81,28 @@ impl fmt::Display for Subscription {
     }
 }
 
-/// Consumer distribution mode.
+/// 消费者分发模式。
 ///
-/// Keep the mode consistent across gRPC subscribers in the same group and
-/// topic. Each Runtime 1.12 node uses the first registration's mode until
-/// the last subscriber leaves, even if a later client requests another mode.
+/// 同一个消费组、同一个 Topic 下的所有 gRPC 订阅者应保持模式一致：
+/// 在 Runtime 1.12 中，每个节点在最后一个订阅者离线之前，都会一直沿用首个注册者的分发模式，
+/// 即使后续加入的客户端指定了不同的模式也不会生效。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeliveryMode {
-    /// Ask Runtime to deliver to all subscribers it selects for the topic.
+    /// 广播模式：要求 Runtime 向该 Topic 选中的所有订阅者投递消息。
     ///
-    /// For gRPC streams and webhooks, Runtime 1.12 first selects subscribers
-    /// matching its own IDC and falls back to all IDCs only if none match.
-    /// Coordinate the case-sensitive [`Identity::with_idc`](crate::config::Identity::with_idc)
-    /// setting across subscribers in the same group.
+    /// 对于 gRPC 流与 Webhook，Runtime 1.12 会优先筛选与自身 IDC 一致的订阅者，
+    /// 仅当本 IDC 下无匹配订阅者时才回退到全部 IDC。请确保同组订阅者的
+    /// [`Identity::with_idc`](crate::config::Identity::with_idc) 配置协调一致（区分大小写）。
     #[serde(rename = "BROADCASTING")]
     Broadcast,
-    /// One consumer in the group receives the event.
+    /// 集群模式：每条事件仅投递给消费组内的一个消费者。
     #[serde(rename = "CLUSTERING")]
     Cluster,
 }
 
 impl DeliveryMode {
-    /// Return the EventMesh wire value.
+    /// 返回 EventMesh 协议线级字符串值。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Broadcast => "BROADCASTING",
@@ -132,20 +131,20 @@ impl FromStr for DeliveryMode {
     }
 }
 
-/// Consumer delivery semantics.
+/// 消费者投递语义。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeliveryType {
-    /// Acknowledged asynchronous delivery.
+    /// 带确认的异步通知投递。
     #[serde(rename = "ASYNC")]
     Async,
-    /// Request/reply delivery.
+    /// 同步 Request/Reply 投递。
     #[serde(rename = "SYNC")]
     Sync,
 }
 
 impl DeliveryType {
-    /// Return the EventMesh wire value.
+    /// 返回 EventMesh 协议线级字符串值。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Async => "ASYNC",

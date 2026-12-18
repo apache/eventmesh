@@ -266,8 +266,8 @@ async fn send_and_flush_shares_one_timeout_for_queueing_and_completion() {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(60)).await;
     let _occupied = outbound_rx.recv().await.unwrap();
-    // Retain the command without completing its write, so both queueing
-    // and completion consume the same caller-side timeout budget.
+    // 扣住命令但不完成写入，验证排队和等待写入完成共用同一份
+    // 调用方超时预算。
     let _broadcast = outbound_rx.recv().await.unwrap();
     assert!(
         !sender.is_finished(),
@@ -390,9 +390,9 @@ async fn hello_response_wait_uses_the_control_timeout() {
     server.abort();
 }
 
-/// Dropping the entire `io()` future must notify the driver to remove its
-/// pending entry. A late RESPONSE_TO_CLIENT is therefore orphaned and must
-/// not be ACKed as though a caller were still waiting for it.
+/// 外部直接 drop 整个 `io()` future 时，必须通知 driver 清理对应的
+/// 在途挂起项。随后晚到的 `RESPONSE_TO_CLIENT` 会成为孤儿响应，不能再
+/// 像还有调用方在等待一样回复 ACK。
 #[tokio::test]
 async fn externally_cancelled_io_removes_driver_pending_entry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -417,8 +417,8 @@ async fn externally_cancelled_io_removes_driver_pending_entry() {
         let _ = request_seen_tx.send(());
         let _ = send_late_response_rx.await;
 
-        // Give the driver a chance to receive the cancellation command
-        // emitted synchronously when the request future was dropped.
+        // 给 driver 一点调度机会，让它先收到请求 future 被 drop 时
+        // 同步发出的取消命令。
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         framed
@@ -426,8 +426,8 @@ async fn externally_cancelled_io_removes_driver_pending_entry() {
             .await
             .unwrap();
 
-        // A leaked pending entry would make the client ACK this response.
-        // An orphan response is dropped by a default producer connection.
+        // 如果挂起项泄漏了，客户端就会给这条响应回 ACK；
+        // 默认的 producer 连接遇到孤儿响应应当直接丢弃。
         tokio::time::timeout(Duration::from_millis(100), framed.next())
             .await
             .is_err()
@@ -546,12 +546,11 @@ async fn ready_ack_and_heartbeat_make_progress_with_a_full_write_queue() {
         is_producer: true,
     };
 
-    // Start the heartbeat clock, then make all three sources ready
-    // before polling again. Closing the queue bounds the test by frames
-    // instead of CPU speed or the time taken by a load generator.
+    // 先启动心跳时钟，再让三个事件源同时就绪后再继续轮询。关闭队列可让
+    // 测试按帧数确定性地结束，而不依赖 CPU 速度或压测耗时。
     tokio::time::pause();
     let mut run = Box::pin(driver.run());
-    // Poll through the interval's immediate first tick, which the driver skips.
+    // 先轮询消费掉定时器创建后立即触发的首个 tick（driver 会跳过它）。
     tokio::select! {
         _ = &mut run => panic!("driver stopped before writes"),
         _ = tokio::time::sleep(Duration::from_millis(10)) => {}
@@ -667,7 +666,7 @@ async fn publisher_ignores_late_rejection_and_only_acks_orphan_response() {
         let mut rejection = Header::new(Command::ResponseToClient, "expired-request");
         rejection.code = 1;
         socket.send(Package::new(rejection)).await.unwrap();
-        // A consumer delivery must never reach the publisher's handler.
+        // 消费者下发的消息绝不能路由到发布者的 handler。
         let wrong_role = message::build_message_package(
             EventMeshMessage::new("orders", "consumer only").unwrap(),
             Command::AsyncMessageToClient,
@@ -733,8 +732,8 @@ async fn role_keeps_a_completed_failure_if_shutdown_already_retired_the_only_soc
     let (conn, _inbound, _) = connected.unwrap();
     let generation = conn.state.lock().await.generation;
     let failure = DeliveryFailure::Processing(Error::handler("completed"));
-    // Force the supervisor to finish before the receive task can hand
-    // over its result. No subsequent socket can recover this delivery.
+    // 强制让 supervisor 在接收任务交回处理结果前先结束，确保后续
+    // 不会再通过新连接恢复这条投递。
     conn.shutdown();
     conn.wait_for_shutdown().await.unwrap();
     assert!(matches!(
@@ -757,8 +756,8 @@ async fn terminal_eof_preserves_completed_producer_operations() {
     let producer = producer.unwrap();
     let msg = || EventMeshMessage::new("orders", "ping").unwrap();
 
-    // Enqueue each operation, then let the supervisor and push task finish
-    // before polling any caller again. No explicit shutdown is requested.
+    // 先把各项操作全部入队，再在不主动调用 shutdown 的前提下让 supervisor
+    // 和推送任务结束，然后才重新轮询各个调用方。
     let mut broadcast = std::pin::pin!(producer.broadcast(msg()));
     let mut publish = std::pin::pin!(producer.publish(msg()));
     let mut request = std::pin::pin!(producer.request_reply(msg()));
@@ -857,7 +856,7 @@ async fn retiring_a_push_during_teardown_preserves_a_matched_publish() {
         .send(Ok(message::package(Command::AsyncMessageToServerAck)))
         .unwrap();
 
-    // The supervisor has retired the socket but still owns outbound_rx.
+    // supervisor 已经淘汰旧连接，但仍然持有 outbound_rx。
     simulate_teardown(&connection, &mut outbound).await;
     let failure = DeliveryFailure::Processing(Error::handler("late push failure"));
     assert!(connection.request_reconnect(0, failure).await.is_err());
@@ -890,7 +889,7 @@ async fn terminal_close_wakes_a_serialized_publish_before_the_first_caller_resum
     response_tx
         .send(Ok(message::package(Command::AsyncMessageToServerAck)))
         .unwrap();
-    // A supervisor panic can drop the receiver without retiring the socket.
+    // 如果 supervisor 发生 panic，可能来不及淘汰连接就直接 drop 了接收端。
     drop(outbound);
 
     assert!(matches!(queued.await, Err(Error::ChannelClosed(_))));
@@ -926,8 +925,8 @@ async fn assert_terminal_push_failure(shutdown: bool) {
     );
     let producer = producer.unwrap();
 
-    // Wake the application on the same poll that fails the handler.
-    // Shutdown may run before the supervisor observes socket cancellation.
+    // 在 handler 失败的同一次轮询里唤醒应用侧任务；
+    // shutdown 可能会赶在 supervisor 感知连接取消之前执行。
     let app = tokio::spawn(async move {
         seen.recv().await.unwrap();
         if shutdown {
@@ -1037,7 +1036,7 @@ async fn producer_reconnect_exhaustion_cancels_a_blocked_push_handler() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let (producer, socket, release) = producer_with_blocked_push(&listener).await;
         drop(socket);
-        // Recover once, then fail the next HELLO to exhaust the new budget.
+        // 先成功恢复一次，再让下一次 HELLO 失败，从而耗尽新一轮重连配额。
         drop(accept_hello(&listener).await);
         let mut retry = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
         let hello = retry.next().await.unwrap().unwrap();
@@ -1057,7 +1056,7 @@ async fn producer_reconnect_exhaustion_cancels_a_blocked_push_handler() {
     .expect("exhausted retries must interrupt a blocked publisher handler");
 }
 
-/// A request/reply round-trip must produce a correlated `RESPONSE_TO_CLIENT_ACK`.
+/// Request/Reply 往返完成后，客户端必须回发关联同一 seq 的 `RESPONSE_TO_CLIENT_ACK`。
 #[tokio::test]
 async fn request_reply_acks_response_to_client() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1069,19 +1068,19 @@ async fn request_reply_acks_response_to_client() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut framed = Framed::new(stream, TcpCodec::new());
 
-        // 1. HELLO handshake.
+        // 1. 完成 HELLO 握手。
         let hello = framed.next().await.unwrap().unwrap();
         assert_eq!(hello.header.cmd, Command::HelloRequest);
         let hello_resp = Package::new(Header::new(Command::HelloResponse, "hello-seq"));
         framed.send(hello_resp).await.unwrap();
 
-        // 2. Receive REQUEST_TO_SERVER; echo a RESPONSE_TO_CLIENT with the
-        //    same seq + a JSON body (code 0 = success).
+        // 2. 收到 REQUEST_TO_SERVER 后，回发相同 seq 且携带 JSON 载荷
+        //    （code 0 表示成功）的 RESPONSE_TO_CLIENT。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::RequestToServer);
         let seq = req.header.seq.clone().unwrap_or_default();
-        // Late publish ACKs and unsolicited broadcast ACKs belong to no
-        // push handler. Even a matching seq must not steal this reply.
+        // 晚到的发布 ACK 和未经请求的广播 ACK 都不归推送 handler 处理，
+        // 就算 seq 恰好相同也不能劫持这次回复。
         for i in 0..=CHANNEL_CAPACITY {
             let cmd = if i % 2 == 0 {
                 Command::BroadcastMessageToServerAck
@@ -1111,9 +1110,8 @@ async fn request_reply_acks_response_to_client() {
             .await
             .unwrap();
 
-        // 3. Expect the client to ACK with RESPONSE_TO_CLIENT_ACK carrying
-        //    the same seq. Heartbeat frames may interleave, so scan until we
-        //    see the ACK (heartbeat interval is large, so usually first).
+        // 3. 期望客户端回发携带相同 seq 的 RESPONSE_TO_CLIENT_ACK。中间可能
+        //    穿插心跳帧，因此循环读取直到看到 ACK（心跳间隔较大，通常第一帧就是）。
         let mut got_ack = None;
         for _ in 0..8 {
             match framed.next().await {
@@ -1160,7 +1158,7 @@ async fn request_reply_acks_response_to_client() {
         .await
         .expect("server did not observe any frames after the reply")
         .expect("no RESPONSE_TO_CLIENT_ACK received by the server");
-    // The ACK must echo the RR correlation seq.
+    // ACK 必须回显 Request/Reply 的关联 seq。
     assert!(
         !ack_seq.is_empty(),
         "RESPONSE_TO_CLIENT_ACK must carry the reply seq"
@@ -1202,10 +1200,10 @@ async fn producer_join_preserves_frame_errors_after_hello() {
             .unwrap_err()
     }
 
-    // A complete frame with a one-byte, invalid JSON header.
+    // 完整帧，但 header 是只有 1 个字节的非法 JSON。
     let frame = b"EventMesh0000\0\0\0\x0e\0\0\0\x01{";
     assert!(matches!(join_after(frame).await, Error::Codec(error) if error.is_eof()));
-    // EOF before the header is an I/O failure from the framed stream.
+    // header 还没读完就遇到 EOF，属于 framed 流报出的 I/O 错误。
     let truncated = &frame[..frame.len() - 1];
     assert!(matches!(join_after(truncated).await, Error::Io(_)));
 }
@@ -1258,8 +1256,8 @@ async fn publish_ack_cannot_confirm_another_native_event() {
         let server = async {
             let first = socket.next().await.unwrap().unwrap();
             let second = socket.next().await.unwrap().unwrap();
-            // Runtime can use the second frame's sequence in the first
-            // publish callback, while the echoed event keeps the first ID.
+            // Runtime 可能在第一条发布的回调里用第二帧的 seq，而回显事件中
+            // 仍保留第一条消息的 ID。
             let body = serde_json::json!({"id": first.header.seq, "specVersion": "V1"});
             for request in [second, first] {
                 let mut ack = Header::new(
@@ -1409,8 +1407,8 @@ async fn serialized_publish_only_delays_other_publishes_on_the_same_producer() {
             };
             socket.send(ack(second)).await.unwrap();
         };
-        // Poll in a fixed order. Only the serialized producer should
-        // let the broadcast pass the second publish before the first ACK.
+        // 按固定顺序轮询：只有在串行化 producer 模式下，broadcast 才能在
+        // 第一条 publish 的 ACK 返回前越过第二条 publish 先发出去。
         let (first, second, sent, ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(biased;
                 producer.publish(message()),
@@ -1466,13 +1464,13 @@ async fn serialized_publish_is_scoped_to_the_socket_generation() {
             .unwrap();
         drop(socket);
 
-        // The old queue must wake before the peer answers another HELLO.
+        // 旧队列里的等待者必须在对端响应下一次 HELLO 之前就被唤醒。
         assert!(matches!(queued.await, Err(Error::ChannelClosed(_))));
         let mut replacement = accept_hello(&listener).await;
         reconnect_rx.changed().await.unwrap();
         assert_eq!(*reconnect_rx.borrow_and_update(), 1);
 
-        // Neither the old permit holder nor the remaining waiter is polled.
+        // 旧 permit 持有者和剩余等待者此时都不再被轮询。
         let fresh = message::package(Command::AsyncMessageToServer);
         let seq = fresh.header.seq.clone();
         let (result, ()) = tokio::join!(conn.io(fresh, timeout), async {

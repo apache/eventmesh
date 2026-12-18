@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Package construction helpers (mirrors Java `MessageUtils`).
+//! TCP `Package` 构造与编解码辅助函数（对应 Java 的 `MessageUtils`）。
 
 use std::collections::HashMap;
 
@@ -37,16 +37,14 @@ const PROTOCOL_DESC_TCP: &str = "tcp";
 #[cfg(feature = "cloud_events")]
 const REQUIRED_CE_DATA_CONTENT_TYPE: &str = "application/cloudevents+json";
 
-/// The TCP wire-format body for `eventmeshmessage` protocol messages.
+/// `eventmeshmessage` 协议在 TCP 线上的帧体格式。
 ///
-/// This mirrors `org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`
-/// (NOT `org.apache.eventmesh.common.EventMeshMessage`). The Java runtime's
-/// TCP codec serializes/deserializes the package body as JSON using this class's
-/// field names: `topic`, `properties`, `headers`, `body`.
+/// 对应 `org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`
+/// （注意不是 `org.apache.eventmesh.common.EventMeshMessage`）。Java Runtime 的 TCP
+/// codec 会按该类的字段名 `topic`、`properties`、`headers`、`body` 进行 JSON 编解码。
 ///
-/// The SDK's user-facing [`EventMeshMessage`] uses different field names
-/// (`content`, `props`). This struct bridges the two so that messages round-trip
-/// correctly through the Java server.
+/// 而 SDK 面向用户的 [`EventMeshMessage`] 使用了不同的字段名（`content`、`props`），
+/// 这个结构体负责在两者之间做桥接，确保消息能正确往返 Java 服务端。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TcpWireMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,8 +60,8 @@ struct TcpWireMessage {
 impl TcpWireMessage {
     fn from_native(msg: EventMeshMessage, cmd: Command) -> Self {
         let mut properties = msg.props;
-        // A new operation keeps only an explicit msgtype. Replies use
-        // the current request's routing metadata, including its msgtype.
+        // 发起新操作时只保留用户显式设置的 msgtype；
+        // 回复消息则统一使用当前请求继承下来的路由元数据（含它的 msgtype）。
         properties.retain(|key, _| {
             !crate::common::metadata::is_reserved_property(key)
                 || (cmd != Command::ResponseToServer && key == MSG_TYPE)
@@ -76,8 +74,8 @@ impl TcpWireMessage {
         if let Some(ttl) = msg.ttl {
             properties.insert("ttl".into(), ttl.to_string());
         }
-        // RocketMQ rejects blank user properties. Omit absent IDs in both
-        // wire locations without trimming a caller's nonblank identifier.
+        // RocketMQ 会拒绝空白的用户属性；因此缺失或全空白的 ID 在 header 和 body 两处都省去，
+        // 但对调用方传入的非空白标识符不做 trim，原样保留。
         for (key, id) in [("seqnum", msg.biz_seq_no), ("uniqueid", msg.unique_id)] {
             if let Some(id) = id.filter(|value| !value.trim().is_empty()) {
                 properties.insert(key.into(), id);
@@ -100,8 +98,7 @@ impl TryFrom<TcpWireMessage> for EventMeshMessage {
     type Error = crate::Error;
 
     fn try_from(wire: TcpWireMessage) -> Result<Self> {
-        // Collect wire attributes before separating business fields, business
-        // properties, and the read-only delivery context.
+        // 先汇总所有线协议属性，再拆分成原生业务字段、业务自定义属性以及只读的投递上下文。
         let mut props = wire.properties;
         for (k, v) in wire.headers {
             props.entry(k).or_insert(v);
@@ -116,20 +113,20 @@ impl TryFrom<TcpWireMessage> for EventMeshMessage {
     }
 }
 
-/// Java echoes this opaque sequence in RPC responses and also uses it as
-/// the native message's CloudEvent ID with a shared source across clients.
+/// 构造一个带随机 UUID 序列号的 [`Package`]。
+/// Java 侧不仅会在 RPC 响应中回显这个不透明序列号，还会把它用作原生消息转为 CloudEvent 时的 ID
+/// （跨客户端共用同一个 source）。
 pub fn package(cmd: Command) -> Package {
     Package::new(Header::new(cmd, uuid::Uuid::new_v4().to_string()))
 }
 
-/// Runtime's MessageAckProcessor needs only the command and sequence on the
-/// original socket. Echoing a full-size payload can exceed the frame limit.
+/// Runtime 的 `MessageAckProcessor` 只需要在原 socket 上收到命令和序列号即可。
+/// 如果把完整消息体原样回显回去，反而可能撑爆单帧长度上限。
 pub(super) fn delivery_ack(cmd: Command, seq: Option<String>) -> Package {
     Package::new(Header::with_optional_seq(cmd, seq))
 }
 
-/// Preserve the original frame for control responses, including an absent
-/// sequence on `SERVER_GOODBYE_REQUEST`.
+/// 为控制类响应保留原始帧内容，包括 `SERVER_GOODBYE_REQUEST` 可能缺失的 `seq`。
 pub(super) fn echo_response(cmd: Command, mut package: Package) -> Package {
     package.header.cmd = cmd;
     package.header.desc = None;
@@ -137,15 +134,15 @@ pub(super) fn echo_response(cmd: Command, mut package: Package) -> Package {
 }
 
 // ---------------------------------------------------------------------------
-// Control-plane builders
+// 控制面帧构造器
 // ---------------------------------------------------------------------------
 
-/// HELLO_REQUEST with a `UserAgent` body.
+/// 构造携带 `UserAgent` 帧体的 `HELLO_REQUEST`。
 pub fn hello(user_agent: &UserAgent) -> Package {
     package(Command::HelloRequest).with_body(PackageBody::UserAgent(Box::new(user_agent.clone())))
 }
 
-/// The server can redirect a registered session before HELLO_RESPONSE arrives.
+/// 服务端有可能在发出 `HELLO_RESPONSE` 之前，就先对已注册会话下发重定向指令。
 pub(super) fn redirect_error(body: PackageBody) -> Option<Error> {
     match body {
         PackageBody::RedirectInfo(info) if !info.ip.trim().is_empty() && info.port != 0 => {
@@ -158,38 +155,38 @@ pub(super) fn redirect_error(body: PackageBody) -> Option<Error> {
     }
 }
 
-/// HEARTBEAT_REQUEST (no body).
+/// 构造 `HEARTBEAT_REQUEST`（无帧体）。
 pub fn heartbeat() -> Package {
     package(Command::HeartbeatRequest)
 }
 
-/// CLIENT_GOODBYE_REQUEST (no body).
+/// 构造 `CLIENT_GOODBYE_REQUEST`（无帧体）。
 pub fn goodbye() -> Package {
     package(Command::ClientGoodbyeRequest)
 }
 
-/// LISTEN_REQUEST (no body).
+/// 构造 `LISTEN_REQUEST`（无帧体）。
 pub fn listen() -> Package {
     package(Command::ListenRequest)
 }
 
-/// SUBSCRIBE_REQUEST with a single-item `Subscription` body.
+/// 构造携带 `Subscription` 帧体的 `SUBSCRIBE_REQUEST`（单条订阅）。
 pub fn subscribe(items: &[TopicSubscription]) -> Package {
     let sub = Subscription::new(items.to_vec());
     package(Command::SubscribeRequest).with_body(PackageBody::Subscription(sub))
 }
 
-/// UNSUBSCRIBE_REQUEST without a body, matching Java session-wide unsubscribe.
+/// 构造无帧体的 `UNSUBSCRIBE_REQUEST`，与 Java 侧整会话退订语义保持一致。
 pub fn unsubscribe() -> Package {
     package(Command::UnsubscribeRequest)
 }
 
 // ---------------------------------------------------------------------------
-// User-message builders
+// 业务消息帧构造器
 // ---------------------------------------------------------------------------
 
-/// All business writes, including handler replies, share the content limit.
-/// Control frames and delivery ACKs bypass this Runtime check.
+/// 所有业务出站消息（含 handler 的回复）共用同一套内容大小限制检查；
+/// 控制帧和投递 ACK 不走 Runtime 的这项校验。
 pub(super) fn encode_outbound(
     message: Message,
     cmd: Command,
@@ -198,8 +195,7 @@ pub(super) fn encode_outbound(
     match message {
         Message::EventMesh(native) => {
             if cmd == Command::ResponseToServer {
-                // RocketMQ rejects a zero-byte body. Preserve whitespace and
-                // inherited request TTLs, which are valid for replies.
+                // RocketMQ 会拒绝 0 字节消息体；回复允许只包含空白字符，也保留继承自请求的 TTL。
                 if native.content().is_empty() {
                     return Err(Error::InvalidMessage(
                         "TCP reply content must not be empty".into(),
@@ -218,7 +214,7 @@ pub(super) fn encode_outbound(
     }
 }
 
-/// MessageTransferProcessor checks Java String.length() on the decoded data.
+/// Runtime 的 `MessageTransferProcessor` 按解码后字符串的 Java `String.length()`（UTF-16 码元数）校验长度。
 fn check_content_size(content: &str, limit: usize) -> Result<()> {
     let size = content.encode_utf16().count();
     if size > limit {
@@ -229,15 +225,14 @@ fn check_content_size(content: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// Wrap an [`EventMeshMessage`] into a [`Package`] with the given command.
+/// 将 [`EventMeshMessage`] 按指定命令封装为 [`Package`]。
 ///
-/// Sets the `protocoltype`/`protocolversion`/`protocoldesc` header properties
-/// so the server knows how to deserialize the body.
+/// 会写入 `protocoltype`/`protocolversion`/`protocoldesc` 帧头属性，
+/// 告知服务端按何种协议反序列化帧体。
 ///
-/// Returns a [`crate::error::Error::Codec`] if the message cannot be
-/// serialized — never silently sends an empty body.
-/// Producer-only validation belongs at the publishing operation: this encoder
-/// also handles replies, which preserve callback content and request metadata.
+/// 若消息无法序列化，会返回 [`crate::error::Error::Codec`]，绝不会悄悄发一个空帧体。
+/// 仅适用于 Producer 的校验放在发布入口处执行：本编码器同样服务于 handler 回复，
+/// 需要原样保留回调内容和请求元数据。
 pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Package> {
     let mut pkg = package(cmd);
     pkg.header
@@ -247,9 +242,8 @@ pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Pack
     pkg.header
         .set_property(ProtocolKey::PROTOCOL_DESC, PROTOCOL_DESC_TCP);
 
-    // Serialize the message body using the TCP wire format
-    // (`org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`), which uses
-    // `body`/`properties` — NOT the SDK's `content`/`props` field names.
+    // 按 TCP 线协议格式（`org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`）
+    // 序列化消息体，其字段名是 `body`/`properties`，而不是 SDK 侧的 `content`/`props`。
     let mut wire = TcpWireMessage::from_native(msg, cmd);
     for key in wire.properties.keys() {
         crate::transport::validate_extension_name(key)?;
@@ -257,7 +251,7 @@ pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Pack
     let json = serde_json::to_string(&wire)?;
     pkg.body = PackageBody::Text(json);
 
-    // After serialization, move the routing fields into the frame header.
+    // 序列化完 body 后，将路由相关字段同步写入帧头属性。
     for key in ["seqnum", "uniqueid", "ttl"] {
         if let Some(value) = wire.properties.remove(key) {
             pkg.header.set_property(key, value);
@@ -266,16 +260,14 @@ pub fn build_message_package(msg: EventMeshMessage, cmd: Command) -> Result<Pack
     Ok(pkg)
 }
 
-/// Convert a server ACK [`Package`] into a [`PublishResponse`].
+/// 将服务端返回的 ACK [`Package`] 转换为 [`PublishResponse`]。
 ///
-/// The Java runtime encodes the ACK result in the `Header`'s dedicated `code`
-/// (an `OPStatus` value: `0 = SUCCESS`, `1 = FAIL`, `2 = ACL_FAIL`,
-/// `3 = TPS_OVERLOAD`) and `desc` fields. The reply processors
-/// (`MessageTransferProcessor`, `SubscribeProcessor`, `UnSubscribeProcessor`)
-/// build responses via `new Header(replyCmd, OPStatus.<status>.getCode(), desc,
-/// seq)`. Reading from `header.properties["statuscode"]` always yields `None`
-/// (the server never populates it) and would mask every server-side failure as
-/// a success.
+/// Java Runtime 把 ACK 结果直接写在 `Header` 专用的 `code`（`OPStatus` 枚举值：
+/// `0 = SUCCESS`、`1 = FAIL`、`2 = ACL_FAIL`、`3 = TPS_OVERLOAD`）和 `desc` 字段里。
+/// 服务端各处理器（`MessageTransferProcessor`、`SubscribeProcessor`、`UnSubscribeProcessor`）
+/// 都是通过 `new Header(replyCmd, OPStatus.<status>.getCode(), desc, seq)` 构造响应的。
+/// 如果去读 `header.properties["statuscode"]` 永远只会拿到 `None`（服务端根本不填它），
+/// 从而把所有服务端失败都误判成成功。
 pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
     PublishResponse::new(
         "tcp",
@@ -285,8 +277,8 @@ pub fn response_from_pkg(pkg: &Package) -> PublishResponse {
     )
 }
 
-/// Identity retained while a publish is in flight. The dispatcher already
-/// matches the ACK header sequence, which is also the native event ID.
+/// 在途发布操作期间保留的消息身份标识。
+/// dispatcher 已经按 ACK 帧头里的 `seq` 做过匹配，对于原生消息来说 `seq` 同时也是事件 ID。
 pub(super) enum PublishIdentity {
     Native,
     #[cfg(feature = "cloud_events")]
@@ -313,8 +305,8 @@ impl From<&Message> for PublishIdentity {
 }
 
 impl PublishIdentity {
-    /// Concurrent Java callbacks can pair one publish's header with another
-    /// event. Check whichever fields Jackson echoed, even on a rejection.
+    /// Java 侧并发回调有可能把一次发布的 header 错配到另一条事件的 body 上；
+    /// 无论服务端返回成功还是拒绝，只要 Jackson 回显了身份字段就一并校验。
     pub(super) fn check_ack(&self, pkg: &Package) -> Result<()> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
@@ -328,8 +320,8 @@ impl PublishIdentity {
             value.as_str().filter(|s| !s.trim().is_empty())
         }
 
-        // Older peers may omit the event. Serde also accepts positional
-        // arrays for structs, so explicitly require a JSON object.
+        // 较老版本的服务端可能不回显事件体；另外 serde 反序列化结构体时也会接受 JSON 数组，
+        // 所以这里显式要求必须是 JSON 对象。
         let PackageBody::Text(body) = &pkg.body else {
             return Ok(());
         };
@@ -338,8 +330,8 @@ impl PublishIdentity {
         }
         let echo: Echo = match serde_json::from_str(body) {
             Ok(echo) => echo,
-            // Duplicate identity fields are ambiguous. Treating them as an
-            // absent echo would also hide a mismatch in the other field.
+            // 重复出现的身份字段存在二义性；如果当成“未回显”跳过，
+            // 还会连带漏掉另一个字段不匹配的问题。
             Err(error) if error.is_data() => {
                 return Err(Error::Protocol {
                     transport: "tcp",
@@ -369,8 +361,7 @@ impl PublishIdentity {
     }
 }
 
-/// During a subscription change, inspect only the routing field. Deferred
-/// deliveries retain their original bytes until the handler can run.
+/// 订阅变更期间只提取路由 topic 字段，暂缓的投递在真正进入 handler 前仍保留原始字节。
 pub(super) fn delivery_topic(pkg: &Package) -> Option<String> {
     #[derive(Deserialize)]
     struct Native {
@@ -395,11 +386,10 @@ pub(super) fn delivery_topic(pkg: &Package) -> Option<String> {
     }
 }
 
-/// Decode a business frame using the dialect advertised by the sender.
-/// Control frames do not require a protocol type and bypass this decoder.
+/// 按发送方声明的协议方言解码业务帧；控制帧不要求 `protocoltype`，不会经过这里。
 pub(crate) fn decode_message(pkg: &Package) -> Result<Message> {
-    // Runtime can signal a failed push with only the original command,
-    // status and description. Check that status before requiring a dialect.
+    // Runtime 可能只带原始命令、错误码和描述来上报一次失败推送，
+    // 因此先检查状态码，再去要求协议方言。
     response_from_pkg(pkg).ensure_success("TCP operation failed")?;
     match pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE) {
         Some(EM_MESSAGE_PROTOCOL) => {
@@ -434,7 +424,7 @@ pub(crate) fn decode_message(pkg: &Package) -> Result<Message> {
     }
 }
 
-/// Keep JSON failures distinct from validation of the decoded native fields.
+/// 将 JSON 解析错误与解码后的原生消息字段校验错误区分开来。
 pub fn parse_message(body: &PackageBody) -> Result<EventMeshMessage> {
     let PackageBody::Text(text) = body else {
         return Err(Error::InvalidMessage(
@@ -445,45 +435,37 @@ pub fn parse_message(body: &PackageBody) -> Result<EventMeshMessage> {
 }
 
 // ---------------------------------------------------------------------------
-// CloudEvents wire support
+// CloudEvents 线协议支持
 // ---------------------------------------------------------------------------
 
-/// The frame encoder writes CloudEvent JSON bytes verbatim.
+/// 判断该包是否为 CloudEvents；若是，帧编码器会直接按原样写出其 JSON 字节。
 pub fn is_cloudevents(pkg: &Package) -> bool {
     pkg.header.get_string_property(ProtocolKey::PROTOCOL_TYPE) == Some(CLOUD_EVENTS_PROTOCOL)
 }
 
-/// Wrap a native [`cloudevents::Event`] into a [`Package`] with the given
-/// command, using the CloudEvents JSON wire format
-/// (`application/cloudevents+json`).
+/// 将原生 [`cloudevents::Event`] 按 CloudEvents JSON 线协议格式
+/// （`application/cloudevents+json`）封装为指定命令的 [`Package`]。
 ///
-/// Sets `protocoltype=cloudevents`, `protocolversion=<event.specversion>`,
-/// `protocoldesc=tcp` so the Java runtime's codec writes the body bytes
-/// verbatim instead of re-serializing via Jackson.
+/// 会设置 `protocoltype=cloudevents`、`protocolversion=<event.specversion>`、
+/// `protocoldesc=tcp`，让 Java Runtime 的 codec 直接原样透传帧体字节，
+/// 而不是再经过 Jackson 二次序列化。
 ///
-/// # `datacontenttype` requirement
+/// # `datacontenttype` 要求
 ///
-/// The CloudEvent's `datacontenttype` **must** be set to
-/// `application/cloudevents+json`. The Java runtime's
-/// `CloudEventsProtocolAdaptor.fromCloudEvent` (downlink path) uses
-/// `datacontenttype` to resolve the CloudEvents `EventFormat` serializer
-/// via `EventFormatProvider.resolveFormat(dataContentType)`. The only
-/// registered format is `application/cloudevents+json`; any other value
-/// (e.g. `application/json`, `text/plain`) causes `resolveFormat()` to
-/// return null, so runtime delivery fails before the TCP consumer receives the
-/// message. The Java TCP SDK also makes the same lookup on the upload path and
-/// fails before sending when given another value.
+/// CloudEvent 的 `datacontenttype` **必须**设为 `application/cloudevents+json`。
+/// Java Runtime 下行路径中的 `CloudEventsProtocolAdaptor.fromCloudEvent` 会通过
+/// `EventFormatProvider.resolveFormat(dataContentType)` 查找对应的 CloudEvents
+/// `EventFormat` 序列化器，而其中只注册了 `application/cloudevents+json`。如果填成其他值
+/// （如 `application/json`、`text/plain`），`resolveFormat()` 会返回 null，导致 Runtime
+/// 在推送给 TCP Consumer 前就投递失败；Java TCP SDK 在上行路径同样会做这次查找并在发送前报错。
 ///
-/// This is a known EventMesh TCP compatibility constraint. Java examples meet
-/// it by explicitly setting `datacontenttype = application/cloudevents+json`;
-/// the Java SDK does not rewrite the value automatically.
+/// 这是 EventMesh TCP 已知的兼容性约束。Java 示例都是显式设置
+/// `datacontenttype = application/cloudevents+json`，Java SDK 也不会自动改写该字段。
 ///
-/// This mirrors Java's `MessageUtils.buildPackage(cloudEvent, command)`:
-/// the CloudEvent is serialized to JSON by the cloudevents crate's serde
-/// impl (equivalent to `EventFormat.serialize` in Java), and the resulting
-/// bytes are stored as [`PackageBody::Bytes`]. The TCP codec detects the
-/// `cloudevents` protocol type and writes the raw bytes without further
-/// JSON encoding.
+/// 本函数对应 Java 的 `MessageUtils.buildPackage(cloudEvent, command)`：
+/// 先通过 `cloudevents` crate 的 serde 实现序列化为 JSON（等价于 Java 的 `EventFormat.serialize`），
+/// 再把字节放进 [`PackageBody::Bytes`]。TCP codec 识别到 `cloudevents` 协议类型后，
+/// 会直接写出原始字节而不再套一层 JSON 编码。
 #[cfg(feature = "cloud_events")]
 fn encode_cloud_event(
     event: cloudevents::Event,
@@ -501,17 +483,15 @@ fn encode_cloud_event(
     pkg.header
         .set_property(ProtocolKey::PROTOCOL_DESC, PROTOCOL_DESC_TCP);
 
-    // Serialize the CloudEvent as CloudEvents JSON
-    // (application/cloudevents+json). The cloudevents crate's serde impl
-    // produces the canonical CloudEvents JSON format, matching what the Java
-    // runtime's `EventFormatProvider.resolveFormat(JsonFormat.CONTENT_TYPE)`
-    // expects on decode.
-    // Java TCP callers set msgtype (e.g. "persistent") on the event itself.
-    // Reply metadata has already been restored from the current request.
+    // 将 CloudEvent 序列化为标准 CloudEvents JSON（application/cloudevents+json）。
+    // cloudevents crate 的 serde 输出与 Java Runtime 解码时
+    // `EventFormatProvider.resolveFormat(JsonFormat.CONTENT_TYPE)` 期望的格式一致。
+    // Java TCP 调用方会在事件本身上设置 msgtype（例如 "persistent"）；
+    // 如果是回复帧，其路由元数据此前已经从当前请求还原好了。
     let mut outbound = crate::transport::metadata::outbound_cloud_event(event, |key| {
         cmd == Command::ResponseToServer || key == MSG_TYPE
     })?;
-    // Java SessionSender uses Long.parseLong((String) ttl) only for requests.
+    // Java SessionSender 只会在 Request/Reply 请求路径上对 ttl 做 Long.parseLong((String) ttl)。
     if cmd == Command::RequestToServer {
         use cloudevents::event::ExtensionValue;
 
@@ -529,8 +509,8 @@ fn encode_cloud_event(
         }
     }
     crate::transport::validation::prepare_structured_event(&mut outbound)?;
-    // JsonCloudEventData.toBytes() renders a compact JSON document, including
-    // quotes around a JSON string. Measure after normalizing text/byte input.
+    // JsonCloudEventData.toBytes() 会输出紧凑格式 JSON（包含 JSON 字符串外层的双引号），
+    // 因此要在把文本/字节负载规范化后再测量长度。
     if let (Some(limit), Some(cloudevents::Data::Json(data))) = (max_event_size, outbound.data()) {
         check_content_size(&serde_json::to_string(data)?, limit)?;
     }
@@ -559,8 +539,8 @@ fn validate_cloud_event(event: &cloudevents::Event) -> Result<()> {
             )))
         }
     }
-    // Runtime reads data and indexes the session's send topics by subject
-    // before routing even a RESPONSE_TO_SERVER to its reply topic.
+    // 哪怕是 RESPONSE_TO_SERVER，Runtime 在路由到回复 topic 之前也会先读取 data 并按 subject
+    // 索引会话的发送 topic，因此 subject 和 data 都不能为空。
     if event
         .subject()
         .is_none_or(|subject| subject.trim().is_empty())
@@ -577,12 +557,11 @@ fn validate_cloud_event(event: &cloudevents::Event) -> Result<()> {
     Ok(())
 }
 
-/// Parse a CloudEvents body ([`PackageBody::Text`] or [`PackageBody::Bytes`])
-/// back into a native [`cloudevents::Event`].
+/// 将 CloudEvents 帧体（[`PackageBody::Text`] 或 [`PackageBody::Bytes`]）
+/// 反序列化回原生 [`cloudevents::Event`]。
 ///
-/// On the wire, CloudEvents bodies arrive as a JSON string in `Text` (the
-/// codec decodes valid UTF-8 bodies as strings). This function reverses the
-/// serialization done by [`encode_cloud_event`].
+/// 线上收到的 CloudEvents 帧体通常会以 JSON 字符串形式装在 `Text` 中（因为 codec 会把合法 UTF-8
+/// 帧体解成字符串）。本函数是 [`encode_cloud_event`] 的逆过程。
 #[cfg(feature = "cloud_events")]
 pub fn parse_cloud_event(body: &PackageBody) -> Result<cloudevents::Event> {
     let bytes = match body {

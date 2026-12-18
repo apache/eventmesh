@@ -127,7 +127,7 @@ fn native_reply_sequence_belongs_to_the_reply_even_with_an_http_request_alias() 
         .with_unique_id("unique-reply");
     let mut wire = build_reply(reply.into(), (&request).into(), &config(), "responder").unwrap();
     assert!(!wire.attributes.contains_key("bizseqno"));
-    // Older or foreign responders may still echo the request alias.
+    // 旧版本或其他语言实现的响应端仍可能回显请求里的旧别名字段。
     wire.attributes
         .insert("bizseqno".into(), crate::proto_gen::attr_str("old"));
     for (seq, expected) in [("reply", "reply"), (" ", "old")] {

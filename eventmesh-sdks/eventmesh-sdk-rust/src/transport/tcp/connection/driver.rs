@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Read, write, heartbeat, and push routing for one connected socket.
+//! 负责单条已建立 socket 的读写、心跳与推送路由。
 
 use std::time::Duration;
 
@@ -48,8 +48,8 @@ pub(super) enum IoExitReason {
 }
 
 impl IoExitReason {
-    /// A queued frame is already encoded. Its sender can observe a write
-    /// timeout or socket error as well as join(), which keeps the original.
+    /// 入队的帧已经编码完成；如果写出时发生超时或 socket 错误，不仅 `join()` 会保留原始错误，
+    /// 对应发送方也能直接感知到这次写失败。
     fn flush_error(&self) -> Error {
         match self {
             Self::IoError(Error::Timeout(timeout)) => Error::Timeout(*timeout),
@@ -63,15 +63,15 @@ impl IoExitReason {
     }
 }
 
-/// The supervisor retains these channels across socket generations.
+/// supervisor 会在多次 socket 重连之间复用这些通道。
 pub(super) struct DriverChannels {
     pub(super) outbound_rx: mpsc::Receiver<OutboundCommand>,
     pub(super) pending_cancel_rx: mpsc::UnboundedReceiver<PendingKey>,
     pub(super) inbound_tx: mpsc::Sender<InboundPackage>,
 }
 
-/// Owns one socket and borrows the connection's queues and pending requests
-/// until that socket exits. A driver cannot be reused after reconnect.
+/// 独占一条 socket，并在该 socket 退出前借用连接的队列与 pending 请求表。
+/// 每次重连都会创建新的 driver，不会跨代复用。
 pub(super) struct SocketDriver<'a> {
     pub(super) framed: Framed<TcpStream, TcpCodec>,
     pub(super) generation: u64,
@@ -92,16 +92,16 @@ impl SocketDriver<'_> {
         let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval());
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         heartbeat.tick().await;
-        // Keep at most one outstanding probe on this socket. A short tick
-        // interval must not replace the sequence or extend its deadline.
+        // 每条 socket 同时最多只保留一个在途心跳探测；
+        // 心跳间隔较短时，不能覆盖尚未回包的序列号，也不能顺延它的超时截止时间。
         let mut heartbeat_seq = None;
         let timeout = self.config.control_timeout();
         let heartbeat_expiry = tokio::time::sleep(timeout);
         tokio::pin!(heartbeat_expiry);
         let mut missed_heartbeat = false;
 
-        // Check cancellation before each turn, but poll the ready queues,
-        // socket and heartbeat fairly even under sustained outbound traffic.
+        // 每轮循环开头先检查取消状态，但循环内部对各就绪队列、socket 和心跳保持公平轮询，
+        // 防止持续的出站流量把读事件或心跳饿死。
         while !self.cancel.is_cancelled() {
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
@@ -115,7 +115,7 @@ impl SocketDriver<'_> {
                 command = self.channels.outbound_rx.recv() => {
                     match command {
                         Some(OutboundCommand::SendAndFlush { frame, completion_tx }) => {
-                            // Skip queued writes cancelled before reaching the socket.
+                            // 如果发送方在排队期间就已取消，直接跳过，不再往 socket 写。
                             if completion_tx.is_closed() {
                                 continue;
                             }
@@ -134,8 +134,7 @@ impl SocketDriver<'_> {
                                 continue;
                             }
                             if let Err(reason) = self.write_frame(frame).await {
-                                // Let the supervisor retire the generation before
-                                // it wakes pending RPCs, including a replay.
+                                // 先让 supervisor 把这一代 socket 退役，再去唤醒包括重放在内的挂起 RPC。
                                 return reason;
                             }
                         }
@@ -201,9 +200,8 @@ impl SocketDriver<'_> {
                 }
             }
         }
-        // Only send GOODBYE for a whole-connection shutdown on an idle socket.
-        // An interrupted write returns early so a partially written business
-        // frame can never be flushed as a side effect of sending GOODBYE.
+        // 只有在整条连接主动 shutdown 且 socket 空闲时才发送 GOODBYE。
+        // 如果写入中途被打断则直接早退，避免发 GOODBYE 时顺带把半截业务帧刷出去。
         if self.shutdown.is_cancelled() {
             let budget = timeout.min(Duration::from_millis(100));
             let _ = tokio::time::timeout(budget, self.framed.send(message::goodbye())).await;
@@ -213,8 +211,7 @@ impl SocketDriver<'_> {
     }
 
     async fn handle_inbound(&mut self, package: Package) -> Option<IoExitReason> {
-        // Session control must not wait behind a business handler. In
-        // particular, EOF may immediately follow a redirect.
+        // 会话级控制帧不能排在业务 handler 后面处理，尤其是重定向帧后面很可能紧跟着 EOF。
         match package.header.cmd {
             Command::RedirectToClient => {
                 return Some(match message::redirect_error(package.body) {
@@ -243,9 +240,9 @@ impl SocketDriver<'_> {
                     Command::ListenResponse | Command::SubscribeResponse
                 )
             {
-                // Commit readiness before an immediately following EOF. Replay
-                // and user changes are serialized, so only replay responses
-                // can arrive while a subscription count is outstanding.
+                // 趁后面可能紧跟的 EOF 到来前先把就绪状态落定。
+                // 重放与用户侧订阅变更本身是串行的，因此在有待确认重放计数时，
+                // 收到的只可能是重放对应的响应。
                 let mut state = self.state.lock().await;
                 match (&mut state.phase, package.header.cmd) {
                     (SocketPhase::Connected, Command::ListenResponse)
@@ -257,12 +254,12 @@ impl SocketDriver<'_> {
                 }
             }
             if package.header.cmd == Command::ResponseToClient {
-                // Push handlers queue their ACKs. Only this driver drains the
-                // queue, so awaiting a queued ACK here would deadlock.
+                // 推送 handler 是通过出站队列发 ACK 的，而只有当前 driver 自己在消费出站队列，
+                // 所以这里必须直接写出 ACK，绝不能走队列等待，否则会死锁。
                 let ack =
                     message::delivery_ack(Command::ResponseToClientAck, package.header.seq.clone());
                 if let Err(reason) = self.write_frame(ack).await {
-                    // Retire the socket, but keep the reply we already received.
+                    // 即使写 ACK 失败需要退役当前 socket，也先把已经收到的业务响应交还给调用方。
                     let _ = response_tx.send(Ok(package));
                     return Some(reason);
                 }
@@ -271,18 +268,17 @@ impl SocketDriver<'_> {
             return None;
         }
 
-        // Only forward business pushes for this role. A producer without a
-        // handler closes its receiver as soon as it takes the connection.
+        // 只转发属于当前角色的业务推送；没有配置 handler 的 Producer 在拿到连接后会立刻关掉 inbox。
         match package.header.cmd {
             Command::AsyncMessageToClient
             | Command::BroadcastMessageToClient
             | Command::RequestToClient
                 if !self.is_producer => {}
-            // A late rejection can be header-only. It is an RPC status,
-            // never a business push or a reason to reconnect the session.
+            // 迟到的错误响应可能只有 header 没有 body；它只是一个 RPC 状态，
+            // 既不是业务推送，也不应触发会话重连。
             Command::ResponseToClient if self.is_producer && package.header.code == 0 => {}
-            // Replies have no pending RPC. Runtime can still reject one
-            // after its local flush, independently of the delivery ACK.
+            // 回复帧（RESPONSE_TO_SERVER）没有对应的挂起 RPC，但 Runtime 仍可能在本地刷完之后
+            // 独立于投递 ACK 拒绝它，这里只记录告警。
             Command::ResponseToServer if package.header.code != 0 => {
                 warn!(
                     seq = package.header.seq.as_deref(),
@@ -302,8 +298,8 @@ impl SocketDriver<'_> {
             0
         } else {
             let mut state = self.state.lock().await;
-            // The consumer stops draining the inbox at shutdown. Let its
-            // active handler flush the reply and ACK on this socket.
+            // Consumer 在 shutdown 时会停止消费 inbox，但仍允许正在运行的 handler
+            // 把当前回复和 ACK 刷回这条 socket。
             if self.stop_reconnect.is_cancelled() {
                 return None;
             }

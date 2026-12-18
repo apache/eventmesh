@@ -15,20 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! TCP connection engine — the core of the transport.
+//! TCP 连接引擎——整个 TCP 传输层的核心。
 //!
-//! Corresponds to the Java SDK's `TcpClient` abstract base: manages the TCP
-//! socket, the read/write loop, heartbeat, and request-response correlation
-//! via a driver-owned map keyed by socket generation, response command and `seq`.
+//! 对应 Java SDK 的 `TcpClient` 抽象基类：负责管理 TCP socket、读写循环、心跳，
+//! 以及通过 driver 独占的 map（按 socket 代际、响应命令和 `seq` 索引）完成请求-响应关联。
 //!
-//! ## Reconnect
+//! ## 自动重连
 //!
-//! When automatic reconnect is enabled (the default), the background
-//! task automatically re-establishes the TCP connection + HELLO handshake after
-//! an I/O error or server-side close. Consumers receive a watch channel at
-//! connection setup to replay subscriptions after HELLO. A successful HELLO
-//! resets the producer's retry budget and backoff. Consumers require LISTEN
-//! and every replayed subscription to succeed before their budget and backoff reset.
+//! 开启自动重连（默认行为）后，一旦发生 I/O 错误或服务端主动断连，后台任务会自动重新建立
+//! TCP 连接并完成 `HELLO` 握手。Consumer 在建连时会拿到一个 watch 通道，用于在 `HELLO`
+//! 成功后重放订阅。对 Producer 而言，`HELLO` 成功就会重置重试次数预算和退避时间（backoff）；
+//! 对 Consumer 而言，则必须等 `LISTEN` 和所有待重放订阅都成功后才会重置预算和退避时间。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +51,7 @@ use dispatcher::{OutboundCommand, PendingCancellation, PendingKey};
 use driver::DriverChannels;
 use supervisor::{ConnectionState, ConnectionSupervisor, SocketPhase};
 
-/// Default channel capacity for outbound and inbound message queues.
+/// 出站与入站消息队列的默认通道容量。
 pub(super) const CHANNEL_CAPACITY: usize = 256;
 
 fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
@@ -63,16 +60,16 @@ fn deadline_after(timeout: Duration) -> Result<tokio::time::Instant> {
         .ok_or_else(|| Error::InvalidArgument("TCP timeout is too large".into()))
 }
 
-/// A server push with the identity of the socket that received it.
+/// 服务端推送包及其所属接收 socket 的代际标识。
 pub(crate) struct InboundPackage {
     pub(crate) generation: u64,
-    /// Receive order within the consumer's socket. Producer pushes use zero.
+    /// 在当前 Consumer socket 上的接收序号（Producer 侧推送固定为 0）。
     pub(super) position: u64,
     pub(crate) package: Package,
 }
 
-/// The role is the only waiter. The supervisor can discard queued deliveries
-/// between sockets even while that role is suspended in a handler or replay.
+/// 对应角色是这个队列的唯一消费者；即使该角色正挂起在 handler 或重放逻辑里，
+/// supervisor 也可以在切换 socket 间隙清空队列里积压的旧推送。
 pub(super) struct InboundQueue(std::sync::Mutex<mpsc::Receiver<InboundPackage>>);
 
 impl InboundQueue {
@@ -82,8 +79,7 @@ impl InboundQueue {
     }
 
     pub(super) async fn recv(&self) -> Option<InboundPackage> {
-        // Lock only for the poll. Holding a guard while waiting for a message
-        // would block teardown of an idle socket.
+        // 只在 poll 瞬间加锁；如果在等消息期间一直拿着锁，会阻塞空闲 socket 的清理。
         std::future::poll_fn(|cx| self.0.lock().expect("TCP inbox poisoned").poll_recv(cx)).await
     }
 
@@ -93,8 +89,8 @@ impl InboundQueue {
     }
 }
 
-/// Classify by where an error occurred. A codec error returned by a handler
-/// follows handler recovery, but a reply that cannot be encoded is terminal.
+/// 按错误发生的环节分类：handler 自己返回的编解码错误走普通处理恢复流程，
+/// 但回复本身无法编码属于不可恢复的终态错误。
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DeliveryFailure {
     #[error(transparent)]
@@ -123,52 +119,44 @@ impl DeliveryFailure {
     }
 }
 
-/// A connected TCP transport.
+/// 已建立连接的 TCP 传输句柄。
 ///
-/// Created by [`TcpConnection::connect`], which performs the TCP connect +
-/// HELLO handshake. A background task handles all I/O (read, write, heartbeat)
-/// and, when reconnecting is enabled, automatically re-establishes the
-/// connection after failures.
+/// 通过 [`TcpConnection::connect`] 创建，内部会完成 TCP 建连与 `HELLO` 握手，
+/// 并启动后台任务负责所有读写和心跳；开启自动重连后，故障时也会由后台任务自动重连。
 ///
-/// Call [`TcpConnection::io`] for request-response (blocks until the matching
-/// reply arrives, keyed by the header `seq`), or [`TcpConnection::send_and_flush`]
-/// for writes without a server acknowledgement.
+/// 需要一问一答的 RPC（按 header 中的 `seq` 匹配响应）可调用 [`TcpConnection::io`]；
+/// 不等待服务端 ACK 的单向写出可调用 [`TcpConnection::send_and_flush`]。
 pub struct TcpConnection {
-    /// Outbound: write packages into the background task's send loop.
+    /// 出站通道：把待发送的包投递给后台发送循环。
     outbound_tx: mpsc::Sender<OutboundCommand>,
-    /// Non-blocking cancellation path to the driver-owned pending map.
+    /// 非阻塞取消通道，用于通知 driver 清理独占的 pending map。
     pending_cancel_tx: mpsc::UnboundedSender<PendingKey>,
-    /// Serializes enqueue commitment with connection teardown.
+    /// 用于把出站入队提交与连接拆除串行化。
     state: Arc<Mutex<ConnectionState>>,
-    /// Only an explicit shutdown cancels a producer's submitted operations.
+    /// 只有显式 shutdown 才会取消 Producer 已经提交的操作。
     shutdown: CancellationToken,
-    /// Background tasks can stop I/O without invalidating delivered results.
+    /// 供后台任务在不作废已投递结果的前提下停止 I/O。
     cancel: CancellationToken,
-    /// A consumer can stop recovery while draining a delivery on its socket.
+    /// 允许 Consumer 在当前 socket 排空在途投递期间提前禁止后续重连。
     stop_reconnect: CancellationToken,
     reconnect_enabled: bool,
-    /// Shared budget for control RPCs and socket writes. Business requests
-    /// use their own per-call deadline.
+    /// 控制类 RPC 与 socket 写入共用的超时预算；业务请求使用各自传入的独立超时。
     control_timeout: Duration,
     max_event_size: Option<usize>,
-    /// Background task handle.
+    /// 后台连接任务句柄。
     join: Mutex<BackgroundTask<Result<()>>>,
 }
 
 impl TcpConnection {
-    /// Connect to the server, perform the HELLO handshake, and start the
-    /// background I/O + heartbeat task.
+    /// 连接服务端、完成 `HELLO` 握手，并启动后台 I/O 与心跳任务。
     ///
-    /// `connect_timeout` bounds the socket connection and `control_timeout`
-    /// bounds the HELLO response, mirroring Java's separate 1-second Netty
-    /// connect timeout and 20-second protocol request timeout.
+    /// `connect_timeout` 限制底层建连耗时，`control_timeout` 限制 `HELLO` 响应耗时，
+    /// 与 Java 侧区分 1 秒 Netty 建连超时和 20 秒协议请求超时的设计一致。
     ///
-    /// The `reconnect` config controls automatic reconnection after I/O errors.
-    /// When enabled, the background task re-establishes the connection with
-    /// exponential backoff after failures.
+    /// 配置中的 `reconnect` 决定发生 I/O 错误后是否自动重连；开启后后台任务会按指数退避重连。
     ///
-    /// The caller owns the role's receivers from the start. A producer only
-    /// keeps the inbox if it has a handler, and never needs replay events.
+    /// 队列接收端从一开始就交给调用方角色持有：Producer 只有在配置了 handler 时才会保留
+    /// inbox，且永远不需要订阅重放事件。
     pub(super) async fn connect(
         config: TcpConfig,
         user_agent: UserAgent,
@@ -206,8 +194,8 @@ impl TcpConnection {
             stop_reconnect: stop_reconnect.clone(),
         };
 
-        // Return initial connection and HELLO failures to the caller. The
-        // supervisor owns all later attempts once the first socket is ready.
+        // 首次建连和 HELLO 失败直接返回给调用方；首个 socket 就绪之后，
+        // 后续的所有重连尝试统一由 supervisor 接管。
         let framed = supervisor.establish().await?;
         info!(peer = %supervisor.config.endpoint().authority(), "TCP connected");
         let join = tokio::spawn(supervisor.run(framed));
@@ -231,29 +219,28 @@ impl TcpConnection {
         self.max_event_size
     }
 
-    /// Cancelling this token stops backoff and HELLO without interrupting a
-    /// reply or ACK on the current socket. Full shutdown cancels both.
+    /// 取消这个 token 会立刻中止退避等待与重连 `HELLO`，但不会打断当前 socket 上
+    /// 正在进行的回复或 ACK；完整 shutdown 会同时取消两者。
     pub(super) fn stop_reconnect_token(&self) -> CancellationToken {
         self.stop_reconnect.clone()
     }
 
-    /// Send a request and await a matching response command and sequence on
-    /// the same socket within `timeout`.
+    /// 发送一个请求，并在 `timeout` 内等待同一条 socket 上返回匹配命令和序列号的响应。
     ///
-    /// Corresponds to Java `TcpClient.io()`.
+    /// 对应 Java 的 `TcpClient.io()`。
     pub async fn io(&self, pkg: Package, timeout: Duration) -> Result<Package> {
         self.io_at_generation(pkg, timeout, None).await
     }
 
-    /// A control operation completes only after a successful server response.
+    /// 控制类操作只有在收到服务端成功响应后才算完成。
     pub(super) async fn control(&self, pkg: Package) -> Result<()> {
         self.io_at_generation(pkg, self.control_timeout, None)
             .await
             .map(|_| ())
     }
 
-    /// LISTEN makes this socket eligible for pushes. It only completes
-    /// recovery by itself if no subscriptions need to be restored.
+    /// 发送 `LISTEN` 让当前 socket 可以开始接收推送。
+    /// 只有在没有任何历史订阅需要重放时，`LISTEN` 自己就能标志恢复完成。
     pub(super) async fn replay_listen(&self, generation: u64, count: usize) -> Result<()> {
         {
             let mut state = self.state.lock().await;
@@ -267,7 +254,7 @@ impl TcpConnection {
         self.replay_control(message::listen(), generation).await
     }
 
-    /// Subscription replay is valid only on the socket that requested it.
+    /// 订阅重放只能在发起这次重放的同一代 socket 上执行。
     pub(super) async fn replay_control(&self, pkg: Package, generation: u64) -> Result<()> {
         self.io_at_generation(pkg, self.control_timeout, Some(generation))
             .await
@@ -300,17 +287,15 @@ impl TcpConnection {
         let frame = EncodedFrame::new(pkg)?;
         let (tx, rx) = oneshot::channel();
 
-        // Reserve capacity first, then commit the pending registration and
-        // enqueue while holding the lifecycle lock. Teardown takes this same
-        // lock before invalidating the generation and draining the queue, so a
-        // sender that slept on a full channel cannot enqueue onto the next
-        // socket after teardown has completed.
+        // 先预留通道容量，再持有生命周期锁完成挂起请求入队。连接拆除时也会先拿这把锁
+        // 再递增 generation 并排空队列，这样因通道满而挂起等待的发送方，在旧连接拆除完成后
+        // 绝不会把旧请求误塞进下一代新 socket。
         let user_mutation = expected.is_none()
             && matches!(
                 response_cmd,
                 Command::SubscribeResponse | Command::UnsubscribeResponse
             );
-        // Snapshot the permit queue and its generation under the same lock.
+        // 在同一把锁下同时读取串行发布闸门（publish_gate）和对应的 generation。
         let (generation, publish_gate) = match response_cmd {
             Command::AsyncMessageToServerAck => {
                 let state = self.state.lock().await;
@@ -349,21 +334,19 @@ impl TcpConnection {
                 key: pending_key.clone(),
                 response_tx: tx,
             });
-            // Once a mutation is queued the peer may apply it before we see
-            // the ACK, even when a later step fails on the server. An error
-            // or dropped future retires only this socket.
-            // The supervisor will replay the last confirmed subscriptions.
+            // 订阅变更一旦入队，服务端就可能在客户端看到 ACK 之前已经生效
+            // （哪怕后续步骤在服务端报错）。因此出错或 future 被 drop 时直接作废当前 socket，
+            // 由 supervisor 重连后按本地最后确认的订阅列表重放对齐状态。
             user_mutation.then(|| state.socket_cancel.clone().drop_guard())
         };
 
         let mut pending_cancellation =
             PendingCancellation::new(pending_key, self.pending_cancel_tx.clone());
 
-        // Wait for the response using the same deadline that bounded queue
-        // reservation, so backpressure consumes the caller's timeout budget
-        // instead of starting a fresh timer after enqueue.
-        // Once submitted, the dispatcher owns the result. On disconnect it
-        // drops unresolved senders and leaves completed replies available.
+        // 等待响应时沿用排队预留时的同一个 deadline，让背压等待也算在调用方的总超时预算内，
+        // 而不是入队后再重新计时。
+        // 请求提交后，响应归属权就交给 dispatcher：断连时未完成的 sender 会被 drop，
+        // 但已经匹配完成的响应仍可被正常取走。
         let cancel = match response_cmd {
             Command::AsyncMessageToServerAck | Command::ResponseToClient => &self.shutdown,
             _ => &self.cancel,
@@ -379,7 +362,7 @@ impl TcpConnection {
                 )),
             },
         }?;
-        // The driver removes the entry before delivering the response.
+        // driver 在投递响应前已经把对应条目从 pending map 中移除了。
         pending_cancellation.disarm();
         let failure = match response_cmd {
             Command::ListenResponse => "listen failed",
@@ -409,8 +392,8 @@ impl TcpConnection {
         }
     }
 
-    /// Flush the optional reply before its ACK on the original socket. Both
-    /// writes and any queue waits share one control timeout.
+    /// 在原 socket 上先刷出可选的业务回复，再刷出对应的 ACK。
+    /// 两次写入及其排队等待共享同一个控制超时预算。
     pub(super) async fn finish_delivery(
         &self,
         generation: u64,
@@ -431,7 +414,7 @@ impl TcpConnection {
         state.is_active() && state.generation == generation
     }
 
-    /// Snapshot the current socket without holding any locks across the wait.
+    /// 对当前 socket 已接收的投递做快照，且不会在等待期间持有锁。
     pub(super) async fn drain(&self) -> Result<()> {
         let (target, mut flushed) = {
             let state = self.state.lock().await;
@@ -457,8 +440,8 @@ impl TcpConnection {
     pub(super) async fn mark_flushed(&self, generation: u64, through: u64) {
         let mut state = self.state.lock().await;
         if state.generation == generation && state.is_active() {
-            // Completed pushes may have bypassed a deferred topic. Only
-            // advancing the contiguous prefix can satisfy a waiting drain.
+            // 已经确认的 topic 可能会跳过前面暂缓处理的推送；
+            // 只有推进连续已完成的前缀水位，才能放行正在等待的 drain。
             state.deliveries.completed += 1;
             state.deliveries.flushed.send_if_modified(|last| {
                 if through <= *last {
@@ -470,9 +453,8 @@ impl TcpConnection {
         }
     }
 
-    /// Wait for the package to be flushed to the local socket, without
-    /// waiting for a server ACK. Queueing and write completion share one
-    /// timeout budget. A timeout during a write leaves delivery uncertain.
+    /// 将包刷入本地 socket 后返回，不等待服务端 ACK。
+    /// 排队和底层写入共享同一份超时预算；写入阶段超时会导致投递结果不确定。
     pub async fn send_and_flush(&self, pkg: Package) -> Result<()> {
         let deadline = deadline_after(self.control_timeout)?;
         self.send_and_flush_until(EncodedFrame::new(pkg)?, None, deadline)
@@ -498,7 +480,7 @@ impl TcpConnection {
         )
         .await?;
 
-        // A broadcast can have finished flushing before the connection ends.
+        // 广播消息有可能在连接关闭前就已经完成刷写。
         let cancel = if generation.is_none() {
             &self.shutdown
         } else {
@@ -546,8 +528,8 @@ impl TcpConnection {
         }
     }
 
-    /// A caller can hold the subscription lock or be the old handler that
-    /// must finish before replay starts. Never wait for replay here.
+    /// 调用方可能正拿着订阅锁，或者本身就是需要等它执行完才能启动重放的旧 handler，
+    /// 因此这里绝不能阻塞等待重放完成。
     pub(super) async fn ready_generation(&self) -> Result<u64> {
         let state = self.state.lock().await;
         if state.phase == SocketPhase::Ready && state.is_active() {
@@ -561,8 +543,8 @@ impl TcpConnection {
         Error::ChannelClosed("connection is not active (reconnecting or shut down)".into())
     }
 
-    /// Retire the socket without a GOODBYE and return the earliest generation
-    /// that can recover. The supervisor reports failures for the active socket.
+    /// 不发 `GOODBYE` 直接退役当前 socket，并返回能够承担恢复的最早 generation。
+    /// 当前活跃 socket 的终态错误由 supervisor 统一上报。
     pub(super) async fn request_reconnect(
         &self,
         expected_generation: u64,
@@ -570,23 +552,23 @@ impl TcpConnection {
     ) -> Result<u64> {
         let mut state = self.state.lock().await;
         if state.generation != expected_generation || state.phase == SocketPhase::Disconnected {
-            // Shutdown can retire the only socket between handler completion
-            // and this lock. The role must then report the error itself.
+            // 在 handler 结束到拿到这把锁的间隙里，shutdown 可能已经把唯一的 socket 退役了；
+            // 如果禁用了重连，此时必须由角色自己把错误报出来。
             if !self.reconnect_enabled {
                 return Err(error.without_reconnect());
             }
             return Ok(state.generation);
         }
-        // Cancellation invalidates the socket immediately. Leave its last
-        // confirmed phase for the supervisor to account for retry attempts.
+        // 取消 socket_cancel 会立刻使当前 socket 失效；保留它上次确认的 phase，
+        // 以便 supervisor 正确核算重试次数。
         state.delivery_failure = Some(error);
         state.socket_cancel.cancel();
         Ok(state.generation.wrapping_add(1))
     }
 
-    /// Wake queued publishers and interrupt push handlers on a terminal exit.
-    /// The supervisor keeps the outbound receiver across reconnects and drops
-    /// it on every terminal exit, including those without explicit shutdown.
+    /// 在终态退出时唤醒排队中的发布方并打断推送 handler。
+    /// supervisor 在重连期间会一直保留 outbound_rx，只有真正终态退出（包括非显式 shutdown）
+    /// 时才会将其 drop。
     pub(super) async fn cancelled(&self) {
         tokio::select! {
             _ = self.cancel.cancelled() => {}
@@ -594,20 +576,20 @@ impl TcpConnection {
         }
     }
 
-    /// Stop the supervisor and producer pushes without waiting for their tasks.
-    /// The driver can flush a best-effort CLIENT_GOODBYE on an idle socket.
+    /// 通知 supervisor 和 Producer 推送任务停止，不阻塞等待它们退出。
+    /// 若 socket 当前空闲，driver 会尽力刷出一帧 `CLIENT_GOODBYE`。
     pub(super) fn shutdown(&self) {
         self.shutdown.cancel();
     }
 
-    // Internal cleanup must leave the parent token untouched.
+    // 内部清理只能取消子 token，不能动到父级 shutdown token。
     pub(super) fn stop_io(&self) {
         self.cancel.cancel();
     }
 
-    /// Wait for a role's receive loop, including a possible in-flight reply.
-    /// Even a panicked loop must release the socket. Preserve both task
-    /// results until the final await so cancellation cannot lose a failure.
+    /// 等待角色自己的接收循环结束（包括可能正在发出的回复）。
+    /// 即使接收循环 panic 了也必须释放底层 socket，并把两个任务的结果都保留到最后，
+    /// 避免外层取消等待时把错误丢掉。
     pub(super) async fn join_driver(&self, driver: &mut BackgroundTask<Result<()>>) -> Result<()> {
         driver.wait().await;
         self.stop_io();
@@ -619,7 +601,7 @@ impl TcpConnection {
         combine_cleanup_results(driver_result, connection_result)
     }
 
-    /// Wait for connection completion and retain errors across cancelled waits.
+    /// 等待连接后台任务结束；即使本次 await 被取消，已产生的错误也会留给下一次调用。
     pub(crate) async fn wait_for_shutdown(&self) -> Result<()> {
         let mut task = self.join.lock().await;
         task.wait().await;

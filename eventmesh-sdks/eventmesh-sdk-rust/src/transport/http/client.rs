@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! HTTP connections and endpoint selection for publishing and registration.
+//! 用于消息发布和订阅注册的 HTTP 连接管理与节点选择。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,13 +27,13 @@ use crate::common::loadbalance::LoadBalanceSelector;
 use crate::config::HttpConfig;
 use crate::error::{Error, Result};
 
-/// Default connection pool size (mirrors the Java SDK).
+/// 默认连接池大小（与 Java SDK 保持一致）。
 const DEFAULT_POOL_SIZE: usize = 30;
-/// Default idle connection eviction (seconds).
+/// 默认空闲连接回收时间（单位：秒）。
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 10;
 
-/// Whether a failed control operation can have changed Runtime state.
-/// Keep this distinction private, preserving the original public error.
+/// 标识一次失败的控制面请求是否可能已经改变了 Runtime 端的状态。
+/// 该区分仅在内部保留，对外仍返回原始的公开错误类型。
 pub(super) enum RequestFailure {
     Unchanged(Error),
     Unconfirmed(Error),
@@ -47,11 +47,10 @@ impl RequestFailure {
     }
 }
 
-/// A load-balanced HTTP client for one or more EventMesh Runtime nodes.
+/// 面向单个或多个 EventMesh Runtime 节点的负载均衡 HTTP 客户端。
 ///
-/// Clones share configuration, endpoint selection and the optional publish
-/// connection pool. Each subscribe, unsubscribe and heartbeat request opens
-/// a fresh connection to the registration's selected node.
+/// 克隆出的实例共享配置、节点选择器以及可选的发布连接池；而每次订阅、退订和心跳请求
+/// 都会向当前注册绑定的目标节点建立一条独立的新连接。
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Arc<Inner>,
@@ -66,11 +65,11 @@ struct Inner {
 }
 
 impl HttpClient {
-    /// Build an HTTP client and selector shared by all roles.
+    /// 构建供所有角色共享的 HTTP 客户端与负载均衡选择器。
     ///
-    /// Configure the final Runtime endpoints. HTTP redirects return
-    /// [`Error::Http`] so that a POST cannot be replayed at a different node.
-    /// See [`HttpConfig::with_publish_connection_reuse`] for synchronous storage callbacks.
+    /// 请直接配置最终的 Runtime 节点地址。遇到 HTTP 重定向时会返回 [`Error::Http`]，
+    /// 以防止 POST 请求被重放到其他节点。关于同步存储回调场景下的连接复用行为，请参见
+    /// [`HttpConfig::with_publish_connection_reuse`]。
     pub fn new(config: HttpConfig) -> Result<Self> {
         config.validate()?;
         let scheme = if config.tls_enabled() {
@@ -82,9 +81,9 @@ impl HttpClient {
         for endpoint in config.endpoints().endpoints() {
             let url = reqwest::Url::parse(&format!("{scheme}://{}", endpoint.authority()))
                 .map_err(|_| Error::Config("invalid HTTP endpoint".into()))?;
-            // URL parsers expand numeric spellings such as 127.1 and octal
-            // IPv4 components. Reject aliases before sending any credentials.
-            // IPv6 was parsed as a literal by Endpoint and may be compressed.
+            // URL 解析器会自动展开 127.1 或八进制 IPv4 段这类数值别名。
+            // 为避免在携带凭据发请求前产生歧义，这里直接拒绝此类非标准主机名写法。
+            // IPv6 地址在 Endpoint 阶段已按字面量解析，允许以压缩形式表示。
             if !endpoint.host().contains(':')
                 && !url
                     .host_str()
@@ -95,8 +94,8 @@ impl HttpClient {
             endpoints.push(url);
         }
         let selector = LoadBalanceSelector::new(config.endpoints().clone(), config.load_balance());
-        // Runtime 1.12 can answer a control POST twice. Never put that socket
-        // back into a pool, even for another command of the same kind.
+        // Runtime 1.12 可能对同一次控制面 POST 返回两次响应。这类连接绝不能放回连接池复用，
+        // 哪怕后续发的是同类型命令也不行。
         let control = Self::build_client(&config, 0)?;
         let publish = if config.publish_connection_reuse() {
             Self::build_client(&config, DEFAULT_POOL_SIZE)?
@@ -122,9 +121,8 @@ impl HttpClient {
             .pool_idle_timeout(Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)))
             .tcp_nodelay(true);
 
-        // EventMesh nodes are explicit SDK endpoints. Default to the Java
-        // SDK's direct connection behavior, while allowing applications to
-        // opt into reqwest's HTTP_PROXY/HTTPS_PROXY/NO_PROXY handling.
+        // EventMesh 节点属于 SDK 显式指定的直连地址。默认沿用 Java SDK 的直连策略，
+        // 同时允许应用按需开启 reqwest 对 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 的自动代理支持。
         if !config.proxy_from_env() {
             builder = builder.no_proxy();
         }
@@ -203,8 +201,8 @@ impl HttpClient {
 
         let success = resp.status().is_success();
         let status = resp.status().as_u16();
-        // Some peers omit the command echo. A conflicting echo leaves the
-        // outcome unknown, even when the body claims success or rejection.
+        // 部分服务端实现可能省略 code 回显头；但如果回显值与预期命令不一致，
+        // 即使响应体宣称成功或拒绝，结果也只能视为未确认。
         let echoed = resp.headers().get_all("code");
         if let Some((_, expected)) = headers.iter().find(|(key, _)| *key == "code") {
             if success && echoed.iter().any(|code| code != expected.as_str()) {
@@ -215,8 +213,8 @@ impl HttpClient {
             }
         }
         let text = resp.text().await.map_err(|e| {
-            // Once a rejection is known, its status determines heartbeat retries
-            // even when reading the diagnostic body takes too long.
+            // 一旦明确收到服务端拒绝状态码，哪怕读取诊断响应体时超时，
+            // 心跳重试策略也应以该 HTTP 状态码为准。
             RequestFailure::Unconfirmed(if success && e.is_timeout() {
                 Error::Timeout(timeout)
             } else {
@@ -239,7 +237,7 @@ impl HttpClient {
         Ok(text)
     }
 
-    /// Validated public configuration shared by every role.
+    /// 供所有角色共享的已校验公开配置。
     pub(crate) fn config(&self) -> &HttpConfig {
         &self.inner.config
     }

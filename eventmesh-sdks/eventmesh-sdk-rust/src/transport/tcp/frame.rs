@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! TCP wire-frame types: [`Command`], [`Header`], [`Package`], [`UserAgent`].
+//! TCP 线协议帧类型：[`Command`]、[`Header`]、[`Package`]、[`UserAgent`]。
 //!
-//! These mirror `org.apache.eventmesh.common.protocol.tcp.*` on the Java side
-//! and are the in-memory representation decoded/encoded by [`super::codec`].
+//! 这些类型对应 Java 侧的 `org.apache.eventmesh.common.protocol.tcp.*`，
+//! 也是 [`super::codec`] 编解码的内存表示。
 
 use std::collections::HashMap;
 
@@ -30,85 +30,85 @@ use crate::subscription::Subscription as TopicSubscription;
 // Command
 // ---------------------------------------------------------------------------
 
-/// Java TCP command names, serialized as JSON strings by the Runtime.
+/// Java TCP 协议命令名，Runtime 会按 JSON 字符串进行序列化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Command {
-    /// Client sends heartbeat packet to server.
+    /// 客户端发往服务端的心跳包。
     HeartbeatRequest,
-    /// Server responds to client heartbeat.
+    /// 服务端对客户端心跳的响应。
     HeartbeatResponse,
-    /// Client sends handshake request.
+    /// 客户端发起的握手请求。
     HelloRequest,
-    /// Server responds to handshake.
+    /// 服务端对握手的响应。
     HelloResponse,
-    /// Client notifies server of active disconnect.
+    /// 客户端通知服务端主动断开连接。
     ClientGoodbyeRequest,
-    /// Server replies to client's disconnect notification.
+    /// 服务端对客户端断连通知的响应。
     ClientGoodbyeResponse,
-    /// Server notifies client of active disconnect.
+    /// 服务端通知客户端主动断开连接。
     ServerGoodbyeRequest,
-    /// Client replies to server's disconnect notification.
+    /// 客户端对服务端断连通知的响应。
     ServerGoodbyeResponse,
-    /// Subscription request.
+    /// 订阅请求。
     SubscribeRequest,
-    /// Server replies to subscription.
+    /// 服务端对订阅请求的响应。
     SubscribeResponse,
-    /// Unsubscribe request.
+    /// 取消订阅请求。
     UnsubscribeRequest,
-    /// Server replies to unsubscribe.
+    /// 服务端对取消订阅请求的响应。
     UnsubscribeResponse,
-    /// Request to start topic listening.
+    /// 请求开始监听已订阅的 topic。
     ListenRequest,
-    /// Server replies to listen request.
+    /// 服务端对监听请求的响应。
     ListenResponse,
-    /// Client sends RR request to server.
+    /// 客户端发往服务端的 Request/Reply 请求。
     RequestToServer,
-    /// Server pushes RR request to client.
+    /// 服务端推送给客户端的 Request/Reply 请求。
     RequestToClient,
-    /// Client ACKs RR request.
+    /// 客户端对 Request/Reply 请求的 ACK。
     RequestToClientAck,
-    /// Client sends RR reply to server.
+    /// 客户端发往服务端的 Request/Reply 回复。
     ResponseToServer,
-    /// Server pushes RR reply to client.
+    /// 服务端推送给客户端的 Request/Reply 回复。
     ResponseToClient,
-    /// Client ACKs RR reply.
+    /// 客户端对 Request/Reply 回复的 ACK。
     ResponseToClientAck,
-    /// Client sends asynchronous events.
+    /// 客户端发送异步事件。
     AsyncMessageToServer,
-    /// Server ACKs asynchronous events.
+    /// 服务端对异步事件的 ACK。
     AsyncMessageToServerAck,
-    /// Server pushes asynchronous events to client.
+    /// 服务端推送给客户端的异步事件。
     AsyncMessageToClient,
-    /// Client ACKs asynchronous events.
+    /// 客户端对异步事件的 ACK。
     AsyncMessageToClientAck,
-    /// Client sends broadcast message.
+    /// 客户端发送广播消息。
     BroadcastMessageToServer,
-    /// Server ACKs broadcast message.
+    /// 服务端对广播消息的 ACK。
     BroadcastMessageToServerAck,
-    /// Server pushes broadcast message to client.
+    /// 服务端推送给客户端的广播消息。
     BroadcastMessageToClient,
-    /// Client ACKs broadcast message.
+    /// 客户端对广播消息的 ACK。
     BroadcastMessageToClientAck,
-    /// Business log reporting.
+    /// 业务日志上报。
     #[serde(rename = "SYS_LOG_TO_LOGSERVER")]
     SysLogToLogServer,
-    /// RMB tracking log reporting.
+    /// RMB 链路追踪日志上报。
     #[serde(rename = "TRACE_LOG_TO_LOGSERVER")]
     TraceLogToLogServer,
-    /// Server pushes redirection instruction.
+    /// 服务端下发的重定向指令。
     RedirectToClient,
-    /// Client sends registration request.
+    /// 客户端注册请求。
     RegisterRequest,
-    /// Server sends registration result.
+    /// 服务端注册结果响应。
     RegisterResponse,
-    /// Client sends de-registration request.
+    /// 客户端反注册请求。
     UnregisterRequest,
-    /// Server sends de-registration result.
+    /// 服务端反注册结果响应。
     UnregisterResponse,
-    /// Client sends recommendation request.
+    /// 客户端推荐节点请求。
     RecommendRequest,
-    /// Server sends recommendation result.
+    /// 服务端推荐节点结果响应。
     RecommendResponse,
 }
 
@@ -116,37 +116,34 @@ pub enum Command {
 // Header
 // ---------------------------------------------------------------------------
 
-/// Frame header — JSON-serialized on the wire.
+/// 帧头——线上以 JSON 格式传输。
 ///
-/// The `cmd` field is serialized/deserialized as the Java `Command` enum
-/// constant name string (e.g. `"HELLO_RESPONSE"`) to match the Java server's
-/// `Header` JSON (where `Command` is serialized by Jackson's default enum
-/// handling).
+/// `cmd` 字段按 Java `Command` 枚举常量名字符串（如 `"HELLO_RESPONSE"`）编解码，
+/// 以匹配 Java 服务端 Jackson 默认的枚举序列化结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Header {
-    /// Command type (serialized as the Java enum constant name).
+    /// 命令类型（序列化为 Java 枚举常量名）。
     pub cmd: Command,
-    /// Status code (0 = success).
+    /// 状态码（`0` 表示成功）。
     pub code: i32,
-    /// Optional description.
+    /// 可选的错误或状态描述。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desc: Option<String>,
-    /// Opaque correlation key. Client requests use UUIDs, ACKs echo the original key.
+    /// 不透明的请求-响应关联键：客户端请求填入 UUID，ACK 原样回显。
     ///
-    /// Optional on the wire: the Java runtime sends some server-initiated
-    /// frames (`SERVER_GOODBYE_REQUEST`, `REDIRECT_TO_CLIENT`) with `seq =
-    /// null`, which `JsonUtils` omits. Treating the field as `Option<String>`
-    /// lets us decode those valid frames instead of rejecting them for a
-    /// missing required field before `handle_inbound` can ACK them.
+    /// 线上该字段可省略：Java Runtime 发送部分服务端主动发起的帧（如
+    /// `SERVER_GOODBYE_REQUEST`、`REDIRECT_TO_CLIENT`）时 `seq = null`，`JsonUtils`
+    /// 会直接省掉这个字段。因此这里定义为 `Option<String>`，确保这些合法帧能正常解码并交给
+    /// `handle_inbound` 响应，而不会因为缺字段在解码阶段直接报错。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<String>,
-    /// Arbitrary key-value properties (e.g. `protocol_type`).
+    /// 任意键值对扩展属性（例如 `protocoltype`）。
     #[serde(default)]
     pub properties: HashMap<String, serde_json::Value>,
 }
 
 impl Header {
-    /// Client-originated requests always carry a correlation sequence.
+    /// 客户端主动发起的请求总是带有请求关联序列号。
     pub fn new(cmd: Command, seq: impl Into<String>) -> Self {
         Self::with_optional_seq(cmd, Some(seq.into()))
     }
@@ -161,14 +158,14 @@ impl Header {
         }
     }
 
-    /// Set a string property.
+    /// 设置字符串类型的扩展属性。
     pub fn set_property(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
         self.properties
             .insert(key.into(), serde_json::Value::String(value.into()));
         self
     }
 
-    /// Get a string property.
+    /// 获取字符串类型的扩展属性。
     pub fn get_string_property(&self, key: &str) -> Option<&str> {
         self.properties.get(key).and_then(|v| v.as_str())
     }
@@ -178,7 +175,7 @@ impl Header {
 // UserAgent
 // ---------------------------------------------------------------------------
 
-/// Client identity sent in the HELLO body (mirrors Java `UserAgent.java`).
+/// 在 `HELLO` 帧体中上报的客户端身份信息（对应 Java 的 `UserAgent.java`）。
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct UserAgent {
     #[serde(default)]
@@ -212,13 +209,12 @@ pub struct UserAgent {
 }
 
 impl UserAgent {
-    /// Build a `UserAgent` from the public identity configuration and the
-    /// role's group, tagged with `purpose` ("pub" or "sub").
+    /// 根据客户端身份配置、角色所属 group 以及用途标识 `purpose`（`"pub"` 或 `"sub"`）
+    /// 构造 `UserAgent`。
     ///
-    /// `host` is the **client's** local IP (from the identity), NOT the server
-    /// address. The Java runtime uses `session.getClient().getHost()` to stamp
-    /// the `RSP_IP` CloudEvent extension on every pushed message, so a wrong
-    /// value here corrupts tracing/metadata.
+    /// 注意：`host` 填的是**客户端本机 IP**（来自身份配置），而不是服务端地址。
+    /// Java Runtime 会读取 `session.getClient().getHost()` 来填充每条推送消息的
+    /// `RSP_IP` CloudEvent 扩展字段，如果填错会污染链路追踪和路由元数据。
     pub fn from_role(
         config: &crate::config::TcpConfig,
         group: impl Into<String>,
@@ -267,13 +263,13 @@ impl std::fmt::Debug for UserAgent {
 }
 
 // ---------------------------------------------------------------------------
-// Subscription body
+// 订阅请求体
 // ---------------------------------------------------------------------------
 
-/// Body for `SUBSCRIBE_REQUEST` / `UNSUBSCRIBE_REQUEST`.
+/// `SUBSCRIBE_REQUEST` / `UNSUBSCRIBE_REQUEST` 的帧体。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subscription {
-    /// Matches Java field name `topicList` (camelCase).
+    /// 对应 Java 侧的小驼峰字段名 `topicList`。
     #[serde(rename = "topicList")]
     pub topic_list: Vec<TopicSubscription>,
 }
@@ -284,14 +280,13 @@ impl Subscription {
     }
 }
 
-/// Body for `REDIRECT_TO_CLIENT`.
+/// `REDIRECT_TO_CLIENT` 的帧体。
 ///
-/// Mirrors `org.apache.eventmesh.common.protocol.tcp.RedirectInfo`, whose
-/// fields are `ip` (String) and `port` (int). The runtime emits this in
-/// `EventMeshTcp2Client.redirectClient2NewEventMesh` to tell the client which
-/// EventMesh node to reconnect to during a rebalance. The previous shape only
-/// had a defaulted `redirect_to`, which serde silently discarded the target
-/// address for, making any redirect handling impossible.
+/// 对应 `org.apache.eventmesh.common.protocol.tcp.RedirectInfo`，包含 `ip`（String）
+/// 与 `port`（int）两个字段。Runtime 在负载均衡重分配期间会通过
+/// `EventMeshTcp2Client.redirectClient2NewEventMesh` 下发该结构，告知客户端应重连到
+/// 哪台新的 EventMesh 节点。早期的定义只放了一个带默认值的 `redirect_to` 字段，导致 serde
+/// 静默丢弃了真正的目标地址，根本无法处理重定向。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedirectInfo {
     #[serde(default)]
@@ -304,32 +299,31 @@ pub struct RedirectInfo {
 // Package
 // ---------------------------------------------------------------------------
 
-/// Type-erased body of a [`Package`].
+/// [`Package`] 的类型擦除帧体枚举。
 ///
-/// On the wire, most bodies are JSON. The codec dispatches on the header's
-/// `Command` to decide which Rust type to deserialize into (mirrors the Java
-/// `Codec.deserializeBody` switch).
+/// 线上绝大多数帧体都是 JSON。编解码器会根据 header 中的 `Command` 决定反序列化成哪个
+/// Rust 类型（对应 Java 的 `Codec.deserializeBody` 分支逻辑）。
 #[derive(Debug, Clone, Default)]
 pub enum PackageBody {
-    /// No body (heartbeat, goodbye, listen, ...).
+    /// 空帧体（心跳、`GOODBYE`、`LISTEN` 等）。
     #[default]
     Empty,
-    /// HELLO / RECOMMEND body.
+    /// `HELLO` / `RECOMMEND` 帧体。
     UserAgent(Box<UserAgent>),
-    /// SUBSCRIBE / UNSUBSCRIBE body.
+    /// `SUBSCRIBE` / `UNSUBSCRIBE` 帧体。
     Subscription(Subscription),
-    /// REDIRECT_TO_CLIENT body.
+    /// `REDIRECT_TO_CLIENT` 帧体。
     RedirectInfo(RedirectInfo),
-    /// A raw JSON string — deferred to the protocol layer (most message /
-    /// ACK commands). Mirrors the Java "return bodyJsonString" default.
+    /// 原始 JSON 字符串，留给上层协议解析（绝大多数业务消息与 ACK 命令），
+    /// 对应 Java 默认分支的 `return bodyJsonString`。
     Text(String),
-    /// Raw bytes — used for CloudEvents bodies (serialized by the caller).
+    /// 原始字节数组，供调用方自行序列化的 CloudEvents 帧体使用。
     Bytes(Vec<u8>),
 }
 
-/// The wire envelope — a [`Header`] plus an optional [`PackageBody`].
+/// TCP 线协议信封——由一个 [`Header`] 和可选的 [`PackageBody`] 组成。
 ///
-/// Mirrors Java `Package.java`.
+/// 对应 Java 的 `Package.java`。
 #[derive(Debug, Clone)]
 pub struct Package {
     pub header: Header,

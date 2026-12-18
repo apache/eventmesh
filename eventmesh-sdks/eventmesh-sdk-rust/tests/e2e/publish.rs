@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: gRPC producer operations through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 gRPC 生产者操作。
 
 use eventmesh::EventMeshMessage;
 
@@ -76,7 +76,7 @@ async fn the_caller_selects_whether_to_forward_the_rocketmq_id() {
     let mut client_message_ids = Vec::new();
     for attempt in 0..3 {
         if attempt == 2 {
-            // Forward once unchanged, then keep just the application's property.
+            // 第一次原样转发，第二次再裁掉系统属性、只保留业务属性。
             outgoing.retain_properties(|key, _| key == "tenant");
         }
         producer.publish(outgoing).await.unwrap();

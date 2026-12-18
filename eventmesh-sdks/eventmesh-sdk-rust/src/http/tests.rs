@@ -277,7 +277,7 @@ async fn webhook_serves_advertised_path_or_explicit_proxy_target() {
         .replace("/eventmesh/callback", "/orders?source=mesh");
     let server = server.with_advertise_url(&public);
     let task = tokio::spawn(async move { server.await });
-    // Standalone servers accept notifications without any registration.
+    // 独立启动的 server 无需先向 Runtime 注册，即可直接接收通知。
     assert_eq!(push_ack(&public, "t").await, 1);
     let form = [
         ("topic", "t"),
@@ -536,8 +536,8 @@ async fn managed_callback_checks_the_form_group_before_dispatch() {
     }
     #[cfg(feature = "cloud_events")]
     {
-        // The Runtime routes the outer form. A forwarded event can still
-        // carry a different group from its original delivery.
+        // Runtime 按外层表单字段路由；转发后的事件内部仍可能保留
+        // 原始投递时带有的其他 group。
         let event = r#"{"specversion":"1.0","id":"1","type":"created","source":"urn:test","subject":"orders","rsp0group":"old"}"#;
         for (extensions, expected) in [
             (r#"{"protocoltype":"cloudevents","rsp0group":"old"}"#, 2),
@@ -841,7 +841,7 @@ async fn managed_consumer_shutdown_only_signals_local_tasks() {
 #[tokio::test]
 async fn managed_startup_cleans_up_possible_registration_and_preserves_failures() {
     for failed_cleanup in [false, true] {
-        // Runtime may register the client before reporting subscribe error 19.
+        // Runtime 可能先完成了客户端注册，随后才返回订阅错误码 19。
         let (client, codes, runtime) = mock_runtime(19, usize::from(failed_cleanup)).await;
         let error = client
             .consumer(
@@ -929,7 +929,7 @@ async fn cancelled_startup_releases_callback_server() {
         .unwrap()
         .expect("registration must start before cancellation");
     assert!(std::net::TcpListener::bind(address).is_err());
-    // Runtime can deliver before returning its subscription response.
+    // Runtime 在返回订阅响应前就可能开始推送消息。
     let url = format!("http://{address}/eventmesh/callback");
     assert_eq!(
         tokio::time::timeout(timeout, push_ack(&url, "orders"))
@@ -1038,7 +1038,7 @@ async fn failed_startup_cancels_blocked_callback_and_requests_redelivery() {
         ),
     );
     let runtime = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    // Simulate a bounded queue that the application reads once startup returns.
+    // 模拟一个有界队列，业务侧要等启动流程返回后才会开始消费。
     let (tx, _rx) = mpsc::channel(1);
     tx.send("backlog").await.unwrap();
     let client = HttpClient::new(HttpConfig::new(endpoint)).unwrap();

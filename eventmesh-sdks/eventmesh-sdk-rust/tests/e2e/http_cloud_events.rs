@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: HTTP CloudEvents publishing and delivery to the managed HTTP webhook.
+//! 端到端测试：HTTP CloudEvents 发布以及向托管 HTTP Webhook 投递。
 
 use std::{net::SocketAddr, time::Duration};
 

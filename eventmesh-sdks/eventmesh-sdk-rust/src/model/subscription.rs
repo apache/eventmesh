@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Heartbeat subscription payload model.
+//! 心跳上报的订阅条目负载模型。
 
-/// One borrowed entry of an HTTP or gRPC heartbeat payload.
+/// HTTP 或 gRPC 心跳负载中的单条借用订阅记录。
 #[derive(serde::Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub struct HeartbeatItem<'a> {

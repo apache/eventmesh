@@ -15,16 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! gRPC transport for the EventMesh server.
+//! 对接 EventMesh 服务端的 gRPC 传输层实现。
 //!
-//! - [`GrpcProducer`] implements publishing, batch publishing, and request/reply.
-//! - [`GrpcStreamConsumer`] opens a bidirectional stream and dispatches
-//!   delivered messages to a [`crate::NotificationHandler`] or [`crate::RequestHandler`].
-//! - [`GrpcWebhookConsumer`] is a lightweight RPC-only client for webhook
-//!   subscriptions.
+//! - [`GrpcProducer`] 负责单条发布、批量发布以及 Request/Reply。
+//! - [`GrpcStreamConsumer`] 建立双向流，把推送过来的消息分发给
+//!   [`crate::NotificationHandler`] 或 [`crate::RequestHandler`]。
+//! - [`GrpcWebhookConsumer`] 是轻量的纯 RPC 客户端，仅用于管理 Webhook 订阅。
 //!
-//! Wire format is CloudEvents-protobuf; [`crate::EventMeshMessage`] is converted at
-//! the boundary by [`codec`].
+//! 底层协议采用 CloudEvents-Protobuf；[`crate::EventMeshMessage`] 在边界处由
+//! [`codec`] 完成转换。
 
 mod client;
 pub(crate) mod codec;

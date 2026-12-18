@@ -1,340 +1,221 @@
-# EventMesh Rust SDK architecture
+# EventMesh Rust SDK 架构设计
 
-This document records implementation constraints and protocol boundaries. For public usage, see [README.md](README.md); for build and test commands, see [CONTRIBUTING.md](CONTRIBUTING.md).
+本文档记录 SDK 内部的实现约束与协议边界。对外用法请看 [README.md](README.md)，构建与测试命令请看 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## Public API boundaries
+## 公开 API 边界
 
-- `src/lib.rs` denies unsafe code.
-- `NotificationHandler::notify` returns `Result<()>` for notifications across gRPC, TCP and managed HTTP. `RequestHandler::handle_request` returns `Result<Message>` for gRPC and TCP requests. Both accept closures and consume `Message`. Mixed gRPC streams use one async callback returning `Result<Option<Message>>`. TCP dispatches by frame command and checks the subscription delivery type against the callbacks before subscribing. Webhooks only accept asynchronous subscriptions.
-- Public protocol modules re-export the actual `GrpcProducer`, `HttpProducer`, `TcpProducer`, and stream consumer implementations. Each role selects the message dialect and owns its protocol operations; the codecs own wire encoding. There is one implementation per role, with no forwarding facade or internal trait for unsupported operations. Consumer handles and `WebhookServer` are non-generic; their constructors move the appropriate handler into the owned task.
-- Producers accept `impl Into<Message>` for single sends. The conversion wraps the native message or CloudEvent in its matching variant. The gRPC batch path accepts an `IntoIterator` of convertible messages and rejects an empty batch or mixed dialects before the RPC. Incoming deliveries and request/reply results use `Message`.
-- Subscription is intentionally transport-specific. Each consumer owns its receive loop where applicable and exposes lifecycle methods suited to its protocol.
-- `src/common/` contains protocol keys, status codes, constants, and the HTTP `LoadBalanceSelector`. The selector returns an index into the client's precomputed URLs. Its `i128` counters and totals accept all positive `u32` weights. Client clones share the weighted round-robin counters.
-- `model` owns business data and read-only received context. Producer operations apply `transport/validation.rs` policies before encoding; shared native encoders also serve handler replies and must not apply producer-only content or TTL checks. The model does not depend on gRPC, HTTP, or TCP. `common/metadata.rs` classifies reserved keys for both business-property validation and wire metadata separation.
-- Internal transport helpers and re-exports are gated by their consuming features; `common` and `model` have no module-wide unused-code exemptions. Only wire keys and status/request codes used by supported operations are retained, with feature gates at their consumers.
+- `src/lib.rs` 全局禁止 `unsafe` 代码（`#![deny(missing_docs, unsafe_code)]`）。
+- 回调接口按消息语义区分：`NotificationHandler::notify` 返回 `Result<()>`，用于 gRPC、TCP 和托管 HTTP 的通知类消息；`RequestHandler::handle_request` 返回 `Result<Message>`，用于 gRPC 和 TCP 的同步请求。两者都直接支持闭包，并消耗传入的 `Message`。gRPC 混合流则接收单个异步回调，返回 `Result<Option<Message>>` 由业务自行决定是否回复。TCP 按帧命令分派回调，且在订阅前校验投递类型是否与已注册回调匹配。Webhook 只允许异步订阅。
+- 公开协议模块直接重导出真实的 `GrpcProducer`、`HttpProducer`、`TcpProducer` 和流消费者实现。每个角色自行选择消息方言并持有自己的协议操作，具体编解码交给对应的 codec 模块。每种角色只有一套实现，不套无意义的转发门面，也不为不支持的操作强行抽内部 trait。消费者句柄和 `WebhookServer` 本身不带泛型，构造函数会把回调直接 move 进内部持有的后台任务里。
+- 单条发送接口统一接收 `impl Into<Message>`，方便直接传入原生消息或 CloudEvent。gRPC 批量发送接收可转换为 `Message` 的 `IntoIterator`，并在发出 RPC 之前就拦截空批次或混杂了不同消息方言的批次。收到的投递消息和 Request/Reply 返回值统一是 `Message`。
+- 订阅接口刻意按协议各自设计。每个消费者按自身协议特点管理接收循环并暴露合适的生命周期方法。
+- `src/common/` 存放协议键名、状态码、常量和 HTTP 的 `LoadBalanceSelector`。选择器返回预计算 URL 列表的下标；内部使用 `i128` 累加计数器，能完整承接所有正的 `u32` 权重。克隆出来的 `HttpClient` 共享加权轮询计数器。
+- `model` 负责业务数据与只读投递上下文。发送前由 `transport/validation.rs` 执行发送端校验；共享的原生编码器同时服务于回调回复，因此不能在编码器里硬套发送端专用的正文或 TTL 规则。`model` 不依赖任何具体传输协议（gRPC / HTTP / TCP）。`common/metadata.rs` 统一划分保留键分类，同时服务于业务属性校验与线协议元数据剥离。
+- 内部传输辅助函数与重导出按实际使用方做 feature 门控；`common` 和 `model` 不放模块级的 `allow(dead_code)` 豁免。只保留受支持操作实际会用到的协议键与状态/请求码，并在消费处做 feature 门控。
 
 ```mermaid
 flowchart TD
-    API[Public transport APIs] --> Lifecycle[Transport lifecycle and delivery drivers]
-    Lifecycle --> Codec[Protocol codecs and validation]
-    Codec --> Model[Business model and read-only delivery context]
-    Lifecycle --> Config[Public configuration and group names]
-    Model --> Common[Shared metadata classification]
+    API["公开传输层 API"] --> Lifecycle["传输生命周期与投递驱动"]
+    Lifecycle --> Codec["协议编解码与校验"]
+    Codec --> Model["业务模型与只读 DeliveryContext"]
+    Lifecycle --> Config["公开配置与组名"]
+    Model --> Common["共享元数据分类"]
     Codec --> Common
 ```
 
-## Error boundaries
+## 错误边界
 
-`Error` exposes numeric gRPC and HTTP codes separately from EventMesh status codes. Transport adapters retain underlying errors behind `dyn std::error::Error + Send + Sync`. Applications can inspect the standard source chain without importing transport crates. A complete non-success HTTP response supplies its status and body. A body read failure retains the status and the read error. SDK timeouts remain `Error::Timeout(Duration)`. A gRPC unary CANCELLED status only denotes a local deadline when its source chain contains `tonic::TimeoutExpired`.
+`Error` 把数值型的 gRPC 状态码、HTTP 状态码和 EventMesh 业务状态码分开暴露。底层传输库错误藏在 `dyn std::error::Error + Send + Sync` 后面，调用方直接走标准的 `source()` 链就能排查根因，无需在业务项目里引入 tonic、reqwest 等传输层 crate。收到完整但非 2xx 的 HTTP 响应时，错误携带状态码和响应正文；如果读响应正文时出错，则携带状态码与读取错误。SDK 侧超时统一表现为 `Error::Timeout(Duration)`。对于 gRPC 一元调用返回的 `CANCELLED`，只有当其 `source()` 链里包含 `tonic::TimeoutExpired` 时，才视为本地超时。
 
-## Generated protobuf code
+## 生成的 Protobuf 代码
 
-`build.rs` uses `tonic-prost-build` to compile `proto/eventmesh-{service,cloudevents}.proto` into Cargo's `OUT_DIR`. It creates client stubs only and enables `--experimental_allow_proto3_optional`. The generated clients use `tonic-prost` for message encoding and decoding. The two `.proto` inputs and the hand-written `src/proto_gen.rs` wrapper are checked in. The generated Rust files remain in `OUT_DIR` and are loaded by `tonic::include_proto!`. Add convenience aliases to `proto_gen.rs` rather than editing build output.
+`build.rs` 通过 `tonic-prost-build` 把 `proto/eventmesh-{service,cloudevents}.proto` 编译到 Cargo 的 `OUT_DIR` 中，只生成客户端 stub，并开启 `--experimental_allow_proto3_optional`。生成出来的客户端通过 `tonic-prost` 做编解码。仓库里只提交这两份 `.proto` 文件和手写的封装模块 `src/proto_gen.rs`，生成的 Rust 文件留在 `OUT_DIR` 中由 `tonic::include_proto!` 引入。需要别名或辅助定义时，请加在 `proto_gen.rs` 里，不要改构建产物。
 
-## Wire formats
+## 线协议格式
 
-`EventMeshMessage` is a business model, not a shared wire DTO. Each transport owns its serialization:
+`EventMeshMessage` 是纯业务模型，不是共享的线协议 DTO。各传输协议各自负责自己的序列化：
 
-| Transport | Boundary | Encoding |
+| 传输协议 | 边界模块 | 编码方式 |
 | --- | --- | --- |
-| gRPC | `src/transport/grpc/codec.rs` | CloudEvents protobuf |
-| HTTP | `src/transport/http/codec.rs` | Form URL encoding, with JSON in `content` |
-| TCP | `src/transport/tcp/message.rs` | Length-prefixed binary frames with `EventMesh` magic |
-
-Native messages separate business data from delivery context:
-
-- `EventMeshMessage` owns topic, content, business/unique IDs, TTL, content type, and extension properties. `new(topic, content)` requires both fields and rejects blank topics. The `with_*` methods consume and return the message. `retarget(topic)` checks the new topic, preserves all properties and drops the old delivery context. Applications can narrow the set with `retain_properties`. Outbound encoders consume messages and strip reserved CloudEvent extensions in place, preserving the payload until encoding.
-- `DeliveryContext` in `src/model/delivery.rs` owns received protocol descriptors and known identity/routing attributes. Its public API is read-only; only SDK decoders can attach it. Native decoding removes `passwd` and `token` from both body attributes and incoming headers. Structured CloudEvents discard the same extensions. The raw request and stored message remain outside this boundary.
-- [`common::metadata::classify`](src/common/metadata.rs) assigns exact keys on business frames. The sending client or Runtime sets `Transport` attributes, `Delivery` stays with the original delivery, and only the current request supplies `ReplyRoute`. The default is `Message`. It includes typed fields and application extensions. An extension used in a control RPC, such as `url`, `clienttype` or `consumergroup`, can still be ordinary message data. The HTTP resolvers write `code` and `version` into events, so both remain transport attributes.
-- `Delivery` covers EventMesh Common fields (queue, offset, destination, message ID, hosts and timestamps), Runtime send-back state and the timestamps that Runtime uses to expire TCP retries (`store99time`, `leave99time`, `arrive99time`).
-- `decode_native_message` in `src/transport/metadata.rs` separates wire attributes for every native decoder. The same module owns private extraction and reply-context methods. HTTP form fields take precedence over duplicated IDs in `extFields`. Protocol-specific wire representations remain private.
-- All three codecs share the descriptor keys from `common::ProtocolKey` and the `protocoltype` values from `model::EventMeshProtocolType`. Each codec decides which descriptors are required on its own frames.
-- The SDK does not maintain a catalog of broker system properties. A plugin may attach an extension on receive or interpret it on send. Unless EventMesh uses the key for protocol metadata or reply routing, it goes through the same path as an application extension. The caller controls forwarding for both dialects.
-- CloudEvent encoders remove blank `seqnum` and `bizseqno` aliases from the wire copy. Runtime validates every supplied property, even if the destination already has a valid sequence. Both nonblank values survive a new publish. Native gRPC decoding rejects invalid UTF-8 in `binary_data` or a serialized `proto_data` before invoking a handler. CloudEvents preserve the bytes.
-- `with_property` and `set_prop` reject reserved names using `src/common/metadata.rs`, with one exception for the Java TCP property `msgtype`. Native decoders put an incoming value in the delivery context. Only an explicit property enters a new TCP send. TCP also preserves this extension on forwarded CloudEvents. HTTP and gRPC filter it on new sends. Replies take it from the current request.
-- Java CloudEvent extension names are checked during outbound encoding. Decoding keeps unknown business fields readable. A key that cannot be sent causes a local error with its original name, avoiding lossy renaming or merging.
-- CloudEvent encoders check each version's attribute names and the structured data fields before serialization. Conflicting user extensions are errors. The exact key `timeout` belongs to Runtime push metadata and stays separate from message TTL.
-- Both request handlers retain the current route, including Runtime request and response fields and `cluster`. Runtime 1.12 with RocketMQ needs both `correlation99id` and `reply99to99client` to deliver a reply, even when the handler returns a fresh message.
-- A CloudEvent reply can use the request topic as a fallback. gRPC preserves the protobuf types of routing attributes and sets `submessagetype` itself. TCP keeps defaults for the business sequence, unique ID and TTL. Neither transport merges the request's application extensions into the handler's reply.
-
-Native TTL has a dedicated `i64` field. New publishes, broadcasts and requests require a positive value if supplied. Only the gRPC request/reply RPC narrows it to a positive `i32` for Runtime. HTTP and gRPC default to 4000 ms. TCP leaves an unset TTL to Runtime. Content type is also a dedicated field, encoded as a gRPC attribute, TCP message header, or HTTP `extFields` entry. Decoders reject malformed or out-of-i64-range TTL while preserving numeric values until outbound validation. CloudEvents keep their standard attributes/extensions. TCP replies retain the handler's message dialect and payload; metadata inheritance does not convert a native reply into a CloudEvent.
-
-Outbound CloudEvents follow the same ownership policy as native messages. A new operation filters known transport and delivery extensions and takes credentials and identity from the destination configuration. The handler's returned message supplies all other extensions, including plugin properties. Returning a foreign event replaces its route with the current request's route, including removal of keys absent from the request.
-
-gRPC reply tagging preserves the content type and payload. The protobuf oneof follows Runtime `ProtoSupport`. Text and JSON types use UTF-8 text, `application/protobuf` uses a serialized `google.protobuf.Any`, and other types use bytes. Invalid UTF-8 text or malformed `Any` is rejected locally. Standard `subject` stays a single attribute when decoding and forwarding across protocols. See [MIGRATING_FROM_JAVA.md](MIGRATING_FROM_JAVA.md) for Java compatibility differences.
-
-`transport/metadata.rs` treats `seqnum` and `bizseqno` as aliases. Native decoders consume both and keep the first nonblank value in protocol order. gRPC and TCP prefer `seqnum`. HTTP checks the form's `bizseqno` before either extension and prefers `bizseqno` in `extFields`. gRPC and HTTP generate missing business IDs on send. TCP frame correlation uses its own `seq`. A gRPC reply encoder always supplies a sequence. TCP inherits one only if the reply lacks both nonblank aliases.
-
-Integer extensions are checked against i32 after protocol-specific conversions. `transport/validation.rs` also normalizes JSON documents for HTTP and TCP, including reply data. gRPC leaves the media type absent on untyped binary data.
-
-`Data::Json` uses `serde_json::Value`. The SDK leaves the choice of number representation to the application because Cargo unifies dependency features across consumers. By default, `serde_json` uses `f64` for decimals and integers that fit neither `i64` nor `u64`. These numbers may lose precision or fail to parse if out of range. Exact JSON formatting and duplicate keys are outside this contract.
-
-TCP CloudEvents use `protocoltype=cloudevents` and raw `application/cloudevents+json` bytes, matching the Java runtime codec path. Business frames require an explicit supported `protocoltype`; commands use the Java enum name on the wire. There is no numeric-command or missing-dialect fallback.
-
-## Configuration
-
-- Transports use `GrpcConfig`, `HttpConfig` and `TcpConfig` directly. Role
-  factories accept group names. gRPC streams take `GrpcConsumerOptions` for
-  dispatch and reply settings. A notification-only stream skips reply group
-  validation. TCP skips backoff validation when retries are disabled.
-- `GrpcChannel::connect` creates the tonic channel on the current Tokio
-  runtime. Roles receive the channel explicitly and clones share its
-  multiplexed HTTP/2 connection. Applications using multiple Tokio runtimes
-  create a separate channel in each runtime. Publisher, consumer and heartbeat
-  stubs apply the channel's receive limit (8 MiB by default) to each incoming
-  protobuf message. Runtime metadata can enlarge a delivery after publication.
-- `HttpConfig` converts a single `Endpoint` into an `EndpointSet`. An `HttpClient`, its
-  clones and all roles share one endpoint selector. Identity and credentials travel
-  in HTTP headers. By default, only publishes use the shared reqwest connection pool.
-  `with_publish_connection_reuse(false)` disables pooling for all outbound requests.
-  `http-client` enables no callback framework; `http-server` adds axum and managed
-  server APIs. The existing `http` aggregate includes both.
-- HTTP and gRPC validate PID as a nonempty decimal string before connecting. TCP uses the signed 32-bit HELLO field.
-- `GrpcConfig` alone supplies Java-compatible `username` / `passwd` defaults.
-  Generic credentials and other transport defaults remain empty. gRPC rejects nonempty tokens during configuration validation because Runtime treats them as event attributes.
-- `TcpConfig` keeps connect, protocol-control, business request, heartbeat,
-  and reconnect timeouts separate for Java compatibility. On shutdown an idle driver allows up to 100 ms or the shorter control timeout to flush GOODBYE. An interrupted business write skips GOODBYE to avoid flushing a partial frame.
-  One heartbeat per socket may be outstanding. Only the matching sequence can
-  reset the missed-probe count. A rejection or two consecutive control timeouts
-  trigger recovery. Closing the socket discards that probe's state.
-
-## Response status
-
-HTTP requires a JSON object with a signed 32-bit integer `retCode`. Invalid JSON syntax produces `Error::Codec`. A syntactically valid response that violates the envelope schema produces `Error::Protocol`. The decoder checks syntax separately on deserialization failure to distinguish a field error from a truncated response.
-
-`PublishResponse::ensure_success` requires an explicit zero for publish receipts and ordinary control responses. Out-of-range or malformed codes produce `Error::Protocol`. A nonzero server response preserves its original code in `Error::Server`. Delivery may still succeed. For HTTP publish error 15, `SendAsyncMessageProcessor` can schedule a delayed broker retry. A gRPC business reply may omit the status attribute altogether. A normal stream delivery can carry a business extension named `statuscode`, so the decoder identifies control frames before interpreting the value.
-
-The gRPC batch RPC returns a single acceptance status. Runtime can report success before the broker callbacks complete. No individual send results are available to the SDK.
-
-HTTP and gRPC use the CloudEvent version for `protocolversion`. The HTTP command header `version` remains 1.0. gRPC also sets the protobuf envelope version. Schema keys are `schemaurl` for 0.3 and `dataschema` for 1.0. Only an outgoing request/reply validates a CloudEvent's explicit TTL against the Runtime's positive 32-bit millisecond range. Unary RPCs check the eight-digit gRPC timeout limit before calling tonic.
-
-## Role lifecycle waits
-
-Consumers and TCP producers signal cancellation synchronously with `shutdown()`. Their lifecycle waits keep task ownership in `transport::task::BackgroundTask`. Waiting borrows the `JoinHandle`; completed results stay in the owner until the remaining cleanup has finished. Cancelling `join()` therefore preserves both unfinished tasks and pending failures for a later wait. Dropping the owner aborts any unfinished task.
-
-The first completed join takes the stored results after the last await. Subsequent joins return success. This lets `close()` report a pending task failure once and retry a failed unregister without reporting the same task failure again.
-
-## gRPC subscription control
-
-gRPC encoders consume each message, including replies and batch entries. Native text and binary data move into the protobuf oneof. `Event::take_data` yields the content type, schema and payload together. The encoder validates the envelope and preserves the schema under the version-specific key.
-
-Clones of a channel share a registry of (group, topic) pairs. They all advertise the same IP and PID. The registry protects an initial open and claims added topics only once the outbound queue has capacity. An in-flight unsubscribe holds the same lease until the RPC returns or its future is dropped. Only the last reference releases the matching topics, so late cleanup cannot remove a replacement stream. The registry has no visibility across independent connections or processes.
-
-`grpc/subscription.rs` separates stream and webhook state. `StreamSubscriptions`
-tracks one stream’s topics, its lease and a weak sender. The driver owns the
-strong sender so it can end the request stream. Only the wire codec introduces
-the stream URL placeholder. `WebhookSubscriptions` keeps one `WebhookBatch` per
-URL with a state per topic. Runtime heartbeats only refresh the first matching
-topic for one identity, so a webhook handle rejects a second URL for an active
-topic. Runtime matches unregisters by mode as well as topic and client. Neither
-role permits mode or delivery type changes on an active topic.
-
-`StreamExit` distinguishes local stops, remote EOF and transport failure.
-The driver waits for running handlers and drops the last sender so tonic can
-half-close the request stream. After a local stop, including a handler or
-decoding error, it drains the response stream only if it queued a reply.
-Dropping the stream earlier can reset HTTP/2 before a reply clears flow control.
-The driver checks late control frames and counts skipped business frames until
-EOF, an error or one request timeout. A nonzero count produces one warning
-with `group` and `skipped_deliveries`. The first error still wins. The driver
-never polls a stream again after EOF or transport failure.
-
-Each role serializes remote operations, local commits, heartbeats and replay
-under its own lock. `Control` shares RPC construction and deadlines.
-`grpc/heartbeat.rs` uses the channel's `GrpcConfig::heartbeat_interval()` for both roles.
-The default period is 30 seconds, matching Java’s `EventMeshCommon.HEARTBEAT`.
-The first tick occurs after the shorter of ten seconds and one period. On
-`CLIENT_RESUBSCRIBE`, replay uses the same submit path as an explicit registration.
-Each webhook heartbeat with status 30 triggers a serial replay of the active topics
-grouped by URL. The SDK logs a warning and keeps the heartbeat schedule
-even if the previous replay succeeded. Runtime can refresh a URL while retaining
-the previous client's identity, so a successful replay can still lead to another 30.
-After a retryable RPC failure, the driver tries the remaining URLs in the same round.
-It reports the first transient error to the scheduler after the round. A permanent
-error takes precedence and ends replay immediately. Each URL has its own deadline,
-so several slow registrations can delay `close()` while it waits for the lock.
-An invalid or rejected control response stops the consumer and reaches `join()`.
-Permanent gRPC status failures stop the task. Transport failures, timeouts and retryable gRPC statuses allow another tick. Enqueueing a stream request
-does not establish acceptance. `GrpcWebhookConsumer::close` waits for the control
-lock before stopping heartbeats and unregistering by URL. Only successfully
-removed batches leave the retry set. Local shutdown alone sends no unregister.
-Webhook state is tracked per topic. Changing one topic preserves local heartbeat
-and cleanup records for its confirmed siblings. Before awaiting an RPC, new registrations enter `Unconfirmed`.
-A success activates them. A pre-registration rejection (6, 7 or 20) releases
-only newly reserved items. Status 17 may follow a registry change and broker
-restart failure. Affected unconfirmed topics enter `CleanupRequired { confirmed: false }`. A retry
-could skip the failed restart, so these topics require explicit removal first.
-Other cancelled or ambiguous attempts keep their reservation.
-Explicit removal enters `CleanupRequired` before I/O. It retains the prior confirmation
-status and blocks resubscription after an uncertain outcome. Only active topics
-participate in heartbeats and replay.
-
-Runtime can update its registry and then fail to restart the entire group.
-After an ambiguous webhook change, including status 17 or 18 or cancellation
-in flight, verify delivery for all expected topics and URLs. A successful
-retry may skip the failed restart.
-
-`close` retries removal only for previously confirmed topics. Once these succeed it reports
-remaining unconfirmed topics through `Error::UnconfirmedSubscriptions`. These
-require explicit removal with their original parameters, even after shutdown.
-An active handle can retry an uncertain registration with its original parameters until removal begins. In Runtime
-1.12, deregistration can remove other clients' heartbeat records in the same
-group, topic and mode. A late subscribe can still arrive after its removal.
-
-## gRPC stream subscription limitations
-
-The driver bounds concurrent handlers by pausing stream reads. Several busy
-streams can consume the connection-level HTTP/2 receive window and delay
-publish responses on cloned channels. Independent calls to `GrpcChannel::connect`
-isolate producer and consumer flow control. The stream lacks TCP's per-frame
-request command. Runtime's streaming subscription path does not enforce the
-configured delivery type. Dedicated streams dispatch every business delivery
-to a notification or request handler selected at construction. A mixed stream
-passes the decoded `Message` to one async callback. The application can parse
-the payload once and decide whether to reply, even for messages on the same
-topic. `Ok(Some(reply))` uses the current delivery's reply metadata. `Ok(None)`
-completes without a reply. An error stops dispatch. Control frames bypass the
-callback.
+| gRPC | `src/transport/grpc/codec.rs` | CloudEvents Protobuf |
+| HTTP | `src/transport/http/codec.rs` | Form URL 编码，`content` 字段里放 JSON |
+| TCP | `src/transport/tcp/message.rs` | 带 `EventMesh` 魔数的长度前缀二进制帧 |
 
-On the unary request/reply RPC, the responder marks its reply with `submessagetype=subscription_reply`. A marked reply with delivery IDs may carry its own business status. Runtime errors may echo the entire unmarked request, including the IDs. A status on that response is still checked. On the subscription stream the same marker with a status signals a rejected reply. Fresh replies do not implicitly inherit status, event time or schema. By default, the Java text fallback applies only to identified, marked `application/json` replies with invalid JSON in `text_data`. Streams can opt into `with_json_text_fallback(true)` for ordinary JSON text. Outgoing gRPC CloudEvents, including handler replies, validate JSON text during encoding. Forwarding removes the original reply marker. The responding stream supplies its own producer group.
+原生消息把业务数据和投递上下文拆开管理：
 
-`codec::decode_message` selects the decoder from the received `protocoltype` for both stream deliveries and unary replies. Decoding consumes the protobuf frame. Request-capable streams keep only reply metadata alongside the decoded message, and notification streams skip this copy. Timestamp extensions use the RFC 3339 string representation supported by the Rust CloudEvents model. The driver checks completed handler results before reading more frames. It counts unfinished and unreaped tasks against the concurrency limit so a serial failure cannot race the next dispatch. The per-request timeout bounds reply enqueue and the entire unary future. It does not apply to a subscription stream's lifetime or to user code.
+- `EventMeshMessage` 持有 Topic、正文、业务/唯一 ID、TTL、内容类型和扩展属性。`new(topic, content)` 要求两者都传入且拒绝空白 Topic；`with_*` 系列方法按值消耗并返回消息自身；`retarget(topic)` 校验新 Topic，保留全部属性并清掉旧的投递上下文，应用可以按需用 `retain_properties` 过滤属性。出站编码器会消耗消息并在原地剔除保留的 CloudEvent 扩展，在此之前不提前复制或丢弃载荷。
+- `src/model/delivery.rs` 中的 `DeliveryContext` 保存收到的协议描述符及已知的身份/路由属性。其公开 API 全是只读的，只有 SDK 内部解码器可以挂载它。原生解码会从正文属性和请求头两边清掉 `passwd` 和 `token`；结构化 CloudEvents 解码同样丢弃这两个扩展。原始网络请求和落盘存储消息不在此边界范围内。
+- [`common::metadata::classify`](src/common/metadata.rs) 对业务帧上的精确键名做分类：`Transport` 属性由发送端或 Runtime 写入；`Delivery` 只属于那一次原始投递；`ReplyRoute` 只来自当前请求；其余默认归为 `Message`（包含类型化字段和应用扩展）。控制类 RPC 用到的扩展名（如 `url`、`clienttype`、`consumergroup`）在业务消息里仍是普通业务属性；但因为 HTTP Runtime 会把命令头里的 `code` 和 `version` 写进事件，这两个名字始终算作传输属性。
+- `Delivery` 覆盖 EventMesh Common 的投递字段（队列、位点、目标、消息 ID、主机与时间戳）、Runtime 回发状态，以及 Runtime 用于计算 TCP 重试过期的时间戳（`store99time`、`leave99time`、`arrive99time`）。
+- `src/transport/metadata.rs` 中的 `decode_native_message` 统一为所有原生解码器拆分线协议属性，并集中管理私有的提取和回复上下文逻辑。HTTP 表单里的 ID 字段优先级高于 `extFields` 中重复的同名 ID。各协议私有的线协议结构不对外暴露。
+- 三个编解码器共用 `common::ProtocolKey` 的描述符键名和 `model::EventMeshProtocolType` 的 `protocoltype` 取值，但每条帧上哪些描述符必填由各自编解码器决定。
+- SDK 不维护一份“Broker 系统属性清单”。存储插件既可能在接收时附带自定义扩展，也可能在发送时解释某些扩展。只要某个键不是 EventMesh 自己用来做协议元数据或回复路由的，就按普通扩展走同一条路径，由调用方自己决定两种消息方言下要不要转发。
+- CloudEvent 编码器会从出站副本里去掉空白的 `seqnum` 和 `bizseqno` 别名——因为哪怕目标消息已经有合法序号，Runtime 还是会校验你传上去的每一个属性；而非空白的值在重新发布时会原样保留。原生 gRPC 解码在调业务回调前就会拒绝 `binary_data` 里非法的 UTF-8 或序列化后的 `proto_data`；CloudEvents 则原样保留字节。
+- `with_property` 和 `set_prop` 依据 `src/common/metadata.rs` 拦截保留键名，唯一例外是 Java TCP 的 `msgtype`：原生解码时收到的值放进 `DeliveryContext`，新的 TCP 发送只有显式设置才会带上；TCP 转发 CloudEvent 时保留该扩展；HTTP 和 gRPC 新发送时过滤它；回复则直接继承当前请求的值。
+- 面向 Java CloudEvents 的扩展名规则只在出站编码时检查；解码阶段保留未知业务字段供应用读取。如果某个键无法发送，直接在本地报错并附带原始键名，不做有损改名或悄悄合并。
+- CloudEvent 编码器在序列化前会校验对应版本的标准属性名和结构化数据字段，发现用户扩展名冲突直接报错。精确键名 `timeout` 属于 Runtime 推送元数据，和消息本身的 TTL 分开管理。
+- gRPC 和 TCP 的请求回调都会保留当前请求的完整路由，包括 Runtime 的请求/响应字段和 `cluster`。Runtime 1.12 搭配 RocketMQ 时，就算回调返回的是全新构造的消息，也必须同时带上 `correlation99id` 和 `reply99to99client` 才能把回复送回去。
+- CloudEvent 回复如果没有填 `subject`，会自动回退用请求的 Topic。gRPC 会保留路由属性的 Protobuf 类型并由 SDK 自行补上 `submessagetype`；TCP 则对业务流水号、唯一 ID 和 TTL 沿用请求值作为默认。两种协议都不会把请求的业务扩展自动混进回调返回的回复里。
 
-- Opening or extending a stream does not wait for acceptance. `SubscribeStreamProcessor` sends status frames without delivery IDs. `ReplyMessageProcessor` can also reject a reply through `ServiceUtils.sendStreamResponseCompleted`. This echoes the original delivery IDs and `submessagetype=subscription_reply`. The decoder recognizes control frames before dispatch. Missing or invalid subscription status and nonzero response codes reach `join()`. Either `uniqueid` or `seqnum` is sufficient for a business delivery. A lone business `statuscode` extension on an ordinary delivery does not make it a control frame.
-- An unexpected clean EOF is a terminal `Error::ChannelClosed`. The driver gives a pending unsubscribe up to one request timeout to commit under the control lock before classifying EOF. It drains in-flight handlers and preserves a specific handler failure. If heartbeat and driver both fail, `join()` returns `Error::Cleanup` containing both causes.
-- Runtime 1.12.0 can remove matching streams across identities in the same group, topic and mode. The implementation at `da665d1d3` checks IP and PID too. Streams sharing the same identity still require coordination.
-- On each Runtime 1.12 node, the first gRPC registration sets the delivery mode for the group and topic. Later registrations can succeed without changing that mode. `StreamPushRequest` and `WebhookPushRequest` select targets by IDC before applying the mode. Broadcast includes all targets in the local IDC when that set is nonempty. Otherwise it includes all registered targets for that group and topic.
-- Runtime `ConsumerManager.deregisterClient` calls `closeEventStream` on the removed topic's emitter. All topics on a subscription stream share that emitter. Upstream #5429 improves recovery on disconnect but still closes it on unsubscribe. `GrpcStreamConsumer` exposes only `unsubscribe_all` for remote removal. It submits all tracked topics in one RPC under the control lock and stops the driver and heartbeat on success. Reopening a stream is explicit.
+原生消息的 TTL 有独立的 `i64` 字段。新的发布、广播和请求如果填了 TTL，必须为正数；只有 gRPC Request/Reply 会进一步把它收紧到正 `i32`（受 Runtime 限制）。未填时 HTTP 和 gRPC 默认发 4000 ms，TCP 留空交给 Runtime。内容类型同样是独立字段，按协议分别编码到 gRPC 属性、TCP 消息头或 HTTP `extFields` 中。解码时会拒绝格式错误或超出 `i64` 范围的 TTL，合法数值则一直保留到出站校验阶段。CloudEvents 沿用其标准属性和扩展。TCP 回复保持回调返回的消息方言与正文不变，元数据继承不会把原生回复偷换成 CloudEvent。
 
-The relevant Java sources are under `eventmesh-sdks/eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/` and `eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/core/protocol/grpc/` in this repository. Public usage constraints are documented in the README and `GrpcStreamConsumer` rustdoc.
+出站 CloudEvents 遵循与原生消息一致的元数据归属原则：新操作会过滤已知的传输和投递扩展，并从目标客户端配置填入身份与凭据；其余所有扩展（包括存储插件属性）均以回调返回的消息为准。如果回调返回的是另一条外部事件，它的路由会被当前请求的路由整体替换（当前请求里没有的路由键也会被清掉）。
 
-## HTTP lifecycle and routing
+gRPC 回复打标时保持内容类型和载荷不变，Protobuf `oneof` 分支严格对齐 Runtime 的 `ProtoSupport`：文本和 JSON 类型走 UTF-8 文本，`application/protobuf` 走序列化的 `google.protobuf.Any`，其余走原始字节。非法 UTF-8 文本或损坏的 `Any` 会在本地被拦截。标准 `subject` 在解码和跨协议转发中始终保持为单个属性。与 Java 的兼容差异详见 [MIGRATING_FROM_JAVA.md](MIGRATING_FROM_JAVA.md)。
 
-Each SUBSCRIBE, UNSUBSCRIBE and HEARTBEAT request uses a fresh connection to the pinned endpoint. In Runtime 1.12.0, a processor can schedule a response through `AsyncContext.onComplete` and mark the operation complete before `AbstractHTTPServer` checks it. The dispatcher then sends a second response, which a client could attribute to the next request on that connection. This can also happen when a publish callback completes early. Successive publishes share the same HTTP `code` header.
+`transport/metadata.rs` 把 `seqnum` 和 `bizseqno` 视作别名。原生解码器同时消费两者，并按协议优先级取第一个非空白值：gRPC 和 TCP 优先 `seqnum`；HTTP 先看表单 `bizseqno`，再看 `extFields`（同样优先 `bizseqno`）。发送时 gRPC 和 HTTP 会为缺失的业务 ID 自动补值，TCP 帧关联则用自己的 `seq`。gRPC 回复编码器总会填好序号；TCP 回复只有在两个别名都缺失或为空白时才从请求继承。
 
-Publishing reuses connections by default to avoid a TCP and possible TLS handshake per message. With synchronous callbacks such as standalone or RabbitMQ, disable reuse to isolate each publish.
+整数扩展在完成协议相关转换后会检查是否落在 `i32` 范围内。`transport/validation.rs` 还会为 HTTP 和 TCP（含回复）规范化 JSON 文档；gRPC 对未声明媒体类型的二进制数据保持媒体类型缺失。
 
-The built-in server uses the advertised URI path, with a separate literal local path override for proxy rewrites. Managed startup validates the route before registration. The form decoder validates percent-decoded UTF-8 before `serde_urlencoded`
-can replace invalid bytes. For structured HTTP CloudEvents the decoder temporarily
-maps declared media types to `application/json` or `application/octet-stream`
-using the SDK's JSON rules. This keeps `application/json-seq` text as a string
-and explicit Base64 as binary. With no declared type, only Base64 data gets
-the temporary binary type. The decoder then restores the original media type,
-including parameters, or leaves it absent. Native callbacks record four Runtime
-headers (`eventmeshcluster`, `eventmeship`, `eventmeshenv`, `eventmeshidc`)
-in the delivery context. The same names in the body remain business data.
+`Data::Json` 底层使用 `serde_json::Value`。由于 Cargo 会在依赖图中统一 feature，SDK 不替应用决定数字表示方式。默认配置下，`serde_json` 会用 `f64` 表示小数以及超出 `i64`/`u64` 范围的整数，这类数字可能丢精度或在越界时解析失败；JSON 排版格式与重复键也不在契约保证范围内。
 
-The managed `HttpConsumer` binds its axum callback server before registration, then owns registration, heartbeat, and shutdown. Applications that host their own endpoint use `WebhookRegistration` and the public codec helpers `parse_push_body`, `PushMessageRequestBody::to_message`, and `WebhookReply`. `to_message` resolves the dialect from the HTTP headers and `extFields`; the built-in handler calls the same decoder. `WebhookHandler` and `WebhookState` in `src/transport/http/webhook.rs` are internal implementation details.
+TCP CloudEvents 使用 `protocoltype=cloudevents` 加原始 `application/cloudevents+json` 字节，与 Java Runtime 编解码路径保持一致。业务帧必须显式声明受支持的 `protocoltype`，命令名在线上使用 Java 枚举名称，不做数字命令或缺失方言的兜底猜测。
 
-HTTP and gRPC webhook registration validate the whole batch and reject synchronous delivery. Runtime `WebhookPushRequest` puts only the CloudEvent data in `content`. Its `extFields` omit the protobuf top-level ID, source, type and spec version. For a gRPC CloudEvent, the decoder returns `Error::Unsupported` even if the payload happens to be another valid event. HTTP-origin callbacks carry structured CloudEvents JSON in `content` and use the regular decoder.
+## 配置设计
 
-For native gRPC Protobuf, Runtime 1.12.0 converts serialized `Any` bytes to UTF-8 text before creating the form. The webhook decoder receives that text verbatim. It cannot recover replaced bytes or reliably detect a conversion by looking for `U+FFFD`, which can also occur in valid input.
+- 各传输层直接使用 `GrpcConfig`、`HttpConfig`、`TcpConfig`，角色工厂方法直接收组名。gRPC 流使用 `GrpcConsumerOptions` 配置分派并发与回复行为；纯通知流会跳过回复生产组的校验。TCP 在禁用重连时跳过退避参数校验。
+- `GrpcChannel::connect` 在当前 Tokio runtime 上创建 tonic channel，再显式传给各个角色；克隆出的 channel 共享同一条多路复用的 HTTP/2 连接。如果应用有多个 Tokio runtime，请在各自的 runtime 里重新连接。发布、消费和心跳 stub 都会对每条入站 Protobuf 消息应用 channel 的接收上限（默认 8 MiB）——注意 Runtime 加上的元数据可能让投递包比发布时更大。
+- `HttpConfig` 会把单个 `Endpoint` 包装成 `EndpointSet`。同一个 `HttpClient`、它的克隆以及创建出的所有角色共享同一个端点选择器。身份和凭据走 HTTP 请求头。默认只有发布会复用 reqwest 连接池；调用 `with_publish_connection_reuse(false)` 可对所有出站请求禁用连接复用。`http-client` 不引入任何回调 Web 框架，`http-server` 才加上 axum 和托管服务 API，`http` 是两者的聚合 feature。
+- HTTP 和 gRPC 在连接前校验 PID 为非空十进制数字字符串；TCP 则使用 HELLO 帧的有符号 32 位整数字段。
+- 只有 `GrpcConfig` 自带与 Java 兼容的默认 `username` / `passwd`，通用 `Credentials` 和其他传输层默认都为空。gRPC 配置校验会拒绝非空 token，因为 Runtime 会把它当普通事件属性处理。
+- `TcpConfig` 与 Java 保持一致，把建连、协议控制、业务请求、心跳和重连超时分开配置。关闭时，如果驱动当前空闲，会给 `GOODBYE` 留出最多 100 ms（若控制超时更短则取控制超时）的刷写时间；如果正在写的业务帧被打断，则直接跳过 `GOODBYE`，避免把半截帧刷出去。每条 socket 同时最多只挂一个在途心跳，只有序号匹配的响应才能清零连续超时计数；遇到拒绝或连续两次控制超时就触发重连恢复。关闭 socket 时直接丢弃该心跳的状态。
 
-The consumer owns the spawned server and heartbeat before awaiting registration, so dropping the startup future runs the same local cleanup as dropping an active consumer. The server holds a bound listener. A child cancellation token stops heartbeats during close while keeping the callback available until remote unregister finishes.
+## 响应状态码处理
 
-The Java CloudEvents Jackson binding recognizes only a subset of JSON media types. For other JSON types the HTTP encoder sends the normalized document as bytes, preserving the original label. CloudEvents 1.0 uses `data_base64` and 0.3 uses `datacontentencoding=base64`. This keeps quotes around JSON strings and avoids sending objects to a text decoder.
+HTTP 要求响应是包含有符号 32 位整数 `retCode` 的 JSON 对象：JSON 语法损坏返回 `Error::Codec`；语法合法但信封结构或状态字段不合规范返回 `Error::Protocol`。反序列化失败时解码器会单独检查 JSON 语法，以便区分字段错误和响应被截断。
 
-CloudEvent publishing serializes directly into a form with `producerGroup` and `content`, without constructing a native message or generating unused IDs. HTTP publish and subscription operations use code-header routing at `/`. The bodies are `application/x-www-form-urlencoded`, so sending them to a Runtime path-based handler can select an incompatible JSON model. Heartbeat retains `/eventmesh/heartbeat`. A background Tokio task tied to a `CancellationToken` schedules it at a fixed rate, first after 30 seconds and then every 30 seconds. Each handle sends at most one heartbeat at a time and reports terminal failures through its own `join()`.
+`PublishResponse::ensure_success` 要求发布回执和普通控制响应显式返回 `0`；越界或格式异常的状态码返回 `Error::Protocol`；非零服务端状态码原样保留在 `Error::Server` 中（注意即使报错，消息仍有可能投递成功，例如 HTTP 发布返回错误码 15 时，`SendAsyncMessageProcessor` 会排一次 Broker 延时重试）。gRPC 业务回复可以完全不带状态属性；普通流投递上也可能带有业务自己的 `statuscode` 扩展，因此解码器会先判定是不是控制帧，再决定要不要解释状态码。
 
-`WebhookRegistration` stores one validated callback URL. The first valid `subscribe_all` uses the shared selector once, before sending SUBSCRIBE. This endpoint stays fixed for the lifetime of the handle, including failed attempts, cleanup retries and new subscriptions after `unsubscribe_all`. Publishers continue to select an endpoint per request. HTTP redirects return `Error::Http` to avoid replaying a POST at a different node.
+gRPC 批量发送 RPC 只返回一个整体受理状态——Runtime 可能在 Broker 回调还没完成时就先回了成功，SDK 拿不到逐条发送结果。
 
-The handle tracks at most one batch. `subscribe_all` compares the full set of topics and modes without depending on order. Repeated identical confirmed subscriptions are local no-ops. `unsubscribe_all` sends every stored topic for the handle's URL and keeps the managed listener and heartbeat task available for the next batch. Runtime can return success while stopping delivery when a second SUBSCRIBE refreshes a RocketMQ consumer. It can also remove a whole group on a single-topic unsubscribe.
+HTTP 和 gRPC 用 CloudEvent 版本号填充 `protocolversion`，而 HTTP 命令头里的 `version` 固定保持 `1.0`；gRPC 还会同步设置 Protobuf 信封版本。Schema 键名在 0.3 下是 `schemaurl`，在 1.0 下是 `dataschema`。只有出站的 Request/Reply 会按 Runtime 的正 32 位毫秒范围校验 CloudEvent 上显式设置的 TTL。一元 RPC 在交给 tonic 前还会先检查 gRPC 协议的 8 位十进制超时上限。
 
-Handles share no registration state. Applications that share a RocketMQ group across handles must select distinct Runtime nodes and use the same topics and modes. Otherwise the broker can assign queues to a node that never registered the topic.
+## 角色生命周期与等待
 
-A managed listener holds the fixed consumer group and reads a snapshot of the registration topics without waiting for the control lock. The snapshot becomes visible before SUBSCRIBE and is cleared on a definitive pre-registration failure or successful removal. An uncertain registration may still receive traffic. A standalone listener has no registration snapshot or group check.
+所有消费者和 TCP Producer 都通过同步的 `shutdown()` 发出取消信号，后台任务所有权统一封装在 `transport::task::BackgroundTask` 中。等待结束时只借用内部的 `JoinHandle`，任务完成后的结果会暂存在 owner 里，直到其余清理步骤也跑完——因此哪怕调用方中途 cancel 了 `join()`，未完成的任务和尚未取走的错误都不会丢；只有把 owner 整个 drop 掉时才会 abort 未完成的任务。
 
-A permanent heartbeat failure cancels the managed server. A regular close stops only the heartbeat first so the server remains available during unregister.
+第一个完整走完的 `join()` 会在最后一个 `await` 之后把暂存结果取走，后续再调 `join()` 都直接返回 `Ok(())`。这让 `close()` 能够只上报一次后台任务错误，后续重试失败的远端退订时不会把同一个后台错误重复报一遍。
 
-Axum runs connections and graceful shutdown signals on separate tasks. The serving future owns a drop guard for handler cancellation and wakes the signal task on drop. Graceful shutdown retains the guard until the server has drained. This also covers keep-alive connections on standalone servers.
+## gRPC 订阅控制
 
-Managed HTTP handlers observe a separate cancellation token for owner drop and failed startup. Axum may already have dispatched them on connection tasks. A failed registration cancels handlers before unregistering and joining the server, since a handler can depend on startup returning. Normal graceful shutdown lets these handlers finish. Axum extracts the body before the handler observes cancellation. Both shutdown paths can wait for unfinished body reads.
+gRPC 编码器会按值消耗每条消息（含回复和批次元素），原生文本和二进制数据直接 move 进 Protobuf `oneof`；`Event::take_data` 一次性取出内容类型、schema 和载荷，随后校验信封并按版本写入对应的 schema 键。
 
-The built-in server enforces the byte limit on the encoded form during body extraction. An oversized request receives HTTP 413 without invoking the handler. The decoder parses `extFields` once for group validation, dialect selection and native metadata. Runtime's `AsyncHTTPPushRequest` writes the destination group to the outer form's `extFields.rsp0group`. The managed server requests redelivery on an explicit mismatch and accepts a missing group. CloudEvent decoding discards the outer form. A nested CloudEvent may retain a previous delivery's group.
+同一个 channel 的所有克隆共享一张 `(group, topic)` 租约表（因为它们对外报的都是同一组 IP 和 PID）。表在首次建流时做冲突防护，新增订阅时等到出站队列有空位才占坑；正在退订的 RPC 也会一直握着同一份租约，直到 RPC 返回或 future 被 drop。只有最后一个引用释放时才会清掉对应 Topic，防止延迟清理误伤后来新建的替代流。注意这张表只覆盖共享同一连接的克隆，看不到跨独立连接或跨进程的订阅。
 
-Explicit `resubscribe` uses the original endpoint, callback URL and complete topic/mode set. The caller must know the registration has been lost. A heartbeat can succeed after a restart even when no subscription exists. If a recovery request definitively failed before applying the change, `NeedsResubscribe` permits another explicit recovery attempt. An uncertain outcome requires cleanup. Only confirmed batches receive heartbeats.
+`grpc/subscription.rs` 将流订阅和 Webhook 订阅的状态分开维护：`StreamSubscriptions` 追踪单条流的 Topic 集合、租约和弱发送端（强发送端归驱动持有，用来在退出时关闭请求流；流 URL 占位符只在线协议编解码层才补上）。`WebhookSubscriptions` 按 URL 各维护一个 `WebhookBatch`，并在内部记录每个 Topic 的状态。由于 Runtime 心跳对同一客户端身份只刷新匹配到的第一个 Topic，单个 Webhook 句柄会拒绝为已活跃的 Topic 绑定第二个 URL；同时 Runtime 注销时除了 Topic 和客户端外还会匹配投递模式，因此两种角色都不允许在活跃 Topic 上直接修改模式或投递类型。
 
-The handle marks the batch unconfirmed before awaiting a registration or removal.
-The control lock prevents concurrent observers from acting during the request.
-Success commits the change. A construction or connection failure before submission,
-or a known rejection before registration, restores the previous batch state.
-The endpoint selection persists. An interrupted request or uncertain response
-leaves an unconfirmed batch. Runtime can report
-subscribe error 19 after mutating the group. An unconfirmed batch retains its
-topics, receives no heartbeats, and remains eligible for explicit cleanup.
-If managed startup returns an error it attempts cleanup before dropping the handle.
-Dropping startup midway can only guarantee local cancellation.
+`StreamExit` 区分本地停止、远端 EOF 和传输失败。驱动会等正在跑的回调结束，再丢掉最后一个发送端，让 tonic 半关闭请求流。如果是本地主动停止（包括回调报错或解码报错），且这条流之前往队列里塞过回复，驱动会排空响应流——过早丢弃流会导致 HTTP/2 直接 reset，还没走完流控的回复就发不出去了。排空期间驱动仍会检查晚到的控制帧，并统计跳过的业务帧数，直到遇到 EOF、错误或再等满一个请求超时；只要跳过的数量非零，就打一条包含 `group` 和 `skipped_deliveries` 的 warning。同时最先发生的错误始终优先保留；一旦遇到 EOF 或传输失败，驱动绝不会再去 poll 这条流。
 
-The cancellation token stops new registrations. One lock spans remote
-registration operations, their local commits, and heartbeat requests.
-`close()` acquires that lock to drain a submitted heartbeat before stopping
-scheduling and unregistering. The request timeout bounds the wait for the
-heartbeat. Cancelling an in-flight request cannot undo its remote side effects,
-and a timeout can still leave remote acceptance uncertain. A later `close()`
-can retry a failed unregister. Shutdown and close block new subscriptions.
+两种角色都在各自的锁下串行化远端控制操作、本地状态提交、心跳和重放，`Control` 复用 RPC 构造和超时控制。`grpc/heartbeat.rs` 对两种角色都读取 channel 上的 `GrpcConfig::heartbeat_interval()`（默认 30 秒，对齐 Java 的 `EventMeshCommon.HEARTBEAT`），首次心跳在 10 秒和心跳周期两者取较短者后触发。收到 `CLIENT_RESUBSCRIBE`（状态码 30）时，重放走和显式注册相同的提交路径：每收到一次 30，Webhook 驱动就按 URL 串行重放所有活跃 Topic，并打一条 warning，即使上一轮重放成功了也会保持正常心跳调度——因为 Runtime 在刷新 URL 时可能还留着上一个客户端的身份，导致重放成功后依然继续回 30。遇到可重试 RPC 失败时，驱动会在本轮继续尝试其余 URL，跑完再把第一个瞬时错误报给调度器；若遇到永久性错误则立即中止重放并优先上报。每个 URL 各自独立计时，因此如果挂了好几个慢 URL，等待控制锁的 `close()` 耗时也会相应拉长。无效或被拒绝的控制响应、以及永久性 gRPC 状态失败会终止消费者并传给 `join()`；传输故障、超时和可重试 gRPC 状态则允许下一个周期继续发心跳。流订阅请求塞进发送队列并不等于远端已接受。`GrpcWebhookConsumer::close` 先拿到控制锁，再停心跳并按 URL 逐批注销，只有注销成功的批次才移出重试集；单纯调本地 `shutdown()` 不会发注销请求。
 
-## TCP connection lifecycle
+Webhook 状态精确到每个 Topic：变更其中一个 Topic 时，同组已确认的其他 Topic 的心跳和清理记录完好保留。发出 RPC 前，新注册先进入 `Unconfirmed` 状态；成功后转活跃；如果遇到明确的注册前拒绝（状态码 6、7 或 20），只释放本次新占的坑。状态码 17 可能表示注册表已经改了但 Broker 重启失败，受影响的未确认 Topic 会转入 `CleanupRequired { confirmed: false }`——直接重试可能跳过失败的重启步骤，必须先显式退订；其他被取消或结果不明的尝试则保留占坑。显式退订在 I/O 前就进入 `CleanupRequired`，保留原有确认标记，且在结果不明时阻止重新订阅。只有活跃 Topic 会参与心跳和重放。
 
-The socket driver numbers consumer pushes in receive order within each generation. Once consumer shutdown cancels `stop_reconnect`, the driver skips new pushes before numbering or queueing them. This keeps the inbox from overflowing while the active handler finishes. Control frames and writes still use the original socket.
+由于 Runtime 可能先改注册表再重启整个消费者组并失败，一旦发生结果不明确的 Webhook 变更（包括状态 17、18 或中途取消），务必验证所有预期 Topic 和 URL 的真实投递，哪怕后续重试成功也不能掉以轻心。
 
-`TcpConsumer::drain()` snapshots the last position and waits on that generation's watch channel without holding the subscription lock. The receive loop advances the completed prefix after local reply and ACK writes. If a confirmed topic bypasses a deferred one, the prefix stops before the first remaining deferred push. The snapshot fixes the target position. It leaves scheduling unchanged so a pending subscription cannot stall confirmed topics. A later handler can therefore delay completion of an earlier deferred push. A separate completion count keeps the `unfinished` warning accurate in that case. Retiring the socket closes its watch channel, so a replacement can never complete an older wait.
+`close()` 只对先前已确认的 Topic 重试退订；确认项全清掉之后，如果还有未确认的 Topic，会通过 `Error::UnconfirmedSubscriptions` 报出来——即使在 `shutdown()` 之后，仍可以用原始参数显式调用 `unsubscribe` 清理它们。在开始退订前，活跃句柄允许用完全相同的参数重试不确定的注册。注意在 Runtime 1.12 里，注销操作可能会把同组、同 Topic、同模式下其他客户端的心跳记录一并删掉，而且网络上延迟到达的旧订阅请求仍可能在注销成功后才生效。
 
-Runtime retains the first subscription for a topic. The first subscription also determines delivery for other sessions in the same group. Changing modes requires every session to leave the topic. The consumer handles exact repeats and empty `unsubscribe_all` calls locally only when the current generation is ready. On reconnect LISTEN precedes the first SUBSCRIBE so Runtime can select the session before it starts consuming the topic. User subscription mutations cannot run on a socket that has completed only HELLO. Once a user subscription mutation is enqueued, a cancellation guard retires its socket on timeout, cancellation or rejection. Only a successful control status disarms the guard because the remote mutation may have partially succeeded. The consumer retains the last confirmed state for replay. Control RPCs issued during replay are bound to that generation. `Error::TcpReplay` records `TcpReplayOperation::Subscribe { topic }` or `TcpReplayOperation::Listen` and a boxed SDK error. When both the driver and the connection fail, `Error::Cleanup` preserves both results.
+## gRPC 流订阅限制
 
-`tcp/message.rs` decodes business messages for request replies, consumer deliveries and producer pushes. It checks server status first because a rejected push can contain only a command, code and description. On success it checks the declared protocol before parsing the body. A missing or unknown protocol produces `Error::Protocol`. A CloudEvent received without the required feature produces `Error::Unsupported`. JSON errors retain their source in `Error::Codec`. Native field validation and unexpected body types produce `Error::InvalidMessage`.
+驱动通过暂停读取流来限制回调并发度。如果几条流同时积压，可能吃满整条 HTTP/2 连接的接收窗口，连带拖慢同 channel 克隆上的发布响应；对发布延迟敏感的场景，应单独 `GrpcChannel::connect` 隔离生产与消费的流控。此外，gRPC 流没有 TCP 那种逐帧请求命令，Runtime 的流订阅路径也不强制校验订阅的投递类型：专用流会把所有业务消息交给构造时指定的通知或请求回调；混合流则把解码后的 `Message` 交给单个异步回调，业务解析一次就能按需决定要不要回复（哪怕都在同一个 Topic 下）——返回 `Ok(Some(reply))` 自动带上当前消息的回复元数据，返回 `Ok(None)` 不发回复，返回错误则停止分派。控制帧不会进入业务回调。
 
-The socket driver handles framing errors such as invalid magic bytes or a malformed header as connection failures. For a correlated `RESPONSE_TO_CLIENT`, the driver attempts the ACK directly. Waiting for its own outbound queue would deadlock. A failed ACK write retires the socket and the driver still hands the received frame to the waiting future. If the frame arrives before the deadline, the caller checks the server status and decodes the body. A body error fails only that request. A pushed message reaches the ACK step only after successful decoding and handling.
+在一元 Request/Reply RPC 中，应答端会给回复打上 `submessagetype=subscription_reply` 标记；带投递 ID 的已标记回复可以携带业务自己的状态字段。而 Runtime 报错时可能会把整个未打标的请求原样回显（同样带着 ID），这类响应上的状态码仍会被检查。在订阅流上，同样的标记搭配状态码表示一条回复被 Runtime 拒绝。新建回复不会隐式继承原请求的 status、event time 或 schema。默认情况下，Java 文本回退（把非法 JSON 文本保留为 `Data::String`）只针对带投递 ID 且打了回复标记的 `application/json` 回复；流消费者如需兼容其他发送方标错类型的普通消息，可显式开启 `with_json_text_fallback(true)`。所有出站 gRPC CloudEvents（含回调回复）在编码阶段都会严格校验 JSON 文本。转发消息时会自动清掉原来的回复标记，应答流使用自己配置的回复生产组。
 
-Runtime's `MessageAckProcessor` uses the current session, ACK command and original `seq`. Rust builds a fresh header with default status and empty properties for each `*_TO_CLIENT_ACK`, and sends zero body bytes. Java SDK 1.12 copies the body in `MessageUtils.getPackage`. Omitting it avoids retaining the raw delivery across a handler and keeps ACKs for near-limit deliveries within the 4 MiB frame limit. The control response to `SERVER_GOODBYE_REQUEST` retains the incoming frame.
+`codec::decode_message` 对流投递和一元回复统一按收到的 `protocoltype` 选择解码器，解码过程直接消耗 Protobuf 帧。只有支持回复的流才会把回复元数据随消息一起留下来，纯通知流直接跳过这份拷贝。Timestamp 扩展转成 Rust CloudEvents 模型支持的 RFC 3339 字符串。驱动每次读下一帧前都会先收割已完成的回调结果，并把“运行中 + 待收割”的任务一并计入并发上限，防止串行模式下上一条的失败和下一条的分派发生竞态。请求超时用来限制回复入队以及整个一元 RPC future，不限制订阅流本身的存活时间或业务回调的执行时间。
 
-Only `REQUEST_TO_CLIENT` captures reply metadata and invokes the request handler. Asynchronous pushes, broadcasts and unmatched producer responses use the notification handler. A command with no matching callback on the active socket stops the consumer with `Error::Unsupported` and no ACK. Reconnecting would replay the same subscriptions with the same callbacks.
+- 建流或追加订阅不会阻塞等待远端受理：`SubscribeStreamProcessor` 发回的状态帧不带投递 ID；`ReplyMessageProcessor` 也可能通过 `ServiceUtils.sendStreamResponseCompleted` 拒绝回复（会回显原始投递 ID 和 `submessagetype=subscription_reply`）。解码器会在分派前识别控制帧，把缺失/无效的订阅状态或非零响应码传给 `join()`。只要 `uniqueid` 或 `seqnum` 至少存在一个，就足以认定为业务投递；普通投递上孤零零带一个业务 `statuscode` 扩展不会被误判成控制帧。
+- 非预期的正常 EOF 会作为致命的 `Error::ChannelClosed` 上报。驱动在把 EOF 归类前，最多会给正在进行的退订留出一个请求超时去在控制锁下完成提交；同时排空在途回调并优先保留具体的回调错误。如果心跳和驱动同时报错，`join()` 返回包含两者的 `Error::Cleanup`。
+- Runtime 1.12.0 退订时可能会把同组、同 Topic、同模式下其他身份的流一起关掉；上游 `da665d1d3` 开始同时比对 IP 和 PID，但共享同一身份的流仍然需要协调。
+- 每个 Runtime 1.12 节点上，首次 gRPC 注册决定了该组该 Topic 的投递模式，后续注册即使成功也不会改写它。`StreamPushRequest` 和 `WebhookPushRequest` 先按 IDC 筛选目标，再应用投递模式：广播时如果本机 IDC 下有订阅者就只发给本 IDC，否则回退到全部 IDC 的所有订阅者。
+- Runtime 的 `ConsumerManager.deregisterClient` 会对被移除 Topic 的 emitter 调用 `closeEventStream`，而一条订阅流上的所有 Topic 共用同一个 emitter（上游 #5429 改进了断线恢复，但退订时依然会关流）。因此 `GrpcStreamConsumer` 只暴露 `unsubscribe_all`：在控制锁下把所有已追踪 Topic 一次性发出去退订，成功后停掉驱动和心跳，如需继续消费则显式重开新流。
 
-`tcp/delivery.rs` owns request metadata inheritance and handler dispatch. `tcp/message.rs` encodes outgoing messages and replies. Before handing a request to the handler it retains only reply metadata, avoiding a copy of the payload. Its `catch_unwind` boundary covers handler future construction and polling. Decoding, handler and socket write failures trigger session recovery. Handler panics follow the handler failure path. Validation and frame encoding errors after a successful handler terminate the consumer with the original error. Neither frame is sent if preparation of the reply or ACK fails. The SDK cannot restore application state. The producer owns its response task through `BackgroundTask`.
+对应的 Java 参考源码位于本仓库的 `eventmesh-sdks/eventmesh-sdk-java/src/main/java/org/apache/eventmesh/client/grpc/` 和 `eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/core/protocol/grpc/`。面向使用者的约束详见 README 和 `GrpcStreamConsumer` 的 rustdoc。
 
-`DeliveryFailure` distinguishes inbound decoding from later processing. If recovery is disabled or exhausted, `join()` retains the original decoding error or an explicit `Error::Handler` and its source. A handler returning its own `Error::Codec` follows the ordinary handler failure path. The previous failure and backoff reset when the role is ready. Producers need HELLO. Consumers need a successful LISTEN and every confirmed subscription restored. The socket driver records the last successful control response before reading another frame, so an immediate EOF counts against the correct reconnect budget.
+## HTTP 生命周期与路由
 
-`on_socket_exit` selects a terminal result or a reconnect attempt. A shutdown can interrupt a pending recovery, but cannot erase a terminal failure already recorded on the socket. If shutdown has retired the only socket before the role can report a failure with reconnect disabled, the role retains it for `join()`.
+每次 `SUBSCRIBE`、`UNSUBSCRIBE` 和 `HEARTBEAT` 都会向固定下来的节点开一条全新连接。因为在 Runtime 1.12.0 中，处理器可能通过 `AsyncContext.onComplete` 提前排好响应并标记完成，赶在 `AbstractHTTPServer` 检查之前——随后分发器会再发第二份响应，客户端如果复用连接，就会把这第二份响应错当成下一个请求的结果。同步回调提前完成的发布请求也可能撞上这个问题，而连续发布又共用同一个 HTTP `code` 头，无法靠 header 区分。
 
-The constructor hands the inbox directly to its single receiver. Consumer construction also takes the reconnect watch. A producer chooses its optional push handler at construction. `ConnectionSupervisor` owns the validated `TcpConfig`, HELLO identity, reconnect notifications and shared lifecycle state. `DriverChannels` keeps the outgoing queue, pending cancellation receiver and inbound sender across reconnects. Each `SocketDriver` owns one socket, its generation and its cancellation token. It borrows the channels, configuration and pending RPC dispatcher until that socket exits. The connection applies the configured control timeout to LISTEN and subscription operations, including replay on a specific generation.
+发布请求默认复用连接池，避免每条消息都做一次 TCP/TLS 握手；如果后端存储是 standalone 或 RabbitMQ 这类同步回调，建议关掉发布连接复用以隔离每次发布。
 
-Each socket has a child cancellation token, so delivery recovery interrupts even a blocked write and drops the old socket before reconnect backoff. The configured reconnect policy applies to both I/O failures and failed deliveries. A watch channel retains the latest connected generation, allowing the consumer to ignore a stale reconnect notification while recovering. A separate task sends LISTEN and replays confirmed subscriptions under the same control lock as user changes. A watch channel identifies topics awaiting confirmation. The receive loop reads only `topic` or `subject` to defer early pushes in a bounded queue. It preserves order within each topic while continuing to dispatch confirmed topics. An unsubscribe affects all topics. Shutdown interrupts replay, including lock acquisition. Disabled or exhausted reconnect closes the channels and ends the role. If the socket closes during replay, the supervisor continues recovery or reports the original failure. If a subscription or LISTEN replay is rejected or times out, the consumer stops and `join()` reports `Error::TcpReplay`. Consumer shutdown cancels the reconnect token immediately, interrupting backoff or a pending HELLO. The current socket has its own token so the handler can finish its reply and ACK before the receive loop shuts down the connection. Full connection shutdown cancels both tokens. Runtime/storage policy still determines whether an unacknowledged message is redelivered.
+内置回调服务默认监听上报 URI 的路径，也支持单独配置字面量本地路径以适配反代改写；托管启动在注册前就会先校验路由。表单解码器会在 `serde_urlencoded` 之前校验百分号解码后的 UTF-8，避免非法字节被悄悄替换。解结构化 HTTP CloudEvents 时，解码器会先按 SDK 的 JSON 规则把声明的媒体类型临时映射为 `application/json` 或 `application/octet-stream`（让 `application/json-seq` 文本保持字符串、显式 Base64 保持二进制；未声明类型时仅给 Base64 设临时二进制类型），解完后再把原始媒体类型（含参数）原样还原，或保持缺失。原生回调会把四个 Runtime 响应头（`eventmeshcluster`、`eventmeship`、`eventmeshenv`、`eventmeshidc`）记进 `DeliveryContext`，正文里的同名字段仍是普通业务数据。
 
-Inbound packages carry their socket generation. Dispatch checks it before invoking
-the handler and again after completion; reply/ACK enqueue rechecks it under the
-same lifecycle lock used by supervisor teardown and outbound draining. Replay
-RPCs also require their original generation. This prevents queued work or a
-handler suspended across reconnect from writing into a replacement socket.
-Between socket drivers the supervisor drains the bounded inbound queue while
-the sole sender is idle. The role locks the receiver only during polling, so a
-blocked handler cannot retain an entire queue of stale frames across reconnect.
-No drain runs after the replacement socket starts, preserving early pushes
-during replay. The socket driver answers SERVER_GOODBYE and
-handles REDIRECT before passing business frames to the role. A redirect terminates
-the supervisor with `Error::TcpRedirect { ip, port }` even if EOF follows immediately. The consumer
-and producer retain the supervisor outcome until `join()` has completed all waits.
-Failure details from an old socket cannot replace a later terminal reason.
+托管的 `HttpConsumer` 先绑定 axum 回调服务，再去注册，并统一管理服务、心跳和关闭。自建回调端点的应用使用 `WebhookRegistration` 搭配公开编解码工具 `parse_push_body`、`PushMessageRequestBody::to_message` 和 `WebhookReply`。`to_message` 根据 HTTP 头和 `extFields` 判断消息方言，内置服务走的也是同一套解码器。`src/transport/http/webhook.rs` 里的 `WebhookHandler` 和 `WebhookState` 属于内部实现细节。
 
-Producer push handlers observe both explicit shutdown and closure of the outbound
-channel. The supervisor owns the receiver across reconnects. Its final exit
-cancels a blocked handler so `join()` can return the connection error.
+HTTP 和 gRPC 的 Webhook 注册都会整批校验并直接拒绝 `DeliveryType::Sync`。Runtime 的 `WebhookPushRequest` 只往 `content` 里塞 CloudEvent 的数据部分，它的 `extFields` 丢掉了 Protobuf 顶层的 ID、source、type 和 specversion——所以遇到 gRPC 来源的 CloudEvent 时，解码器哪怕看到 payload 碰巧像另一条合法事件，也会直接返回 `Error::Unsupported`。HTTP 来源的回调则在 `content` 里携带标准结构化 CloudEvents JSON，走常规解码。
 
-Caller-supplied requests and broadcasts enter the outbound queue as
-`EncodedFrame` values. Size checks and serialization finish before registering
-pending RPCs. Local failures affect only that operation. A socket write failure
-still tears down the generation. An invalid handler reply prevents the ACK. The optional content check measures native text and compact CloudEvent JSON data in UTF-16 code units. Exceeding the configured limit on a handler reply is terminal because reconnecting cannot make that reply fit.
+对于原生 gRPC Protobuf，Runtime 1.12.0 在拼表单前就已经把序列化的 `Any` 字节转成了 UTF-8 字符串，Webhook 解码器只能原样收下这份文本——被替换掉的字节找不回来，也不能靠检测 `U+FFFD` 区分，因为正常业务文本里也可能出现它。
 
-With `with_serialized_publish(true)` a producer uses a single semaphore permit per socket generation. Retiring the socket closes its semaphore and wakes queued callers. After HELLO a new semaphore lets the producer publish even if a previous caller has yet to read its ACK. Waiting for the permit, the outbound queue and the ACK share the request deadline. Broadcast, request/reply and other connections remain independent. Runtime 1.12.0 can misroute ACKs under concurrent load. Before interpreting a publish ACK status, the producer checks each usable top-level identity field. The native event ID must match the correlated frame sequence. For CloudEvents both `source` and `id` must match when present. Peers that omit the identity retain header-only correlation. A mismatch or timeout leaves delivery uncertain and never triggers an automatic resend.
+托管 Consumer 在等待注册前就先拿到了已启动的服务和心跳任务所有权，所以中途 drop 启动 future 会执行和 drop 活跃 Consumer 一样的本地清理。服务持有已绑定的 listener；`close()` 时先用子取消令牌停掉心跳，让回调服务继续撑到远端退订完成。
 
-Pending RPCs are matched by socket generation, expected response command and sequence. New sequences are UUIDs because Runtime also uses them as CloudEvent IDs for native messages. Duplicate registrations fail before writing. Cancellation must refer to the same pending operation. Unmatched ACKs and late `RESPONSE_TO_CLIENT` errors are discarded before the inbound queue. Business replies have no pending RPC. A nonzero `RESPONSE_TO_SERVER` status emits a warning with `seq`, `code` and `desc` without interrupting delivery. The outbound limit includes both 4-byte length fields, which the wire length value excludes.
+Java CloudEvents 的 Jackson 绑定只认一小部分 JSON 媒体类型。碰到其他 JSON 媒体类型时，HTTP 编码器会把规范化后的 JSON 文档按字节发送，同时保留原始媒体类型标签（CloudEvents 1.0 用 `data_base64`，0.3 用 `datacontentencoding=base64`），这样既能保住 JSON 字符串外层的引号，也不会让 JSON 对象落到纯文本解码器里。
 
-The consumer waits for the optional reply and then the ACK to flush on the same socket under one control timeout. Failed writes during shutdown reach `join()`. TCP CloudEvent requests encode integer TTL as a decimal string for Runtime `SessionSender` without mutating the caller's event. A new CloudEvent reply with no subject inherits the current request topic. Missing data, an empty subject, invalid JSON or an out-of-range integer extension fails encoding before the ACK. The Runtime does not confirm successful business processing of the reply.
+发布 CloudEvent 时直接拼装包含 `producerGroup` 和 `content` 的表单，不绕道构造原生消息，也不会白白生成多余 ID。HTTP 发布和订阅走 `/` 路径配合 `code` 头路由，正文是 `application/x-www-form-urlencoded`（不能发给 Runtime 基于路径路由的处理器，否则会落到不兼容的 JSON 模型）；心跳仍走 `/eventmesh/heartbeat`，由绑定了 `CancellationToken` 的后台 Tokio 任务每 30 秒固定触发一次（首次也是 30 秒后）。每个句柄同时最多发一次心跳，遇到致命错误通过各自的 `join()` 上报。
 
-Downstream, Runtime `DownStreamMsgContext` looks up uppercase `TTL`, while EventMesh messages carry lowercase `ttl`. The default expiry is 3 seconds. The periodic cleaner can acknowledge and remove the entry before a failed handler disconnects. Sending a longer TTL does not extend this redelivery window on the affected Runtime.
+`WebhookRegistration` 保存一个校验过的回调 URL。第一次合法 `subscribe_all` 在发 `SUBSCRIBE` 前会调一次共享选择器，选出的节点就此绑定到该句柄整个生命周期（包括失败重试、清理重试以及退订后再订阅）。发布端则依然每次请求重新选节点。HTTP 重定向直接返回 `Error::Http`，避免把 POST 误重放到别的节点。
 
-Broadcasts use a driver completion channel to await `Framed::send`, including its socket flush, without waiting for a server ACK. Queue reservation and completion share one control-timeout deadline. A cancelled broadcast still waiting in the outbound queue is skipped; a write already in progress may have reached the server.
+每个句柄最多管理一批订阅。`subscribe_all` 无视顺序比较完整的 `(topic, mode)` 集合，重复提交同一批已确认订阅直接在本地返回成功；`unsubscribe_all` 一次性退订该 URL 下所有已记录 Topic，同时保留托管服务和心跳任务供下一批订阅复用。注意在 Runtime 里，重复 `SUBSCRIBE` 刷新 RocketMQ 消费者时可能返回成功却中断投递，单个 Topic 退订也可能把整个消费者组删掉。
 
-Each socket tracks one heartbeat by sequence number. Its control timeout starts after the write. A matched success clears the missed count. A matched rejection or two consecutive timeouts retire the socket. Late or unrelated responses are ignored. If reconnect is disabled or exhausted, `join()` reports the original heartbeat failure.
+不同句柄之间不共享注册状态。如果多个句柄在 RocketMQ 下共用同一个消费者组，必须分别指向不同的 Runtime 节点且保持 Topic 和模式完全一致，否则 Broker 可能把队列分到根本没注册过该 Topic 的节点上。
 
-On the last socket, `IoExitReason::IoError` carries the original I/O, framing or write timeout error into `join()`. A queued write also reports the error to its sender, preserving the OS code when available. The supervisor discards this socket error when starting another attempt. If connect or HELLO fails on the last retry, `Error::TcpReconnect` retains that error as its source. Earlier delivery or heartbeat failures take precedence in both cases. The SDK uses `Error::TcpReplay` for a rejected or timed-out LISTEN or SUBSCRIBE after HELLO.
+托管服务持有固定的消费者组名，并通过无锁快照读取当前已注册的 Topic（不需要等控制锁）。快照在发 `SUBSCRIBE` 之前就会生效，在明确的注册前失败或退订成功后清空；结果不明的注册仍可能收到推送。独立 `WebhookServer` 没有注册快照，也不做组名校验。
 
-The driver checks socket cancellation before each iteration. It polls the outbound queue, incoming frames, pending cancellations and heartbeat fairly so a continuous stream of writes cannot monopolize the loop.
+遇到永久性心跳失败时，托管服务会被一并取消；正常的 `close()` 则只先停心跳，确保退订完成前回调服务仍可响应。
+
+axum 把连接处理和优雅关闭信号放在不同任务里跑。服务 future 持有一个 drop guard，用来取消回调并在被 drop 时唤醒关闭信号任务；优雅关闭会一直握着这个 guard 直到服务排空（独立服务的 keep-alive 连接也受此保护）。
+
+托管 HTTP 回调额外监听一个专门用于“owner 被 drop 或启动失败”的取消令牌——因为 axum 可能已经把请求派发到连接任务上了。启动注册失败时，会先取消在途回调，再去做远端退订和等待服务退出（避免回调本身还在等启动完成）；正常优雅关闭则让已在执行的回调跑完。注意 axum 会先收完请求体，回调才能看到取消信号，因此两种关闭路径都可能等未读完的请求体。
+
+内置服务在提取请求体阶段就按编码后的表单字节数做上限拦截，超限直接回 HTTP 413 而不进回调。解码器只解析一次 `extFields`，一次性完成组名校验、方言判定和原生元数据提取。Runtime 的 `AsyncHTTPPushRequest` 会把目标组写在外层表单的 `extFields.rsp0group` 里：托管服务遇到明确不匹配就回 RETRY，缺失则兼容放行。解 CloudEvent 时外层表单会被丢弃，嵌套的 CloudEvent 内部可能还留着上一次投递的旧组名。
+
+显式调用 `resubscribe` 会沿用原来的节点、回调 URL 和完整 Topic/模式集合，前提是调用方已经确认远端丢了注册（Runtime 重启后心跳依然可能返回成功，即使注册已经不在了）。如果恢复请求在生效前明确失败，状态 `NeedsResubscribe` 允许再次显式恢复；结果不明确则必须先走清理。只有已确认的批次才会发心跳。
+
+发出注册或退订请求前，句柄先把批次标为未确认，同时用控制锁挡住并发操作。成功则提交新状态；如果在发送前就因构造或建连失败，或者收到明确的注册前拒绝，则回滚到上一个批次状态（但已选定的节点不变）。如果中途被打断或收到含糊响应（例如 Runtime 报订阅错误 19 时可能已经改了组状态），批次就留在未确认态：保留 Topic 列表、暂停心跳、等待显式清理。托管启动失败时会在 drop 句柄前尝试自动清理；但若直接中途 drop 启动 future，就只能保证本地取消。
+
+取消令牌会拦截一切新注册；一把控制锁同时串行化远端注册操作、本地状态提交和心跳请求。`close()` 会先拿这把锁，等已经在途的心跳跑完（最多等一个请求超时），再停掉后续调度并执行退订。取消在途请求无法撤回远端已经发生的副作用，超时同样会让远端状态不明；退订失败可以反复再调 `close()` 重试。`shutdown()` 和 `close()` 都会阻止新订阅。
+
+## TCP 连接生命周期
+
+socket 驱动在每个连接世代（generation）内按接收顺序给消费推送编号。一旦消费者 `shutdown()` 取消了 `stop_reconnect`，驱动就会在编号和入队前直接忽略新推送，防止当前回调还没跑完就把收件箱撑爆；控制帧和待写数据仍走原 socket。
+
+`TcpConsumer::drain()` 记录当前最新编号作为快照，然后在不持订阅锁的情况下等待该世代的 watch channel。接收循环在每次把本地回复和 ACK 写出去后推进“已完成前缀”——如果某个已确认 Topic 的消息越过了排在前面的延后 Topic，前缀就会停在第一条尚未完成的延后推送前面。快照锁死了本次要等的目标位置，但不会改动调度策略（防止待确认订阅卡死已确认 Topic），因此晚来的回调可能会顺带拉长前面延后推送的等待时间；独立的完成计数保证 `unfinished` 告警依然准确。旧 socket 淘汰时会关掉自己的 watch channel，新连接绝不会误把旧的 `drain()` 标记为完成。
+
+Runtime 会一直沿用某个 Topic 上的首次订阅设置，并影响到同组的其他会话；要改模式必须等该组所有会话都离开这个 Topic。消费者只有在当前连接世代处于就绪态时，才会在本地直接短路重复订阅或空 `unsubscribe_all`。重连时必须先发 `LISTEN` 再逐个重放 `SUBSCRIBE`，好让 Runtime 在真正开始消费前先挑中这条会话；刚完成 `HELLO` 还没就绪的 socket 上不允许执行用户订阅变更。用户订阅变更一旦入队，就会挂上取消守卫：只要遇到超时、取消或拒绝，就立刻淘汰当前 socket（只有拿到明确成功状态才撤防），因为远端可能已经部分生效。消费者始终保留最近一次已确认的订阅集用于重放，重放期的控制 RPC 都绑定在该世代上。失败时 `Error::TcpReplay` 会记录 `TcpReplayOperation::Subscribe { topic }` 或 `TcpReplayOperation::Listen` 以及底层错误；如果驱动和连接双双报错，则由 `Error::Cleanup` 同时保留两者。
+
+`tcp/message.rs` 负责给请求回复、消费投递和 Producer 推送解码业务消息。它会先检查帧状态码——因为被拒绝的推送可能只有命令、错误码和描述；状态正常后再看声明的协议：缺失或未知协议返回 `Error::Protocol`，没开 `cloud_events` feature 却收到 CloudEvent 返回 `Error::Unsupported`，JSON 错误带着原始错误返回 `Error::Codec`，原生字段校验失败或正文类型不对返回 `Error::InvalidMessage`。
+
+socket 驱动把帧格式损坏（如魔数不对、包头畸形）一律当连接故障处理。对于匹配上在途请求的 `RESPONSE_TO_CLIENT`，驱动直接就地写 ACK（如果排进自己的出站队列会死锁）；写 ACK 失败会淘汰 socket，但驱动仍会把收到的帧交给等待中的 future——只要赶在超时前到达，调用方就能照常检查状态并解码正文，正文出错只影响那一条请求。消费推送则必须等解码和回调全部成功之后才会发 ACK。
+
+Runtime 的 `MessageAckProcessor` 只看当前会话、ACK 命令和原始 `seq`。因此 Rust 构造所有 `*_TO_CLIENT_ACK` 时只带全新包头（默认状态、空属性）和零字节正文，不像 Java SDK 1.12 的 `MessageUtils.getPackage` 那样把原始正文再拷回去——既避免回调期间一直捏着原始大消息，又能防止接近 4 MiB 上限的消息在回 ACK 时超限。只有响应 `SERVER_GOODBYE_REQUEST` 时才保留收到的原帧。
+
+只有 `REQUEST_TO_CLIENT` 会采集回复元数据并调用请求回调；异步推送、广播和未匹配的 Producer 响应统一走通知回调。如果活跃连接上收到了当前没有对应回调的命令，消费者直接不发 ACK、也不重连，直接以 `Error::Unsupported` 停止（重连重放一遍同样的订阅和回调还是无解）。
+
+`tcp/delivery.rs` 负责请求元数据继承与回调分派，`tcp/message.rs` 负责编码出站消息与回复。把请求交给回调前只截取回复元数据，不复制整个载荷。`catch_unwind` 边界同时包住回调 future 的构造和每次 poll。解码、回调或 socket 写入失败都会触发会话恢复；回调 panic 走相同的回调失败路径。如果回调本身成功了，但后面的回复校验或帧编码报错，消费者会直接带着原始错误终止——回复和 ACK 只要准备阶段出错，两帧一概不发。SDK 无法帮应用恢复回调内部状态。Producer 通过 `BackgroundTask` 持有自己的响应任务。
+
+`DeliveryFailure` 区分入站解码错误和后续处理错误：当重连被禁用或次数耗尽时，`join()` 会保留原始解码错误或显式的 `Error::Handler` 及其 `source()`；如果回调自己返回了 `Error::Codec`，则按普通回调失败走。一旦角色重新就绪（Producer 完成 `HELLO`，Consumer 完成 `LISTEN` 且重放完所有已确认订阅），先前的失败记录和退避计数就会清零。socket 驱动在读下一帧之前就先记录最后一次成功的控制响应，保证紧跟着发生 EOF 时重连预算算得准确。
+
+`on_socket_exit` 决定是给出最终结果还是发起下一次重连。主动 `shutdown()` 可以打断排队中的恢复，但不会抹掉 socket 上已经记录下来的致命错误；如果重连被禁用、且在角色来得及上报失败前 `shutdown()` 就先把唯一 socket 淘汰了，角色仍会保留该错误给 `join()`。
+
+构造函数会把收件箱直接交给唯一的接收方，Consumer 构造时还会拿到重连通知 watch；Producer 则在构造时确定是否带推送回调。`ConnectionSupervisor` 持有校验过的 `TcpConfig`、HELLO 身份、重连通知和共享生命周期状态；`DriverChannels` 跨重连保存出站队列、待处理取消接收端和入站发送端；每个 `SocketDriver` 独占一条 socket、对应的世代号和取消令牌，直到这条 socket 退出前都借用共享通道、配置和在途 RPC 分派器。连接层对 `LISTEN` 和订阅控制（包括绑定在特定世代上的重放）统一套用控制超时。
+
+每条 socket 都有自己的子取消令牌，这样投递恢复连阻塞中的写操作都能直接打断，先丢掉旧 socket 再进入重连退避。重连策略同时覆盖 I/O 故障和投递失败。watch channel 只保留最新的已连接世代，让 Consumer 在恢复期间能忽略过期的重连通知。单独的重放任务在和用户变更同一把控制锁下发 `LISTEN` 并重放已确认订阅；另有一个 watch channel 标记哪些 Topic 还在等确认，接收循环只需粗读 `topic` 或 `subject`，就能把未确认 Topic 上的提前推送暂存进有界队列，在保证各 Topic 内部有序的同时继续分派已确认的 Topic。`unsubscribe_all` 影响所有 Topic；`shutdown()` 会立刻打断重放（包括等锁）。重连被禁用或耗尽时关闭通道并结束角色；如果重放途中 socket 断了，supervisor 继续恢复或报原错；如果 `LISTEN` 或订阅重放被拒或超时，Consumer 停止并通过 `join()` 返回 `Error::TcpReplay`。Consumer `shutdown()` 会立刻取消重连令牌以打断退避或正在进行的 `HELLO`，但留着当前 socket 的令牌让正在跑的回调把回复和 ACK 写完，再由接收循环关掉连接；完全关闭连接时才会把两把令牌一并取消。未 ACK 的消息会不会重投，最终还是由 Runtime 和存储策略决定。
+
+每条入站包都带着它的 socket 世代号。分派回调前会检查一遍，回调跑完再检查一遍，回复和 ACK 入队时还会放在与 supervisor 清理、出站排空同一把生命周期锁下再查一遍；重放 RPC 同样校验原始世代。这样能彻底杜绝旧队列里的积压消息、或者跨重连挂起的回调把回复/ACK 误写进新连接里。在两条 socket 驱动交接的空档，supervisor 会趁唯一发送端空闲把有界入站队列排空；角色只在 poll 队列时才短时加锁，避免卡住的回调把一整队旧帧带进新连接。新 socket 启动后则不再排空，以保留重放期间的提前推送。socket 驱动会在把业务帧交给上层之前先处理 `SERVER_GOODBYE` 和 `REDIRECT`；遇到重定向时，即使紧跟着就是 EOF，supervisor 也会以 `Error::TcpRedirect { ip, port }` 结束。Consumer 和 Producer 都会一直保留 supervisor 的结果直到 `join()` 走完所有等待，旧 socket 晚到的失败信息不会覆盖更新的致命原因。
+
+Producer 的推送回调同时监听显式关闭和出站通道关闭。supervisor 跨重连持有接收端，最终退出时会取消卡住的回调，确保 `join()` 能顺利把连接错误报出来。
+
+调用方发起的请求和广播会先编成 `EncodedFrame` 再进出站队列，大小校验和序列化全在登记在途 RPC 之前完成，因此本地校验失败只影响那一次调用；而 socket 写入失败仍会拆掉当前世代。回调返回的回复不合法时，连带阻止发送 ACK。可选的内容大小检查按 UTF-16 码元统计原生文本或压缩后的 CloudEvent JSON 数据；回调回复超限属于致命错误，因为重连再多次这条回复也塞不进去。
+
+开启 `with_serialized_publish(true)` 后，Producer 会为每个 socket 世代维护一个容量为 1 的信号量许可。旧 socket 淘汰时关闭该信号量，立刻唤醒所有排队中的调用方；新连接 `HELLO` 完成后建新信号量，哪怕上一个旧连接的调用方还没读走自己的 ACK，新发布也不受阻塞。等许可、排队入出站队列和等 ACK 共用同一个请求超时；广播、Request/Reply 和其他连接互不干扰。由于 Runtime 1.12.0 在并发压测下可能把发布 ACK 路由错人，Producer 在解读 ACK 状态前会逐一核对顶层身份字段：原生事件 ID 必须等于关联帧的 `seq`，CloudEvent 只要出现了 `source` 或 `id` 就必须一一匹配；不带身份字段的对端仍回退到纯包头关联。一旦不匹配或超时，结果视为不确定，SDK 绝不自动重发。
+
+在途 RPC 按 `(socket 世代, 期望响应命令, seq)` 精确匹配。新生成的 `seq` 统一用 UUID，因为 Runtime 也会把原生消息的 `seq` 当作 CloudEvent ID。重复登记在写入前就拦截；取消操作必须匹配到同一笔在途 RPC。没匹配上的 ACK 和迟到的 `RESPONSE_TO_CLIENT` 错误在进入入站队列前就直接丢弃。业务回复不登记在途 RPC；如果收到非零状态的 `RESPONSE_TO_SERVER`，记录一条含 `seq`、`code` 和 `desc` 的 warning，不打断正常投递。出站 4 MiB 帧长上限包含头尾两个 4 字节长度字段（线协议自身的长度字段值不包含它们）。
+
+Consumer 在同一个控制超时内等待可选回复和 ACK 依次刷出到原 socket；关闭阶段如果写入失败，错误会传给 `join()`。TCP CloudEvent 请求为了兼容 Runtime 的 `SessionSender`，会在不修改调用方原始事件的前提下把整数 TTL 编成十进制字符串。新建的 CloudEvent 回复如果没填 `subject`，自动继承当前请求的 Topic。缺少正文、空白 `subject`、非法 JSON 或越界的整数扩展都会在发 ACK 之前因编码失败被挡下来。Runtime 不会回报业务回复是否被对端成功处理。
+
+在下游投递侧，Runtime 的 `DownStreamMsgContext` 查找的是大写 `TTL`，而 EventMesh 消息带的是小写 `ttl`，默认过期时间只有 3 秒；后台定期清理器可能在失败回调来得及断连前就把该条记录当已确认清掉。因此在这版 Runtime 上，调大消息 TTL 并不能延长重投窗口。
+
+广播通过驱动侧的完成通道等待 `Framed::send`（包含 socket flush）结束，不等待服务端 ACK；排队占坑和写入完成共用一个控制超时。还在出站队列里就被取消的广播会直接跳过；已经开始往 socket 写的则可能已经送到服务端了。
+
+每条 socket 按序号追踪一笔在途心跳，控制超时从写入完成后开始算。收到匹配的成功响应就清零连续超时计数；收到匹配拒绝或连续两次超时则淘汰 socket；迟到或无关响应直接忽略。如果重连被禁用或耗尽，`join()` 上报原始心跳失败。
+
+在最后一条 socket 上，`IoExitReason::IoError` 会把原始 I/O、帧解析或写超时错误带进 `join()`，排队中的写操作也能收到这份错误（尽量保留 OS 错误码）。如果 supervisor 打算继续重连，就会丢掉这次的 socket 错误；若最后一次重连在建连或 `HELLO` 阶段失败，则通过 `Error::TcpReconnect` 把根因挂在 `source` 里。无论哪种情况，之前保留下来的投递错误或心跳错误优先级都更高；`HELLO` 之后发生 `LISTEN` 或 `SUBSCRIBE` 拒绝/超时，则统一报 `Error::TcpReplay`。
+
+socket 驱动每轮循环开头都会先检查取消状态，随后公平轮询出站队列、入站帧、在途取消和心跳，避免源源不断的写请求把事件循环饿死。

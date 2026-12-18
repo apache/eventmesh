@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: gRPC webhook registration and HTTP callback delivery.
+//! 端到端测试：gRPC Webhook 注册与 HTTP 回调投递。
 
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,8 @@ async fn register_webhook(topic: &str, url: &str) -> GrpcWebhookConsumer {
         match webhook.subscribe([Subscription::new(topic)], url).await {
             Ok(()) => break,
             Err(error @ Error::Server { code: 17, .. }) => {
-                // This test owns a unique group and topic. Runtime may have
-                // recorded the subscription before the broker restart failed.
+                // 该用例独享消费组和 Topic。Runtime 可能在 Broker 重启失败前已经把
+                // 订阅记录下来了，重试前先显式清理掉。
                 webhook
                     .unsubscribe([Subscription::new(topic)], url)
                     .await
@@ -77,8 +77,7 @@ async fn grpc_webhook_consumer_receives_delivery() {
     let topic = unique_topic("grpc-webhook");
     ensure_topic(&topic).await;
 
-    // The server is deliberately not registered through the HTTP client: this
-    // leaves gRPC as the only component that owns the runtime subscription.
+    // 这里刻意不通过 HTTP 客户端注册回调，确保只有 gRPC 这一侧负责管理 Runtime 上的订阅。
     let (webhook_server, mut receiver) = start_webhook_server().await;
     let webhook = register_webhook(&topic, webhook_server.webhook_url()).await;
 
@@ -101,8 +100,8 @@ async fn grpc_webhook_rejects_data_only_cloud_event() {
     let topic = unique_topic("grpc-webhook-ce");
     ensure_topic(&topic).await;
 
-    // Capture a real callback before decoding. An absent delivery or a timeout
-    // must never count as evidence that the SDK rejected an incomplete event.
+    // 在解码前先把真实收到的回调原样截获下来。不能把“没收到消息”或超时当成
+    // SDK 拒绝了不完整事件的证据。
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let url = format!("http://{}:{port}/eventmesh/callback", webhook_host());

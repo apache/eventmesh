@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! CloudEvent attribute keys used across protocols.
+//! 跨协议通用的 CloudEvent 属性键名常量。
 //!
-//! These mirror `org.apache.eventmesh.common.protocol.grpc.common.ProtocolKey`
-//! on the server. Attribute keys are lowercase strings stored in the
-//! CloudEvent `attributes` map (gRPC) or sent as HTTP/TCP headers.
+//! 与服务端的 `org.apache.eventmesh.common.protocol.grpc.common.ProtocolKey` 一一对应。
+//! 所有属性键均为小写字符串：在 gRPC 中存放在 CloudEvent 的 `attributes` map 中，
+//! 在 HTTP / TCP 中则作为请求头或协议头字段传输。
 
-/// Container for all well-known attribute key constants.
+/// 集中存放 EventMesh 协议约定的标准属性键名常量。
 pub struct ProtocolKey;
 impl ProtocolKey {
     pub const PROTOCOL_TYPE: &str = "protocoltype";
@@ -37,7 +37,7 @@ impl ProtocolKey {
 
 #[cfg(feature = "grpc")]
 impl ProtocolKey {
-    // ---- client identity (carried in every request) ----
+    // ---- 客户端身份字段（每次请求均需携带）----
     pub const ENV: &str = "env";
     pub const IDC: &str = "idc";
     pub const SYS: &str = "sys";
@@ -47,7 +47,7 @@ impl ProtocolKey {
     pub const PASSWD: &str = "passwd";
     pub const LANGUAGE: &str = "language";
 
-    // ---- message routing ----
+    // ---- 消息路由字段 ----
     pub const SEQ_NUM: &str = "seqnum";
     pub const UNIQUE_ID: &str = "uniqueid";
     pub const PRODUCERGROUP: &str = "producergroup";
@@ -56,7 +56,7 @@ impl ProtocolKey {
     pub const CLIENT_TYPE: &str = "clienttype";
     pub const SUB_MESSAGE_TYPE: &str = "submessagetype";
 
-    // ---- CloudEvents spec attributes (lowercased for the attributes map) ----
+    // ---- CloudEvents 标准规范属性（在 attributes map 中统一转为小写）----
     pub const DATA_CONTENT_TYPE: &str = "datacontenttype";
     #[cfg(feature = "cloud_events")]
     pub const DATA_SCHEMA: &str = "dataschema";
@@ -66,11 +66,11 @@ impl ProtocolKey {
     #[cfg(feature = "cloud_events")]
     pub const TIME: &str = "time";
 
-    // ---- server -> client response (gRPC) ----
+    // ---- 服务端 -> 客户端响应字段（gRPC）----
     pub const GRPC_RESPONSE_CODE: &str = "statuscode";
     pub const GRPC_RESPONSE_MESSAGE: &str = "responsemessage";
     pub const GRPC_RESPONSE_TIME: &str = "time";
 
-    // ---- subscription reply marker ----
+    // ---- 订阅回复标记 ----
     pub const SUBSCRIPTION_REPLY: &str = "subscription_reply";
 }

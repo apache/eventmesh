@@ -142,7 +142,7 @@ async fn oversized_handler_reply_stops_the_consumer_without_reply_or_ack() {
 
 #[tokio::test]
 async fn reply_failing_the_frame_limit_stops_the_consumer_without_reply_or_ack() {
-    // The body fits in 4 MiB, but the complete frame does not.
+    // 消息体本身未超过 4 MiB，但加上协议封装后整帧会超限。
     let reply = crate::EventMeshMessage::new("orders", "x".repeat(4 * 1024 * 1024 - 1)).unwrap();
     let error = rejected_reply(reply.into(), None).await;
     assert!(matches!(error, Error::InvalidArgument(reason) if reason.contains("4194304")));
@@ -182,8 +182,8 @@ async fn invalid_cloud_event_source_stops_the_consumer_without_reply_or_ack() {
     assert!(matches!(error, Error::InvalidMessage(reason) if reason.contains("source")));
 }
 
-// Keep default (unlimited) reconnect enabled. A permanent error must
-// reach join() without waiting for another connection.
+// 保持默认的无限重连配置：遇到不可恢复的永久性错误时，必须直接
+// 传给 join()，不能继续干等下一次重连。
 async fn rejected_reply(reply: Message, limit: Option<usize>) -> Error {
     use crate::transport::tcp::message;
     use crate::{DeliveryType, EventMeshMessage, Subscription};
@@ -253,7 +253,7 @@ async fn broadcast_before_shutdown(message: Message) -> Package {
             .send(Package::new(Header::new(Command::HelloResponse, "hello")))
             .await
             .unwrap();
-        // No broadcast ACK: the caller must only wait for its local write.
+        // 广播消息没有服务端 ACK，调用方只需等待本地写入完成即可。
         let broadcast = framed.next().await;
         while let Some(frame) = framed.next().await {
             assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
@@ -331,7 +331,7 @@ async fn local_encoding_errors_preserve_the_connection_and_pending_rpcs() {
         let pending = framed.next().await.unwrap().unwrap();
         assert_eq!(pending.header.cmd, Command::AsyncMessageToServer);
         pending_tx.send(()).unwrap();
-        // Wait for the next valid message before acknowledging either RPC.
+        // 先等下一条合法消息到达，再一并确认这两个 RPC。
         let next = framed.next().await.unwrap().unwrap();
         assert_eq!(next.header.cmd, Command::AsyncMessageToServer);
         assert_eq!(
@@ -362,7 +362,7 @@ async fn local_encoding_errors_preserve_the_connection_and_pending_rpcs() {
     let send = |content| crate::EventMeshMessage::new("orders", content).unwrap();
     let check = async {
         pending_rx.await.unwrap();
-        // A 4 MiB body plus its envelope exceeds the frame limit.
+        // 4 MiB 的消息体加上协议包头后会超过帧大小上限。
         let oversized = || send("x".repeat(4 * 1024 * 1024));
         for result in [
             producer.publish(oversized()).await.map(|_| ()),
@@ -467,8 +467,8 @@ async fn full_size_replies_and_pushes_leave_concurrent_publish_usable() {
         let request = socket.next().await.unwrap().unwrap();
         assert_eq!(request.header.cmd, Command::RequestToServer);
         for seq in [request.header.seq.unwrap(), "push".to_owned()] {
-            // A 4 MiB delivery fits, but echoing it with the longer
-            // RESPONSE_TO_CLIENT_ACK command would exceed the limit.
+            // 4 MiB 的下发帧本身刚好放得下，但若原样回传并换上更长的
+            // RESPONSE_TO_CLIENT_ACK 命令名，就会超过帧大小限制。
             let mut header = Header::new(Command::ResponseToClient, &seq);
             header.set_property("protocoltype", "eventmeshmessage");
             let mut bytes = bytes::BytesMut::new();
@@ -490,7 +490,7 @@ async fn full_size_replies_and_pushes_leave_concurrent_publish_usable() {
             assert!(ack.header.properties.is_empty());
             assert!(matches!(ack.body, PackageBody::Empty));
         }
-        // A failed ACK would have closed the socket and lost this receipt.
+        // 如果前面的 ACK 发送失败，连接会被关闭，也就收不到这条回执了。
         socket
             .send(Package::new(Header::new(
                 Command::AsyncMessageToServerAck,
@@ -696,8 +696,8 @@ async fn request_reply_returns_the_reply_dialect_and_preserves_binary_data() {
         let response = if cloud_request {
             message::build_message_package(native, Command::ResponseToClient).unwrap()
         } else {
-            // A peer can still supply a valid data_base64 frame. Do not
-            // use the outbound Java compatibility validator for the peer.
+            // 对端依然可能发来合法的 data_base64 帧；解码对端数据时，
+            // 不能套用出站方向的 Java 兼容性校验器。
             let mut header = Header::new(Command::ResponseToClient, "reply");
             header.set_property("protocoltype", "cloudevents");
             Package::new(header).with_body(PackageBody::Bytes(serde_json::to_vec(&event).unwrap()))

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: gRPC stream subscriptions through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 gRPC 流式订阅。
 
 use std::time::Duration;
 
@@ -129,7 +129,7 @@ async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
     let group = unique_topic("grpc-peer-group");
     ensure_topic(&topic).await;
     let open = || async {
-        // Each harness channel advertises a distinct IP to Runtime.
+        // harness 创建的每条通道都会向 Runtime 上报彼此不同的 IP。
         let (listener, rx) = CollectingListener::new();
         let consumer = GrpcStreamConsumer::open(
             grpc_channel().await,
@@ -155,10 +155,10 @@ async fn grpc_group_peer_either_keeps_receiving_or_reports_remote_eof() {
     expect_clean_shutdown(&first).await;
 
     match tokio::time::timeout(Duration::from_secs(3), peer.join()).await {
-        // Runtime 1.12 completes all matching emitters in the group.
+        // Runtime 1.12 会把同消费组下所有匹配的发送流一并结束掉。
         Ok(Err(Error::ChannelClosed(_))) => {}
         Ok(other) => panic!("unexpected peer termination: {other:?}"),
-        // Newer Runtimes match the unsubscribing IP and PID.
+        // 更新版本的 Runtime 会精确匹配发起退订的 IP 和 PID，其余节点不受影响。
         Err(_) => {
             producer
                 .publish(EventMeshMessage::new(&topic, "after").unwrap())
@@ -191,7 +191,7 @@ async fn grpc_rejects_duplicate_stream_and_removes_all_topics() {
     .await
     .unwrap();
     let_stream_settle().await;
-    // A second stream would replace the first topic's emitter in Runtime.
+    // 开启第二条流会在 Runtime 中覆盖掉第一个 Topic 原有的发送流（emitter）。
     let duplicate = GrpcStreamConsumer::open(
         channel,
         GrpcConsumerOptions::new(&group),

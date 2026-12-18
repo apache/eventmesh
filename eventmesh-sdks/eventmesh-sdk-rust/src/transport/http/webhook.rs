@@ -15,17 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Internal webhook handler used by the built-in [`WebhookServer`].
+//! 供内置 [`WebhookServer`] 使用的内部 Webhook 请求处理器。
 //!
-//! This module is **not** part of the public API. It wires the push-body codec
-//! ([`crate::transport::http::codec::parse_push_body`]) together with a
-//! [`NotificationHandler`] into an axum handler consumed exclusively by
-//! [`WebhookServer`](crate::transport::http::server::WebhookServer).
+//! 本模块**不属于**公开 API，仅用于将推送体编解码器
+//! （[`crate::transport::http::codec::parse_push_body`]）和 [`NotificationHandler`]
+//! 组装为 axum 处理器，专供 [`WebhookServer`](crate::transport::http::server::WebhookServer)
+//! 内部调用。
 //!
-//! Users who want to host their own HTTP endpoint (with axum, actix, plain
-//! hyper, or any other framework) should ignore this module and build on the
-//! public codec utilities directly — see the `consumer_custom` example and the
-//! [`codec`](crate::transport::http::codec) module docs.
+//! 如果希望在自己的 HTTP 服务（axum、actix、原生 hyper 或其他框架）中接收推送，
+//! 无需关注本模块，直接基于公开的 [`codec`](crate::transport::http::codec) 工具构建即可，
+//! 具体可参考 `consumer_custom` 示例及 codec 模块文档。
 
 use std::sync::Arc;
 
@@ -42,7 +41,7 @@ use crate::transport::http::consumer::CallbackSubscription;
 use crate::webhook::NotificationHandler;
 use crate::Message;
 
-/// Shared state for the webhook handler, holding the message listener.
+/// Webhook 处理器的共享状态，持有业务消息监听器及相关上下文。
 pub(crate) struct WebhookState<L: NotificationHandler> {
     listener: L,
     abort_handlers: CancellationToken,
@@ -50,7 +49,7 @@ pub(crate) struct WebhookState<L: NotificationHandler> {
 }
 
 impl<L: NotificationHandler> WebhookState<L> {
-    /// Create state wrapping the given listener.
+    /// 创建包装指定监听器的共享状态。
     pub(crate) fn new(
         listener: L,
         abort_handlers: CancellationToken,
@@ -65,7 +64,7 @@ impl<L: NotificationHandler> WebhookState<L> {
 
     fn accepts_topic(&self, form_topic: Option<&str>, message: &Message) -> bool {
         let Some(subscription) = &self.subscription else {
-            // Standalone servers have no registration to check.
+            // 独立运行的 Webhook 服务端不绑定订阅注册，直接放行。
             return true;
         };
         let topic = match message {
@@ -83,17 +82,15 @@ impl<L: NotificationHandler> WebhookState<L> {
     }
 }
 
-/// Internal axum handler used by [`WebhookServer`](crate::transport::http::server::WebhookServer).
+/// 专供 [`WebhookServer`](crate::transport::http::server::WebhookServer) 使用的内部 axum 处理器。
 ///
-/// Not part of the public API. To receive pushes on your own server, implement
-/// a handler with the public [`codec`](crate::transport::http::codec) helpers
-/// instead (see the `consumer_custom` example).
+/// 不属于公开 API。如需在自建服务中接收推送，请使用公开的
+/// [`codec`](crate::transport::http::codec) 辅助工具自行实现处理器（参见 `consumer_custom` 示例）。
 pub(crate) struct WebhookHandler;
 
 impl WebhookHandler {
-    /// The actual handler function. Extracts the body bytes, parses the
-    /// form-urlencoded push body, dispatches to the listener, and returns the
-    /// JSON acknowledgment `{"retCode": <int>}`.
+    /// 实际的回调处理入口：读取请求体字节，解析 form-urlencoded 推送内容，
+    /// 派发给业务监听器，并返回 `{"retCode": <int>}` 格式的 JSON 应答。
     pub(crate) async fn handle<L: NotificationHandler>(
         State(state): State<Arc<WebhookState<L>>>,
         headers: HeaderMap,
@@ -135,8 +132,7 @@ impl WebhookHandler {
             _ = state.abort_handlers.cancelled() => {
                 return Json(WebhookReply::retry("consumer dropped")).into_response();
             }
-            // Defer construction too, as a handler can do work before
-            // returning its future.
+            // 连同 Future 的构造过程一起延迟，防止处理器在返回 Future 前就同步执行耗时逻辑。
             result = async { state.listener.notify(msg).await } => result,
         };
         match result {

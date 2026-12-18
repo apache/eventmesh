@@ -469,7 +469,7 @@ gRPC 每条入站 protobuf 消息默认上限为 8 MiB，包含 Runtime 及存�
   重建期间投递会中断。
 
 流建立等待响应头最多 15 秒，该时限只适用于建立连接，订阅确认和已建立流的生命周期另行处理。
-详见 [gRPC 限制及实现依据](ARCHITECTURE.md#grpc-stream-subscription-limitations)。
+详见 [gRPC 限制及实现依据](ARCHITECTURE.md#grpc-流订阅限制)。
 
 ## 6. 批量发布、request/reply 与错误处理
 
@@ -600,7 +600,7 @@ async fn publish_cloud_event(producer: &GrpcProducer) -> eventmesh::Result<Publi
 目标字段缺失时回退到另一名称。若两者冲突，请在转发前明确选定值。发出的整数扩展需落在 i32 范围内，
 更大的标识请显式传十进制字符串。此限制仅针对扩展。
 
-Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-extension-types)。
+Rust CloudEvents 模型直接支持 `String`、`Boolean`、`Integer` 扩展，[其他扩展类型支持有限](README.md#cloudevent-扩展字段类型)。
 gRPC 将 URI、URI 引用、时间戳和有效 UTF-8 字节扩展解码为字符串。时间戳扩展使用纳秒精度的 RFC 3339，标准 `time` 字段保持时间类型。
 非 UTF-8 字节扩展会使消费流在调用 handler 前终止，`join()` 报告 `Error::InvalidMessage`。二进制扩展请由发送方先编码成 Base64 字符串。
 
@@ -634,7 +634,7 @@ gRPC 发布、批量发送、请求和回复时，标为 JSON 的 CloudEvent 文
 Java Runtime 转换 JSON 时也可能舍入。大整数 ID 和精确金额请使用十进制字符串。
 CloudEvent 的 `source` 需要合法的 URI 引用，可使用 `/orders`，空格应写为 `%20`。
 gRPC 能保留无媒体类型的二进制数据。通过 Rust HTTP 发布或转发 `Data::Binary` 时，请自行设置媒体类型。
-没有更具体的类型时使用 `application/octet-stream`，见[转发示例](README.md#http-publishing)。SDK 不会自动补齐。
+没有更具体的类型时使用 `application/octet-stream`，见[转发示例](README.md#http-发布)。SDK 不会自动补齐。
 对 CloudEvents 0.3 和 1.0，Runtime 1.12 可能把缺省类型的字节当成 JSON，导致值改变或回调无法解码。
 若回调仍使用显式 Base64 编码，在媒体类型缺省或为 `application/json-seq` 等非单个 JSON 文档类型时，解码器会保留 `Data::Binary`。
 
@@ -868,7 +868,7 @@ Rust SDK 1.9 的 gRPC 生产者默认把 CloudEvent 标为 `text/plain`。Runtim
 Runtime 1.12.0 按存储记录中的 `protocoldesc` 选择投递格式。原生消息和 CloudEvent 都受影响。
 例如，TCP 写入的记录保留 `tcp`，协议适配器将其还原为 TCP 帧。gRPC 流和 gRPC 注册的 webhook 都需要 gRPC 消息，
 因此可能在调用 Rust handler 前就转换失败。HTTP → gRPC、HTTP → TCP 和反向切换也有风险。
-见[各协议直接投递兼容表](README.md#changing-transports-with-a-backlog)。
+见[各协议直接投递兼容表](README.md#带积压消息切换传输协议)。
 
 1. 保留原协议消费者，处理旧主题的积压、重试和死信。能排空时，停止旧格式写入并确认排空后再切换。
 2. 无法排空时，为目标协议创建新主题，先启动新消费者。用原协议读取旧记录，再通过目标协议发布。
@@ -907,7 +907,7 @@ cargo test --features interop_e2e --test e2e interop
 Java peer 默认使用 Maven 发布的 `eventmesh-sdk-java:1.12.0-release`。
 默认模式下管理端口被占用会导致测试失败。复用已启动的专用测试 Runtime 时，显式设置 `EVENTMESH_E2E_EXTERNAL=1`。
 测试会创建主题并断开测试客户端。请用 RocketMQ 验证同步消息，standalone 存储不实现 request/reply。
-使用当前源码构建的 Java SDK 时，按 [互操作测试步骤](CONTRIBUTING.md#end-to-end-tests) 生成并设置 `EVENTMESH_E2E_JAVA_CLASSPATH`。
+使用当前源码构建的 Java SDK 时，按 [互操作测试步骤](CONTRIBUTING.md#端到端测试e2e) 生成并设置 `EVENTMESH_E2E_JAVA_CLASSPATH`。
 
 ## 源码与示例索引
 

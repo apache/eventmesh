@@ -15,43 +15,42 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Classification of reserved EventMesh wire attributes.
+//! EventMesh 保留的线级（wire-level）属性分类规则。
 
 use super::ProtocolKey;
 
-/// Runtime supplies this field on HTTP deliveries. Java TCP producers also
-/// set it explicitly on new messages, independently of the reply route.
+/// Runtime 在 HTTP 投递时会填充此字段；Java TCP 生产者也会在新消息上显式设置它，
+/// 与回复路由逻辑相互独立。
 pub(crate) const MSG_TYPE: &str = "msgtype";
 
-/// Runtime can include these credentials in the first delivery.
+/// Runtime 可能会在首次消息投递中附带这些敏感凭据字段。
 pub(crate) const SENSITIVE_KEYS: [&str; 2] = ["passwd", "token"];
 
 pub(crate) fn is_sensitive(key: &str) -> bool {
     SENSITIVE_KEYS.contains(&key)
 }
 
-/// Ownership of attributes on business frames. Control operations use their
-/// own fields. Here url, clienttype and consumergroup are ordinary extensions.
+/// 业务帧上各属性的归属分类。控制指令有各自的专用字段；
+/// 在业务帧上下文中，`url`、`clienttype` 和 `consumergroup` 仅视为普通扩展属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireAttribute {
-    /// Rebuilt by the sending client or Runtime.
+    /// 由发送端客户端或 Runtime 负责重新填充的传输层属性。
     Transport,
-    /// EventMesh records these fields for a single delivery.
+    /// EventMesh 仅为单次投递记录的投递元数据。
     Delivery,
-    /// Restored only from the current request, including its tracing context.
+    /// 仅在回复时根据当前请求恢复的路由与链路追踪上下文。
     ReplyRoute,
-    /// Standard fields and application extensions travel with the message
-    /// supplied by the caller. A fresh reply gets no implicit extension copy.
+    /// 随调用方提供的消息一起传输的标准字段及业务扩展属性；新建回复时不会隐式拷贝。
     Message,
 }
 
-// Match exact names so business keys such as "requestid" remain available.
+// 精确匹配保留键名，避免误伤 `requestid` 等合法的业务自定义键。
 pub(crate) fn classify(key: &str) -> WireAttribute {
     match key {
         ProtocolKey::PROTOCOL_TYPE
         | ProtocolKey::PROTOCOL_VERSION
         | ProtocolKey::PROTOCOL_DESC
-        // The HTTP resolvers copy command headers into the event.
+        // HTTP 协议解析器会把命令头字段一并拷贝进事件属性中。
         | "code"
         | "version"
         | "env"
@@ -62,12 +61,12 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "username"
         | "language"
         | "producergroup"
-        // Runtime reads timeout as the HTTP push deadline, independently of ttl.
+        // Runtime 会将 `timeout` 作为 HTTP 推送截止时间读取，独立于 `ttl`。
         | "timeout"
-        // The gRPC responder sets its own subscription_reply marker.
+        // gRPC 响应端会自行写入 `subscription_reply` 标记。
         | "submessagetype" => WireAttribute::Transport,
         _ if is_sensitive(key) => WireAttribute::Transport,
-        // EventMesh Common delivery fields and Runtime send-back state.
+        // EventMesh Common 定义的投递字段以及 Runtime 回发重试状态字段。
         "queueid"
         | "queueoffset"
         | "destination"
@@ -78,7 +77,7 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "storetimestamp"
         | "eventmeshsendbacktimes"
         | "eventmeshsendbackip"
-        // Runtime uses these timestamps to expire TCP retries.
+        // Runtime 依赖这几个时间戳来判断 TCP 重试是否过期。
         | "store99time"
         | "leave99time"
         | "arrive99time" => WireAttribute::Delivery,
@@ -105,16 +104,15 @@ pub(crate) fn classify(key: &str) -> WireAttribute {
         | "reqreceiveeventmeship"
         | "rspsendeventmeship"
         | "rspreceiveeventmeship" => WireAttribute::ReplyRoute,
-        // Runtime 1.12 needs both RocketMQ correlation fields on gRPC and TCP
-        // replies. All other plugin extensions travel at the caller's discretion.
+        // Runtime 1.12 在 gRPC 和 TCP 回复中必须同时携带这两个 RocketMQ 关联字段；
+        // 其余存储插件扩展则由调用方自行决定去留。
         "correlation99id" | "reply99to99client" => WireAttribute::ReplyRoute,
         _ => WireAttribute::Message,
     }
 }
 
-/// Native properties also share a namespace with typed fields, the
-/// CloudEvents envelope and gRPC status fields. CloudEvents handle these
-/// according to their spec version and frame type.
+/// 原生消息属性与强类型字段、CloudEvents 信封字段以及 gRPC 状态字段共享同一命名空间；
+/// CloudEvents 则按其规范版本和帧类型单独处理这些字段。
 pub(crate) fn is_reserved_property(key: &str) -> bool {
     classify(key) != WireAttribute::Message
         || matches!(

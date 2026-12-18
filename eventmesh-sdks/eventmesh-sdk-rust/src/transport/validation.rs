@@ -15,15 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Validation for outbound messages and Java CloudEvents extensions.
+//! 出站消息以及 Java 侧 CloudEvents 扩展字段的校验逻辑。
 //!
-//! Producer operations apply these policies before encoding. Shared encoders
-//! also serve handler replies and must not impose producer-only restrictions.
+//! Producer 操作会在编码前执行这些校验策略。由于编码器同时复用于 handler 回复，
+//! 不能把仅限 Producer 的约束强加到共享编码器里。
 
 use crate::{Error, EventMeshMessage, Result};
 
-/// Java parses the source as a URI reference. Relative paths and Unicode
-/// references are valid, but raw spaces and broken percent escapes are not.
+/// Java 会把 `source` 按 URI reference 解析。相对路径和 Unicode 引用都合法，
+/// 但未转义的裸空格以及残缺的百分号转义是不允许的。
 #[cfg(feature = "cloud_events")]
 pub(super) fn validate_cloud_event_source(event: &cloudevents::Event) -> Result<()> {
     use cloudevents::AttributesReader;
@@ -35,8 +35,8 @@ pub(super) fn validate_cloud_event_source(event: &cloudevents::Event) -> Result<
         })
 }
 
-/// Java's structured CloudEvents reader and the protobuf binding both require
-/// signed 32-bit integer extensions. Never truncate or change a business ID.
+/// Java 的结构化 CloudEvents 读取器和 Protobuf 绑定都要求整数扩展必须是
+/// 有符号 32 位整数，绝不能静默截断或篡改业务 ID。
 #[cfg(feature = "cloud_events")]
 pub(super) fn integer_extension(key: &str, value: i64) -> Result<i32> {
     i32::try_from(value).map_err(|_| {
@@ -66,9 +66,9 @@ pub(super) fn json_document(bytes: &[u8], content_type: &str) -> Result<serde_js
     })
 }
 
-/// Run after protocol-specific conversions such as TCP request TTL. Structured
-/// CloudEvents encode Data::String as a JSON string and Data::Binary as Base64.
-/// Java instead treats the decoded bytes of a JSON payload as a JSON document.
+/// 在协议特定转换（例如 TCP 请求 TTL 处理）之后调用。
+/// 结构化 CloudEvents 默认会把 `Data::String` 编成 JSON 字符串、把 `Data::Binary`
+/// 编成 Base64，而 Java 侧会把 JSON 类型的 payload 字节直接当成 JSON 文档解析。
 #[cfg(all(
     feature = "cloud_events",
     any(feature = "http-client", feature = "tcp")
@@ -97,8 +97,8 @@ pub(super) fn prepare_structured_event(event: &mut cloudevents::Event) -> Result
     Ok(())
 }
 
-/// The CloudEvents builder accepts extensions even when they would create
-/// duplicate JSON keys or shadow a protobuf attribute.
+/// CloudEvents builder 不会拦截可能生成重复 JSON key 或遮蔽 Protobuf 属性的扩展名，
+/// 这里需要主动检查。
 #[cfg(feature = "cloud_events")]
 fn is_cloud_event_field(event: &cloudevents::Event, key: &str) -> bool {
     use cloudevents::{event::SpecVersion, AttributesReader};
@@ -119,8 +119,8 @@ pub(crate) fn validate_cloud_event_extension(event: &cloudevents::Event, key: &s
     validate_extension_name(key)
 }
 
-/// Runtime converts custom properties to Java CloudEvent extensions. Validate
-/// only at encoding time so a received key stays readable and is never renamed.
+/// Runtime 会把自定义属性转成 Java 的 CloudEvent 扩展字段。
+/// 只在编码出站时做校验，这样收到的 key 仍能原样读取，不会被擅自改名。
 pub(crate) fn validate_extension_name(key: &str) -> Result<()> {
     if key.is_empty()
         || !key

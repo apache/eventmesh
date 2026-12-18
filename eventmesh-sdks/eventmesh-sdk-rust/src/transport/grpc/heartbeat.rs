@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Background scheduling for gRPC subscriptions.
+//! gRPC 订阅的后台心跳调度逻辑。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +32,8 @@ const MAX_INITIAL_DELAY: Duration = Duration::from_secs(10);
 pub(super) fn retryable(error: &Error) -> bool {
     match error {
         Error::Timeout(_) | Error::GrpcTransport(_) | Error::Io(_) => true,
-        // Tonic can also report a reset HTTP/2 stream as Cancelled, Internal
-        // or Unknown. Keep the next tick active for those failures.
+        // HTTP/2 流被 reset 时，tonic 也可能上报为 Cancelled、Internal 或 Unknown；
+        // 遇到这类错误保留心跳循环，留待下一拍重试。
         Error::Grpc { code, .. } => matches!(
             Code::from(*code),
             Code::Unavailable
@@ -48,8 +48,8 @@ pub(super) fn retryable(error: &Error) -> bool {
     }
 }
 
-// Only scheduling and retry policy are shared. Each consumer owns the
-// subscription state and replay operations appropriate to its transport.
+// 只有调度节奏和重试策略是共用的；流式与 Webhook 消费者各自维护适合自身传输模式的
+// 订阅状态与重放操作。
 pub(super) enum Subscriptions {
     Stream(Arc<StreamSubscriptions>),
     Webhook(Arc<WebhookSubscriptions>),
@@ -71,7 +71,7 @@ impl Subscriptions {
     }
 
     async fn run(self, started: tokio::time::Instant) -> Result<()> {
-        // A terminal error must also stop a stream driver waiting on input.
+        // 一旦心跳遇到致命错误，必须联动停掉正在等输入的流驱动任务。
         let control = match &self {
             Self::Stream(stream) => &stream.control,
             Self::Webhook(webhooks) => &webhooks.control,
@@ -87,8 +87,8 @@ impl Subscriptions {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = interval.tick() => {}
             }
-            // Cancellation interrupts lock acquisition, RPCs and stream
-            // backpressure. A graceful close first drains this control lock.
+            // 取消信号可以立即打断等锁、RPC 调用以及流背压；
+            // 优雅关闭会先排空这把控制锁再取消。
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),

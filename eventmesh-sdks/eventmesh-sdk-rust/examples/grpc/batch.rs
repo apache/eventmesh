@@ -34,7 +34,7 @@ async fn main() -> eventmesh::Result<()> {
         })
         .collect::<eventmesh::Result<Vec<_>>>()?;
 
-    // A successful batch response does not confirm individual broker writes.
+    // 批量发送返回成功只表示 Runtime 已接收请求，并不代表每条消息都已落盘到 Broker。
     producer.publish_batch(messages).await?;
     println!("Runtime accepted the batch");
     Ok(())

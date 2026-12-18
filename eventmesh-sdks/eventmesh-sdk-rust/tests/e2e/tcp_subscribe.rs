@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: TCP subscriptions through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 TCP 订阅。
 
 use std::time::Duration;
 
@@ -66,8 +66,8 @@ async fn tcp_subscribe_and_receive() {
     consumer.shutdown();
     consumer.join().await.expect("join TCP consumer");
 
-    // Migrate a TCP record through the application. Runtime uses the stored
-    // protocol descriptor when converting a record for direct delivery.
+    // 模拟在业务侧把 TCP 收到的消息转发迁移到另一个 Topic。Runtime 在直接投递转换时
+    // 会参考消息里记录的协议描述符，因此需要通过 retarget 清理掉旧协议元数据。
     let destination = unique_topic("grpc-from-tcp");
     ensure_topic(&destination).await;
     let (stream, mut forwarded) = warm_topic(&destination).await;

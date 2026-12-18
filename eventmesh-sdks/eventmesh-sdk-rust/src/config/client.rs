@@ -15,28 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Transport configuration types.
+//! 各传输层客户端的配置类型定义。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 
-/// Default heartbeat period shared by all three transports, matching the Java SDK.
+/// 三种传输协议共用的默认心跳间隔（与 Java SDK 保持一致）。
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-/// Default timeout for short gRPC operations.
+/// 短耗时 gRPC 请求的默认超时时间。
 pub const DEFAULT_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default timeout for HTTP requests.
+/// HTTP 请求的默认超时时间。
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Default timeout for TCP request/response operations.
+/// TCP 请求/响应操作的默认超时时间。
 pub const DEFAULT_TCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// Default timeout for establishing a TCP socket, matching Java TCP.
+/// 建立 TCP Socket 连接的默认超时时间（与 Java TCP 客户端一致）。
 pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-/// Default timeout for TCP protocol-control responses such as HELLO and
-/// subscription commands.
+/// TCP 协议控制指令（如 `HELLO`、订阅/退订命令）等待响应的默认超时时间。
 pub const DEFAULT_TCP_CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A validated EventMesh host and port.
+/// 经过合法性校验的 EventMesh 服务端地址（主机 + 端口）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     host: String,
@@ -45,8 +44,8 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Construct an endpoint from an ASCII host name or IP literal and a
-    /// nonzero port. Use the ASCII (Punycode) spelling of an international name.
+    /// 根据 ASCII 主机名或 IP 字面量以及非零端口构造节点地址。
+    /// 国际化域名请使用 ASCII（Punycode）形式。
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self> {
         let host = host.into();
         if host.trim().is_empty() {
@@ -73,8 +72,8 @@ impl Endpoint {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             })
         {
-            // Never let a URL parser reinterpret the host as user info, a
-            // path, or an escaped authority. Allow container names with '_'.
+            // 防止 URL 解析器把 host 误解析成用户信息、路径或转义后的 authority；
+            // 同时允许容器名中常见的下划线 `_`。
             return Err(Error::Config("invalid endpoint host name".into()));
         }
         if port == 0 {
@@ -87,17 +86,17 @@ impl Endpoint {
         })
     }
 
-    /// Return the endpoint host.
+    /// 返回节点主机名或 IP。
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// Return the endpoint port.
+    /// 返回节点端口号。
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// Return a copy with a non-zero HTTP load-balancing weight.
+    /// 返回一个设置了非零 HTTP 负载均衡权重的新副本。
     pub fn with_weight(mut self, weight: u32) -> Result<Self> {
         if weight == 0 {
             return Err(Error::Config(
@@ -108,18 +107,17 @@ impl Endpoint {
         Ok(self)
     }
 
-    /// The HTTP load-balancing weight.
+    /// 返回 HTTP 负载均衡权重。
     pub const fn weight(&self) -> u32 {
         self.weight
     }
 
-    /// Render an authority, including brackets for IPv6 literals.
+    /// 格式化为 URL authority 字符串（IPv6 字面量会自动加上方括号）。
     pub fn authority(&self) -> String {
         format!("{}:{}", self.authority_host(), self.port)
     }
 
-    /// Render the host component for an authority, including brackets around
-    /// bare IPv6 literals.
+    /// 格式化用于拼接 authority 的主机部分，为裸 IPv6 字面量补上方括号。
     pub(crate) fn authority_host(&self) -> String {
         if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
@@ -129,7 +127,7 @@ impl Endpoint {
     }
 }
 
-/// A non-empty collection of HTTP endpoints.
+/// 非空的 HTTP 节点地址集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointSet(Arc<[Endpoint]>);
 
@@ -140,7 +138,7 @@ impl From<Endpoint> for EndpointSet {
 }
 
 impl EndpointSet {
-    /// Construct a non-empty endpoint set.
+    /// 构造非空的节点集合。
     pub fn new(endpoints: impl IntoIterator<Item = Endpoint>) -> Result<Self> {
         let endpoints: Vec<_> = endpoints.into_iter().collect();
         if endpoints.is_empty() {
@@ -149,13 +147,13 @@ impl EndpointSet {
         Ok(Self(endpoints.into()))
     }
 
-    /// Borrow the endpoints in this set.
+    /// 返回集合内所有节点的切片引用。
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.0
     }
 }
 
-/// Authentication material supplied to EventMesh.
+/// 提供给 EventMesh 的鉴权凭据。
 #[derive(Clone, Default, PartialEq, Eq)]
 #[must_use]
 pub struct Credentials {
@@ -165,7 +163,7 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// Start with no credentials.
+    /// 创建一个空的鉴权凭据。
     pub const fn new() -> Self {
         Self {
             username: None,
@@ -174,18 +172,18 @@ impl Credentials {
         }
     }
 
-    /// Configure username/password authentication.
+    /// 配置用户名和密码鉴权。
     ///
-    /// Runtime 1.12 can include gRPC and HTTP passwords in stored events and
-    /// downstream deliveries. Use nonsecret placeholders with authentication disabled.
+    /// 注意：Runtime 1.12 可能会把 gRPC 和 HTTP 请求里的密码写入存储事件并随下游投递传出。
+    /// 在未启用鉴权的环境下，请使用非敏感的占位符。
     pub fn with_basic(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
         self.username = Some(username.into());
         self.password = Some(password.into());
         self
     }
 
-    /// Set the TCP HELLO token or HTTP `token` header.
-    /// gRPC rejects nonempty tokens because Runtime would forward them as event data.
+    /// 设置 TCP `HELLO` token 或 HTTP `token` 请求头。
+    /// gRPC 会拒绝非空 token，因为 Runtime 会把它当作事件数据向外转发。
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
@@ -217,9 +215,9 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-/// Runtime identity attached to EventMesh requests.
+/// 随 EventMesh 请求一同上报的客户端身份信息。
 ///
-/// Inspect the identity through the client configuration before connecting.
+/// 可以在建立连接前通过客户端配置对象查看和校验这些字段。
 ///
 /// ```
 /// use eventmesh::config::{Endpoint, GrpcConfig, Identity};
@@ -262,65 +260,62 @@ impl Default for Identity {
 }
 
 impl Identity {
-    /// Set the EventMesh environment label.
+    /// 设置 EventMesh 环境标识（`env`）。
     pub fn with_env(mut self, env: impl Into<String>) -> Self {
         self.env = env.into();
         self
     }
 
-    /// Set the data-centre label.
+    /// 设置机房/数据中心标识（`idc`）。
     pub fn with_idc(mut self, idc: impl Into<String>) -> Self {
         self.idc = idc.into();
         self
     }
 
-    /// Set the calling system/application name.
+    /// 设置调用方系统/应用标识（`sys`）。
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         self.system = system.into();
         self
     }
 
-    /// Override the process identifier sent to EventMesh.
+    /// 覆盖上报给 EventMesh 的进程 ID（PID）。
     ///
-    /// HTTP and gRPC require a non-empty string of ASCII digits and preserve
-    /// leading zeros. TCP HELLO carries a signed 32-bit integer. Invalid IDs
-    /// produce [`crate::Error::Config`] when the client is constructed.
+    /// HTTP 和 gRPC 要求该值为非空纯 ASCII 数字串，并会保留前导零；
+    /// TCP `HELLO` 帧则要求其可解析为有符号 32 位整数。非法 PID 会在构造客户端时返回 [`crate::Error::Config`]。
     pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
         self.process_id = process_id.into();
         self
     }
 
-    /// Override the client IP advertised to EventMesh.
+    /// 覆盖向 EventMesh 通告的客户端 IP。
     ///
-    /// EventMesh uses this value together with the process identifier to
-    /// distinguish gRPC stream subscribers; it does not need to be a local
-    /// bind address.
+    /// EventMesh 会把该值与 PID 组合起来区分不同的 gRPC 流订阅者，它不必是本地真实绑定的网卡地址。
     pub fn with_ip(mut self, ip: impl Into<String>) -> Self {
         self.ip = ip.into();
         self
     }
 
-    /// Return the EventMesh environment label.
+    /// 返回 EventMesh 环境标识。
     pub fn env(&self) -> &str {
         &self.env
     }
 
-    /// Return the data-centre label.
+    /// 返回机房/数据中心标识。
     pub fn idc(&self) -> &str {
         &self.idc
     }
 
-    /// Return the calling system or application name.
+    /// 返回调用方系统或应用名称。
     pub fn system(&self) -> &str {
         &self.system
     }
 
-    /// Return the configured process identifier, including any leading zeros.
+    /// 返回已配置的进程 ID（含前导零）。
     pub fn process_id(&self) -> &str {
         &self.process_id
     }
 
-    /// Return the client IP advertised to EventMesh.
+    /// 返回向 EventMesh 通告的客户端 IP。
     pub fn ip(&self) -> &str {
         &self.ip
     }
@@ -336,10 +331,9 @@ impl Identity {
     }
 }
 
-/// Options for a gRPC stream consumer role.
+/// gRPC 流式消费者角色的可选配置。
 ///
-/// Unlike HTTP webhook delivery and the serial TCP receive loop, gRPC stream
-/// delivery supports an explicit bound on concurrently running handlers.
+/// 与 HTTP Webhook 投递和串行 TCP 接收循环不同，gRPC 流式消费支持显式限制并发执行的回调数量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct GrpcConsumerOptions {
@@ -350,7 +344,7 @@ pub struct GrpcConsumerOptions {
 }
 
 impl GrpcConsumerOptions {
-    /// Create options for `group` with serial handler execution by default.
+    /// 为指定消费组 `group` 创建配置，默认串行执行消息回调（并发度为 1）。
     pub fn new(group: impl Into<String>) -> Self {
         Self {
             group: group.into(),
@@ -360,20 +354,19 @@ impl GrpcConsumerOptions {
         }
     }
 
-    /// Set the producer group used when this stream sends a business reply.
-    /// Defaults to Java's `DefaultProducerGroup`, independently of the request.
-    /// Notification-only streams ignore this setting.
+    /// 设置此流发送业务回复时使用的生产者组名。
+    /// 默认与 Java SDK 一致为 `DefaultProducerGroup`（与原请求携带的组名无关）；
+    /// 纯通知模式的流会忽略此配置。
     pub fn with_reply_producer_group(mut self, group: impl Into<String>) -> Self {
         self.reply_producer_group = group.into();
         self
     }
 
-    /// Allow malformed JSON text in CloudEvent stream deliveries.
+    /// 允许在 CloudEvent 流式投递中兼容非合法 JSON 的纯文本内容。
     ///
-    /// With `cloud_events`, some Java peers send plain text labeled as JSON.
-    /// Enable this to receive that text as `cloudevents::Data::String` with
-    /// its original content type. Valid JSON is still decoded as JSON. The
-    /// default is false. This does not relax outbound validation.
+    /// 启用 `cloud_events` 时，某些 Java 对端会把普通文本标成 JSON 的 content type 发送。
+    /// 开启此项后，解析失败的 JSON 文本会降级为 `cloudevents::Data::String` 并保留原始 content type；
+    /// 合法 JSON 仍正常按 JSON 解码。默认关闭，且开启后不会放宽出站发送时的校验。
     #[cfg(feature = "cloud_events")]
     pub fn with_json_text_fallback(mut self, enabled: bool) -> Self {
         self.json_text_fallback = enabled;
@@ -390,7 +383,7 @@ impl GrpcConsumerOptions {
         self.json_text_fallback
     }
 
-    /// Allow up to `max_concurrent_handlers` handlers to run concurrently.
+    /// 设置允许同时运行的最大回调并发数 `max_concurrent_handlers`。
     pub fn with_max_concurrent_handlers(mut self, max_concurrent_handlers: usize) -> Self {
         self.max_concurrent_handlers = max_concurrent_handlers;
         self
@@ -421,20 +414,20 @@ impl GrpcConsumerOptions {
     }
 }
 
-/// HTTP endpoint selection policy.
+/// HTTP 节点负载均衡策略。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadBalance {
-    /// Choose an endpoint at random.
+    /// 随机选择一个节点。
     #[default]
     Random,
-    /// Choose according to configured endpoint weights.
+    /// 按配置的节点权重随机选择。
     WeightedRandom,
-    /// Smooth weighted round-robin selection.
+    /// 平滑加权轮询（Smooth Weighted Round-Robin）。
     WeightedRoundRobin,
 }
 
-/// gRPC client configuration.
+/// gRPC 客户端配置。
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct GrpcConfig {
@@ -447,12 +440,11 @@ pub struct GrpcConfig {
 }
 
 impl GrpcConfig {
-    /// Build a gRPC configuration for `endpoint`.
+    /// 为指定 `endpoint` 构建 gRPC 配置。
     ///
-    /// Uses Java SDK defaults `username` / `passwd`: the Runtime requires
-    /// non-empty gRPC credentials even when authentication is disabled.
-    /// Override them with [`with_credentials`](Self::with_credentials) for
-    /// an authenticated deployment. Other transports keep empty defaults.
+    /// 默认沿用 Java SDK 的 `username` / `passwd`：即使服务端未开启鉴权，Runtime 依然要求
+    /// gRPC 请求携带非空凭据。在开启鉴权的环境中请通过 [`with_credentials`](Self::with_credentials)
+    /// 覆盖（其他协议默认不填充凭据）。
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
@@ -464,72 +456,69 @@ impl GrpcConfig {
         }
     }
 
-    /// Set the timeout for individual requests.
+    /// 设置单次请求的超时时间。
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
-    /// Limit each incoming gRPC message in bytes (default 8 MiB).
+    /// 限制每条入站 gRPC 消息的最大字节数（默认 8 MiB）。
     ///
-    /// The limit covers the whole protobuf envelope, including metadata added
-    /// by Runtime and storage. It applies to stream deliveries and unary
-    /// responses, including business replies. An oversized response returns
-    /// gRPC OUT_OF_RANGE (code 11). An oversized delivery ends the stream
-    /// before dispatch and the consumer reports the error through `join()`.
+    /// 该上限覆盖整个 Protobuf 信封（包括 Runtime 和存储插件附加的元数据），同时作用于流式投递
+    /// 以及一元 RPC 响应（含业务回复）。超限的一元响应会返回 gRPC `OUT_OF_RANGE`（状态码 11）；
+    /// 超限的流式投递会在派发回调前直接中断流，并通过消费者的 `join()` 上报错误。
     pub fn with_max_decoding_message_size(mut self, bytes: usize) -> Self {
         self.max_decoding_message_size = bytes;
         self
     }
 
-    /// Set the heartbeat period for stream and webhook consumers on this channel.
+    /// 设置此 channel 上流式消费者与 Webhook 消费者的心跳周期。
     ///
-    /// The default is 30 seconds. The first tick is after 10 seconds or one
-    /// period, whichever is shorter. Use a nonzero period below Runtime's
-    /// session expiry and leave time for network and scheduling delays.
+    /// 默认 30 秒，首次心跳会在 10 秒或一个周期（取较短者）后触发。请配置小于 Runtime 会话过期
+    /// 时间的非零间隔，并给网络抖动与调度延迟留出余量。
     pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
         self
     }
 
-    /// Override request identity.
+    /// 覆盖请求携带的客户端身份信息。
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.identity = identity;
         self
     }
 
-    /// Set credentials.
+    /// 设置鉴权凭据。
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = credentials;
         self
     }
 
-    /// Return the configured server endpoint.
+    /// 返回配置的服务端节点地址。
     pub const fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// Return the effective request timeout, including the protocol default.
+    /// 返回实际生效的请求超时时间（包含协议默认值）。
     pub const fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
-    /// Return the maximum size in bytes of each incoming gRPC message.
+    /// 返回单条入站 gRPC 消息的最大解码字节数。
     pub const fn max_decoding_message_size(&self) -> usize {
         self.max_decoding_message_size
     }
 
-    /// Return the gRPC subscription heartbeat period.
+    /// 返回 gRPC 订阅心跳间隔。
     pub const fn heartbeat_interval(&self) -> Duration {
         self.heartbeat_interval
     }
 
-    /// Return the request identity.
+    /// 返回客户端身份信息。
     pub const fn identity(&self) -> &Identity {
         &self.identity
     }
 
-    /// Return the configured credentials.
+    /// 返回鉴权凭据。
     pub const fn credentials(&self) -> &Credentials {
         &self.credentials
     }
@@ -551,7 +540,7 @@ impl GrpcConfig {
     }
 }
 
-/// HTTP client configuration.
+/// HTTP 客户端配置。
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct HttpConfig {
@@ -566,7 +555,7 @@ pub struct HttpConfig {
 }
 
 impl HttpConfig {
-    /// Use one [`Endpoint`] or a non-empty [`EndpointSet`] for load balancing.
+    /// 传入单个 [`Endpoint`] 或非空的 [`EndpointSet`]（用于多节点负载均衡）创建配置。
     pub fn new(endpoints: impl Into<EndpointSet>) -> Self {
         Self {
             endpoints: endpoints.into(),
@@ -580,52 +569,50 @@ impl HttpConfig {
         }
     }
 
-    /// Set endpoint selection policy.
+    /// 设置节点负载均衡策略。
     pub fn with_load_balance(mut self, load_balance: LoadBalance) -> Self {
         self.load_balance = load_balance;
         self
     }
 
-    /// Set the timeout for individual requests.
+    /// 设置单次 HTTP 请求的超时时间。
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
-    /// Override request identity.
+    /// 覆盖请求携带的客户端身份信息。
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.identity = identity;
         self
     }
 
-    /// Set credentials.
+    /// 设置鉴权凭据。
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = credentials;
         self
     }
 
-    /// Enable HTTPS.
+    /// 启用 HTTPS。
     pub fn with_tls(mut self) -> Self {
         self.use_tls = true;
         self
     }
 
-    /// Control whether HTTP requests use proxy settings from the environment.
+    /// 控制 HTTP 请求是否读取环境变量中的代理配置。
     ///
-    /// Disabled by default, matching the Java SDK's direct connection
-    /// behavior. When enabled, reqwest honors variables such as `HTTP_PROXY`,
-    /// `HTTPS_PROXY`, and `NO_PROXY`.
+    /// 默认关闭，以保持与 Java SDK 一致的直连行为；开启后 reqwest 会遵循
+    /// `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 等环境变量。
     pub fn with_proxy_from_env(mut self, enabled: bool) -> Self {
         self.proxy_from_env = enabled;
         self
     }
 
-    /// Control connection reuse for HTTP publishes. Enabled by default.
+    /// 控制 HTTP 发布请求是否复用连接（默认开启）。
     ///
-    /// Disable reuse when storage callbacks can complete synchronously, as
-    /// with Runtime 1.12.0 standalone and RabbitMQ. A duplicate response can
-    /// be mistaken for the result of the next publish on the same connection.
-    /// Subscriptions, unsubscriptions and heartbeats always use fresh connections.
+    /// 当底层存储回调可能同步完成时（例如 Runtime 1.12.0 的 standalone 与 RabbitMQ 插件），
+    /// 请关闭连接复用，否则服务端可能返回重复响应并被误认作同一条连接上下一次发布的结果。
+    /// 订阅、退订和心跳请求始终使用独立的新连接。
     ///
     /// ```
     /// use eventmesh::config::{Endpoint, HttpConfig};
@@ -641,42 +628,42 @@ impl HttpConfig {
         self
     }
 
-    /// Return the configured endpoints.
+    /// 返回配置的节点集合。
     pub const fn endpoints(&self) -> &EndpointSet {
         &self.endpoints
     }
 
-    /// Return the endpoint selection policy.
+    /// 返回节点负载均衡策略。
     pub const fn load_balance(&self) -> LoadBalance {
         self.load_balance
     }
 
-    /// Return the effective request timeout, including the protocol default.
+    /// 返回实际生效的请求超时时间（包含协议默认值）。
     pub const fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
-    /// Return the request identity.
+    /// 返回客户端身份信息。
     pub const fn identity(&self) -> &Identity {
         &self.identity
     }
 
-    /// Return the configured credentials.
+    /// 返回鉴权凭据。
     pub const fn credentials(&self) -> &Credentials {
         &self.credentials
     }
 
-    /// Whether HTTPS is enabled.
+    /// 返回是否启用了 HTTPS。
     pub const fn tls_enabled(&self) -> bool {
         self.use_tls
     }
 
-    /// Whether proxy settings are loaded from the process environment.
+    /// 返回是否从进程环境变量读取代理配置。
     pub const fn proxy_from_env(&self) -> bool {
         self.proxy_from_env
     }
 
-    /// Whether HTTP publishes can reuse connections.
+    /// 返回 HTTP 发布请求是否允许连接复用。
     pub const fn publish_connection_reuse(&self) -> bool {
         self.publish_connection_reuse
     }
@@ -688,7 +675,7 @@ impl HttpConfig {
     }
 }
 
-/// TCP reconnect settings.
+/// TCP 断线重连策略配置。
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct ReconnectPolicy {
@@ -708,42 +695,40 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Set the reconnect attempt limit. Zero disables reconnection and
-    /// ignores both backoff settings.
-    /// The default is `usize::MAX` (keep retrying).
+    /// 设置最大重连次数。设为 `0` 表示关闭自动重连（此时忽略两个 Backoff 参数），
+    /// 默认值为 `usize::MAX`（持续重试）。
     ///
-    /// A successful HELLO resets the count and backoff for a producer.
-    /// A consumer resets them only after replaying its subscriptions and
-    /// receiving a successful LISTEN response. A socket lost during replay
-    /// still counts as an attempt.
+    /// 对于生产者，只要 `HELLO` 握手成功就会重置重试计数与 Backoff；
+    /// 对于消费者，必须等所有订阅重放完毕且收到成功的 `LISTEN` 响应后才会重置——
+    /// 如果在重放订阅期间连接断开，也会计作一次重试。
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
         self
     }
 
-    /// Set the delay before the first reconnect attempt.
+    /// 设置首次重连前的等待延迟。
     pub fn with_initial_backoff(mut self, initial_backoff: Duration) -> Self {
         self.initial_backoff = initial_backoff;
         self
     }
 
-    /// Cap exponential reconnect backoff at this duration.
+    /// 设置指数退避（Backoff）的上限时长。
     pub fn with_max_backoff(mut self, max_backoff: Duration) -> Self {
         self.max_backoff = max_backoff;
         self
     }
 
-    /// The maximum number of reconnect attempts, or zero if disabled.
+    /// 返回最大重连次数；若为 `0` 表示已关闭自动重连。
     pub const fn max_retries(&self) -> usize {
         self.max_retries
     }
 
-    /// The initial reconnect delay.
+    /// 返回初始重连延迟。
     pub const fn initial_backoff(&self) -> Duration {
         self.initial_backoff
     }
 
-    /// The maximum reconnect delay.
+    /// 返回最大重连延迟。
     pub const fn max_backoff(&self) -> Duration {
         self.max_backoff
     }
@@ -764,7 +749,7 @@ impl ReconnectPolicy {
     }
 }
 
-/// TCP client configuration.
+/// TCP 客户端配置。
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct TcpConfig {
@@ -781,7 +766,7 @@ pub struct TcpConfig {
 }
 
 impl TcpConfig {
-    /// Build a TCP configuration for `endpoint`.
+    /// 为指定 `endpoint` 构建 TCP 配置。
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
@@ -797,118 +782,116 @@ impl TcpConfig {
         }
     }
 
-    /// Set the timeout for individual requests.
+    /// 设置单次请求/发布操作的超时时间。
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
-    /// Override request identity.
+    /// 覆盖请求携带的客户端身份信息。
     pub fn with_identity(mut self, identity: Identity) -> Self {
         self.identity = identity;
         self
     }
 
-    /// Set credentials.
+    /// 设置鉴权凭据。
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = credentials;
         self
     }
 
-    /// Configure reconnection.
+    /// 配置断线重连策略。
     pub fn with_reconnect(mut self, reconnect: ReconnectPolicy) -> Self {
         self.reconnect = reconnect;
         self
     }
 
-    /// Allow only one `publish` call per producer to wait for an ACK at a time.
-    /// Disabled by default. Waiting for a turn uses the same request timeout
-    /// as queueing and waiting for the ACK. Publishes are never retried automatically.
+    /// 控制单个生产者同一时刻是否只允许一条 `publish` 调用在等待 ACK（默认关闭）。
+    /// 排队等待发送资格与发送后等待 ACK 共享同一个 `request_timeout`；发布操作永远不会自动重试。
     ///
-    /// This can reduce miscorrelated ACKs on affected Java Runtime versions.
-    /// Other producers, broadcasts, requests and calls still being processed
-    /// after cancellation or timeout can overlap on the server.
+    /// 在存在 ACK 关联缺陷的 Java Runtime 版本上，开启该选项有助于降低 ACK 错配概率；
+    /// 但其他生产者实例、广播、同步请求，以及超时或被取消后服务端仍在处理中的调用，
+    /// 在服务端仍可能并发重叠。
     pub fn with_serialized_publish(mut self, enabled: bool) -> Self {
         self.serialized_publish = enabled;
         self
     }
 
-    /// Override the 30-second interval between TCP heartbeat probes. Each connection
-    /// has at most one outstanding probe. A rejection or two consecutive
-    /// control timeouts triggers the configured recovery policy.
+    /// 覆盖默认的 30 秒 TCP 心跳探测间隔。每条连接最多同时存在一个在途心跳探测；
+    /// 若心跳被服务端拒绝或连续两次发生控制超时，就会触发配置的恢复策略。
     pub fn with_heartbeat_interval(mut self, heartbeat_interval: Duration) -> Self {
         self.heartbeat_interval = heartbeat_interval;
         self
     }
 
-    /// Override the TCP socket connection timeout.
+    /// 覆盖 TCP Socket 建连超时时间。
     pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
         self
     }
 
-    /// Override the timeout for HELLO, LISTEN, subscription and heartbeat
-    /// responses. A heartbeat deadline starts after the probe is written.
+    /// 覆盖 `HELLO`、`LISTEN`、订阅和心跳响应的超时时间；
+    /// 心跳超时从探测帧写出之后开始计时。
     pub fn with_control_timeout(mut self, control_timeout: Duration) -> Self {
         self.control_timeout = control_timeout;
         self
     }
 
-    /// Check outgoing message and reply content against the deployment's
-    /// `eventMesh.server.maxEventSize` (positive UTF-16 code units).
-    /// The bundled Runtime uses 1000. By default only the frame limit applies.
-    /// Leave room for serializer differences when sending JSON numbers.
+    /// 按服务端部署配置 `eventMesh.server.maxEventSize`（正数，单位为 UTF-16 码元）
+    /// 在发送前校验出站消息与回复的内容长度。
+    /// 默认打包的 Runtime 值为 `1000`，SDK 默认不设此校验，仅受单帧大小上限约束。
+    /// 发送 JSON 数值时建议为不同序列化器的格式差异预留一定余量。
     pub fn with_max_event_size(mut self, limit: usize) -> Self {
         self.max_event_size = Some(limit);
         self
     }
 
-    /// Return the configured content limit in UTF-16 code units, if enabled.
+    /// 返回配置的消息内容长度上限（UTF-16 码元），未启用时返回 `None`。
     pub const fn max_event_size(&self) -> Option<usize> {
         self.max_event_size
     }
 
-    /// Return the configured server endpoint.
+    /// 返回配置的服务端节点地址。
     pub const fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// Return the effective request timeout, including the protocol default.
+    /// 返回实际生效的请求超时时间（包含协议默认值）。
     pub const fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
-    /// Return the request identity.
+    /// 返回客户端身份信息。
     pub const fn identity(&self) -> &Identity {
         &self.identity
     }
 
-    /// Return the configured credentials.
+    /// 返回鉴权凭据。
     pub const fn credentials(&self) -> &Credentials {
         &self.credentials
     }
 
-    /// Return the reconnect policy.
+    /// 返回断线重连策略。
     pub const fn reconnect(&self) -> &ReconnectPolicy {
         &self.reconnect
     }
 
-    /// Whether each producer serializes its publish calls.
+    /// 返回单个生产者是否串行化执行 `publish` 调用。
     pub const fn serialized_publish(&self) -> bool {
         self.serialized_publish
     }
 
-    /// Return the heartbeat interval.
+    /// 返回心跳探测间隔。
     pub const fn heartbeat_interval(&self) -> Duration {
         self.heartbeat_interval
     }
 
-    /// Return the TCP socket connection timeout.
+    /// 返回 TCP Socket 建连超时时间。
     pub const fn connect_timeout(&self) -> Duration {
         self.connect_timeout
     }
 
-    /// Return the TCP protocol-control response timeout.
+    /// 返回 TCP 协议控制指令的响应超时时间。
     pub const fn control_timeout(&self) -> Duration {
         self.control_timeout
     }

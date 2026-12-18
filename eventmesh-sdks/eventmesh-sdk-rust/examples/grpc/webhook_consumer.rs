@@ -26,8 +26,8 @@ const DEFAULT_WEBHOOK_URL: &str = "http://host.docker.internal:8080/eventmesh/ca
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // Start an HTTP endpoint first. The bundled Docker Runtime reaches the
-    // host via host.docker.internal. Override the URL for other deployments.
+    // 请先启动本地 HTTP 回调服务。自带的 Docker Runtime 默认通过 host.docker.internal
+    // 访问宿主机；如果是其他部署环境，请通过环境变量覆盖回调 URL。
     let webhook_url =
         std::env::var("EVENTMESH_WEBHOOK_URL").unwrap_or_else(|_| DEFAULT_WEBHOOK_URL.to_owned());
     let channel =
@@ -45,8 +45,8 @@ async fn main() -> eventmesh::Result<()> {
         }
     }
     .await;
-    // An unconfirmed registration requires an explicit decision before removal.
+    // 如果注册状态尚未确认，在移除前需要先明确处理策略。
     let shutdown = consumer.close().await;
-    // After an uncertain change, verify delivery for every topic left in the group.
+    // 变更结果不明确时，需要核对当前消费组下剩余所有 Topic 的投递是否正常。
     combine_cleanup_results(result, shutdown)
 }

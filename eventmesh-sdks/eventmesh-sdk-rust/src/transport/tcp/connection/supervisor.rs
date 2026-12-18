@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Connection establishment, HELLO handshake, and reconnect supervision.
+//! 负责 TCP 建连、`HELLO` 握手以及断线重连监督。
 
 use std::sync::{Arc, Weak};
 
@@ -36,8 +36,8 @@ use super::dispatcher::RpcDispatcher;
 use super::driver::{DriverChannels, IoExitReason, SocketDriver};
 use super::{deadline_after, DeliveryFailure, InboundQueue};
 
-/// LISTEN precedes subscription replay. A socket is ready for user changes
-/// and a fresh retry budget only after the last replay response.
+/// `LISTEN` 必须在订阅重放之前完成。只有等最后一条重放订阅也收到成功响应后，
+/// 当前 socket 才算真正就绪，允许用户侧发起新的订阅变更并重置重试预算。
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SocketPhase {
     Disconnected,
@@ -51,17 +51,15 @@ pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) phase: SocketPhase,
     pub(super) socket_cancel: CancellationToken,
-    /// Only this socket's publishers share the permit. The previous holder
-    /// can still be suspended with a matched ACK after a reconnect.
+    /// 串行发布许可只作用于当前这一代 socket；重连之后，上一个持有者可能仍带着已匹配的 ACK 挂起。
     pub(super) publish_gate: Option<Arc<Semaphore>>,
-    /// Belongs to this generation only. A recovered delivery failure must
-    /// never replace the reason a later session terminates.
+    /// 仅归属当前 generation；一次已经成功恢复的投递失败，绝不能覆盖后续会话真正的终止原因。
     pub(super) delivery_failure: Option<DeliveryFailure>,
     pub(super) deliveries: DeliveryProgress,
 }
 
-/// Consumer pushes on one socket, numbered from one in receive order.
-/// The sender stays in the connection state. Replacing it wakes old drains.
+/// 单条 socket 上 Consumer 推送的处理进度，按接收顺序从 1 开始编号。
+/// `flushed` 的发送端留在连接状态中，连接切换时替换掉它就能立刻唤醒旧的 `drain()` 等待。
 #[derive(Debug)]
 pub(super) struct DeliveryProgress {
     pub(super) received: u64,
@@ -94,15 +92,13 @@ impl ConnectionState {
         }
     }
 
-    /// A cancelled RPC can invalidate its socket synchronously, before the
-    /// supervisor gets a chance to advance the generation.
+    /// 被取消的 RPC 可能会在 supervisor 来得及递增 generation 之前，就同步让当前 socket 失效。
     pub(super) fn is_active(&self) -> bool {
         self.phase != SocketPhase::Disconnected && !self.socket_cancel.is_cancelled()
     }
 }
 
-/// Owns the connection's configuration, channels and shared lifecycle state
-/// across all socket generations.
+/// 跨所有 socket 代际持有连接配置、通信通道以及共享生命周期状态。
 pub(super) struct ConnectionSupervisor {
     pub(super) config: TcpConfig,
     pub(super) user_agent: UserAgent,
@@ -120,9 +116,9 @@ enum ExitDecision {
     Reconnect(Option<Error>),
 }
 
-/// A shutdown can race with cancellation of a failed socket. Preserve a
-/// terminal failure already recorded on that socket, but allow the caller to
-/// stop an incomplete recovery without reporting its provisional error.
+/// shutdown 可能会与失败 socket 的取消发生竞态：
+/// 如果该 socket 已经记录了终态错误，需要原样保留；但如果只是正在恢复中的临时错误，
+/// 调用方主动停止时应当干净退出，而不是把未决的临时错误报出来。
 fn on_socket_exit(
     reason: IoExitReason,
     delivery: Option<DeliveryFailure>,
@@ -134,8 +130,8 @@ fn on_socket_exit(
     let (heartbeat, socket_error) = match reason {
         IoExitReason::Terminal(error) => return ExitDecision::Stop(Err(error)),
         IoExitReason::AllSendersDropped => return ExitDecision::Stop(Ok(())),
-        // Only an interrupted socket is a clean stop. EOF or I/O failure on
-        // the last replay socket has already exhausted the recovery budget.
+        // 只有被主动取消打断的 socket 才算干净退出；最后一次重放 socket 上的
+        // EOF 或 I/O 失败说明恢复预算已经耗尽。
         IoExitReason::Cancelled if stopping && delivery.is_none() => {
             return ExitDecision::Stop(Ok(()));
         }
@@ -162,8 +158,8 @@ fn on_socket_exit(
             ExitDecision::Reconnect(failure)
         };
     }
-    // Only the last socket's I/O error matters. Retaining an earlier one
-    // across retries would mask the final connect or HELLO failure.
+    // 只保留最后一条 socket 的 I/O 错误；如果跨重试保留更早的 I/O 错误，
+    // 会把最后一次建连或 HELLO 的真实失败原因掩盖掉。
     let error = failure.or(socket_error).unwrap_or_else(|| {
         if max_retries == 0 {
             Error::ChannelClosed("TCP session ended with reconnect disabled".into())
@@ -232,8 +228,8 @@ impl ConnectionSupervisor {
                 let state = self.state.lock().await;
                 (state.generation, state.socket_cancel.clone())
             };
-            // Consuming the driver releases the old socket before backoff
-            // or another HELLO, allowing unacknowledged deliveries to recover.
+            // 在进入退避或发起下一次 HELLO 之前先消耗掉 driver 释放旧 socket，
+            // 让服务端能够感知断连并重新投递未 ACK 的消息。
             let reason = SocketDriver {
                 framed,
                 generation,
@@ -251,9 +247,8 @@ impl ConnectionSupervisor {
 
             let delivery_failure = {
                 let mut state = self.state.lock().await;
-                // HELLO restores a producer immediately. A consumer can lose
-                // any number of sockets between HELLO and the final replay ACK.
-                // All of them belong to the same recovery until then.
+                // Producer 在 HELLO 成功后即算恢复；而 Consumer 在 HELLO 到最后一条
+                // 订阅重放 ACK 之间可能连续断掉多条 socket，在全部完成前都算作同一次恢复周期。
                 if is_producer || state.phase == SocketPhase::Ready {
                     attempt = 0;
                     backoff = reconnect.initial_backoff();
@@ -272,8 +267,8 @@ impl ConnectionSupervisor {
                 while self.channels.outbound_rx.try_recv().is_ok() {}
                 state.delivery_failure.take()
             };
-            // The sole sender is idle between socket drivers. Release the
-            // entire bounded queue before any replacement can push to it.
+            // 两次 socket driver 交替期间，唯一的发送端处于空闲状态，
+            // 趁新连接还没开始往里推消息，把整个有界入站队列先清空。
             if let Some(inbound) = self.inbound_rx.upgrade() {
                 inbound.discard_pending();
             }
@@ -325,8 +320,7 @@ impl ConnectionSupervisor {
                             state.generation
                         };
                         info!(attempt, peer = %self.config.endpoint().authority(), "TCP reconnected");
-                        // Retain the newest generation even if the consumer
-                        // is still handling a delivery from an older socket.
+                        // 即使 Consumer 当前还在处理上一条旧 socket 的推送，也要把最新代际写入 watch 通道。
                         self.reconnect_tx.send_replace(generation);
                         framed = new_framed;
                         break;

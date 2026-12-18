@@ -15,12 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Status / return codes returned by the EventMesh server.
+//! EventMesh 服务端返回的状态码与请求码定义。
 
-/// gRPC status codes the EventMesh server returns in the `statuscode`
-/// CloudEvent attribute (mirrors `org.apache.eventmesh.common.protocol.grpc.common.StatusCode`).
+/// EventMesh 服务端在 gRPC CloudEvent `statuscode` 属性中返回的状态码
+/// （对应 Java 端 `org.apache.eventmesh.common.protocol.grpc.common.StatusCode`）。
 ///
-/// A heartbeat status of 30 requests subscription replay.
+/// 心跳返回状态码 `30` 表示服务端要求客户端重新上报订阅。
 #[cfg(feature = "grpc")]
 pub struct StatusCode;
 #[cfg(feature = "grpc")]
@@ -32,8 +32,8 @@ impl StatusCode {
     pub const CLIENT_RESUBSCRIBE: i32 = 30;
 }
 
-/// Runtime `retCode` values used by HTTP registration and heartbeat handling.
-/// Mirrors `org.apache.eventmesh.common.protocol.http.common.EventMeshRetCode`.
+/// HTTP 注册与心跳处理中用到的 Runtime `retCode` 返回码
+/// （对应 Java 端 `org.apache.eventmesh.common.protocol.http.common.EventMeshRetCode`）。
 #[cfg(feature = "http-client")]
 pub(crate) struct HttpRetCode;
 #[cfg(feature = "http-client")]
@@ -50,18 +50,18 @@ impl HttpRetCode {
     pub const SEND_OVER_LIMIT: i32 = 23;
 }
 
-/// HTTP consumer return codes (returned in the webhook response body as
-/// `{"retCode": n}`). Mirrors `ClientRetCode`.
+/// HTTP 消费者返回给服务端的消费结果码（以 `{"retCode": n}` 形式写入 Webhook 响应体），
+/// 对应 Java 端的 `ClientRetCode`。
 #[cfg(feature = "http-client")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientRetCode {
-    /// Healthy consumption.
+    /// 消费成功。
     Ok = 1,
-    /// Transient failure; broker should retry.
+    /// 临时处理失败，通知 Broker/Runtime 稍后重试投递。
     Retry = 2,
 }
 
-/// Request codes for the HTTP `code` header used by root-path routing.
+/// HTTP 根路径路由使用的 `code` 请求头命令码。
 #[cfg(feature = "http-client")]
 pub struct RequestCode;
 #[cfg(feature = "http-client")]

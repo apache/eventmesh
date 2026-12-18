@@ -759,7 +759,7 @@ async fn late_delivery_keeps_its_session(command: Command) {
             .send(response(Command::HelloResponse, &hello))
             .await
             .unwrap();
-        // Heartbeat proves the supervisor committed the new active generation.
+        // 收到心跳说明 supervisor 已经提交并切换到新的活跃连接代际。
         let heartbeat = socket.next().await.unwrap().unwrap();
         assert_eq!(heartbeat.header.cmd, Command::HeartbeatRequest);
         socket
@@ -974,7 +974,7 @@ async fn http_lifecycle_request(
     } else if code == crate::common::status_code::RequestCode::HEARTBEAT {
         state.heartbeat_entered.notify_one();
         state.heartbeat_release.acquire().await.unwrap().forget();
-        // Match Runtime HeartBeatProcessor: a heartbeat adds missing clients.
+        // 与 Runtime 的 HeartBeatProcessor 保持一致：心跳会补录缺失的客户端。
         state.registered.store(true, Ordering::SeqCst);
     }
     r#"{"retCode":0}"#
@@ -1016,7 +1016,7 @@ async fn http_close_does_not_resurrect_registration_with_inflight_heartbeat() {
         let registration = registration.clone();
         tokio::spawn(async move { registration.close().await })
     };
-    // Closing must wait for the submitted heartbeat before unregistering.
+    // 关闭流程必须等已提交的心跳完成后，再发起注销。
     assert!(
         tokio::time::timeout(Duration::from_millis(25), state.unsubscribed.notified())
             .await
@@ -1147,7 +1147,7 @@ async fn publisher_handler_recovers_and_join_can_be_cancelled() {
     )
     .await
     .unwrap();
-    // Cancelling a wait must retain the running handler and connection tasks.
+    // 取消等待不能把仍在运行的 handler 和连接任务一起停掉。
     assert!(
         tokio::time::timeout(Duration::from_millis(5), producer.join())
             .await
@@ -1220,7 +1220,7 @@ async fn http_only_publishes_reuse_connections_by_default() {
         let producer = client.producer("a").unwrap();
         let other = client.clone().producer("b").unwrap();
 
-        // Keep all five requests within the publish pool's 10s idle timeout.
+        // 让全部 5 次请求都落在发布连接池 10 秒空闲超时窗口之内。
         let until_tick = Duration::from_secs(5);
         advance(DEFAULT_HEARTBEAT_INTERVAL - until_tick).await;
         producer.publish(message()).await.unwrap();
@@ -1290,7 +1290,7 @@ async fn http_registration_uses_one_turn_in_the_shared_weighted_round_robin_sequ
     let second = client.clone().producer("b").unwrap();
     let message = || crate::EventMeshMessage::new("orders", "payload").unwrap();
 
-    // Neither construction nor local validation consumes a turn.
+    // 构造对象和本地参数校验都不应消耗负载均衡轮询计数。
     assert!(matches!(
         registration.subscribe_all([]).await,
         Err(crate::Error::InvalidArgument(_))
@@ -1303,7 +1303,7 @@ async fn http_registration_uses_one_turn_in_the_shared_weighted_round_robin_sequ
         .unwrap();
     assert_eq!(rx.try_recv().unwrap(), 1);
 
-    // All later operations stay on node 1, including a new batch after removal.
+    // 后续所有操作都应固定在节点 1 上，包括清空后重新发起的新批次。
     registration.resubscribe().await.unwrap();
     registration.unsubscribe_all().await.unwrap();
     registration

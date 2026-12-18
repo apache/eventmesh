@@ -15,18 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Server response type.
+//! 服务端响应模型。
 
-/// The response returned by the broker for fire-and-forget publish / batch
-/// publish / subscribe / unsubscribe / heartbeat operations.
+/// 服务端针对单发、批量发布、订阅、退订及心跳等操作返回的通用响应。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishResponse {
     transport: &'static str,
-    /// Numeric response code (`status_code` attribute). `0` means success.
+    /// 数字状态码（对应 `status_code` 属性），`0` 表示成功。
     pub code: Option<i64>,
-    /// Human-readable response message.
+    /// 服务端返回的可读响应描述。
     pub message: Option<String>,
-    /// Server response timestamp in milliseconds since the Unix epoch.
+    /// 服务端响应时间戳（Unix 纪元以来的毫秒数）。
     pub time: Option<i64>,
 }
 
@@ -45,15 +44,14 @@ impl PublishResponse {
         }
     }
 
-    /// Whether the server explicitly reported success (`code == Some(0)`).
+    /// 判断服务端是否明确返回了成功状态（即 `code == Some(0)`）。
     ///
-    /// A missing or unparseable code is treated as **failure**, not success,
-    /// so that garbled / incomplete responses can never masquerade as `Ok`.
+    /// 缺失或无法解析的状态码一律视为**失败**而非成功，防止损坏或不完整的响应被误判为 `Ok`。
     pub fn is_success(&self) -> bool {
         self.code == Some(0)
     }
 
-    /// Control operations and publish receipts require an explicit status.
+    /// 控制指令和发布回执必须收到明确的成功状态码，否则转为协议错误或服务端错误。
     #[cfg(any(feature = "grpc", feature = "http-client", feature = "tcp"))]
     pub(crate) fn ensure_success(&self, fallback: &str) -> crate::Result<()> {
         if self.is_success() {

@@ -113,7 +113,7 @@ fn cloud_event_request_only_supplies_metadata_to_native_reply() {
         .id("request-id")
         .source("urn:request")
         .ty("request")
-        // No subject or payload is needed to inherit routing metadata.
+        // 继承路由元数据并不要求请求本身带有 subject 或 payload。
         .extension("cluster", "current")
         .extension("ttl", 5000)
         .extension("seqnum", "sequence")

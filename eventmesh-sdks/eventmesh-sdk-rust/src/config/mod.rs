@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Public client configuration.
+//! 对外公开的客户端配置类型。
 //!
-//! Every transport consumes these types directly: pass the matching config to
-//! a transport handle (`HttpClient`, `TcpClient`, `GrpcChannel`) and pass the
-//! group name when creating each role. gRPC streams take [`GrpcConsumerOptions`].
+//! 各传输层直接使用这里的配置：把对应的配置对象传给传输层句柄（`HttpClient`、`TcpClient`、
+//! `GrpcChannel`），并在创建具体生产者/消费者角色时传入组名。gRPC 流式消费者还需额外传入
+//! [`GrpcConsumerOptions`]。
 
 mod client;
 

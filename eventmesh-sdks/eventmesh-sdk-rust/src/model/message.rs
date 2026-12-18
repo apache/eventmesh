@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The core user-facing message type.
+//! 面向用户的核心原生消息类型。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,17 +24,13 @@ use super::delivery::DeliveryContext;
 use crate::common::metadata::{is_reserved_property, MSG_TYPE};
 use crate::error::{Error, Result};
 
-/// A native EventMesh message with dedicated business fields, extension
-/// properties, and an optional read-only delivery context.
+/// EventMesh 原生消息，包含专用业务字段、用户扩展属性以及可选的只读投递上下文。
 ///
-/// This maps directly to `org.apache.eventmesh.common.EventMeshMessage` on the
-/// Java side. It is the primary message type of the SDK; CloudEvents interop is
-/// available behind the `cloud_events` feature (see the conversion impls in
-/// `transport::grpc::codec`).
+/// 直接对应 Java 端的 `org.apache.eventmesh.common.EventMeshMessage`，也是本 SDK 的主力消息类型；
+/// 如需与 CloudEvents 互操作，可启用 `cloud_events` Feature（具体转换实现见 `transport::grpc::codec`）。
 ///
-/// This business model intentionally does not implement serde. Each transport
-/// owns a private wire DTO: protobuf for gRPC, form fields for HTTP, and the
-/// Java-compatible `body`/`properties` JSON shape for TCP.
+/// 该业务模型刻意不实现 serde：各传输层分别维护私有的线级 DTO——gRPC 使用 Protobuf，
+/// HTTP 使用表单字段，TCP 则使用与 Java 兼容的 `body`/`properties` JSON 结构。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventMeshMessage {
     pub(crate) biz_seq_no: Option<String>,
@@ -60,10 +56,10 @@ impl fmt::Display for EventMeshMessage {
 }
 
 impl EventMeshMessage {
-    /// Construct a native EventMesh message with its required fields.
+    /// 使用必填字段（目标 Topic 与消息内容）构造一条原生 EventMesh 消息。
     ///
-    /// Blank topics are rejected. The model preserves empty payloads received
-    /// from other SDKs. HTTP can encode them, but RocketMQ rejects empty bodies.
+    /// 空白 Topic 会被拒绝。该模型允许保留从其他 SDK 收到的空消息体：
+    /// HTTP 传输层可以编码空内容，但底层存储如 RocketMQ 可能会拒绝空消息体。
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -89,10 +85,10 @@ impl EventMeshMessage {
         })
     }
 
-    /// Forward this message to a nonblank topic, discarding the old delivery context.
+    /// 将消息重定向到新的非空 Topic，并清空原有的投递上下文。
     ///
-    /// Preserves the IDs, payload, media type, TTL and all properties. Use
-    /// [`Self::retain_properties`] to select which extensions to forward.
+    /// 原消息的业务 ID、负载内容、媒体类型、TTL 和全部扩展属性均会保留；
+    /// 如需筛选转发哪些扩展属性，可配合 [`Self::retain_properties`] 使用。
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -109,49 +105,48 @@ impl EventMeshMessage {
         Ok(self)
     }
 
-    /// Set the business sequence number.
+    /// 设置业务流水号（`biz_seq_no`）。
     #[must_use]
     pub fn with_biz_seq_no(mut self, value: impl Into<String>) -> Self {
         self.biz_seq_no = Some(value.into());
         self
     }
 
-    /// Set the application-level unique ID.
+    /// 设置应用层唯一标识（`unique_id`）。
     #[must_use]
     pub fn with_unique_id(mut self, value: impl Into<String>) -> Self {
         self.unique_id = Some(value.into());
         self
     }
 
-    /// Set the EventMesh TTL in milliseconds.
+    /// 设置 EventMesh 消息过期时间 TTL（单位：毫秒）。
     ///
-    /// Publishes, broadcasts and requests require a positive value when sent.
-    /// gRPC request/reply also requires a value no greater than `i32::MAX`.
+    /// 发布、广播和同步请求在发送时都要求 TTL 为正数；
+    /// gRPC 的 Request/Reply 还额外要求不能超过 `i32::MAX`。
     #[must_use]
     pub fn with_ttl_millis(mut self, ttl: i64) -> Self {
         self.ttl = Some(ttl);
         self
     }
 
-    /// Set the payload's media type, for example `application/json`.
+    /// 设置消息负载的媒体类型（例如 `application/json`）。
     #[must_use]
     pub fn with_data_content_type(mut self, value: impl Into<String>) -> Self {
         self.data_content_type = Some(value.into());
         self
     }
 
-    /// Return the destination topic.
+    /// 返回目标 Topic。
     pub fn topic(&self) -> &str {
         &self.topic
     }
 
-    /// Borrow the text payload. Use [`Self::into_content`] to take ownership.
+    /// 借用文本消息负载；如需零拷贝拿走所有权请使用 [`Self::into_content`]。
     pub fn content(&self) -> &str {
         &self.content
     }
 
-    /// Consume the message and return its text payload without copying it.
-    /// The remaining fields, including the delivery context, are dropped.
+    /// 消费当前消息并零拷贝返回其文本负载，其余字段（含投递上下文）会被直接丢弃。
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -165,56 +160,51 @@ impl EventMeshMessage {
         self.content
     }
 
-    /// Return the optional business sequence number. Native gRPC and TCP
-    /// prefer a nonblank `seqnum` over `bizseqno`. HTTP checks the form's
-    /// `bizseqno` first, then `extFields.bizseqno`, then `extFields.seqnum`.
+    /// 返回可选的业务流水号。原生 gRPC 与 TCP 优先读取非空的 `seqnum`，其次回退到 `bizseqno`；
+    /// HTTP 则依次检查表单中的 `bizseqno`、`extFields.bizseqno` 与 `extFields.seqnum`。
     pub fn biz_seq_no(&self) -> Option<&str> {
         self.biz_seq_no.as_deref()
     }
 
-    /// Return the optional application-level unique ID.
+    /// 返回可选的应用层唯一 ID。
     pub fn unique_id(&self) -> Option<&str> {
         self.unique_id.as_deref()
     }
 
-    /// Return the payload's media type, if supplied. A native HTTP callback
-    /// may omit the original type even when the publisher set it.
+    /// 返回消息负载的媒体类型（若有）。注意即使发布端设置过该字段，原生 HTTP 回调也可能不会带回。
     pub fn data_content_type(&self) -> Option<&str> {
         self.data_content_type.as_deref()
     }
 
-    /// Inspect protocol and routing metadata from the received delivery.
+    /// 查看入站投递附带的协议与路由元数据。
     ///
-    /// Locally built messages have no delivery context. Publishing ignores
-    /// this context; the SDK restores routing only when sending a reply.
+    /// 本地新建的消息不包含投递上下文。发布消息时会忽略该字段；
+    /// 仅在消费者发送回复时，SDK 会在内部用它恢复路由关联。
     pub fn delivery_context(&self) -> Option<&DeliveryContext> {
         self.delivery_context.as_deref()
     }
 
-    /// Return application properties and received extensions, including fields
-    /// supplied by storage plugins. EventMesh metadata stays in [`Self::delivery_context`].
+    /// 返回应用扩展属性及收到的扩展字段（包括存储插件写入的字段）；
+    /// EventMesh 自身的协议元数据则存放在 [`Self::delivery_context`] 中。
     pub fn properties(&self) -> &HashMap<String, String> {
         &self.props
     }
 
-    /// Return the optional EventMesh TTL in milliseconds.
+    /// 返回可选的 EventMesh TTL（单位：毫秒）。
     ///
-    /// TTL is stored only in this dedicated field. It is not read from the
-    /// extension properties. Runtime timeout semantics depend on the transport.
+    /// TTL 仅保存在这个专用字段里，不会从扩展属性中读取；
+    /// Runtime 的具体超时语义取决于所使用的传输协议。
     pub fn ttl_millis(&self) -> Option<i64> {
         self.ttl
     }
 
-    /// Insert or overwrite an extension property.
+    /// 插入或覆盖一条扩展属性。
     ///
-    /// Reserved EventMesh names such as `ttl` and `cluster` return
-    /// [`crate::Error::InvalidArgument`]. The SDK passes storage plugin properties
-    /// through. Their meaning depends on the destination.
-    /// The Java TCP property `msgtype` may be set explicitly for a new TCP
-    /// send. A received value stays in the delivery context. HTTP and gRPC
-    /// omit this property on new sends.
-    /// When encoding a CloudEvents extension for Java Runtime, the SDK requires
-    /// a nonempty name made of lowercase ASCII letters and digits.
+    /// `ttl`、`cluster` 等 EventMesh 保留键名会返回 [`crate::Error::InvalidArgument`]。
+    /// 存储插件属性会被 SDK 透传，其语义由目标存储决定。
+    /// Java TCP 常用的 `msgtype` 允许在新发 TCP 消息上显式设置，收到的值仍放在投递上下文中；
+    /// HTTP 和 gRPC 在发送新消息时会忽略 `msgtype`。
+    /// 当面向 Java Runtime 编码 CloudEvents 扩展时，键名必须是非空的小写 ASCII 字母与数字组合。
     pub fn set_prop(
         &mut self,
         key: impl Into<String>,
@@ -226,14 +216,14 @@ impl EventMeshMessage {
         Ok(self)
     }
 
-    /// Get a property by key.
+    /// 按键名读取扩展属性。
     pub fn get_prop(&self, key: &str) -> Option<&str> {
         self.props.get(key).map(|s| s.as_str())
     }
 
-    /// Remove a property, returning its previous value if present.
+    /// 移除指定扩展属性，若原先存在则返回旧值。
     ///
-    /// Dedicated fields such as TTL and the received delivery context are unchanged.
+    /// TTL 等专用字段和入站投递上下文不受影响。
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -248,10 +238,10 @@ impl EventMeshMessage {
         self.props.remove(key)
     }
 
-    /// Keep only properties for which `keep` returns true.
+    /// 仅保留使 `keep` 返回 `true` 的扩展属性。
     ///
-    /// Use this before forwarding a received message or returning it as a reply.
-    /// Dedicated fields and the delivery context are unchanged.
+    /// 适合在转发收到的消息或基于原请求构造回复前过滤不需要的扩展字段；
+    /// 专用字段与投递上下文保持不变。
     ///
     /// ```
     /// use eventmesh::EventMeshMessage;
@@ -268,10 +258,9 @@ impl EventMeshMessage {
         self.props.retain(|key, value| keep(key, value));
     }
 
-    /// Insert or overwrite a property and return this message.
+    /// 链式插入或覆盖一条扩展属性并返回消息本身。
     ///
-    /// Reserved names return [`crate::Error::InvalidArgument`], as with
-    /// [`Self::set_prop`].
+    /// 与 [`Self::set_prop`] 一样，传入保留键名会返回 [`crate::Error::InvalidArgument`]。
     pub fn with_property(
         mut self,
         key: impl Into<String>,

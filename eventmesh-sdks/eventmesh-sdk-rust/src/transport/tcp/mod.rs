@@ -15,27 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Native TCP transport for the EventMesh Rust SDK.
+//! EventMesh Rust SDK 的原生 TCP 传输层实现。
 //!
-//! The TCP transport uses the EventMesh binary wire protocol (length-prefixed
-//! frames with a `"EventMesh"` magic prefix) to communicate with the Java
-//! runtime's TCP endpoint (default port `10000`).
+//! TCP 传输层使用 EventMesh 二进制线协议（带 `"EventMesh"` 魔数前缀的长度前缀帧）
+//! 与 Java Runtime 的 TCP 端点通信（默认端口 `10000`）。
 //!
-//! Producers provide publishing, request/reply, and broadcast operations.
-//! Consumers decode deliveries into [`crate::Message`] and dispatch them to
-//! [`crate::NotificationHandler`] or [`crate::RequestHandler`] according to
-//! the incoming command. See [`crate::tcp`] for the public client API.
+//! Producer 提供发布（publish）、Request/Reply 和广播（broadcast）操作；
+//! Consumer 将服务端推送解码为 [`crate::Message`]，并按收到的命令分发给
+//! [`crate::NotificationHandler`] 或 [`crate::RequestHandler`]。公开的客户端 API 见 [`crate::tcp`]。
 //!
-//! # CloudEvents over TCP
+//! # 通过 TCP 使用 CloudEvents
 //!
-//! With the `cloud_events` feature, the TCP producer accepts native
-//! [`cloudevents::Event`] values through [`crate::Message`]. Consumers preserve inbound
-//! CloudEvents as `Message::CloudEvent` values.
+//! 开启 `cloud_events` feature 后，TCP Producer 可通过 [`crate::Message`] 直接发送原生
+//! [`cloudevents::Event`]，Consumer 也会把收到的 CloudEvents 原样保留为 `Message::CloudEvent`。
 //!
-//! Set `datacontenttype` to `application/cloudevents+json`. This is the only
-//! serializer registered for TCP CloudEvents in the Java Runtime. Text
-//! and byte payloads must be valid JSON. Use `serde_json::json!` to pass
-//! structured data or a JSON string directly.
+//! `datacontenttype` 必须设为 `application/cloudevents+json`——这是 Java Runtime
+//! 在 TCP CloudEvents 路径下唯一注册的序列化器。文本和字节负载都必须是合法 JSON，
+//! 可直接用 `serde_json::json!` 传入结构化数据或 JSON 字符串。
 //!
 //! ```
 //! # #[cfg(feature = "cloud_events")]

@@ -15,16 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Small utility helpers: local IP discovery and random string generation.
+//! 轻量工具函数：本机 IP 探测与随机业务 ID 生成。
 
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 use rand::RngExt;
 
-/// Best-effort local IPv4 (used to populate the `ip` attribute / header).
-/// Falls back to `127.0.0.1` when nothing suitable is found.
+/// 尽力探测本机的出站 IPv4 地址（用于填充请求中的 `ip` 属性/请求头）。
+/// 若无法获取合适地址，则回退为 `127.0.0.1`。
 pub fn local_ip_v4() -> String {
-    // Resolve the OS-assigned outbound IP by opening a UDP socket to a public
-    // address (no packets are actually sent for UDP connect).
+    // 通过对公网地址调用 UDP connect 让操作系统选出默认出站网卡 IP
+    // （UDP 的 connect 只是绑定路由，不会真的发出任何网络包）。
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
             s.connect("8.8.8.8:80")?;
@@ -33,7 +33,7 @@ pub fn local_ip_v4() -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
-/// Generate a 30-digit business ID for HTTP and gRPC.
+/// 为 HTTP 和 gRPC 生成 30 位纯数字业务 ID。
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub(crate) fn generate_business_id() -> String {
     let mut rng = rand::rng();

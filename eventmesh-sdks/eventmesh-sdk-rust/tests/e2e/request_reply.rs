@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: gRPC synchronous request/reply through the v2 facade.
+//! 端到端测试：通过 v2 外观接口验证 gRPC 同步 Request/Reply。
 
 use std::time::{Duration, Instant};
 
@@ -62,9 +62,9 @@ async fn mixed_stream_routes_notifications_and_requests_on_one_async_topic() {
     .expect("open mixed gRPC stream");
     let_stream_settle().await;
 
-    // Keep one channel and one subscription. A fresh RocketMQ producer that
-    // published first can have a cached topic route but no reply channel at
-    // the broker yet. A separate producer group initializes its own route.
+    // 复用同一条连接通道和同一个订阅。如果刚创建的 RocketMQ 生产者先发过普通消息，
+    // 它本地可能已缓存 Topic 路由，但 Broker 侧还没建立回复通道；使用独立的生产组可以
+    // 各自初始化自己的路由。
     let channel = grpc_channel().await;
     let producer = GrpcProducer::new(channel.clone(), producer_group()).unwrap();
     let requester = GrpcProducer::new(channel, producer_group()).unwrap();
@@ -278,7 +278,7 @@ async fn rejected_reply_is_reported_once_without_redispatch() {
             async move {
                 let request = message.into_event_mesh()?;
                 tx.send(request.content().to_owned()).unwrap();
-                // Runtime rejects an empty text reply and echoes it with statuscode=7.
+                // Runtime 会拒绝空文本回复，并带着 statuscode=7 将其原样回显回来。
                 Ok(EventMeshMessage::new(request.topic(), "")?.into())
             }
         },
@@ -305,8 +305,7 @@ async fn rejected_reply_is_reported_once_without_redispatch() {
     assert!(received.try_recv().is_err());
 }
 
-/// A replying listener that sleeps before answering, so callers hit their
-/// deadline while the reply is still in flight.
+/// 先休眠一会儿再应答的监听器，用来确保调用方在回复仍在路上时触发超时。
 struct SlowReplyingListener {
     delay: Duration,
 }
@@ -324,8 +323,7 @@ async fn request_reply_deadline_times_out() {
     require_runtime!();
     let topic = unique_topic("req-reply-timeout");
     ensure_topic(&topic).await;
-    // Concurrent handlers so the follow-up request is not queued behind the
-    // still-sleeping first one.
+    // 开启并发处理，避免后续请求排在仍在休眠的首个请求后面被阻塞。
     let consumer = GrpcStreamConsumer::open_requests(
         grpc_channel().await,
         grpc_consumer_options().with_max_concurrent_handlers(4),
@@ -359,8 +357,8 @@ async fn request_reply_deadline_times_out() {
         "deadline fired suspiciously late: {elapsed:?}"
     );
 
-    // The cancelled HTTP/2 stream must not poison the shared channel: a
-    // follow-up request on the same producer still gets its (late) reply.
+    // 被取消的 HTTP/2 流不能污染共享通道：同一个生产者随后发出的请求
+    // 依然要能正常收到（延迟到达的）回复。
     let reply = producer
         .request_reply_with_timeout(request_message(&topic), Duration::from_secs(15))
         .await
@@ -374,8 +372,8 @@ async fn request_reply_deadline_times_out() {
     consumer.join().await.expect("join gRPC consumer");
 }
 
-/// The server-side reply wait is bounded by the message TTL (the SDK defaults
-/// it to 4s), so the late replies in the deadline test need a longer one.
+/// 服务端等待回复的上限受消息 TTL 约束（SDK 默认 4 秒），
+/// 因此超时测试中故意延迟返回的回复需要设一个更长的 TTL。
 fn request_message(topic: &str) -> EventMeshMessage {
     EventMeshMessage::new(topic, "ping")
         .expect("build request message")

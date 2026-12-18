@@ -15,17 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Read-only context attached to received native messages.
+//! 附加在入站原生消息上的只读投递上下文。
 
 use std::collections::HashMap;
 use std::fmt;
 
-/// EventMesh protocol, routing and delivery metadata for a received native message.
+/// 入站原生消息携带的 EventMesh 协议、路由与投递元数据。
 ///
-/// Created only by SDK decoders and available through
-/// [`crate::EventMeshMessage::delivery_context`]. Producers never publish this
-/// context. Consumer reply paths use it internally to restore correlation.
-/// CloudEvents keep their standard attributes and business extensions.
+/// 该结构仅由 SDK 解码器构建，可通过 [`crate::EventMeshMessage::delivery_context`] 读取。
+/// 生产者发布消息时会完全忽略它，消费者在回复请求时则在内部依赖它自动恢复关联路由；
+/// CloudEvents 消息则直接保留其标准属性和业务扩展字段。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DeliveryContext {
     pub(crate) protocol_type: Option<String>,
@@ -35,31 +34,29 @@ pub struct DeliveryContext {
 }
 
 impl DeliveryContext {
-    /// The received EventMesh dialect, such as `eventmeshmessage`.
+    /// 入站消息的 EventMesh 协议方言（例如 `eventmeshmessage`）。
     pub fn protocol_type(&self) -> Option<&str> {
         self.protocol_type.as_deref()
     }
 
-    /// The received EventMesh protocol version.
+    /// 入站消息的 EventMesh 协议版本号。
     pub fn protocol_version(&self) -> Option<&str> {
         self.protocol_version.as_deref()
     }
 
-    /// The received protocol descriptor, such as `http` or `grpc-cloud-event`.
+    /// 入站消息的协议描述符（例如 `http` 或 `grpc-cloud-event`）。
     pub fn protocol_description(&self) -> Option<&str> {
         self.protocol_description.as_deref()
     }
 
-    /// Inspect a received identity, routing, or other known protocol attribute.
+    /// 查询入站消息中的身份、路由或其他已知协议属性。
     ///
-    /// Values are an inbound snapshot, not configuration for a future publish.
-    /// Runtime may supply `queueid`, `queueoffset` and `messageid`. Storage plugin
-    /// extensions are available through [`crate::EventMeshMessage::properties`].
-    /// Decoding discards `passwd` and `token` before exposing a message.
-    /// Native HTTP callbacks also expose the Runtime headers `eventmeshcluster`,
-    /// `eventmeship`, `eventmeshenv` and `eventmeshidc`. Same-named properties
-    /// in the body stay in [`crate::EventMeshMessage::properties`].
-    /// Business IDs, TTL and content type have dedicated message accessors.
+    /// 这些值仅是本次入站投递的只读快照，不会作为后续发布的配置生效。
+    /// Runtime 可能会填充 `queueid`、`queueoffset` 和 `messageid`；存储插件写入的扩展属性
+    /// 放在 [`crate::EventMeshMessage::properties`] 中；解码阶段已提前剥离 `passwd` 和 `token`。
+    /// 原生 HTTP 回调还会在此暴露 Runtime 请求头 `eventmeshcluster`、`eventmeship`、`eventmeshenv`
+    /// 和 `eventmeshidc`（消息体里的同名属性仍保留在 [`crate::EventMeshMessage::properties`] 中）。
+    /// 业务 ID、TTL 和 content type 则有各自的专用访问方法。
     pub fn attribute(&self, key: &str) -> Option<&str> {
         match key {
             "protocoltype" => self.protocol_type(),

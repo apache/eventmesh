@@ -76,7 +76,7 @@ async fn tonic_local_timeout_cancellation_is_reported_as_timeout() {
 
 #[tokio::test]
 async fn server_cancellation_remains_a_grpc_error() {
-    // A server can send the same text as tonic's local deadline layer.
+    // 服务端返回的取消原因文案可能与 tonic 本地超时层完全一致。
     for reason in ["server shutdown", "Timeout expired"] {
         let result = GrpcChannel::finish_unary(
             async { Err::<tonic::Response<()>, _>(tonic::Status::cancelled(reason)) },

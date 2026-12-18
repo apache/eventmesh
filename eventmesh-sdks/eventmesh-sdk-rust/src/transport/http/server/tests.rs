@@ -55,8 +55,8 @@ async fn aborting_standalone_server_stops_keep_alive_and_releases_shutdown_signa
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 
-    // An existing connection can race graceful shutdown. It may return
-    // RETRY or close, but it must never dispatch another callback.
+    // 已有连接可能与优雅停机产生竞态：它可以返回 RETRY 或直接断连，
+    // 但绝不能再分发新的业务回调。
     if let Ok(response) = push().await {
         let reply: serde_json::Value = response.json().await.unwrap();
         assert_eq!(reply["retCode"], 2);

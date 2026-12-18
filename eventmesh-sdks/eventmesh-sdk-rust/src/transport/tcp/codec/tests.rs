@@ -25,7 +25,7 @@ fn round_trip_heartbeat() {
     let pkg = Package::new(Header::new(Command::HeartbeatRequest, "1234567890"));
     codec.encode(pkg.clone(), &mut buf).expect("encode");
 
-    // Frame should start with magic + version.
+    // 帧头应以魔数 + 版本号开头。
     assert_eq!(&buf[..9], MAGIC_FLAG);
     assert_eq!(&buf[9..13], VERSION);
 
@@ -99,7 +99,7 @@ fn partial_frame_returns_none() {
     let pkg = Package::new(Header::new(Command::HeartbeatRequest, "12345"));
     codec.encode(pkg, &mut buf).expect("encode");
 
-    // Only feed the first 10 bytes.
+    // 只喂入前 10 个字节，模拟半包。
     let mut partial = buf.split_to(10);
     let result = codec.decode(&mut partial).expect("decode partial");
     assert!(result.is_none(), "should return None for partial frame");

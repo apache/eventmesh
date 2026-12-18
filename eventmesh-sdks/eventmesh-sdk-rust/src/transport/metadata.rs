@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Inbound metadata separation and outbound transport/reply metadata policy.
+//! 入站元数据剥离，以及出站传输层/回复消息的元数据策略。
 
 use std::collections::HashMap;
 
@@ -25,15 +25,15 @@ use crate::common::metadata::{is_reserved_property, is_sensitive};
 use crate::common::ProtocolKey;
 use crate::DeliveryContext;
 
-// The codec selects the order. Both spellings denote one business sequence,
-// independent of the TCP frame sequence and the deduplication ID.
+// 查找顺序由各协议编解码器自行决定。这两个字段名表示的是同一个业务序列号，
+// 与 TCP 帧序号和去重 ID 相互独立。
 #[cfg(any(feature = "grpc", feature = "tcp"))]
 pub(super) const SEQNUM_FIRST: [&str; 2] = ["seqnum", "bizseqno"];
 #[cfg(feature = "http-client")]
 pub(super) const BIZSEQNO_FIRST: [&str; 2] = ["bizseqno", "seqnum"];
 
-/// HTTP and gRPC need a nonblank value for each business ID. TCP leaves
-/// absent IDs unset and correlates requests with a separate frame sequence.
+/// HTTP 和 gRPC 要求每个业务 ID 都不能为空白；TCP 则允许缺失时不填，
+/// 请求关联改由单独的帧序号负责。
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub(super) fn id_or_generate(value: Option<String>) -> String {
     value
@@ -65,8 +65,8 @@ impl DeliveryContext {
         context
     }
 
-    // These names describe the Runtime only in HTTP headers. Same-named
-    // extensions in the event body remain application properties.
+    // 这几个字段名只有在 HTTP Header 中才代表 Runtime 信息；
+    // 如果出现在事件体扩展字段里，它们依然属于业务属性。
     #[cfg(feature = "http-client")]
     pub(crate) fn insert_http_header(&mut self, key: &str, value: String) {
         match key {
@@ -111,8 +111,8 @@ impl DeliveryContext {
     }
 }
 
-/// Decode native wire attributes into their owning fields. The remaining
-/// properties include storage plugin extensions and are controlled by the caller.
+/// 将原生协议上的 wire 属性解码并归位到对应的消息字段。
+/// 剩余属性里可能包含存储插件扩展字段，交由调用方自行处理。
 pub(crate) fn decode_native_message(
     mut message: crate::EventMeshMessage,
     mut attributes: HashMap<String, String>,
@@ -120,7 +120,7 @@ pub(crate) fn decode_native_message(
 ) -> crate::Result<crate::EventMeshMessage> {
     apply_native_fields(&mut message, &mut attributes, sequence_keys)?;
     message.data_content_type = attributes.remove("datacontenttype");
-    // Topic and content already came from each protocol's authoritative fields.
+    // topic 和 content 已经直接取自各协议的权威字段，这里把同名残留属性清掉。
     for key in ["topic", "subject", "content"] {
         attributes.remove(key);
     }
@@ -129,8 +129,8 @@ pub(crate) fn decode_native_message(
     Ok(message)
 }
 
-/// Extract IDs and TTL for incoming messages and TCP replies. Explicit fields
-/// take precedence. Consume both sequence aliases even when an ID is present.
+/// 为入站消息和 TCP 回复提取 ID 与 TTL。显式字段优先级更高；
+/// 即使已经有业务序列号，也会把两个序列号别名都消费掉。
 pub(super) fn apply_native_fields(
     message: &mut crate::EventMeshMessage,
     attributes: &mut HashMap<String, String>,
@@ -162,8 +162,8 @@ pub(super) fn apply_native_fields(
     Ok(())
 }
 
-/// Use the destination's spelling first. A forwarded event can have only the
-/// other transport's spelling, and a blank value is not a business ID.
+/// 优先读取目标协议惯用的字段名。转发过来的事件可能只带了另一种传输协议的写法，
+/// 另外纯空白字符串不算有效的业务 ID。
 #[cfg(feature = "cloud_events")]
 pub(super) fn cloud_event_sequence<'a>(
     event: &'a cloudevents::Event,
@@ -180,14 +180,14 @@ fn is_blank(value: &cloudevents::event::ExtensionValue) -> bool {
     matches!(value, cloudevents::event::ExtensionValue::String(s) if s.trim().is_empty())
 }
 
-// Runtime also validates the unused alias. Selecting the nonblank ID alone
-// still leaves a blank extension that can cause the entire publish to fail.
+// Runtime 也会校验未用到的那个别名。如果只选出非空 ID 而留着空白扩展字段，
+// 整次发布依然可能被 Runtime 拒绝。
 #[cfg(feature = "cloud_events")]
 pub(super) fn is_blank_sequence(key: &str, value: &cloudevents::event::ExtensionValue) -> bool {
     matches!(key, "seqnum" | "bizseqno") && is_blank(value)
 }
 
-/// Strip credentials from structured callbacks before exposing the event.
+/// 在把结构化回调中的事件交给业务方之前，先剔除敏感鉴权字段。
 #[cfg(all(
     feature = "cloud_events",
     any(feature = "http-client", feature = "tcp")
@@ -199,8 +199,8 @@ pub(super) fn sanitize_cloud_event(mut event: cloudevents::Event) -> cloudevents
     event
 }
 
-/// Prepare an owned CloudEvent for a new operation without carrying an earlier client's
-/// authentication, identity, or delivery route onto the destination transport.
+/// 清理待发送的 CloudEvent，避免把之前客户端的鉴权信息、身份标识或投递路由
+/// 带到新的目标传输层上。
 #[cfg(all(
     feature = "cloud_events",
     any(feature = "http-client", feature = "tcp")
@@ -209,8 +209,8 @@ pub(crate) fn outbound_cloud_event(
     mut event: cloudevents::Event,
     keep_route: impl Fn(&str) -> bool,
 ) -> crate::Result<cloudevents::Event> {
-    // The extension iterator borrows the event. Only copy keys to remove,
-    // leaving the payload and retained values in place.
+    // 扩展字段迭代器会借用 event，这里只记录需要删除的 key，
+    // 让 payload 和保留下来的字段原地不动。
     let mut discarded = Vec::new();
     for (key, value) in event.iter_extensions() {
         let remove = match classify(key) {

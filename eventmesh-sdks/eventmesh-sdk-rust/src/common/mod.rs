@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Cross-protocol constants, protocol keys, helpers and load-balancing.
+//! 跨协议共用的常量、协议键名、工具函数与负载均衡实现。
 
 #[cfg(any(feature = "grpc", feature = "http-client"))]
 pub mod constants;

@@ -111,7 +111,7 @@ fn native_delivery_hides_credentials_in_the_body_and_frame_headers() {
 fn cloud_event_limit_counts_normalized_json_data_without_the_envelope() {
     use cloudevents::{Data, EventBuilder, EventBuilderV10};
 
-    // Java counts the JSON string quotes, but ignores formatting whitespace.
+    // Java 侧会把 JSON 字符串两端的引号计入长度，但会忽略格式化空白符。
     for data in [
         Data::Json(serde_json::json!("🦀")),
         Data::String("  \"🦀\"  ".into()),
@@ -296,11 +296,11 @@ fn publish_ack_without_a_verifiable_event_id_uses_header_correlation() {
 
 #[test]
 fn response_reads_header_code_and_desc() {
-    // Server encodes ACK status in header.code/desc, not in properties.
+    // 服务端将 ACK 状态放在 header.code/desc 中，而不是 properties 里。
     let mut pkg = package(Command::AsyncMessageToServerAck);
-    pkg.header.code = 3; // TPS_OVERLOAD
+    pkg.header.code = 3; // 对应 TPS_OVERLOAD
     pkg.header.desc = Some("tps overload".into());
-    // An irrelevant property that must NOT be read as the status.
+    // 无关的扩展属性，绝不能被误读为 ACK 状态码。
     pkg.header.set_property("statuscode", "0");
 
     let resp = response_from_pkg(&pkg);
@@ -318,10 +318,10 @@ fn response_success_when_code_zero() {
 
 #[test]
 fn build_message_uses_tcp_wire_field_names() {
-    // The Java runtime's TCP protocol deserializes the body into
-    // `org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`, which
-    // uses `body` and `properties` — NOT `content` and `props`. If the SDK
-    // emits the wrong field names, the server reads null for the content.
+    // Java Runtime 的 TCP 协议会把消息体反序列化为
+    // `org.apache.eventmesh.common.protocol.tcp.EventMeshMessage`，
+    // 它用的是 `body` 和 `properties`，而不是 `content` 和 `props`。
+    // 如果 SDK 发错字段名，服务端读到的内容就会变成 null。
     let msg = EventMeshMessage::new("test-topic", "hello-body")
         .unwrap()
         .with_ttl_millis(4000);
@@ -350,7 +350,7 @@ fn build_message_uses_tcp_wire_field_names() {
 
 #[test]
 fn parse_message_reads_tcp_wire_field_names() {
-    // Simulate a JSON body produced by the Java server (uses body/properties).
+    // 模拟 Java 服务端生成的 JSON 消息体（字段名为 body/properties）。
     let server_json = r#"{"topic":"t","properties":{"k":"v"},"body":"payload"}"#;
     let msg = parse_message(&PackageBody::Text(server_json.into())).expect("parse");
     assert_eq!(msg.topic(), "t");
@@ -369,9 +369,8 @@ fn parse_message_preserves_cross_transport_empty_body_and_ttl() {
 
 #[test]
 fn parse_message_preserves_wire_headers() {
-    // The Java runtime puts protocol-level metadata (e.g.
-    // datacontenttype) in the wire `headers` field. These must not be
-    // silently discarded when deserializing into EventMeshMessage.
+    // Java Runtime 会把协议级元数据（如 datacontenttype）放在传输格式的
+    // `headers` 字段中；反序列化为 EventMeshMessage 时不能静默丢弃。
     let server_json = r#"{"topic":"t","headers":{"datacontenttype":"application/json"},"properties":{"k":"v"},"body":"payload"}"#;
     let msg = parse_message(&PackageBody::Text(server_json.into())).expect("parse");
     assert_eq!(msg.content(), "payload");
@@ -441,7 +440,7 @@ fn cloudevents_build_sets_protocol_headers() {
         Some("1.0")
     );
     assert_eq!(pkg.header.cmd, Command::AsyncMessageToServer);
-    // Body must be Bytes (raw JSON, not re-encoded).
+    // 消息体必须是 Bytes（原始 JSON 字节，不能再次包裹编码）。
     assert!(matches!(pkg.body, PackageBody::Bytes(_)));
 }
 
@@ -560,7 +559,7 @@ fn cloudevents_round_trip() {
     let pkg = build_cloud_event_package(&event, Command::AsyncMessageToServer).expect("build pkg");
     assert!(is_cloudevents(&pkg));
 
-    // Parse back — the codec would deliver the body as Text (valid UTF-8).
+    // 反向解析：codec 实际收包时会把合法 UTF-8 消息体按 Text 交付。
     let body_text = match &pkg.body {
         PackageBody::Bytes(b) => {
             PackageBody::Text(String::from_utf8(b.clone()).expect("cloudevents json is utf-8"))

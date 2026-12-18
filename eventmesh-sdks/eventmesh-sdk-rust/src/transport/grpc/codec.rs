@@ -15,12 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Conversions between user-facing message types and the CloudEvents protobuf
-//! wire format.
+//! 用户态消息类型与 CloudEvents Protobuf 传输格式之间的相互转换。
 //!
-//! All helpers here are free functions (mirroring the style of
-//! [`crate::transport::http::codec`]). Encoding goes user message →
-//! `PbCloudEvent`; decoding goes `PbCloudEvent` → user type.
+//! 这里的辅助方法全部采用自由函数风格（与 [`crate::transport::http::codec`] 保持一致）：
+//! 编码方向是用户消息 → `PbCloudEvent`，解码方向是 `PbCloudEvent` → 用户消息。
 
 use std::collections::HashMap;
 
@@ -43,13 +41,13 @@ use crate::transport::metadata::{id_or_generate, SEQNUM_FIRST};
 #[cfg(feature = "cloud_events")]
 use crate::transport::validation::{integer_extension, is_json_content_type, json_document};
 
-/// The CloudEvent `type` for EventMesh-internal events.
+/// EventMesh 内部事件使用的 CloudEvent `type`。
 const CLOUD_EVENT_TYPE: &str = "org.apache.eventmesh";
-/// Default CloudEvent `source` (URI-reference `/`).
+/// 默认的 CloudEvent `source`（URI reference `/`）。
 const DEFAULT_SOURCE: &str = "/";
 const DEFAULT_SPEC_VERSION: &str = "1.0";
 
-/// Does this content-type imply text data on the wire?
+/// 判断该 content-type 在协议层是否应按文本数据传输。
 pub(crate) fn is_text_content(content_type: &str) -> bool {
     content_type.starts_with("text/")
         || content_type == DataContentType::JSON
@@ -58,13 +56,12 @@ pub(crate) fn is_text_content(content_type: &str) -> bool {
         || content_type.ends_with("+xml")
 }
 
-/// Does this content-type imply protobuf data on the wire?
+/// 判断该 content-type 在协议层是否应按 Protobuf 数据传输。
 pub(crate) fn is_proto_content(content_type: &str) -> bool {
     content_type == DataContentType::PROTOBUF
 }
 
-/// Build the common identity attributes (`env/idc/ip/pid/sys/language/...`)
-/// that every request must carry.
+/// 构建每次请求都必须携带的通用客户端身份属性（`env/idc/ip/pid/sys/language/...`）。
 pub(crate) fn common_attributes(
     config: &GrpcConfig,
     protocol_type: EventMeshProtocolType,
@@ -92,8 +89,8 @@ pub(crate) fn common_attributes(
     m
 }
 
-/// Build the subscription CloudEvent (carries the `Subscription` JSON
-/// list in `text_data`, plus the optional webhook `url`).
+/// 构建订阅用的 CloudEvent（`text_data` 中携带 `Subscription` 的 JSON 列表，
+/// Webhook 模式下额外附带 `url`）。
 pub(super) fn build_subscription_event(
     config: &GrpcConfig,
     consumer_group: &str,
@@ -117,8 +114,8 @@ pub(super) fn build_subscription_event(
     Ok(base_event(attrs, Some(PbData::TextData(text))))
 }
 
-/// Convert an [`EventMeshMessage`] into a wire CloudEvent for native operations
-/// and replies. Producer-only validation belongs at the publishing operation.
+/// 将 [`EventMeshMessage`] 编码为底层传输用的 CloudEvent，供原生发布与回复共用。
+/// 仅针对 Producer 的校验应放在发布操作入口，而不是这里。
 pub(crate) fn from_event_mesh_message(
     message: EventMeshMessage,
     config: &GrpcConfig,
@@ -145,13 +142,13 @@ pub(crate) fn from_event_mesh_message(
 
     attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(message.topic));
 
-    // Resolve the dedicated payload content type (default text/plain).
+    // 确定 payload 的内容类型，未指定时默认使用 text/plain。
     let data_content_type = message
         .data_content_type
         .unwrap_or_else(|| DataContentType::TEXT_PLAIN.to_owned());
 
-    // Rebuild transport metadata from this client. Never inherit a previous
-    // sender's credentials when forwarding a received message.
+    // 传输层元数据一律按当前客户端重新生成；转发收到的消息时，
+    // 绝不能沿用原发送方的鉴权凭据。
     for (k, v) in message.props {
         if !crate::common::metadata::is_reserved_property(&k) {
             crate::transport::validate_extension_name(&k)?;
@@ -162,8 +159,8 @@ pub(crate) fn from_event_mesh_message(
     let data = match message.content {
         content if is_text_content(&data_content_type) => Some(PbData::TextData(content)),
         content if is_proto_content(&data_content_type) => {
-            // The Java producer also parses the complete serialized Any.
-            // Java SDK 1.12's native consumer reads only text_data.
+            // Java Producer 同样按完整的序列化 `Any` 解析；
+            // 注意 Java SDK 1.12 的原生 Consumer 只读取 `text_data`。
             let any = PbAny::decode(content.as_bytes()).map_err(|e| Error::Protocol {
                 transport: "grpc",
                 message: format!(
@@ -182,7 +179,7 @@ pub(crate) fn from_event_mesh_message(
     Ok(base_event(attrs, data))
 }
 
-/// Both stream deliveries and unary replies carry their own dialect.
+/// 流式推送和一元 RPC 回复各自都会携带自己的协议类型标记。
 pub(super) fn decode_message(event: PbCloudEvent, _json_text_fallback: bool) -> Result<Message> {
     let protocol_type = event
         .attributes
@@ -220,9 +217,8 @@ fn is_subscription_reply(event: &PbCloudEvent) -> bool {
     )
 }
 
-/// On the unary RPC a marked reply comes from the responder. Runtime errors
-/// are standalone responses or echo our original, unmarked request. The same
-/// marker has a different meaning on the responder's subscription stream.
+/// 在一元 RPC 中，带有回复标记的帧来自业务响应方；Runtime 报错要么是独立响应帧，
+/// 要么是回显我们发出的原始未标记请求。同一个标记在响应方的订阅流上含义不同。
 pub(super) fn decode_request_reply(event: PbCloudEvent) -> Result<Message> {
     if event
         .attributes
@@ -234,9 +230,8 @@ pub(super) fn decode_request_reply(event: PbCloudEvent) -> Result<Message> {
     decode_message(event, false)
 }
 
-/// A subscription response has no delivery IDs. A rejected reply echoes
-/// both its original IDs and the reply marker, with a Runtime status added.
-/// An ordinary delivery can have an extension named `statuscode` on its own.
+/// 订阅确认响应没有投递 ID；被拒绝的回复则会同时回显原投递 ID 和回复标记，
+/// 并附上 Runtime 状态码。而普通业务推送本身也可能自带名为 `statuscode` 的扩展字段。
 pub(super) fn check_stream_control(event: &PbCloudEvent) -> Result<bool> {
     let has_status = event
         .attributes
@@ -263,7 +258,7 @@ pub(super) fn decode_stream_frame(
     decode_message(event, json_text_fallback).map(Some)
 }
 
-/// Decode a delivered CloudEvent back into an [`EventMeshMessage`].
+/// 将收到的 CloudEvent 解码回 [`EventMeshMessage`]。
 pub(crate) fn to_event_mesh_message(cloud_event: PbCloudEvent) -> Result<EventMeshMessage> {
     let topic = get_subject(&cloud_event);
     let content = get_text_data(cloud_event.data)?;
@@ -285,7 +280,7 @@ pub(crate) fn to_event_mesh_message(cloud_event: PbCloudEvent) -> Result<EventMe
     )
 }
 
-/// Extract the broker [`PublishResponse`] (status_code / message / time).
+/// 提取服务端返回的 [`PublishResponse`]（包含 status_code、message、time）。
 pub(crate) fn to_response(cloud_event: &PbCloudEvent) -> PublishResponse {
     let code = cloud_event
         .attributes
@@ -333,10 +328,9 @@ pub(crate) fn get_unique_id(cloud_event: &PbCloudEvent) -> String {
 }
 
 pub(crate) fn get_subject(cloud_event: &PbCloudEvent) -> String {
-    // Only read the `subject` attribute — do NOT fall back to `source`.
-    // Internally-built events set `source` to the default "/", so a fallback
-    // would yield a topic of "/" instead of an empty topic. This mirrors
-    // EventMeshCloudEventUtils.getSubject in the Java SDK.
+    // 只读取 `subject` 属性，切勿回退到 `source`。
+    // 内部构造的事件会把 `source` 设为默认值 "/"，回退的话会把空 Topic 误判成 "/"。
+    // 这与 Java SDK 中 `EventMeshCloudEventUtils.getSubject` 的行为一致。
     cloud_event
         .attributes
         .get(ProtocolKey::SUBJECT)
@@ -358,8 +352,7 @@ pub(super) fn get_text_data(data: Option<PbData>) -> Result<String> {
     })
 }
 
-/// Assemble a base CloudEvent with a fresh id and the common envelope
-/// fields.
+/// 组装一个带全新 UUID 和通用信封字段的基础 CloudEvent。
 fn base_event(
     attributes: HashMap<String, PbCloudEventAttributeValue>,
     data: Option<PbData>,
@@ -374,17 +367,16 @@ fn base_event(
     }
 }
 
-/// Mark a CloudEvent as a subscription reply (sent back over the stream).
+/// 将 CloudEvent 标记为订阅流回复（通过双向流发回 Runtime）。
 ///
-/// Tags the message with `SUB_MESSAGE_TYPE = SUBSCRIPTION_REPLY`, preserving
-/// the reply's declared content type and matching data variant. Unlike the
-/// Java SDK, this does not relabel arbitrary text or binary payloads as JSON.
+/// 这里会写入 `SUB_MESSAGE_TYPE = SUBSCRIPTION_REPLY`，同时保留回复原本声明的
+/// content type 以及对应的数据变体。与 Java SDK 不同，这里不会把普通文本或二进制
+/// payload 强行改标成 JSON。
 ///
-/// The reply's data is left intact: EventMesh's `ReplyMessageProcessor`
-/// runs `ServiceUtils.validateCloudEventData`, which for text content
-/// requires a non-empty `textData` — clearing the data here would make the
-/// reply fail validation and never reach `producer.reply()`, breaking
-/// request/reply.
+/// 回复的 data 字段必须保持完整：EventMesh 的 `ReplyMessageProcessor` 会执行
+/// `ServiceUtils.validateCloudEventData`，对文本类型要求 `textData` 非空。
+/// 如果在这里清空数据，回复会在校验阶段失败，根本到不了 `producer.reply()`，
+/// 从而导致 Request/Reply 彻底失效。
 pub(crate) fn mark_as_reply(cloud_event: &mut PbCloudEvent) {
     cloud_event.attributes.insert(
         ProtocolKey::SUB_MESSAGE_TYPE.into(),
@@ -400,8 +392,7 @@ fn schema_key(version: &str) -> &'static str {
     }
 }
 
-/// (Optional) CloudEvents interop: convert a native [`cloudevents::Event`]
-/// to the wire CloudEvent.
+/// （可选）CloudEvents 互通：将原生 [`cloudevents::Event`] 转换为传输层 CloudEvent。
 #[cfg(feature = "cloud_events")]
 pub(crate) fn from_cloudevent(
     mut event: cloudevents::Event,
@@ -423,9 +414,9 @@ pub(crate) fn from_cloudevent(
         crate::transport::metadata::cloud_event_sequence(&event, SEQNUM_FIRST)
             .map(ToString::to_string),
     );
-    // UNIQUE_ID: preserve an existing extension, otherwise generate one.
-    // Do NOT clobber it with the CE id — the CE id travels in the top-level
-    // `id` field (see below) and cross-language consumers dedup on that.
+    // UNIQUE_ID：如果扩展里已有就原样保留，否则新生成一个。
+    // 不要用 CloudEvent 自身的 `id` 覆盖它——CloudEvent `id` 走的是顶层 `id` 字段（见下文），
+    // 跨语言消费端依赖顶层 `id` 来做去重。
     let unique_id = id_or_generate(
         event
             .extension(ProtocolKey::UNIQUE_ID)
@@ -443,7 +434,7 @@ pub(crate) fn from_cloudevent(
     if let Some(subject) = event.subject() {
         attrs.insert(ProtocolKey::SUBJECT.into(), attr_str(subject));
     }
-    // Java ProtoSupport selects binary_data when no media type is declared.
+    // Java 的 `ProtoSupport` 在未声明 media type 时会走 `binary_data`。
     let (declared_type, schema, data) = event.take_data();
     let content_type = declared_type.as_deref().or(match &data {
         Some(cloudevents::Data::Binary(_)) => None,
@@ -453,7 +444,7 @@ pub(crate) fn from_cloudevent(
     if let Some(dct) = content_type {
         attrs.insert(ProtocolKey::DATA_CONTENT_TYPE.into(), attr_str(dct));
     }
-    // Preserve standard CE attributes the previous code dropped.
+    // 保留标准的 CloudEvent 属性（旧实现曾把这些字段丢掉了）。
     if let Some(t) = event.time() {
         attrs.insert(
             ProtocolKey::TIME.into(),
@@ -473,8 +464,7 @@ pub(crate) fn from_cloudevent(
             },
         );
     }
-    // Preserve typed extension values (Boolean / Integer) instead of
-    // stringifying everything.
+    // 尽量保留带类型的扩展值（Boolean / Integer），不要一股脑全转成字符串。
     use crate::common::metadata::{classify, WireAttribute};
     for (k, v) in event.iter_extensions() {
         crate::transport::validation::validate_cloud_event_extension(&event, k)?;
@@ -496,10 +486,10 @@ pub(crate) fn from_cloudevent(
         attrs.insert(k.to_string(), attr);
     }
 
-    // The Runtime chooses which protobuf oneof field to validate from the
-    // declared content type, independently of the Rust CloudEvents data enum.
-    // In particular, UTF-8 bytes may contain text/JSON, and application/protobuf
-    // carries a complete serialized Any rather than its value bytes alone.
+    // Runtime 会根据声明的 content type 来决定校验哪个 Protobuf oneof 字段，
+    // 这与 Rust 侧 CloudEvents 的 Data 枚举变体无关。
+    // 特别地，UTF-8 字节里可能装的是文本或 JSON，而 `application/protobuf`
+    // 携带的是完整序列化后的 `Any`，而不只是它的 `value` 字节。
     let data = data
         .map(|data| encode_cloud_event_data(data, content_type.unwrap_or_default()))
         .transpose()?;
@@ -522,9 +512,9 @@ fn encode_cloud_event_data(data: cloudevents::Data, content_type: &str) -> Resul
         cloudevents::Data::Binary(bytes) => bytes,
         cloudevents::Data::Json(value) => serde_json::to_vec(&value)?,
     };
-    // Java routes parameterized JSON through binary_data. Validate the
-    // declared document independently of its protobuf field and any inbound
-    // fallback for mislabeled Java replies.
+    // Java 会把带参数的 JSON content-type 路由到 `binary_data`。
+    // 这里独立于底层 Protobuf 字段（以及入站兼容 Java 错标回复的兜底逻辑），
+    // 严格校验声明为 JSON 的文档是否合法。
     if !is_json && is_json_content_type(content_type) {
         json_document(&bytes, content_type)?;
     }
@@ -548,8 +538,7 @@ fn encode_cloud_event_data(data: cloudevents::Data, content_type: &str) -> Resul
     }
 }
 
-/// (Optional) CloudEvents interop: convert the wire CloudEvent back into a
-/// native [`cloudevents::Event`].
+/// （可选）CloudEvents 互通：将传输层 CloudEvent 解码回原生 [`cloudevents::Event`]。
 #[cfg(feature = "cloud_events")]
 pub(crate) fn to_cloudevent(
     cloud_event: PbCloudEvent,
@@ -569,14 +558,13 @@ pub(crate) fn to_cloudevent(
         .get(ProtocolKey::DATA_CONTENT_TYPE)
         .map(attr_as_str)
         .filter(|s| !s.is_empty());
-    // Java SubStreamHandler relabels even plain-text replies as JSON. Keep
-    // the declared type and original text if parsing that reply fails.
+    // Java 的 `SubStreamHandler` 连纯文本回复也会改标成 JSON。
+    // 如果这类回复按 JSON 解析失败，就保留它声明的类型和原始文本。
     let allow_reply_text = content_type.as_deref() == Some(DataContentType::JSON)
         && is_subscription_reply(&cloud_event)
         && has_delivery_id(&cloud_event);
-    // Use the protobuf `id` field (the standard CE id) rather than the
-    // EventMesh-specific UNIQUE_ID extension, so cross-language consumers
-    // can dedup and correlate correctly.
+    // 优先使用 Protobuf 顶层 `id` 字段（标准 CloudEvent ID），而不是 EventMesh 专用的
+    // `UNIQUE_ID` 扩展，确保跨语言消费端能正确去重和关联。
     let ce_id = if cloud_event.id.is_empty() {
         get_unique_id(&cloud_event)
     } else {
@@ -605,9 +593,8 @@ pub(crate) fn to_cloudevent(
 
     let mut builder = EventBuilderV10::new().id(ce_id).source(source).ty(ty);
 
-    // Preserve the native data variant. ProtoData becomes the complete encoded
-    // `google.protobuf.Any` (including `type_url`), rather than lossy-decoding
-    // only its value bytes as UTF-8.
+    // 尽量还原原始数据变体：`ProtoData` 编码回完整的 `google.protobuf.Any`
+    // （包含 `type_url`），而不是把它的 `value` 字节有损地按 UTF-8 解出来。
     let data = match cloud_event.data {
         Some(PbData::TextData(text)) if is_json_content_type(content_type) => {
             Some(match serde_json::from_str(&text) {
@@ -632,7 +619,7 @@ pub(crate) fn to_cloudevent(
         builder = builder.subject(topic);
     }
 
-    // Extract the standard CE `time` attribute instead of skipping it.
+    // 提取标准 CloudEvent `time` 属性，不要忽略它。
     if let Some(v) = cloud_event.attributes.get(ProtocolKey::TIME) {
         match &v.attr {
             Some(PbAttr::CeTimestamp(ts)) => {
@@ -672,14 +659,14 @@ pub(crate) fn to_cloudevent(
                 })?;
                 builder.extension(k.as_str(), value)
             }
-            // The Rust extension model has no timestamp variant. Prost's
-            // RFC 3339 formatter preserves the instant at nanosecond precision.
+            // Rust 的 CloudEvents 扩展模型没有时间戳变体；prost 的 RFC 3339 格式化
+            // 可以在纳秒精度下无损保留时间点。
             Some(PbAttr::CeTimestamp(value)) => builder.extension(k.as_str(), value.to_string()),
             None => builder,
         };
     }
-    // Both versions share the builder fields. The SDK remaps dataschema
-    // to schemaurl when moving an event into a 0.3 builder.
+    // 两个版本共用同一套 builder 字段；切回 0.3 builder 时 SDK 会自动把
+    // `dataschema` 映射为 `schemaurl`。
     let mut event = builder
         .build()
         .and_then(|event| match version {
@@ -692,13 +679,13 @@ pub(crate) fn to_cloudevent(
         })?;
     if untyped_binary {
         use cloudevents::AttributesWriter;
-        // The public data builder requires a type even for an opaque payload.
+        // 公开的 data builder 哪怕面对不透明二进制也要求传 content type，这里再手动清空。
         event.set_datacontenttype(None::<String>);
     }
     Ok(event)
 }
 
-/// Skip the RPC when all tracked subscriptions are awaiting cleanup.
+/// 如果所有已跟踪的订阅都在等待清理，直接跳过本次心跳 RPC。
 pub(super) fn build_heartbeat<'a>(
     config: &GrpcConfig,
     consumer_group: &str,
@@ -719,7 +706,7 @@ pub(super) fn build_heartbeat<'a>(
         DEFAULT_SPEC_VERSION,
     );
     attrs.insert(ProtocolKey::CONSUMERGROUP.into(), attr_str(consumer_group));
-    attrs.insert(ProtocolKey::CLIENT_TYPE.into(), attr_int(2)); // SUB
+    attrs.insert(ProtocolKey::CLIENT_TYPE.into(), attr_int(2)); // SUB（订阅端）
     attrs.insert(
         ProtocolKey::DATA_CONTENT_TYPE.into(),
         attr_str(DataContentType::JSON),

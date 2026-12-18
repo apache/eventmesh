@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! E2e: TCP CloudEvents publishing and request/reply through the v2 message enum.
+//! 端到端测试：通过 v2 消息枚举验证 TCP CloudEvents 发布与 Request/Reply。
 
 use std::time::Duration;
 
@@ -74,8 +74,8 @@ async fn tcp_publish_cloud_event() {
         )
         .build()
         .expect("valid CloudEvent");
-    // Reject data that can receive a publish ACK but fail during Java
-    // downlink conversion. A valid publish must still use this connection.
+    // 提前拦截那些发送时虽然能拿到 ACK、但会在 Java 侧下行转换阶段失败的数据。
+    // 拦截报错后，同一条连接依然可以继续正常发布合法消息。
     let mut binary = event.clone();
     binary.set_data_unchecked(Data::Binary(vec![0, 255]));
     let mut wide = event.clone();
@@ -121,8 +121,8 @@ async fn tcp_cloud_event_numeric_ttl_and_reply_subject() {
             if let Message::CloudEvent(event) = &message {
                 assert_eq!(event.extension("clienttype").unwrap().to_string(), "mobile");
                 if event.id() == "fresh-reply" {
-                    // A fresh reply has no subject. The encoder must recover
-                    // it from this request for Runtime to accept the reply.
+                    // 新构造的回复没有填 subject，编码器必须自动从原请求里补齐，
+                    // 否则 Runtime 不会接收这条回复。
                     let reply = EventBuilderV10::new()
                         .id(event.id())
                         .source("urn:tcp:reply")

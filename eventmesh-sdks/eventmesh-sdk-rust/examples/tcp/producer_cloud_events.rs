@@ -23,10 +23,9 @@ use eventmesh::{
 
 #[tokio::main]
 async fn main() -> eventmesh::Result<()> {
-    // EventMesh's Java TCP codec currently uses `datacontenttype` to choose
-    // the serializer for the whole CloudEvent. TCP CloudEvents must therefore
-    // use `application/cloudevents+json`, even when their data is ordinary
-    // JSON. HTTP and gRPC do not have this compatibility restriction.
+    // EventMesh 当前的 Java TCP 编解码器会根据 `datacontenttype` 来选择整个
+    // CloudEvent 的序列化器。因此通过 TCP 发送 CloudEvents 时，即使负载本身是普通
+    // JSON，也必须将它设为 `application/cloudevents+json`。HTTP 和 gRPC 没有这个兼容性限制。
     let event = EventBuilderV10::new()
         .id("rust-example-1")
         .source("urn:eventmesh:rust-example")

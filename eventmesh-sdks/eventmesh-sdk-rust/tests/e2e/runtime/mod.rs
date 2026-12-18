@@ -15,16 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! EventMesh runtime lifecycle for the e2e suite.
+//! 端到端测试套件的 EventMesh Runtime 生命周期管理。
 //!
-//! [`ensure_runtime`] is process-global (guarded by a `OnceLock`): the first
-//! caller starts the rocketmq stack via `docker compose` and blocks until its
-//! healthcheck passes (`up --wait`). Subsequent callers (other parallel test
-//! threads) reuse the already-running server.
+//! [`ensure_runtime`] 在进程全局唯一生效（由 `OnceLock` 保护）：首个调用方会通过
+//! `docker compose` 拉起 rocketmq 整套依赖并阻塞到健康检查通过（`up --wait`）；
+//! 后续调用方（其他并行测试线程）直接复用已启动的服务端。
 //!
-//! If **we** started the stack, a [`dtor::dtor`] brings it down once the test
-//! binary exits. Set `EVENTMESH_E2E_EXTERNAL=1` to skip Docker entirely and use
-//! a server you started yourself.
+//! 如果容器是由**本进程**拉起的，进程退出时会通过 [`dtor::dtor`] 钩子自动清理。
+//! 若想彻底跳过 Docker、直接复用自己提前起好的服务端，设置 `EVENTMESH_E2E_EXTERNAL=1` 即可。
 
 use std::fs;
 use std::io::{self, Write};
@@ -35,34 +33,33 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-/// gRPC port of the EventMesh runtime.
+/// EventMesh Runtime 的 gRPC 端口。
 pub(crate) const GRPC_PORT: u16 = 10_205;
-/// HTTP port of the EventMesh runtime.
+/// EventMesh Runtime 的 HTTP 端口。
 pub(crate) const HTTP_PORT: u16 = 10_105;
-/// TCP port of the EventMesh runtime.
+/// EventMesh Runtime 的 TCP 端口。
 pub(crate) const TCP_PORT: u16 = 10_000;
-/// Admin (HTTP) port, used for topic creation + readiness probes.
+/// Admin（HTTP）管理端口，用于创建 Topic 和就绪探测。
 pub(crate) const ADMIN_PORT: u16 = 10_106;
-/// Host the runtime is reachable on from the test host.
+/// 测试宿主机访问 Runtime 所用的主机名或 IP。
 pub(crate) fn host() -> &'static str {
     static HOST: OnceLock<String> = OnceLock::new();
     HOST.get_or_init(|| std::env::var("EVENTMESH_E2E_HOST").unwrap_or_else(|_| "127.0.0.1".into()))
 }
 
 enum Mode {
-    /// The caller explicitly selected an existing server.
+    /// 调用方显式指定复用已有的外部服务端。
     External,
-    /// We launched `docker compose` and must stop it on exit.
+    /// 本进程拉起了 `docker compose`，退出时必须负责停止和清理。
     Started(Project),
-    /// No Docker and no server — tests fail unless skipping was explicitly allowed.
+    /// 既没有 Docker 也没有可用服务端——除非显式允许跳过，否则测试直接失败。
     Unavailable,
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
 
-/// Absolute path of this crate's manifest dir, captured at compile time. The
-/// `docker-compose.yml` + `docker/conf/` live alongside the crate, keeping the
-/// e2e suite fully self-contained.
+/// 编译期捕获的当前 crate 清单目录绝对路径。`docker-compose.yml` 与 `docker/conf/`
+/// 紧邻 crate 存放，保证 E2E 测试套件可以完全自包含运行。
 const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 fn config_source() -> PathBuf {
@@ -91,8 +88,8 @@ impl Project {
     }
 
     fn copy_configs(&self, source: &Path) -> io::Result<()> {
-        // Docker bind-mounts individual files. The broker (uid 3000) needs
-        // read access inside its container, while the host directory stays private.
+        // Docker 按单个文件做 bind-mount。容器里的 Broker（uid 3000）需要读权限，
+        // 同时宿主机上的临时目录本身继续保持私有权限（0700）。
         for file in [
             "broker.conf",
             "eventmesh-rocketmq.properties",
@@ -130,7 +127,7 @@ impl Project {
         if run(self.compose(&["up", "-d", "--wait"])) && ready() {
             return Mode::Started(self);
         }
-        // Even a failed up can leave a running broker, network and volumes.
+        // 就算 `up` 失败了，也可能残留正在运行的 Broker、网络和数据卷，必须清理掉。
         self.stop(run);
         Mode::Unavailable
     }
@@ -155,59 +152,52 @@ fn run_compose(mut command: Command) -> bool {
     false
 }
 
-/// Ensure an EventMesh runtime is reachable. Returns `false` (and emits an
-/// unavailable notice) when neither Docker nor a live server is available. The
-/// caller decides whether that is a failure or an explicitly allowed skip.
+/// 确保 EventMesh Runtime 可达。当既没有 Docker 也没有在线服务端时返回 `false`
+/// （并打印不可用提示），由调用方决定直接失败还是按配置跳过。
 ///
-/// Idempotent and thread-safe: the (potentially slow) `docker compose up` runs
-/// at most once per process; parallel test threads block on the `OnceLock`
-/// until it resolves.
+/// 该函数幂等且线程安全：耗时较长的 `docker compose up` 在整个进程里最多只执行一次，
+/// 并行测试线程会在 `OnceLock` 上等待初始化完成。
 pub(crate) fn ensure_runtime() -> bool {
     match MODE.get_or_init(initialize) {
         Mode::External | Mode::Started(_) => true,
         Mode::Unavailable => {
-            // Already warned during init; let the caller enforce strict/skip policy.
+            // 初始化阶段已经打印过提示，这里交由调用方执行严格失败或跳过策略。
             false
         }
     }
 }
 
-/// Whether an unavailable runtime may be treated as an intentional skip.
+/// 当 Runtime 不可用时，是否允许将其视为有意跳过。
 ///
-/// This is an opt-in local escape hatch. Release verification is strict by
-/// default and must not set this variable.
+/// 这只是本地按需开启的后门开关；发布校验默认保持严格模式，严禁设置该环境变量。
 pub(crate) fn allow_skip() -> bool {
     std::env::var_os("EVENTMESH_E2E_ALLOW_SKIP")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false)
 }
 
-/// The hostname an EventMesh runtime should use to POST webhook callbacks to a
-/// server running in this test process.
+/// EventMesh Runtime 向本测试进程内的回调服务发送 Webhook POST 请求时应使用的主机名。
 ///
-/// The runtime almost always lives in a container — either the harness started
-/// it via `docker compose` (`Mode::Started`), or the user pre-started the very
-/// same compose file and we reuse it (`Mode::External`). In both cases the
-/// container cannot reach the test process via `127.0.0.1` (that resolves to
-/// the container's own loopback), so we advertise `host.docker.internal`,
-/// which both profiles in `docker-compose.yml` map to the host gateway.
+/// Runtime 绝大多数时候都跑在容器里——要么是由测试框架通过 `docker compose` 拉起
+/// （`Mode::Started`），要么是用户提前用同一份 compose 文件启好后交由我们复用
+/// （`Mode::External`）。这两种情况下，容器里访问 `127.0.0.1` 只会回环到容器自身，
+/// 根本连不到宿主机上的测试进程，因此默认对外通告 `host.docker.internal`
+/// （`docker-compose.yml` 中的两个 profile 都把它映射到了宿主机网关）。
 ///
-/// Override with the `EVENTMESH_E2E_WEBHOOK_HOST` env var for non-containerized
-/// setups (e.g. a runtime running directly on the host via `bin/start.sh`, in
-/// which case `127.0.0.1` is correct) or a server on another host.
+/// 如果是直接跑在宿主机上的非容器化环境（比如通过 `bin/start.sh` 启动，此时应填
+/// `127.0.0.1`）或者 Runtime 部署在另一台机器上，请用环境变量
+/// `EVENTMESH_E2E_WEBHOOK_HOST` 覆盖。
 pub(crate) fn webhook_host() -> String {
     if let Ok(h) = std::env::var("EVENTMESH_E2E_WEBHOOK_HOST") {
         return h;
     }
     match MODE.get() {
-        // Both compose profiles map host.docker.internal -> host-gateway, so
-        // callbacks from the container reach the test process on the host.
-        // This deliberately covers Mode::External too: the common "external"
-        // case is a user who pre-started this crate's compose file, where the
-        // runtime is still containerized and 127.0.0.1 would route callbacks
-        // to the container's loopback and silently time out the webhook tests.
-        // For a genuinely non-containerized local runtime, set
-        // EVENTMESH_E2E_WEBHOOK_HOST=127.0.0.1.
+        // 两个 compose profile 都配置了 host.docker.internal -> host-gateway，
+        // 保证容器发出的回调能打到宿主机上的测试进程。
+        // 这里刻意同时覆盖 Mode::External：最常见的“外部模式”其实是开发者提前手动
+        // 启了本 crate 的 compose 环境，Runtime 依然在容器里，填 127.0.0.1 会打到
+        // 容器回环网卡导致 Webhook 测试默默超时。
+        // 如果本地跑的是真正非容器化的 Runtime，请显式设置 EVENTMESH_E2E_WEBHOOK_HOST=127.0.0.1。
         Some(Mode::Started(_) | Mode::External) => "host.docker.internal".to_string(),
         _ => "127.0.0.1".to_string(),
     }
@@ -215,8 +205,7 @@ pub(crate) fn webhook_host() -> String {
 
 fn initialize() -> Mode {
     let host = host();
-    // These tests create topics and disconnect test clients through the admin
-    // API. Never select an existing server merely because a port is open.
+    // 这些测试会通过管理接口建 Topic、踢客户端下线，绝不能仅因为端口开着就误连已有服务。
     if std::env::var("EVENTMESH_E2E_EXTERNAL").as_deref() == Ok("1") {
         if wait_for_admin(Duration::from_secs(10)) {
             info!(host, "using explicitly selected external EventMesh Runtime");
@@ -266,9 +255,9 @@ fn initialize() -> Mode {
     })
 }
 
-/// Successful projects live in the process-wide OnceLock until this hook runs.
-// SAFETY: only the test binary owns this hook. At process exit avoid logging,
-// Tokio, and any dependency on test thread-local state or other destructors.
+/// 启动成功的 Compose 项目会一直存放在进程全局的 `OnceLock` 里，直到退出时由该钩子清理。
+// SAFETY: 只有当前测试二进制拥有该析构钩子。进程退出阶段避免打日志、调用 Tokio，
+// 也不要依赖测试线程的局部变量或其他析构器状态。
 #[dtor::dtor(unsafe)]
 fn teardown() {
     if let Some(Mode::Started(project)) = MODE.get() {
@@ -285,7 +274,7 @@ fn docker_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Poll the admin HTTP port until it accepts a connection or `timeout` elapses.
+/// 轮询管理 HTTP 端口，直到能成功建立 TCP 连接或超过 `timeout`。
 fn wait_for_admin(timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -297,7 +286,7 @@ fn wait_for_admin(timeout: Duration) -> bool {
     false
 }
 
-/// Try the admin addresses for this host within one capped connection budget.
+/// 在单次有上限的时间预算内，依次尝试连接当前主机解析出的管理端口地址。
 fn probe_admin(per_attempt: Duration) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
 

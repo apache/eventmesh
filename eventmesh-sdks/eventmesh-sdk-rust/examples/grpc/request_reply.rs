@@ -39,8 +39,7 @@ async fn main() -> eventmesh::Result<()> {
     .await?;
     let producer = GrpcProducer::new(channel, "rust-sdk-grpc-requesters")?;
 
-    // Give EventMesh time to make the new subscription routable before the
-    // first synchronous request.
+    // 等一下再发首条同步请求，给 EventMesh 留出时间把新注册的订阅同步到路由表。
     tokio::time::sleep(Duration::from_secs(1)).await;
     let reply = producer
         .request_reply(EventMeshMessage::new(TOPIC, "ping")?)

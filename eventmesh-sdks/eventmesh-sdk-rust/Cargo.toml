@@ -37,11 +37,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-# Transports are opt-in.  This keeps the base crate lightweight and, in
-# particular, lets consumers that only use the shared message model avoid
-# compiling a protocol implementation.
+# 所有传输协议默认都不开启，保持基础 crate 足够轻量；
+# 如果业务只需要共享的消息模型，就不必编译任何具体协议的实现。
 default = []
-# Transport protocols.
+# 传输协议相关 features。
 grpc = [
     "dep:tonic",
     "dep:prost",
@@ -55,9 +54,9 @@ grpc = [
     "dep:uuid",
     "dep:http",
 ]
-# Convenience HTTP aggregate, including the managed callback server.
+# HTTP 聚合 feature，同时开启客户端和内置回调服务，用起来更省事。
 http = ["http-client", "http-server"]
-# HTTP producer, external webhook registration, and framework-independent codec.
+# HTTP 发布端、外部 Webhook 注册，以及不绑定任何 Web 框架的回调编解码工具。
 http-client = [
     "dep:reqwest",
     "dep:percent-encoding",
@@ -68,13 +67,12 @@ http-client = [
     "dep:rand",
     "dep:http",
 ]
-# Optional managed axum callback server. Producer-only clients avoid this stack.
+# 可选的托管 axum 回调服务；只需要发消息的客户端可以不开，避免引入 axum 依赖栈。
 http-server = ["http-client", "dep:axum", "dep:bytes"]
-# TCP transport (producer, consumer, native TCP wire protocol).
-# `tokio-util/codec` is required by the framed codec in
-# `src/transport/tcp/{codec,connection}.rs`; without it the crate fails to
-# compile when `tcp` is enabled without `grpc` (tonic pulls in `codec` only as
-# a side effect of the `grpc` feature).
+# TCP 传输层（包含 Producer、Consumer 和原生 TCP 二进制协议）。
+# `src/transport/tcp/{codec,connection}.rs` 中的帧编解码依赖 `tokio-util/codec`；
+# 这里必须显式声明，否则在只开 `tcp`、不开 `grpc` 时会编译失败
+# （开 `grpc` 时 tonic 会顺带把 `codec` 带进来，容易掩盖漏配）。
 tcp = [
     "dep:tokio",
     "dep:tokio-util",
@@ -84,17 +82,16 @@ tcp = [
     "dep:uuid",
     "dep:bytes",
 ]
-# Message models.
+# 消息模型相关 features。
 cloud_events = ["dep:cloudevents", "dep:chrono", "dep:fluent-uri"]
-# Convenience aggregate.
+# 便利聚合项，一次性开启全部传输协议和 CloudEvents 支持。
 full = ["grpc", "http", "tcp", "cloud_events"]
-# End-to-end tests (tests/e2e/*). Gated off by default so plain `cargo test`
-# never needs a live server. Run with `cargo test --features e2e`. Implies all
-# transports + cloud_events so the full suite (gRPC + HTTP + TCP + CE) compiles
-# from a single flag.
+# 端到端集成测试（tests/e2e/*）。默认关闭，保证普通 `cargo test` 不依赖外部 Runtime。
+# 运行方式：`cargo test --features e2e`。会自动开启全部传输协议和 `cloud_events`，
+# 方便用单个 flag 跑完 gRPC + HTTP + TCP + CloudEvents 全套用例。
 e2e = ["grpc", "http", "tcp", "cloud_events"]
-# Cross-SDK E2E: builds the Maven peer in interop/java-peer and starts it on
-# the host JVM. The peer is pinned to eventmesh-sdk-java:1.12.0-release.
+# 跨 SDK 互操作端到端测试：用 Maven 构建 interop/java-peer 并在宿主机 JVM 上启动。
+# 对端默认固定使用 eventmesh-sdk-java:1.12.0-release。
 interop_e2e = ["e2e"]
 
 [dependencies]
@@ -115,17 +112,17 @@ rand = { version = "0.10.5", optional = true }
 uuid = { version = "1.29.3", optional = true, features = ["v4"] }
 tracing = { version = "0.1.45", optional = true }
 http = { version = "1.6.0", optional = true }
-# gRPC transport.
+# gRPC 传输层依赖。
 tonic = { version = "0.14.10", optional = true, default-features = false, features = ["channel", "codegen"] }
 tonic-prost = { version = "0.14.10", optional = true }
 prost = { version = "0.14.6", optional = true }
 prost-types = { version = "0.14.6", optional = true }
-# CloudEvents interop.
+# CloudEvents 互操作依赖。
 cloudevents = { package = "cloudevents-sdk", version = "0.9.0", optional = true }
 fluent-uri = { version = "0.4.1", default-features = false, optional = true }
 chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std", "clock"] }
-# HTTP transport.
-# Keep the native TLS backend used by reqwest 0.12.
+# HTTP 传输层依赖。
+# 沿用 reqwest 0.12 时期的 native TLS 后端。
 reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
     "native-tls-no-alpn",
     "charset",
@@ -141,7 +138,7 @@ axum = { version = "0.8.9", optional = true }
 tonic-prost-build = { version = "0.14.10", optional = true }
 
 [dev-dependencies]
-# Exercise HTTP/2 response framing and flow control against a local gRPC peer.
+# 用于针对本地模拟 gRPC 对端测试 HTTP/2 响应分帧和流控行为。
 h2 = "0.4.21"
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3.24", features = ["fmt"] }

@@ -102,8 +102,8 @@ async fn cancelled_join_preserves_tcp_driver_failure() {
         .unwrap();
 }
 
-/// A listener failure must tear down the TCP session without ACKing the
-/// delivery so the server can redeliver it on a subsequent connection.
+/// 监听器处理失败时必须直接断开 TCP 会话且不回 ACK，
+/// 以便服务端在后续连接上重新投递这条消息。
 struct FailingListener;
 impl NotificationHandler for FailingListener {
     async fn notify(&self, _: Message) -> Result<()> {
@@ -197,8 +197,8 @@ async fn shutdown_during_request(
                 push.header.seq = Some(format!("late-{i}"));
                 socket.feed(push).await.unwrap();
             }
-            // Control frames bypass business dispatch. The response proves the
-            // driver has read all late pushes while the first handler is blocked.
+            // 控制帧会绕过业务分发路径；收到它的响应说明即使第一个 handler
+            // 被阻塞，driver 也已经把后面到达的所有推送帧都读进来了。
             socket
                 .send(message::package(Command::ServerGoodbyeRequest))
                 .await
@@ -280,7 +280,7 @@ async fn shutdown_flushes_in_flight_reply_before_ack() {
 
 #[tokio::test]
 async fn shutdown_reports_in_flight_reply_write_failure() {
-    // An oversized reply fails encoding before either frame enters the queue.
+    // 超长回复在编码阶段就会失败，相关帧根本不会进入发送队列。
     let (result, commands) = shutdown_during_request("x".repeat(4 * 1024 * 1024), 0).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
     assert!(commands.is_empty(), "failed reply must not be ACKed");
@@ -323,7 +323,7 @@ async fn assert_handler_failure_recovers(failure: HandlerFailure) {
             };
             subscriptions.push(serde_json::to_value(subscription).unwrap());
         }
-        // Wait until subscribe() has recorded both confirmed subscriptions.
+        // 等待 subscribe() 把两条已确认的订阅都记录到本地。
         deliver_rx.await.unwrap();
 
         let mut delivery = message::build_message_package(
@@ -364,7 +364,7 @@ async fn assert_handler_failure_recovers(failure: HandlerFailure) {
             };
             assert_eq!(serde_json::to_value(subscription).unwrap(), expected);
         }
-        // Simulate Runtime redelivery only after the new session is ready.
+        // 等新会话完全就绪后，再模拟 Runtime 重新投递消息。
         second.send(delivery).await.unwrap();
         let reply = second.next().await.unwrap().unwrap();
         assert_eq!(reply.header.cmd, Command::ResponseToServer);
@@ -509,8 +509,8 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         first.send(delivery.clone()).await.unwrap();
         retire_rx.await.unwrap();
         if fill_inbox {
-            // The blocked handler leaves the queue full. One additional
-            // push must retire only this socket, with no ACK.
+            // 被阻塞的 handler 会把收件队列堵满；此时再多推一条消息，
+            // 只能淘汰当前这条连接且绝不能回 ACK。
             for _ in 0..=crate::transport::tcp::connection::CHANNEL_CAPACITY {
                 first.feed(delivery.clone()).await.unwrap();
             }
@@ -520,17 +520,17 @@ async fn reconnect_during_handler(fill_inbox: bool) {
             drop(first);
         }
 
-        // An I/O reconnect completes while the original handler is blocked.
+        // 原先的 handler 仍在阻塞时，底层 I/O 重连已经完成。
         let (stream, _) = listener.accept().await.unwrap();
         let mut second = Framed::new(stream, TcpCodec::new());
         confirm_request(&mut second, Command::HelloRequest, Command::HelloResponse).await;
         reconnected_tx.send(()).unwrap();
-        // The late failure belongs to the retired socket. It must neither
-        // close this healthy replacement nor ACK the old delivery here.
+        // 晚到的失败属于已经被淘汰的旧连接，既不能误关当前健康的新连接，
+        // 也不能在这条新连接上给旧投递回 ACK。
         let listen = second.next().await.unwrap().unwrap();
         assert_eq!(listen.header.cmd, Command::ListenRequest);
-        // Runtime may push on the replacement before confirming LISTEN.
-        // The new delivery must survive replay, even after an overflow.
+        // Runtime 在确认 LISTEN 前就可能往新连接推消息；
+        // 即使之前发生过队列溢出，这条新投递也必须在重放后正常保留。
         let mut fresh = delivery;
         fresh.header.seq = Some("fresh".into());
         second.feed(fresh.clone()).await.unwrap();
@@ -585,8 +585,8 @@ async fn reconnect_during_handler(fill_inbox: bool) {
     })
     .await
     .expect("I/O reconnect must finish while the handler is blocked");
-    // HELLO completed, but the blocked handler still prevents replay and LISTEN.
-    // Waiting for that handler here would deadlock a call from the handler itself.
+    // HELLO 已完成，但被阻塞的 handler 仍卡住了订阅重放和 LISTEN。
+    // 如果这里傻等该 handler，一旦调用来自 handler 内部就会直接死锁。
     tokio::time::timeout(Duration::from_secs(1), async {
         for result in [
             consumer.subscribe(Subscription::new("orders")).await,
@@ -616,8 +616,8 @@ async fn reconnect_during_handler(fill_inbox: bool) {
         .expect("failure on the retired socket must not fail shutdown");
 }
 
-/// A reply that fails the TCP CloudEvents compatibility check must not ACK
-/// the request or leave the session accepting deliveries.
+/// 回复如果未通过 TCP CloudEvents 兼容性检查，就不能给请求回 ACK，
+/// 也不能让会话继续接收后续投递。
 #[cfg(feature = "cloud_events")]
 struct ReplyEncodingFailingListener;
 
@@ -975,7 +975,7 @@ async fn reject_heartbeat_during_replay(command: Command) -> (TcpConsumer, TcpLi
     }
     let replay = second.next().await.unwrap().unwrap();
     assert_eq!(replay.header.cmd, command);
-    // Leave the replay RPC pending when the heartbeat retires its socket.
+    // 让重放 RPC 保持挂起状态，此时用心跳失败把这条连接淘汰掉。
     let seq = next_heartbeat(&mut second).await;
     reject_heartbeat(&mut second, seq).await;
     assert!(second.next().await.is_none());
@@ -1016,7 +1016,7 @@ async fn shutdown_interrupts_heartbeat_recovery_after_a_lost_replay() {
         let mut third = Framed::new(listener.accept().await.unwrap().0, TcpCodec::new());
         let hello = third.next().await.unwrap().unwrap();
         assert_eq!(hello.header.cmd, Command::HelloRequest);
-        // Even an empty subscription list requires a ready connection.
+        // 即使本地订阅列表为空，也必须等连接就绪才能操作。
         assert!(matches!(
             consumer.unsubscribe_all().await,
             Err(Error::ChannelClosed(_))
@@ -1049,8 +1049,8 @@ async fn heartbeat_failure_during_listen_replay_survives_retry_exhaustion() {
 async fn only_consecutive_missed_heartbeats_close_the_socket() {
     let policy = ReconnectPolicy::default().with_max_retries(0);
     let (consumer, _listener, mut socket) = heartbeat_session(policy).await;
-    // The first response arrives late. A timely second response resets
-    // the miss count, and a late rejection cannot retire this session.
+    // 第一条心跳响应迟到；只要第二条按时到达就会清零连续丢失计数，
+    // 而且迟到的拒绝帧不能淘汰当前会话。
     let first = next_heartbeat(&mut socket).await;
     let second = next_heartbeat(&mut socket).await;
     reject_heartbeat(&mut socket, first).await;
@@ -1062,8 +1062,7 @@ async fn only_consecutive_missed_heartbeats_close_the_socket() {
         .await
         .unwrap();
 
-    // The third and fourth probes both expire. A stale success cannot
-    // stand in for the missing fourth response.
+    // 第三、四次心跳探测都已超时；迟来的旧成功响应不能顶替缺失的第四次响应。
     let third = next_heartbeat(&mut socket).await;
     let _fourth = next_heartbeat(&mut socket).await;
     socket
@@ -1361,7 +1360,7 @@ async fn drain_includes_unsubscribe_backlog_and_stops_at_its_snapshot() {
         assert_eq!(body, "queued");
         assert!(futures_util::poll!(&mut drain).is_pending());
 
-        // A later subscription and delivery must not prolong the earlier wait.
+        // 后续新增的订阅和投递不能拖长先前那次 drain 的等待时间。
         let ack = socket.next().await.unwrap().unwrap();
         assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
         assert_eq!(ack.header.seq, first.header.seq);
@@ -1495,8 +1494,8 @@ async fn mixed_consumer_routes_by_frame_and_only_replies_to_requests() {
             accept_consumer(&listener)
         );
         let consumer = consumer.unwrap();
-        // A group's first subscription can determine delivery on other
-        // sessions. Use the actual command even for the same topic.
+        // 同一消费组的首个订阅可能影响其他会话上的投递行为，
+        // 哪怕 Topic 相同也必须按实际命令发出。
         let (subscribed, _) = tokio::join!(
             consumer.subscribe(Subscription::new("orders")),
             confirm_request(
@@ -1788,8 +1787,8 @@ async fn confirmed_topics_progress_during_subscribe_and_replay_without_reorderin
                 assert_eq!(ack.header.seq, active.header.seq);
                 assert_eq!(deliveries.try_recv().unwrap(), "active");
                 assert!(deliveries.try_recv().is_err());
-                // Finishing the later, confirmed delivery cannot complete a
-                // drain that also covers the early push. Replay is not ready yet.
+                // 即使后到达的已确认投递先处理完了，也不能提前结束涵盖早期推送的
+                // drain；此时重放条件尚未满足。
                 let mut drain = std::pin::pin!(consumer.drain());
                 if !replay {
                     assert!(futures_util::poll!(&mut drain).is_pending());
@@ -1880,7 +1879,7 @@ async fn uncertain_subscription(
         .await;
         let mutation = first.next().await.unwrap().unwrap();
         assert_eq!(mutation.header.cmd, command);
-        // The peer can start sending before confirming the mutation.
+        // 对端在返回变更确认前就可能开始推送消息。
         let push = |topic, content| {
             message::build_message_package(
                 EventMeshMessage::new(topic, content).unwrap(),
@@ -1890,16 +1889,15 @@ async fn uncertain_subscription(
         };
         first.send(push("pending", "stale")).await.unwrap();
         if command == Command::SubscribeRequest {
-            // A pending topic must not block an unrelated, confirmed one,
-            // even if its own early delivery reached the inbox first.
+            // 处于待确认状态的 Topic 不能阻塞其他已确认的无关 Topic，
+            // 哪怕它自己的早到消息先进入了收件箱。
             let active = push("confirmed", "active");
             first.send(active.clone()).await.unwrap();
             let ack = first.next().await.unwrap().unwrap();
             assert_eq!(ack.header.cmd, Command::AsyncMessageToClientAck);
             assert_eq!(ack.header.seq, active.header.seq);
         }
-        // The driver can only answer this control frame after it has
-        // queued the preceding delivery.
+        // driver 必须先把前面那条投递入队后，才能响应这条控制帧。
         first
             .send(message::package(Command::ServerGoodbyeRequest))
             .await
@@ -1977,7 +1975,7 @@ async fn uncertain_subscription(
             assert!(
                 matches!(mutation.await, Err(Error::Server { code: 1, message }) if message == "partial failure")
             );
-            // A repeated subscription must not succeed from the old cache.
+            // 重复订阅不能直接拿旧缓存糊弄过去、假装成功。
             assert!(matches!(
                 consumer.subscribe(Subscription::new("confirmed")).await,
                 Err(Error::ChannelClosed(_))
@@ -2012,7 +2010,7 @@ async fn uncertain_subscription(
     assert!(deliveries.try_recv().is_err());
 }
 
-/// Session-wide unsubscribe removes all confirmed subscriptions locally.
+/// 会话级取消订阅后，本地保存的所有已确认订阅都应被清空。
 #[tokio::test]
 async fn unsubscribe_clears_all_local_state() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2022,13 +2020,13 @@ async fn unsubscribe_clears_all_local_state() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut framed = Framed::new(stream, TcpCodec::new());
 
-        // 1. HELLO handshake.
+        // 1. 完成 HELLO 握手。
         let hello = framed.next().await.unwrap().unwrap();
         assert_eq!(hello.header.cmd, Command::HelloRequest);
         let hello_resp = Package::new(Header::new(Command::HelloResponse, "hello-seq"));
         framed.send(hello_resp).await.unwrap();
 
-        // 2. Reply to LISTEN_REQUEST.
+        // 2. 回复 LISTEN_REQUEST。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::ListenRequest);
         framed
@@ -2039,7 +2037,7 @@ async fn unsubscribe_clears_all_local_state() {
             .await
             .unwrap();
 
-        // 3. Reply to each SUBSCRIBE_REQUEST with SubscribeResponse (code 0).
+        // 3. 对每条 SUBSCRIBE_REQUEST 回复 code=0 的 SubscribeResponse。
         for _ in 0..2 {
             let req = framed.next().await.unwrap().unwrap();
             assert_eq!(req.header.cmd, Command::SubscribeRequest);
@@ -2050,7 +2048,7 @@ async fn unsubscribe_clears_all_local_state() {
             framed.send(resp).await.unwrap();
         }
 
-        // 4. Reply to the UNSUBSCRIBE_REQUEST with UnsubscribeResponse (code 0).
+        // 4. 对 UNSUBSCRIBE_REQUEST 回复 code=0 的 UnsubscribeResponse。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::UnsubscribeRequest);
         let resp = Package::new(Header::new(
@@ -2059,7 +2057,7 @@ async fn unsubscribe_clears_all_local_state() {
         ));
         framed.send(resp).await.unwrap();
 
-        // Repeating unsubscribe on the empty session is a local no-op.
+        // 在空订阅会话上重复取消订阅属于本地空操作，不应再发网络帧。
         while let Some(frame) = framed.next().await {
             assert_eq!(frame.unwrap().header.cmd, Command::ClientGoodbyeRequest);
         }
@@ -2079,7 +2077,7 @@ async fn unsubscribe_clears_all_local_state() {
 
     consumer.unsubscribe_all().await.expect("initially empty");
 
-    // Subscribe to two topics. Each call records into `self.subscriptions`.
+    // 订阅两个 Topic，每次调用都会记录到 `self.subscriptions`。
     let item_a = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
     let item_b = Subscription::new("B");
     consumer
@@ -2108,7 +2106,7 @@ async fn unsubscribe_clears_all_local_state() {
         assert_eq!(subs.len(), 2, "both subscriptions should be recorded");
     }
 
-    // The public operation removes every topic in this session.
+    // 调用公开接口清空当前会话下的全部 Topic。
     consumer.unsubscribe_all().await.expect("unsubscribe all");
     {
         let subs = consumer.subscriptions.lock().await;
@@ -2129,9 +2127,9 @@ async fn unsubscribe_clears_all_local_state() {
     server.await.unwrap();
 }
 
-/// When the server returns a non-zero code for UNSUBSCRIBE_REQUEST, the
-/// SDK must return `Err(Server)` — not `Ok` with a failed response.
-/// Local subscription state must be preserved on failure.
+/// 当服务端对 `UNSUBSCRIBE_REQUEST` 返回非零错误码时，SDK 必须返回
+/// `Err(Server)`，而不能把失败响应包装成 `Ok`。
+/// 退订失败时，本地订阅状态必须保持不变。
 #[tokio::test]
 async fn unsubscribe_nonzero_returns_err() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2141,7 +2139,7 @@ async fn unsubscribe_nonzero_returns_err() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut framed = Framed::new(stream, TcpCodec::new());
 
-        // 1. HELLO handshake.
+        // 1. 完成 HELLO 握手。
         let hello = framed.next().await.unwrap().unwrap();
         assert_eq!(hello.header.cmd, Command::HelloRequest);
         framed
@@ -2152,7 +2150,7 @@ async fn unsubscribe_nonzero_returns_err() {
             .await
             .unwrap();
 
-        // 2. Reply to LISTEN_REQUEST.
+        // 2. 回复 LISTEN_REQUEST。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::ListenRequest);
         framed
@@ -2163,7 +2161,7 @@ async fn unsubscribe_nonzero_returns_err() {
             .await
             .unwrap();
 
-        // 3. Reply to SUBSCRIBE_REQUEST with code 0.
+        // 3. 对 SUBSCRIBE_REQUEST 回复 code=0。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::SubscribeRequest);
         framed
@@ -2174,7 +2172,7 @@ async fn unsubscribe_nonzero_returns_err() {
             .await
             .unwrap();
 
-        // 4. Reply to UNSUBSCRIBE_REQUEST with code 1 (FAIL).
+        // 4. 对 UNSUBSCRIBE_REQUEST 回复 code=1（FAIL）。
         let req = framed.next().await.unwrap().unwrap();
         assert_eq!(req.header.cmd, Command::UnsubscribeRequest);
         let mut resp = Header::new(
@@ -2203,14 +2201,14 @@ async fn unsubscribe_nonzero_returns_err() {
     let item = Subscription::new("A").with_delivery_type(DeliveryType::Sync);
     consumer.subscribe(item).await.expect("subscribe");
 
-    // Server returns code 1 → must be Err, not Ok.
+    // 服务端返回 code 1，必须返回 Err 而非 Ok。
     let err = consumer.unsubscribe_all().await.expect_err("should fail");
     assert!(
         err.to_string().contains("server error"),
         "expected Server error, got: {err}"
     );
 
-    // Local state must be preserved on failure.
+    // 失败时必须保留本地订阅状态。
     let subs = consumer.subscriptions.lock().await;
     assert_eq!(
         subs.len(),
@@ -2281,7 +2279,7 @@ async fn shutdown_preserves_replay_rejection_while_an_active_handler_finishes() 
         let mut rejection = message::echo_response(Command::SubscribeResponse, pending);
         rejection.header.code = 17;
         second.send(rejection).await.unwrap();
-        // The replay owns this lock until it has observed the rejection.
+        // 重放流程在观测到服务端拒绝前会一直持有这把锁。
         drop(consumer.subscriptions.lock().await);
         consumer.shutdown();
         release.notify_one();
@@ -2500,9 +2498,8 @@ async fn redirect_during_initial_listen_reaches_the_constructor() {
     assert!(matches!(result, Err(Error::TcpRedirect { ip, port: 10000 }) if ip == "10.0.0.9"));
 }
 
-/// The server sends `REDIRECT_TO_CLIENT` with an `ip`/`port` body.
-/// The receive loop must stop promptly and `join` must report the
-/// advertised redirect address.
+/// 服务端下发带有 `ip`/`port` 的 `REDIRECT_TO_CLIENT` 帧时，
+/// 接收循环必须及时停止，且 `join` 应上报服务端通告的重定向地址。
 #[tokio::test]
 async fn redirect_to_client_returns_redirect_reason() {
     assert_redirect(ReconnectPolicy::default()).await;
@@ -2542,8 +2539,8 @@ async fn assert_redirect(reconnect: ReconnectPolicy) {
         .await
         .expect("connect");
 
-    // The redirect frame should make the driver exit on its own.
-    // join must return promptly with the redirect reason.
+    // 收到重定向帧后，driver 应自行退出；
+    // join 必须及时返回并附带重定向原因。
     let reason = tokio::time::timeout(Duration::from_secs(10), consumer.join()).await;
     assert!(
         reason.is_ok(),
@@ -2618,8 +2615,8 @@ async fn shutdown_during_socket_loss(during_hello: bool) {
             consumer.shutdown();
             drop(first);
         }
-        // The original handler is still blocked. Wait for the supervisor to
-        // exit independently, without granting the handler a new connection.
+        // 原来的 handler 仍在阻塞；等待 supervisor 自行退出，期间不能
+        // 再给它建立新连接。
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("new connection during shutdown"),
