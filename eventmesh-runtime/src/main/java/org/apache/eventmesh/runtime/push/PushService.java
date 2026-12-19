@@ -30,13 +30,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Buffers CloudEvents destined for a single subscriber until the subscriber polls them, and tracks
+ * Buffers CloudEvents destined for a single subscriber until a transport drains them, and tracks
  * the per-delivery ACK callback so a later {@code ack(deliveryId)} can resolve it.
  *
- * <p>This is the long-polling transport (§7.2 {@code LongPollingChannel}) — the simplest push
- * transport, used until WebSocket / SSE transports land. Each client owns one buffer with a bounded
- * capacity; overflow is reported to the caller so the reliability layer can apply backpressure
- * (nack → retry) rather than silently dropping (§6.6).</p>
+ * <p>This is the buffer shared by every push transport: long-polling ({@code GET /events/poll},
+ * §7.2 {@code LongPollingChannel}) drains it through {@link #poll}; SSE ({@code GET /events/stream})
+ * and WebSocket ({@code ws://host:port/events/stream}) drain it through a per-connection
+ * {@link ConnectionPushPump}. Each client owns one buffer with a bounded capacity; overflow is
+ * reported to the caller so the reliability layer can apply backpressure (nack → retry) rather than
+ * silently dropping (§6.6).</p>
  */
 @Slf4j
 public class PushService {

@@ -71,7 +71,7 @@ skip the event (the bug class fixed by issue #5379).
 
 ## Push transports: one contract, three wires
 
-Long-polling (`POST /events/poll`), SSE (`GET /events/stream`) and WebSocket
+Long-polling (`GET /events/poll`), SSE (`GET /events/stream`) and WebSocket
 (`ws://…/events/stream`) are three *wires* over one *contract*. Every
 delivery — regardless of transport — goes through the same pipeline:
 
@@ -112,6 +112,41 @@ deliberately confined to *how* the bytes reach the subscriber:
   `HEALTHY → SLOW → STALLED → EVICTED`; eviction nacks all buffered
   deliveries back for retry/DLQ — events are never silently dropped.
 
+**Invariants every transport must preserve:**
+
+- **One bounded buffer per `clientId`.** Default cap 10 000 pending
+  (`PushService.DEFAULT_MAX_PENDING_PER_CLIENT`). A full buffer rejects
+  `offer()` so the caller nacks and the delivery is retried/DLQ'd rather
+  than silently dropped; the overflow policy (`BLOCK` by default, plus
+  `DROP_OLDEST`, `DROP_NEWEST`, `TO_DLQ`) only changes the rejection detail
+  (`DROP_OLDEST` drops and nacks the oldest entry to admit the new one).
+- **ACK callback registered before the event is visible to `poll`.** A
+  subscriber woken by the enqueue must never ACK a `deliveryId` whose callback
+  is not yet resolvable, or the ACK is lost and the event is redelivered after
+  the ACK window.
+- **Slow-consumer thresholds.** A buffer at ≥ 80 % of its cap counts as a
+  slow sample: 3 consecutive slow samples → `STALLED` (further offers are
+  rejected/nacked); 10 stalled samples → `EVICTED`. `EVICTED` is terminal for
+  that subscription until the client re-subscribes (`PushService.register`)
+  or an admin resets the state.
+- **One active drain per `clientId`.** The buffer is a work queue, not a
+  fan-out. A subscriber must use one wire per `clientId` at a time: holding
+  an SSE/WS pump and long-polling the same `clientId` concurrently makes the
+  two drains steal each other's events.
+- **Reconnect.** Buffered events stay queued while the connection is down; a
+  new SSE/WS connection for the same `clientId` resumes draining them. A WS
+  handshake calls `PushService.register`, which also clears stale
+  slow-consumer state.
+
+**Extension boundary.** `Connection` and `ConnectionPushPump` belong to the
+`@Internal` `push` package and are not part of EventMesh's public plugin/SPI
+contract: third-party code must not compile against them, and their shape may
+change without a deprecation cycle. A versioned `PushTransport` SPI is
+deliberately not extracted yet; extracting one is a mechanical follow-up for
+when a concrete fourth wire (e.g. gRPC push) needs to ship as a plugin — see
+issue [#5532](https://github.com/apache/eventmesh/issues/5532). For choosing a
+transport, see [Streaming & Push Transports](streaming.md).
+
 ## Multi-instance fencing
 
 When several instances run with a meta store, each topic partition is owned
@@ -140,5 +175,6 @@ Full per-store failure behavior:
 | Delivery state (RocksDB) | `eventmesh-runtime/.../state/RocksDBDeliveryStateStore.java` |
 | DLQ ledger (meta, clustered) | `eventmesh-runtime/.../state/MetaBackedDeadLetterStore.java` |
 | Offset store | `eventmesh-runtime/.../offset/RocksDBOffsetStore.java` |
+| Push buffer + ACK callbacks (shared by all transports) | `eventmesh-runtime/.../push/PushService.java` |
 | Push transports (nack on failure) | `eventmesh-runtime/.../push/ConnectionPushPump.java` |
 | Tests | `RecoveryRedispatchTest`, `DeliveryRecoveryTest`, `CrossStoreFaultInjectionTest`, `AckTimeoutRedeliveryIntegrationTest`, `SseReconnectIntegrationTest`, `WsBoundaryIntegrationTest` |
