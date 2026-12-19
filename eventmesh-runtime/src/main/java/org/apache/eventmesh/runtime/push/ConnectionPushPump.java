@@ -30,6 +30,11 @@ import lombok.extern.slf4j.Slf4j;
  * <p>If the connection is closed, buffered events stay put — they'll be pushed on reconnect or time
  * out via the {@code ReliableDispatcher} and redeliver. Call {@link #pumpOnce(int)} from the
  * connection's write loop / a scheduler.</p>
+ *
+ * <p><b>Internal extension point.</b> This type lives in the {@code @Internal} {@code push} package
+ * and is not part of EventMesh's public plugin/SPI contract: third-party code must not compile
+ * against it, and its shape may change without a deprecation cycle. A versioned {@code PushTransport}
+ * SPI is deliberately not extracted yet (see issue #5532).</p>
  */
 @Slf4j
 public class ConnectionPushPump {
