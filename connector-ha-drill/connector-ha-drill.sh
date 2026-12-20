@@ -147,7 +147,9 @@ echo "duplicate event ids observed: $all"
 require "[ \"$all\" = \"0\" ]" "duplicate delivery (replay) detected — checkpoint resume did not hold"
 
 step "10. verify the remote offset advanced past line-3"
-offsets=$(admin "/connector/offset?connectorId=$CONNECTOR_ID")
+# The runtime-scoped source checkpoint key is "<connectorId>#source" (see
+# ConnectorRuntime.sourceOffsetKey()); URL-encode the '#' in the query string.
+offsets=$(admin "/connector/offset?connectorId=${CONNECTOR_ID}%23source")
 echo "remote offset: $offsets"
 require "echo \"$offsets\" | grep -qE 'file-[0-9a-f]+-5'" "remote offset did not advance to the post-failover committed line (line-5)"
 

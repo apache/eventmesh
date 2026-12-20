@@ -20,6 +20,8 @@ package org.apache.eventmesh.connector;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -90,7 +92,8 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
     public String get(String key) {
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(
-                adminUrl + "/connector/offset?connectorId=" + key).openConnection();
+                adminUrl + "/connector/offset?connectorId=" + URLEncoder.encode(key, StandardCharsets.UTF_8))
+                .openConnection();
             conn.setRequestMethod("GET");
             ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setConnectTimeout(5000);
