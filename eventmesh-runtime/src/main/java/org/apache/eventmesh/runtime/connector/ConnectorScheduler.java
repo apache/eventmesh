@@ -189,13 +189,22 @@ public class ConnectorScheduler {
 
     // ---- worker registry ----
 
+    /**
+     * Explicit registration. Same effect as a heartbeat: refresh the worker entry and reconcile
+     * immediately, because the worker's first heartbeat doubles as its registration.
+     */
     public void registerWorker(String workerId, String address) {
-        meta.put(WORKER_PREFIX + workerId, clock.getAsLong() + "|" + address);
-        reconcile();
+        heartbeat(workerId, address);
     }
 
+    /**
+     * Worker liveness heartbeat. Refreshes the registry entry <b>and</b> reconciles, so a worker
+     * calling only heartbeat still registers and receives its assignments immediately (the
+     * connector worker and the HA drill both rely on "heartbeat re-registers").
+     */
     public void heartbeat(String workerId, String address) {
         meta.put(WORKER_PREFIX + workerId, clock.getAsLong() + "|" + address);
+        reconcile();
     }
 
     public void leaveWorker(String workerId) {
