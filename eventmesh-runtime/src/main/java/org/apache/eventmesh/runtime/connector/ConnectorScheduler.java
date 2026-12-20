@@ -183,7 +183,11 @@ public class ConnectorScheduler {
     /** connectorId → owner workerId (last reconciled), for admin/status. */
     public Map<String, String> assignments() {
         Map<String, String> out = new LinkedHashMap<>();
-        assignmentCache.forEach((id, c) -> out.put(id, c.owner));
+        assignmentCache.forEach((id, cached) -> {
+            if (cached.confirmed) {
+                out.put(id, cached.owner);
+            }
+        });
         return out;
     }
 
@@ -253,70 +257,55 @@ public class ConnectorScheduler {
                 : workers.get(Math.floorMod(id.hashCode(), workers.size()));
             String newOwnerId = owner == null ? null : owner.id;
             Cached cached = assignmentCache.get(id);
-            String oldOwnerId = cached == null ? null : cached.owner;
-            boolean defChanged = cached == null || !defJson.equals(cached.defJson);
-
-            if (oldOwnerId != null && !oldOwnerId.equals(newOwnerId)) {
-                // Old owner still alive → tell it to stop; if dead (no address), its connectors died with it.
-                String addr = addrById.get(oldOwnerId);
-                if (addr != null) {
-                    // #5445: fence the stop with the generation of the assignment being revoked,
-                    // so a delayed stop cannot kill a newer generation on that worker.
-                    pushStop(addr, id, cached == null ? null : cached.generation);
+            if (cached != null && !cached.owner.equals(newOwnerId)) {
+                String address = addrById.get(cached.owner);
+                if (address != null && !pushStop(address, id, cached.generation)) {
+                    continue;
                 }
+                assignmentCache.remove(id);
+                cached = null;
             }
-            long oldGen = cached == null ? 0L : cached.generation;
-            boolean ownerChanged = owner != null && !owner.id.equals(oldOwnerId);
-            long gen = oldGen;
-            if (ownerChanged || defChanged) {
-                // #5382: any (re)assignment or def change bumps the fencing generation; only
-                // the push carrying THIS gen may start the connector, and the worker rejects
-                // any start with gen < its running gen (stale delayed control request).
-                gen = generations.merge(id, 1L, Long::sum);
-                if (owner != null) {
-                    String withGen = injectGeneration(defJson, gen);
-                    pushStart(owner.address, withGen);
-                }
+            if (owner == null) {
+                continue;
             }
-            assignmentCache.put(id, new Cached(newOwnerId, defJson, gen));
+            if (cached == null || !defJson.equals(cached.defJson)
+                    || !java.util.Objects.equals(owner.address, cached.address)) {
+                long generation = generations.merge(id, 1L, Long::sum);
+                cached = new Cached(owner.id, owner.address, defJson, generation, false);
+                assignmentCache.put(id, cached);
+            }
+            if (!cached.confirmed && pushStart(owner.address, injectGeneration(defJson, cached.generation))) {
+                assignmentCache.put(id, new Cached(owner.id, owner.address, defJson, cached.generation, true));
+            }
         }
 
         // 2. Defs removed from Meta: stop on their last owner (if still alive).
         for (String id : new ArrayList<>(assignmentCache.keySet())) {
             if (!defJsons.containsKey(DEF_PREFIX + id)) {
-                Cached cached = assignmentCache.remove(id);
-                if (cached != null && cached.owner != null) {
-                    String addr = addrById.get(cached.owner);
-                    if (addr != null) {
-                        pushStop(addr, id, cached.generation);
-                    }
+                Cached cached = assignmentCache.get(id);
+                String address = addrById.get(cached.owner);
+                if (address == null || pushStop(address, id, cached.generation)) {
+                    assignmentCache.remove(id);
                 }
             }
         }
     }
 
-    private void pushStart(String workerAddress, String defJson) {
+    private boolean pushStart(String workerAddress, String defJson) {
         if (workerAddress == null) {
-            return;
+            return false;
         }
         String status = postJsonForStatus("http://" + workerAddress + "/control/start", defJson);
-        if (status == null) {
-            return;
-        }
-        if ("stale".equals(status)) {
-            log.info("worker {} fenced out a stale start (superseded assignment)", workerAddress);
-        } else {
-            log.info("pushed start to {} ({} )", workerAddress, status);
-        }
+        return "accepted".equals(status) || "already-running".equals(status) || "ok".equals(status);
     }
 
     /**
      * Push a stop fenced by the generation of the assignment being revoked (#5445). A
      * {@code null} generation means the scheduler has no fencing information for this assignment.
      */
-    private void pushStop(String workerAddress, String id, Long generation) {
+    private boolean pushStop(String workerAddress, String id, Long generation) {
         if (workerAddress == null) {
-            return;
+            return false;
         }
         try {
             Map<String, Object> body = new HashMap<>();
@@ -326,16 +315,10 @@ public class ConnectorScheduler {
             }
             String status = postJsonForStatus("http://" + workerAddress + "/control/stop",
                 mapper.writeValueAsString(body));
-            if (status == null) {
-                return;
-            }
-            if ("stale".equals(status)) {
-                log.info("worker {} fenced out a stale stop for {} (gen {})", workerAddress, id, generation);
-            } else {
-                log.info("pushed stop {} to {} ({})", id, workerAddress, status);
-            }
+            return "accepted".equals(status) || "not-running".equals(status) || "ok".equals(status);
         } catch (Exception e) {
             log.warn("stop body serialize failed for {}: {}", id, e.toString());
+            return false;
         }
     }
 
@@ -371,7 +354,7 @@ public class ConnectorScheduler {
                 return null;
             }
             JsonNode resp = mapper.readTree(conn.getInputStream().readAllBytes());
-            return resp.has("status") ? resp.get("status").asText() : "ok";
+            return resp.has("status") ? resp.get("status").asText() : null;
         } catch (Exception e) {
             log.debug("POST {} failed: {}", urlStr, e.toString());
             return null;
@@ -427,18 +410,6 @@ public class ConnectorScheduler {
         }
     }
 
-    private static class Cached {
-
-        final String owner;
-        final String defJson;
-        /** #5382: fencing generation of this assignment; only the holder of the CURRENT
-         *  generation may run the connector. */
-        final long generation;
-
-        Cached(String owner, String defJson, long generation) {
-            this.owner = owner;
-            this.defJson = defJson;
-            this.generation = generation;
-        }
+    private record Cached(String owner, String address, String defJson, long generation, boolean confirmed) {
     }
 }
