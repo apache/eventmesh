@@ -65,6 +65,14 @@ post_admin() { # post_admin <path> <json>
 fail() { echo "FAIL: $1"; exit 1; }
 require() { eval "$1" || fail "$2"; }
 
+# The file source emits text/plain events, so CloudEvents JSON carries the payload as
+# data_base64; decode those payloads before grepping for line contents.
+poll_text() { # poll_text <poll-response-file>
+  grep -o '"data_base64":"[^"]*"' "$1" | sed 's/.*:"//; s/"$//' | while IFS= read -r b; do
+    printf '%s' "$b" | base64 -d 2>/dev/null; echo
+  done
+}
+
 step "0. reset source file"
 mkdir -p "$(dirname "$SRC_FILE")"
 printf 'line-0\nline-1\n' > "$SRC_FILE"
@@ -99,10 +107,10 @@ for r in 1 2 3 4 5; do
   echo "round $r: distinct events=$n"
   # The connector starts before the append and emits line-0/line-1 first, so wait for the
   # specific appended lines instead of stopping at the first two events.
-  if grep -q 'line-2' /tmp/ha-poll.txt && grep -q 'line-3' /tmp/ha-poll.txt; then break; fi
+  if poll_text /tmp/ha-poll.txt | grep -q 'line-2' && poll_text /tmp/ha-poll.txt | grep -q 'line-3'; then break; fi
 done
-require "grep -o 'line-2' /tmp/ha-poll.txt | grep -q ." "event line-2 not delivered"
-require "grep -o 'line-3' /tmp/ha-poll.txt | grep -q ." "event line-3 not delivered"
+require "poll_text /tmp/ha-poll.txt | grep -q 'line-2'" "event line-2 not delivered"
+require "poll_text /tmp/ha-poll.txt | grep -q 'line-3'" "event line-3 not delivered"
 
 step "5. record the owner before the kill"
 owner=$(admin "/admin/connectors" | sed 's/.*"owner":"\([^"]*\)".*/\1/')
@@ -128,10 +136,10 @@ for r in 1 2 3 4 5 6; do
   curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll2.txt
   n=$(grep -oE 'file-[0-9a-f]+-[0-9]+' /tmp/ha-poll2.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
-  if grep -q 'line-4' /tmp/ha-poll2.txt && grep -q 'line-5' /tmp/ha-poll2.txt; then break; fi
+  if poll_text /tmp/ha-poll2.txt | grep -q 'line-4' && poll_text /tmp/ha-poll2.txt | grep -q 'line-5'; then break; fi
 done
-require "grep -o 'line-4' /tmp/ha-poll2.txt | grep -q ." "line-4 not delivered after failover"
-require "grep -o 'line-5' /tmp/ha-poll2.txt | grep -q ." "line-5 not delivered after failover"
+require "poll_text /tmp/ha-poll2.txt | grep -q 'line-4'" "line-4 not delivered after failover"
+require "poll_text /tmp/ha-poll2.txt | grep -q 'line-5'" "line-5 not delivered after failover"
 
 step "9. no replay: event ids must be unique (no line-0/line-1 re-emission)"
 all=$(cat /tmp/ha-poll.txt /tmp/ha-poll2.txt | grep -oE 'file-[0-9a-f]+-[0-9]+' | sort | uniq -d | wc -l)
