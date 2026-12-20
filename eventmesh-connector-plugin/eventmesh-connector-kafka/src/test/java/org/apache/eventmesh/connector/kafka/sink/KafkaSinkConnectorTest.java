@@ -20,8 +20,14 @@ package org.apache.eventmesh.connector.kafka.sink;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import org.apache.eventmesh.connector.kafka.source.KafkaSourceConnector;
+
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.MockConsumer;
+import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 
@@ -31,6 +37,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -95,5 +103,34 @@ class KafkaSinkConnectorTest {
             .withDataContentType("text/plain")
             .withData(("payload-" + id).getBytes(StandardCharsets.UTF_8))
             .build();
+    }
+
+    @Test
+    void sourceCommitsOnlyPublishedOffsetsAndSeeksBackBeforePolling() throws Exception {
+        var first = new TopicPartition("input", 0);
+        var second = new TopicPartition("input", 1);
+        var consumer = new MockConsumer<String, byte[]>(
+            OffsetResetStrategy.EARLIEST);
+        consumer.assign(List.of(first, second));
+        consumer.updateBeginningOffsets(Map.of(first, 10L, second, 20L));
+        var source = new KafkaSourceConnector();
+        source.init("unused", "input", "group");
+        setField(source, "consumer", consumer);
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 10, "a", new byte[0]));
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
+        consumer.addRecord(new ConsumerRecord<>("input", 1, 20, "c", new byte[0]));
+        List<CloudEvent> batch = source.poll();
+        assertEquals(3, batch.size());
+        int accepted = batch.get(0).getId().equals("input-0-10") ? 0 : 1;
+        source.commit(batch.get(accepted));
+        var committed = consumer.committed(Set.of(first, second));
+        assertEquals(11L, committed.get(first).offset());
+        source.poll();
+        assertEquals(11L, consumer.position(first));
+        assertEquals(accepted == 0 ? 20L : 21L, consumer.position(second));
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
+        assertEquals(1, source.poll().size());
+        source.poll();
+        assertEquals(11L, consumer.position(first));
     }
 }
