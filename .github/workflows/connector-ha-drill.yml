@@ -78,7 +78,7 @@ jobs:
               -e EVENTMESH_RUNTIME_URL=http://runtime:10105 \
               -e EVENTMESH_ADMIN_TOKEN=drill-token \
               -e CONNECTOR_ADMIN_PORT=8083 \
-              -e CONNECTOR_OPTS="-Dconnector.admin.bind=0.0.0.0 -Dconnector.admin.token=drill-token -Dconnector.worker.id=worker-$w -Dconnector.worker.address=http://worker-$w:8083 -Dconnector.offset.mode=remote -Dconnector.class.allowlist=org.apache.eventmesh.connector.file.*" \
+              -e CONNECTOR_OPTS="-Dconnector.admin.bind=0.0.0.0 -Dconnector.admin.token=drill-token -Dconnector.worker.id=worker-$w -Dconnector.worker.address=worker-$w:8083 -Dconnector.offset.mode=remote -Dconnector.class.allowlist=org.apache.eventmesh.connector.file.*" \
               em-connector:drill
           done
           # Wait for the runtime admin plane

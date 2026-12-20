@@ -33,7 +33,8 @@
 #   - one runtime container reachable at $TRAFFIC_URL and $ADMIN_URL with `-Deventmesh.admin.token=$TOKEN`
 #   - two connector worker containers registered as worker-1 / worker-2
 #     with CONNECTOR_ADMIN_PORT=8083, -Dconnector.admin.bind=<pod-ip>,
-#     -Dconnector.admin.token=$TOKEN, -Dconnector.worker.id/address set.
+#     -Dconnector.admin.token=$TOKEN, -Dconnector.worker.id/address set
+#     (worker.address is host:port, no scheme — the scheduler prepends http://).
 # Exit code 0 = all HA assertions held; nonzero = the drill failed.
 
 set -u
@@ -73,8 +74,8 @@ echo "subscribe http=$code body=$(cat /tmp/ha-sub.json)"
 require "[ \"$code\" = \"200\" ] || [ \"$code\" = \"202\" ]" "subscribe to drill topic failed"
 
 step "2. register worker-1 and worker-2"
-post_admin /admin/connector-workers/heartbeat "{\"id\":\"worker-1\",\"address\":\"http://worker-1:8083\"}" >/dev/null
-post_admin /admin/connector-workers/heartbeat "{\"id\":\"worker-2\",\"address\":\"http://worker-2:8083\"}" >/dev/null
+post_admin /admin/connector-workers/heartbeat "{\"id\":\"worker-1\",\"address\":\"worker-1:8083\"}" >/dev/null
+post_admin /admin/connector-workers/heartbeat "{\"id\":\"worker-2\",\"address\":\"worker-2:8083\"}" >/dev/null
 sleep 1
 workers=$(admin /admin/connector-workers)
 echo "workers: $workers"
