@@ -114,6 +114,8 @@ spec:
           env:
             - name: EVENTMESH_RUNTIME_URL
               value: http://eventmesh-runtime.eventmesh-system.svc.cluster.local:10105
+            - name: EVENTMESH_ADMIN_URL
+              value: http://eventmesh-runtime.eventmesh-system.svc.cluster.local:10106
             - name: CONNECTOR_OFFSET_MODE
               value: remote
             # Fixed control port — see requirement 1.

@@ -18,6 +18,7 @@
 package org.apache.eventmesh.connector;
 
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -45,23 +46,27 @@ import lombok.extern.slf4j.Slf4j;
  * start with zero static connectors in this mode (it waits for the runtime). Connector classes are
  * loaded via {@code Class.forName} from the fat image's startup classpath — no jar distribution.</p>
  *
- * <p>Common config: {@code eventmesh.runtime.url}, {@code connector.offset.path},
+ * <p>Common config: {@code eventmesh.runtime.url} (traffic plane), {@code eventmesh.admin.url}
+ * (runtime admin plane; defaults to the runtime host on port 10106), {@code connector.offset.path},
  * {@code connector.offset.mode} (remote|rocksdb|inmemory), {@code connector.admin.port}.</p>
  */
 @Slf4j
 public class ConnectorApplication {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final String DEFAULT_RUNTIME_URL = "http://localhost:10105";
+    /** Runtime admin plane port (see {@code eventmesh.admin.port} on the runtime). */
+    private static final int DEFAULT_ADMIN_PORT = 10106;
 
     public static void main(String[] args) throws Exception {
-        String runtimeUrl = System.getProperty("eventmesh.runtime.url", "http://localhost:10105");
+        String runtimeUrl = System.getProperty("eventmesh.runtime.url", DEFAULT_RUNTIME_URL);
+        String adminUrl = resolveAdminUrl(runtimeUrl);
         String offsetPath = System.getProperty("connector.offset.path");
         final int adminPort = Integer.getInteger("connector.admin.port", 0);
         final String workerId = System.getProperty("connector.worker.id", "");
         final String workerAddress = System.getProperty("connector.worker.address", "");
         final boolean registered = !workerId.isEmpty() && !workerAddress.isEmpty();
 
-        EventMeshHttpEndpoint endpoint = new EventMeshHttpEndpoint(runtimeUrl);
         String offsetMode = System.getProperty("connector.offset.mode", "remote");
         ConnectorOffsetStore offsetStore;
         if ("rocksdb".equalsIgnoreCase(offsetMode) && offsetPath != null) {
@@ -69,11 +74,13 @@ public class ConnectorApplication {
         } else if ("inmemory".equalsIgnoreCase(offsetMode)) {
             offsetStore = new InMemoryOffsetStore();
         } else {
-            offsetStore = new RemoteOffsetStore(runtimeUrl);
+            offsetStore = new RemoteOffsetStore(adminUrl);
         }
+        log.info("runtime urls: traffic={} admin={}", runtimeUrl, adminUrl);
         log.info("offset store: mode={} {}", offsetMode,
             offsetStore instanceof RemoteOffsetStore ? "(remote, on Runtime)" : "(local)");
 
+        EventMeshHttpEndpoint endpoint = new EventMeshHttpEndpoint(runtimeUrl);
         ConnectorManager manager = new ConnectorManager(endpoint, offsetStore);
 
         // #5446: only explicitly allowed connector classes may be loaded. The allow-list comes from
@@ -121,7 +128,7 @@ public class ConnectorApplication {
         }
 
         // ---- worker registration (dynamic mode) ----
-        WorkerRegistration registration = registered ? new WorkerRegistration(runtimeUrl, workerId, workerAddress) : null;
+        WorkerRegistration registration = registered ? new WorkerRegistration(adminUrl, workerId, workerAddress) : null;
         if (registration != null) {
             registration.start();
         }
@@ -146,6 +153,44 @@ public class ConnectorApplication {
         log.info("ConnectorApplication running ({} connector(s), registered={}). Ctrl+C to stop.",
             manager.size(), registered);
         Thread.currentThread().join();
+    }
+
+
+    // ---- runtime admin URL ----
+
+    /**
+     * Base URL of the runtime admin plane (port 10106 by default), where
+     * {@code /admin/connector-workers/**} and {@code /connector/offset} live. The traffic URL is
+     * served by a different HTTP server (port 10105) that has no {@code /admin} or
+     * {@code /connector/offset} contexts, so building admin paths from it always 404s.
+     *
+     * <p>Resolution order: explicit {@code -Deventmesh.admin.url} (also {@code EVENTMESH_ADMIN_URL});
+     * otherwise the same scheme/host as {@code eventmesh.runtime.url} on {@link #DEFAULT_ADMIN_PORT};
+     * otherwise {@code http://localhost:10106}.</p>
+     */
+    static String resolveAdminUrl(String runtimeUrl) {
+        String explicit = System.getProperty("eventmesh.admin.url");
+        if (explicit != null && !explicit.isBlank()) {
+            return stripTrailingSlash(explicit.trim());
+        }
+        try {
+            URI uri = URI.create(runtimeUrl);
+            if (uri.getHost() != null) {
+                String scheme = uri.getScheme() == null ? "http" : uri.getScheme();
+                return new URI(scheme, null, uri.getHost(), DEFAULT_ADMIN_PORT, null, null, null).toString();
+            }
+        } catch (Exception ignored) {
+            // fall through to the localhost default
+        }
+        return "http://localhost:" + DEFAULT_ADMIN_PORT;
+    }
+
+    private static String stripTrailingSlash(String url) {
+        int end = url.length();
+        while (end > 0 && url.charAt(end - 1) == '/') {
+            end--;
+        }
+        return url.substring(0, end);
     }
 
     // ---- static -D → ConnectorDef ----
@@ -217,13 +262,13 @@ public class ConnectorApplication {
 
     private static final class WorkerRegistration {
 
-        private final String runtimeUrl;
+        private final String adminUrl;
         private final String workerId;
         private final String workerAddress;
         private ScheduledExecutorService scheduler;
 
-        WorkerRegistration(String runtimeUrl, String workerId, String workerAddress) {
-            this.runtimeUrl = runtimeUrl;
+        WorkerRegistration(String adminUrl, String workerId, String workerAddress) {
+            this.adminUrl = adminUrl;
             this.workerId = workerId;
             this.workerAddress = workerAddress;
         }
@@ -244,9 +289,9 @@ public class ConnectorApplication {
                 Map<String, String> body = new LinkedHashMap<>();
                 body.put("id", workerId);
                 body.put("address", workerAddress);
-                postJson(runtimeUrl + "/admin/connector-workers/heartbeat", MAPPER.writeValueAsString(body));
+                postJson(adminUrl + "/admin/connector-workers/heartbeat", MAPPER.writeValueAsString(body));
             } catch (Exception e) {
-                log.debug("worker heartbeat failed: {}", e.toString());
+                log.warn("worker heartbeat failed: {}", e.toString());
             }
         }
 
@@ -254,9 +299,9 @@ public class ConnectorApplication {
             try {
                 Map<String, String> body = new LinkedHashMap<>();
                 body.put("id", workerId);
-                postJson(runtimeUrl + "/admin/connector-workers/leave", MAPPER.writeValueAsString(body));
+                postJson(adminUrl + "/admin/connector-workers/leave", MAPPER.writeValueAsString(body));
             } catch (Exception e) {
-                log.debug("worker leave failed: {}", e.toString());
+                log.warn("worker leave failed: {}", e.toString());
             }
             if (scheduler != null) {
                 scheduler.shutdownNow();
@@ -275,9 +320,12 @@ public class ConnectorApplication {
                 try (java.io.OutputStream os = conn.getOutputStream()) {
                     os.write(json.getBytes(StandardCharsets.UTF_8));
                 }
-                conn.getResponseCode();
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    log.warn("POST {} returned HTTP {}", urlStr, code);
+                }
             } catch (Exception e) {
-                log.debug("POST {} failed: {}", urlStr, e.toString());
+                log.warn("POST {} failed: {}", urlStr, e.toString());
             } finally {
                 if (conn != null) {
                     conn.disconnect();
