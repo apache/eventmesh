@@ -21,13 +21,33 @@
 # one runtime + two connector workers, then kills the owning worker and
 # asserts migration + no-replay resume.
 #
-# Runs on every push (docker hub images not required — the connector
-# image is built locally from docker/Dockerfile.connector).
+# Runs on PRs and pushes that touch the connector runtime, the drill script
+# or this workflow, plus nightly (docker hub images not required — the
+# connector image is built locally from docker/Dockerfile.connector).
 name: Connector HA Drill
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * *"   # nightly, off-peak
+  pull_request:
+    paths:
+      - ".github/workflows/connector-ha-drill.yml"
+      - "connector-ha-drill/**"
+      - "eventmesh-connector-runtime/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/connector/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/admin/**"
+      - "deploy/kubernetes/connector-*.yaml"
+      - "docker/Dockerfile.connector"
+  push:
+    branches: [develop]
+    paths:
+      - ".github/workflows/connector-ha-drill.yml"
+      - "connector-ha-drill/**"
+      - "eventmesh-connector-runtime/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/connector/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/admin/**"
+      - "deploy/kubernetes/connector-*.yaml"
+      - "docker/Dockerfile.connector"
 
 jobs:
   drill:
@@ -47,18 +67,20 @@ jobs:
           # Runtime: memory storage + admin token
           docker run -d --name runtime --network em-drill -p 10105:10105 -p 10106:10106 \
             -e EVENTMESH_STORAGE_TYPE=memory \
-            -e JAVA_OPTS="-Deventmesh.admin.token=drill-token" \
+            -e JAVA_OPTS="-Deventmesh.admin.token=drill-token -Dconnector.admin.token=drill-token" \
             apache/eventmesh:2.0.0-snapshot
           # Two workers on the shared network. Each publishes lines of the
           # SAME source file (bind-mounted read-only) — whichever worker owns
           # the connector reads from it; the other idles until reassigned.
+          mkdir -p /tmp/ha-drill
           for w in 1 2; do
             docker run -d --name worker-$w --network em-drill \
               -v "$PWD/connector-ha-drill:/drill:ro" \
+              -v "/tmp/ha-drill:/tmp/ha-drill:ro" \
               -e EVENTMESH_RUNTIME_URL=http://runtime:10105 \
               -e EVENTMESH_ADMIN_TOKEN=drill-token \
               -e CONNECTOR_ADMIN_PORT=8083 \
-              -e CONNECTOR_OPTS="-Dconnector.admin.bind=0.0.0.0 -Dconnector.admin.token=drill-token -Dconnector.worker.id=worker-$w -Dconnector.worker.address=http://worker-$w:8083 -Dconnector.offset.mode=remote -Dconnector.class.allowlist=org.apache.eventmesh.connector.file.*" \
+              -e CONNECTOR_OPTS="-Dconnector.admin.bind=0.0.0.0 -Dconnector.admin.token=drill-token -Dconnector.worker.id=worker-$w -Dconnector.worker.address=worker-$w:8083 -Dconnector.offset.mode=remote -Dconnector.class.allowlist=org.apache.eventmesh.connector.file.*" \
               em-connector:drill
           done
           # Wait for the runtime admin plane
