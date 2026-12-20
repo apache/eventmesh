@@ -468,7 +468,15 @@ public class ConnectorRuntime {
                         + " must not be treated as an absent checkpoint (set"
                         + " -Dconnector.offset.startWithoutCheckpoint=true to start anyway and accept replay)");
                 }
-                String lastOffset = offsetStore.get(sourceOffsetKey());
+                String lastOffset = null;
+                try {
+                    lastOffset = offsetStore.get(sourceOffsetKey());
+                } catch (RuntimeException failure) {
+                    if (!allowStartWithoutCheckpoint) {
+                        throw failure;
+                    }
+                    log.warn("Starting {} without a readable checkpoint by explicit request", connectorId, failure);
+                }
                 if (lastOffset != null) {
                     if (source.supportsResume()) {
                         log.info("resuming source from offset: {}", lastOffset);

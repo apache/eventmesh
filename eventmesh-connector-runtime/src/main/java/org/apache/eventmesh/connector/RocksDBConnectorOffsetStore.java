@@ -57,7 +57,7 @@ public class RocksDBConnectorOffsetStore implements ConnectorOffsetStore {
         try {
             db.put(key.getBytes(StandardCharsets.UTF_8), value.getBytes(StandardCharsets.UTF_8));
         } catch (RocksDBException e) {
-            log.warn("RocksDB put failed for key={}: {}", key, e.toString());
+            throw new IllegalStateException("Cannot write checkpoint " + key, e);
         }
     }
 
@@ -67,8 +67,7 @@ public class RocksDBConnectorOffsetStore implements ConnectorOffsetStore {
             byte[] val = db.get(key.getBytes(StandardCharsets.UTF_8));
             return val == null ? null : new String(val, StandardCharsets.UTF_8);
         } catch (RocksDBException e) {
-            log.warn("RocksDB get failed for key={}: {}", key, e.toString());
-            return null;
+            throw new IllegalStateException("Cannot read checkpoint " + key, e);
         }
     }
 

@@ -99,6 +99,30 @@ class ConnectorCheckpointKeyingTest {
     }
 
     @Test
+    void successfulProbeDoesNotMaskARealCheckpointFailure() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/connector/offset", exchange -> {
+            String query = exchange.getRequestURI().getQuery();
+            boolean probe = query != null && query.endsWith("__availability_probe__");
+            exchange.sendResponseHeaders(probe ? 200 : 503, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            RemoteOffsetStore store = new RemoteOffsetStore("http://127.0.0.1:" + server.getAddress().getPort());
+            assertTrue(store.isAvailable());
+            FakeEndpoint endpoint = new FakeEndpoint();
+            ConnectorRuntime runtime = sourceRuntime(endpoint, "orders", "file", store, "one");
+            assertThrows(IllegalStateException.class, runtime::start);
+            assertFalse(runtime.isRunning());
+            assertTrue(endpoint.published.isEmpty());
+            assertThrows(IllegalStateException.class, () -> store.put("file#source", "42"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void startWithoutCheckpointCanBeForcedExplicitly() {
         ConnectorRuntime runtime = sourceRuntime(new FakeEndpoint(), "orders", "connector-a",
             new UnavailableOffsetStore());

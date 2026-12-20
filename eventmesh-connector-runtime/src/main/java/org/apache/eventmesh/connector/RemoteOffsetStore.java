@@ -67,8 +67,9 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("connectorId", key);
         body.put("offset", value);
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(adminUrl + "/connector/offset").openConnection();
+            conn = (HttpURLConnection) new URL(adminUrl + "/connector/offset").openConnection();
             conn.setRequestMethod("POST");
             ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setDoOutput(true);
@@ -79,34 +80,48 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
                 os.write(mapper.writeValueAsBytes(body));
             }
             int status = conn.getResponseCode();
-            conn.getInputStream().close();
             if (status != 200) {
-                log.warn("remote offset put failed for {}: status {}", key, status);
+                throw new java.io.IOException("HTTP " + status);
             }
-        } catch (Exception e) {
-            log.warn("remote offset put failed for {}: {}", key, e.toString());
+            conn.getInputStream().close();
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Cannot write remote checkpoint " + key, failure);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 
     @Override
     public String get(String key) {
+        HttpURLConnection conn = null;
         try {
-            HttpURLConnection conn = (HttpURLConnection) new URL(
+            conn = (HttpURLConnection) new URL(
                 adminUrl + "/connector/offset?connectorId=" + URLEncoder.encode(key, StandardCharsets.UTF_8))
                 .openConnection();
             conn.setRequestMethod("GET");
             ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(10000);
-            if (conn.getResponseCode() != 200) {
-                return null;
+            int status = conn.getResponseCode();
+            if (status != 200) {
+                throw new java.io.IOException("HTTP " + status);
             }
-            JsonNode resp = mapper.readTree(conn.getInputStream().readAllBytes());
-            String offset = resp.has("offset") ? resp.get("offset").asText() : "";
-            return offset.isEmpty() ? null : offset;
-        } catch (Exception e) {
-            log.warn("remote offset get failed for {}: {}", key, e.toString());
-            return null;
+            try (var input = conn.getInputStream()) {
+                JsonNode response = mapper.readTree(input);
+                if (response == null || !response.path("offset").isTextual()) {
+                    throw new java.io.IOException("Missing checkpoint field");
+                }
+                String offset = response.get("offset").textValue();
+                return offset.isEmpty() ? null : offset;
+            }
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Cannot read remote checkpoint " + key, failure);
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 
