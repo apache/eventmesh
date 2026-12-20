@@ -139,7 +139,7 @@ class ReliableDispatcherTest {
                 writes.add(pending);
                 return pending;
             }, new org.apache.eventmesh.runtime.metrics.UniMetrics());
-        String id = dispatcher.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("one")), "client", new FakeChannel());
+        final String id = dispatcher.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("one")), "client", new FakeChannel());
         clock.addAndGet(ACK_TIMEOUT);
         assertEquals(1, dispatcher.tick());
         clock.addAndGet(ACK_TIMEOUT);
