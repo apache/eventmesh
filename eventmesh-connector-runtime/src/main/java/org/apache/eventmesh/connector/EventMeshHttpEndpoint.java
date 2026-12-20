@@ -93,9 +93,17 @@ public class EventMeshHttpEndpoint implements EventMeshEndpoint {
 
     @Override
     public boolean ack(String deliveryId) {
+        return ack(null, deliveryId);
+    }
+
+    @Override
+    public boolean ack(String clientId, String deliveryId) {
         try {
             ObjectNode body = mapper.createObjectNode();
             body.put("deliveryId", deliveryId);
+            if (clientId != null) {
+                body.put("clientId", clientId);
+            }
             HttpURLConnection conn = post(baseUrl + "/events/ack", jsonBytes(body), "application/json");
             int status = conn.getResponseCode();
             drain(conn);
