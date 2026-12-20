@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.connector;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
@@ -125,6 +126,21 @@ class ConnectorSchedulerTest {
         assertEquals(Math.floorMod("c1".hashCode(), 2) == 0 ? "w1" : "w2", scheduler.assignments().get("c1"));
         assertEquals(Math.floorMod("c2".hashCode(), 2) == 0 ? "w1" : "w2", scheduler.assignments().get("c2"));
         assertEquals(2, w1.starts.size() + w2.starts.size());
+    }
+
+    @Test
+    void heartbeatRegistersWorkerAndReconcilesImmediately() throws Exception {
+        FakeWorker w1 = newWorker("w1");
+        scheduler.createConnector(def("c1"));
+        assertNull(scheduler.assignments().get("c1"), "no worker assigned yet");
+        assertEquals(0, w1.starts.size());
+
+        // Worker started after the connector definition and only sends heartbeats.
+        scheduler.heartbeat("w1", "localhost:" + w1.port);
+
+        assertEquals("w1", scheduler.assignments().get("c1"));
+        assertEquals(1, w1.starts.size());
+        assertEquals("c1", w1.starts.get(0).getId());
     }
 
     // ---- fake worker: records /control/start + /control/stop pushes ----
