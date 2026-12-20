@@ -299,7 +299,7 @@ class UniIngressServiceTest {
             origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
             origin.pullAndDispatch("orders", 1, 0);
             String localId = origin.poll("local", 1, 1000).getFirst().getDeliveryId();
-            String remoteId = peer.poll("remote", 1, 5000).getFirst().getDeliveryId();
+            final String remoteId = peer.poll("remote", 1, 5000).getFirst().getDeliveryId();
             assertTrue(origin.ack(localId));
             assertFalse(origin.ack(localId));
             assertTrue(storage.receipts.isEmpty());
