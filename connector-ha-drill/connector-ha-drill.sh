@@ -97,7 +97,9 @@ for r in 1 2 3 4 5; do
   curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll.txt
   n=$(grep -oE 'file-[0-9a-f]+-[0-9]+' /tmp/ha-poll.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
-  [ "$n" -ge 2 ] && break
+  # The connector starts before the append and emits line-0/line-1 first, so wait for the
+  # specific appended lines instead of stopping at the first two events.
+  if grep -q 'line-2' /tmp/ha-poll.txt && grep -q 'line-3' /tmp/ha-poll.txt; then break; fi
 done
 require "grep -o 'line-2' /tmp/ha-poll.txt | grep -q ." "event line-2 not delivered"
 require "grep -o 'line-3' /tmp/ha-poll.txt | grep -q ." "event line-3 not delivered"
@@ -126,7 +128,7 @@ for r in 1 2 3 4 5 6; do
   curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll2.txt
   n=$(grep -oE 'file-[0-9a-f]+-[0-9]+' /tmp/ha-poll2.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
-  [ "$n" -ge 4 ] && break
+  if grep -q 'line-4' /tmp/ha-poll2.txt && grep -q 'line-5' /tmp/ha-poll2.txt; then break; fi
 done
 require "grep -o 'line-4' /tmp/ha-poll2.txt | grep -q ." "line-4 not delivered after failover"
 require "grep -o 'line-5' /tmp/ha-poll2.txt | grep -q ." "line-5 not delivered after failover"
