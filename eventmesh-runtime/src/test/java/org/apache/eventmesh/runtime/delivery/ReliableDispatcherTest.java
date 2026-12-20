@@ -130,6 +130,54 @@ class ReliableDispatcherTest {
     }
 
     @Test
+    void pendingDeadLetterIsSingleFlightAndCannotResurrectAnAckedDelivery() {
+        AtomicLong clock = new AtomicLong();
+        List<java.util.concurrent.CompletableFuture<Boolean>> writes = new ArrayList<>();
+        ReliableDispatcher dispatcher = new ReliableDispatcher(ACK_TIMEOUT, 1, clock::get, new InMemoryOffsetStore(),
+            (topic, frame, reason, attempts) -> {
+                var pending = new java.util.concurrent.CompletableFuture<Boolean>();
+                writes.add(pending);
+                return pending;
+            }, new org.apache.eventmesh.runtime.metrics.UniMetrics());
+        String id = dispatcher.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("one")), "client", new FakeChannel());
+        clock.addAndGet(ACK_TIMEOUT);
+        assertEquals(1, dispatcher.tick());
+        clock.addAndGet(ACK_TIMEOUT);
+        assertEquals(0, dispatcher.tick());
+        assertEquals(1, writes.size());
+        writes.get(0).complete(false);
+        assertEquals(0, dispatcher.tick());
+        clock.addAndGet(ReliableDispatcher.backoffMs(1));
+        assertEquals(1, dispatcher.tick());
+        assertEquals(2, writes.size());
+        org.junit.jupiter.api.Assertions.assertTrue(dispatcher.ack(id));
+        writes.get(1).completeExceptionally(new RuntimeException("late failure"));
+        assertEquals(0, dispatcher.pendingCount());
+        assertEquals(0, dispatcher.recover());
+    }
+
+    @Test
+    void synchronousDeadLetterFailureReleasesTheAttemptForRetry() {
+        AtomicLong clock = new AtomicLong();
+        AtomicLong sends = new AtomicLong();
+        ReliableDispatcher dispatcher = new ReliableDispatcher(ACK_TIMEOUT, 1, clock::get, new InMemoryOffsetStore(),
+            (topic, frame, reason, attempts) -> {
+                if (sends.incrementAndGet() == 1) {
+                    throw new IllegalStateException("unavailable");
+                }
+                return java.util.concurrent.CompletableFuture.completedFuture(true);
+            }, new org.apache.eventmesh.runtime.metrics.UniMetrics());
+        dispatcher.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("one")), "client", new FakeChannel());
+        clock.addAndGet(ACK_TIMEOUT);
+        dispatcher.tick();
+        assertEquals(1, dispatcher.pendingCount());
+        clock.addAndGet(ReliableDispatcher.backoffMs(1));
+        dispatcher.tick();
+        assertEquals(2L, sends.get());
+        assertEquals(0, dispatcher.pendingCount());
+    }
+
+    @Test
     void ackOfUnknownDeliveryIsFalse() {
         ReliableDispatcher dispatcher = newDispatcher(new InMemoryOffsetStore(), new FakeChannel());
         assertFalse(dispatcher.ack("nope"));
