@@ -48,7 +48,8 @@ bin/start-connector.sh
 
 Common flags: `eventmesh.runtime.url` (traffic plane, default `http://localhost:10105`),
 `eventmesh.admin.url` (runtime admin plane used for worker registration/heartbeat and remote
-offsets; default: the runtime host on port `10106`),
+offsets; default: the runtime host on port `10106`), `eventmesh.admin.token` (bearer token for
+that admin plane, must match the runtime's `-Deventmesh.admin.token`),
 `connector.offset.mode` (`remote` | `rocksdb` | `inmemory`), and for multiple
 connectors per process the numbered form `-Dconnector.1.class=...`,
 `-Dconnector.2.class=...` (any `-Dconnector.N.*` key is passed through to the

@@ -46,12 +46,18 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
     private static final String AVAILABILITY_PROBE_ID = "__availability_probe__";
 
     private final String adminUrl;
+    private final String adminToken;
     private final ObjectMapper mapper = new ObjectMapper();
 
     public RemoteOffsetStore(String adminUrl) {
+        this(adminUrl, "");
+    }
+
+    public RemoteOffsetStore(String adminUrl, String adminToken) {
         this.adminUrl = adminUrl.endsWith("/")
             ? adminUrl.substring(0, adminUrl.length() - 1)
             : adminUrl;
+        this.adminToken = adminToken == null ? "" : adminToken;
     }
 
     @Override
@@ -62,6 +68,7 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(adminUrl + "/connector/offset").openConnection();
             conn.setRequestMethod("POST");
+            ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setConnectTimeout(5000);
@@ -85,6 +92,7 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
             HttpURLConnection conn = (HttpURLConnection) new URL(
                 adminUrl + "/connector/offset?connectorId=" + key).openConnection();
             conn.setRequestMethod("GET");
+            ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(10000);
             if (conn.getResponseCode() != 200) {
@@ -107,6 +115,7 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(adminUrl + "/connector/offset").openConnection();
             conn.setRequestMethod("GET");
+            ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(10000);
             if (conn.getResponseCode() != 200) {
@@ -134,6 +143,7 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
             HttpURLConnection conn = (HttpURLConnection) new URL(
                 adminUrl + "/connector/offset?connectorId=" + AVAILABILITY_PROBE_ID).openConnection();
             conn.setRequestMethod("GET");
+            ConnectorApplication.applyAdminAuthorization(conn, adminToken);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(10000);
             int status = conn.getResponseCode();
