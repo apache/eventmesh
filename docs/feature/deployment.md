@@ -153,7 +153,8 @@ HTTP + CloudEvents:
 
 ```shell
 docker run -e EVENTMESH_RUNTIME_URL=http://runtime:10105 \
-  -e EVENTMESH_ADMIN_URL=http://runtime:10106 eventmesh-connector:uni
+  -e EVENTMESH_ADMIN_URL=http://runtime:10106 \
+  -e EVENTMESH_ADMIN_TOKEN=<admin-token> eventmesh-connector:uni
 ```
 
 Connector definitions are managed through `/admin/connectors` (CRUD) and
@@ -171,7 +172,8 @@ integration tests remain the GA gate.
 - [ ] `eventmesh.offset.path` on persistent storage (survives restarts)
 - [ ] Decide WebSocket port (default disabled)
 - [ ] **Set `-Deventmesh.admin.token`** — without it the admin API is
-      fail-closed (503) by design
+      fail-closed (503) by design; connector workers must set the same value as
+      `EVENTMESH_ADMIN_TOKEN` to register and persist remote offsets
 - [ ] Install a `SecurityGate` (auth tokens + ACL + quota + audit) for the
       traffic plane — see [Security](../architecture/security.md)
 - [ ] TLS on the traffic port for anything beyond localhost

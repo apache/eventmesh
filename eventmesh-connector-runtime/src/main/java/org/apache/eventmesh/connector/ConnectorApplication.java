@@ -47,7 +47,8 @@ import lombok.extern.slf4j.Slf4j;
  * loaded via {@code Class.forName} from the fat image's startup classpath — no jar distribution.</p>
  *
  * <p>Common config: {@code eventmesh.runtime.url} (traffic plane), {@code eventmesh.admin.url}
- * (runtime admin plane; defaults to the runtime host on port 10106), {@code connector.offset.path},
+ * (runtime admin plane; defaults to the runtime host on port 10106), {@code eventmesh.admin.token}
+ * (bearer token for that runtime admin plane), {@code connector.offset.path},
  * {@code connector.offset.mode} (remote|rocksdb|inmemory), {@code connector.admin.port}.</p>
  */
 @Slf4j
@@ -61,6 +62,7 @@ public class ConnectorApplication {
     public static void main(String[] args) throws Exception {
         String runtimeUrl = System.getProperty("eventmesh.runtime.url", DEFAULT_RUNTIME_URL);
         String adminUrl = resolveAdminUrl(runtimeUrl);
+        String adminToken = System.getProperty("eventmesh.admin.token", "");
         String offsetPath = System.getProperty("connector.offset.path");
         final int adminPort = Integer.getInteger("connector.admin.port", 0);
         final String workerId = System.getProperty("connector.worker.id", "");
@@ -74,9 +76,10 @@ public class ConnectorApplication {
         } else if ("inmemory".equalsIgnoreCase(offsetMode)) {
             offsetStore = new InMemoryOffsetStore();
         } else {
-            offsetStore = new RemoteOffsetStore(adminUrl);
+            offsetStore = new RemoteOffsetStore(adminUrl, adminToken);
         }
-        log.info("runtime urls: traffic={} admin={}", runtimeUrl, adminUrl);
+        log.info("runtime urls: traffic={} admin={} (admin token {})", runtimeUrl, adminUrl,
+            adminToken.isBlank() ? "not set" : "set");
         log.info("offset store: mode={} {}", offsetMode,
             offsetStore instanceof RemoteOffsetStore ? "(remote, on Runtime)" : "(local)");
 
@@ -128,7 +131,8 @@ public class ConnectorApplication {
         }
 
         // ---- worker registration (dynamic mode) ----
-        WorkerRegistration registration = registered ? new WorkerRegistration(adminUrl, workerId, workerAddress) : null;
+        WorkerRegistration registration = registered
+            ? new WorkerRegistration(adminUrl, adminToken, workerId, workerAddress) : null;
         if (registration != null) {
             registration.start();
         }
@@ -191,6 +195,17 @@ public class ConnectorApplication {
             end--;
         }
         return url.substring(0, end);
+    }
+
+    /**
+     * Attach {@code Authorization: Bearer <token>} to an outbound runtime-admin request. The runtime
+     * admin plane is fail-closed (#5364): without the token every guarded endpoint answers 401
+     * (or 503 when the runtime has no token configured at all).
+     */
+    static void applyAdminAuthorization(HttpURLConnection conn, String adminToken) {
+        if (adminToken != null && !adminToken.isBlank()) {
+            conn.setRequestProperty("Authorization", "Bearer " + adminToken.trim());
+        }
     }
 
     // ---- static -D → ConnectorDef ----
@@ -263,12 +278,14 @@ public class ConnectorApplication {
     private static final class WorkerRegistration {
 
         private final String adminUrl;
+        private final String adminToken;
         private final String workerId;
         private final String workerAddress;
         private ScheduledExecutorService scheduler;
 
-        WorkerRegistration(String adminUrl, String workerId, String workerAddress) {
+        WorkerRegistration(String adminUrl, String adminToken, String workerId, String workerAddress) {
             this.adminUrl = adminUrl;
+            this.adminToken = adminToken;
             this.workerId = workerId;
             this.workerAddress = workerAddress;
         }
@@ -308,12 +325,13 @@ public class ConnectorApplication {
             }
         }
 
-        private static void postJson(String urlStr, String json) {
+        private void postJson(String urlStr, String json) {
             HttpURLConnection conn = null;
             try {
                 conn = (HttpURLConnection) new URL(urlStr).openConnection();
                 conn.setRequestMethod("POST");
                 conn.setRequestProperty("Content-Type", "application/json");
+                applyAdminAuthorization(conn, adminToken);
                 conn.setConnectTimeout(2000);
                 conn.setReadTimeout(3000);
                 conn.setDoOutput(true);
