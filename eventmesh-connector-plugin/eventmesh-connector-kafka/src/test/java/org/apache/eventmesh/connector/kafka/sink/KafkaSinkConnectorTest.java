@@ -47,6 +47,35 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 
 class KafkaSinkConnectorTest {
 
+    @Test
+    void sourceCommitsOnlyPublishedOffsetsAndSeeksBackBeforePolling() throws Exception {
+        var first = new TopicPartition("input", 0);
+        var second = new TopicPartition("input", 1);
+        var consumer = new MockConsumer<String, byte[]>(OffsetResetStrategy.EARLIEST);
+        consumer.assign(List.of(first, second));
+        consumer.updateBeginningOffsets(Map.of(first, 10L, second, 20L));
+        var source = new KafkaSourceConnector();
+        source.init("unused", "input", "group");
+        setField(source, "consumer", consumer);
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 10, "a", new byte[0]));
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
+        consumer.addRecord(new ConsumerRecord<>("input", 1, 20, "c", new byte[0]));
+        List<CloudEvent> batch = source.poll();
+        assertEquals(3, batch.size());
+        int accepted = batch.get(0).getId().equals("input-0-10") ? 0 : 1;
+        source.commit(batch.get(accepted));
+        var committed = consumer.committed(Set.of(first, second));
+        assertEquals(11L, committed.get(first).offset());
+        assertEquals(accepted == 0 ? null : 21L, committed.get(second) == null ? null : committed.get(second).offset());
+        source.poll();
+        assertEquals(11L, consumer.position(first));
+        assertEquals(accepted == 0 ? 20L : 21L, consumer.position(second));
+        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
+        assertEquals(1, source.poll().size());
+        source.poll();
+        assertEquals(11L, consumer.position(first));
+    }
+
     /**
      * put() translates a CloudEvent (subject, id, data) into a ProducerRecord with the right
      * topic / key / value. Uses Kafka's in-process MockProducer so we don't need a broker.
@@ -103,34 +132,5 @@ class KafkaSinkConnectorTest {
             .withDataContentType("text/plain")
             .withData(("payload-" + id).getBytes(StandardCharsets.UTF_8))
             .build();
-    }
-
-    @Test
-    void sourceCommitsOnlyPublishedOffsetsAndSeeksBackBeforePolling() throws Exception {
-        var first = new TopicPartition("input", 0);
-        var second = new TopicPartition("input", 1);
-        var consumer = new MockConsumer<String, byte[]>(
-            OffsetResetStrategy.EARLIEST);
-        consumer.assign(List.of(first, second));
-        consumer.updateBeginningOffsets(Map.of(first, 10L, second, 20L));
-        var source = new KafkaSourceConnector();
-        source.init("unused", "input", "group");
-        setField(source, "consumer", consumer);
-        consumer.addRecord(new ConsumerRecord<>("input", 0, 10, "a", new byte[0]));
-        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
-        consumer.addRecord(new ConsumerRecord<>("input", 1, 20, "c", new byte[0]));
-        List<CloudEvent> batch = source.poll();
-        assertEquals(3, batch.size());
-        int accepted = batch.get(0).getId().equals("input-0-10") ? 0 : 1;
-        source.commit(batch.get(accepted));
-        var committed = consumer.committed(Set.of(first, second));
-        assertEquals(11L, committed.get(first).offset());
-        source.poll();
-        assertEquals(11L, consumer.position(first));
-        assertEquals(accepted == 0 ? 20L : 21L, consumer.position(second));
-        consumer.addRecord(new ConsumerRecord<>("input", 0, 11, "b", new byte[0]));
-        assertEquals(1, source.poll().size());
-        source.poll();
-        assertEquals(11L, consumer.position(first));
     }
 }
