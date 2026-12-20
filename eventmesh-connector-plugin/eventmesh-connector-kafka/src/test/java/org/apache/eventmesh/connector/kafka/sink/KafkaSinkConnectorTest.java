@@ -19,6 +19,8 @@ package org.apache.eventmesh.connector.kafka.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -68,6 +70,23 @@ class KafkaSinkConnectorTest {
         assertEquals("default-topic", r1.topic(), "no subject → default target topic");
         assertEquals("beta", r1.key());
         assertEquals(12, r1.value().length, "non-null data → payload bytes");
+    }
+
+    @Test
+    void failedSendRejectsOnlyItsBatch() throws Exception {
+        KafkaSinkConnector sink = new KafkaSinkConnector();
+        MockProducer<String, byte[]> producer = new MockProducer<>(false, new StringSerializer(), new ByteArraySerializer());
+        setField(sink, "producer", producer);
+        setField(sink, "targetTopic", "orders");
+        List<CloudEvent> batch = List.of(eventNoSubject("one"), eventNoSubject("two"));
+        sink.put(batch);
+        assertTrue(producer.completeNext());
+        IllegalStateException failure = new IllegalStateException("timeout");
+        assertTrue(producer.errorNext(failure));
+        assertEquals(failure, assertThrows(IllegalStateException.class, () -> sink.commit(batch)).getCause());
+        sink.put(batch);
+        sink.commit(batch);
+        assertEquals(4, producer.history().size());
     }
 
     private static void setField(Object target, String name, Object value) throws Exception {
