@@ -117,7 +117,7 @@ boots one runtime + two workers, creates a file source connector, appends lines,
 
 It runs in CI on demand and nightly (`.github/workflows/connector-ha-drill.yml`,
 `workflow_dispatch` + 03:00 UTC cron), and an operator can run the same script against a
-real cluster: `bash connector-ha-drill/connector-ha-drill.sh http://runtime:10105 <admin-token>`.
+real cluster: `bash connector-ha-drill/connector-ha-drill.sh http://runtime:10105 http://runtime:10106 <admin-token>`.
 Evidence template: `connector-ha-drill/evidence-template.md` (fill per run, link the CI run).
 ## Single-instance vs multi-instance
 
