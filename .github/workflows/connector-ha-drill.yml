@@ -21,13 +21,33 @@
 # one runtime + two connector workers, then kills the owning worker and
 # asserts migration + no-replay resume.
 #
-# Runs on every push (docker hub images not required — the connector
-# image is built locally from docker/Dockerfile.connector).
+# Runs on PRs and pushes that touch the connector runtime, the drill script
+# or this workflow, plus nightly (docker hub images not required — the
+# connector image is built locally from docker/Dockerfile.connector).
 name: Connector HA Drill
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * *"   # nightly, off-peak
+  pull_request:
+    paths:
+      - ".github/workflows/connector-ha-drill.yml"
+      - "connector-ha-drill/**"
+      - "eventmesh-connector-runtime/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/connector/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/admin/**"
+      - "deploy/kubernetes/connector-*.yaml"
+      - "docker/Dockerfile.connector"
+  push:
+    branches: [develop]
+    paths:
+      - ".github/workflows/connector-ha-drill.yml"
+      - "connector-ha-drill/**"
+      - "eventmesh-connector-runtime/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/connector/**"
+      - "eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/admin/**"
+      - "deploy/kubernetes/connector-*.yaml"
+      - "docker/Dockerfile.connector"
 
 jobs:
   drill:
@@ -47,7 +67,7 @@ jobs:
           # Runtime: memory storage + admin token
           docker run -d --name runtime --network em-drill -p 10105:10105 -p 10106:10106 \
             -e EVENTMESH_STORAGE_TYPE=memory \
-            -e JAVA_OPTS="-Deventmesh.admin.token=drill-token" \
+            -e JAVA_OPTS="-Deventmesh.admin.token=drill-token -Dconnector.admin.token=drill-token" \
             apache/eventmesh:2.0.0-snapshot
           # Two workers on the shared network. Each publishes lines of the
           # SAME source file (bind-mounted read-only) — whichever worker owns
