@@ -27,6 +27,14 @@ import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.admin.UniAdminService;
+import org.apache.eventmesh.runtime.cluster.ClusterCoordinator;
+import org.apache.eventmesh.runtime.cluster.ClusterMembership;
+import org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore;
+import org.apache.eventmesh.runtime.cluster.FencingToken;
+import org.apache.eventmesh.runtime.cluster.HttpForwarder;
+import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
@@ -270,6 +278,54 @@ class UniIngressServiceTest {
         assertTrue(svc.getSubscriptionManager().activeTopics().isEmpty());
     }
 
+    @Test
+    void clusteredPopWaitsForBothLocalAndForwardedClientAcks() throws Exception {
+        var meta = new InMemoryMetaStore();
+        var subscriptions = new ClusterSubscriptionStore(meta);
+        var storage = new InMemoryStorage();
+        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
+        var peer = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        peer.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
+        var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
+        int port = server.start(0);
+        try {
+            var membership = new ClusterMembership(meta, "peer", "127.0.0.1:" + port,
+                15000L, System::currentTimeMillis, new FencingToken());
+            membership.heartbeat();
+            origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
+                new HttpForwarder(membership, "test-token")));
+            origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
+            subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+            origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
+            origin.pullAndDispatch("orders", 1, 0);
+            String localId = origin.poll("local", 1, 1000).getFirst().getDeliveryId();
+            String remoteId = peer.poll("remote", 1, 5000).getFirst().getDeliveryId();
+            assertTrue(origin.ack(localId));
+            assertFalse(origin.ack(localId));
+            assertTrue(storage.receipts.isEmpty());
+            assertTrue(peer.ack(remoteId));
+            assertEquals("key", storage.receipts.poll(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(storage.receipts.isEmpty());
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void clusterDoesNotAckPopOnFailedForward() throws Exception {
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        var storage = new InMemoryStorage();
+        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
+        origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
+            (target, client, topic, frame) -> false));
+        origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
+        subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+        origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
+        origin.pullAndDispatch("orders", 1, 0);
+        assertTrue(origin.ack(origin.poll("local", 1, 1000).getFirst().getDeliveryId()));
+        assertTrue(storage.receipts.isEmpty());
+    }
+
     private static CloudEvent event(String id) {
         return CloudEventBuilder.v1().withId(id).withSource(URI.create("test")).withType("order.created").build();
     }
@@ -280,6 +336,12 @@ class UniIngressServiceTest {
     private static final class InMemoryStorage implements MeshStoragePlugin {
 
         private final ConcurrentHashMap<String, Queue<CloudEvent>> queues = new ConcurrentHashMap<>();
+        private final java.util.concurrent.LinkedBlockingQueue<String> receipts = new java.util.concurrent.LinkedBlockingQueue<>();
+
+        @Override
+        public boolean ackPulledMessage(String topic, String ackKey) {
+            return receipts.add(ackKey);
+        }
 
         @Override
         public void init(Properties properties) {

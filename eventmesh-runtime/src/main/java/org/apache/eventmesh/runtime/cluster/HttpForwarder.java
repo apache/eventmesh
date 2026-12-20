@@ -89,6 +89,19 @@ public class HttpForwarder implements Forwarder {
 
     @Override
     public boolean forward(String targetInstance, String clientId, String topic, EventMeshFrame event) {
+        return send(targetInstance, clientId, topic, event, false);
+    }
+
+    @Override
+    public void forwardWithAck(String targetInstance, String clientId, String topic, EventMeshFrame event, Runnable complete) {
+        Thread.startVirtualThread(() -> {
+            if (send(targetInstance, clientId, topic, event, true)) {
+                complete.run();
+            }
+        });
+    }
+
+    private boolean send(String targetInstance, String clientId, String topic, EventMeshFrame event, boolean awaitAck) {
         String address = membership.addressOf(targetInstance);
         if (address == null || address.isEmpty()) {
             log.warn("forward failed: no live address for instance {} (membership churn?)", targetInstance);
@@ -99,15 +112,18 @@ public class HttpForwarder implements Forwarder {
             + "\",\"frameB64\":\"" + Base64.getEncoder().encodeToString(event.encode()) + "\"}";
         try {
             HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(5))
+                .timeout(Duration.ofSeconds(awaitAck ? 35 : 5))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+            if (awaitAck) {
+                req.header("X-EventMesh-Wait-For-Ack", "true");
+            }
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 req.header("Authorization", "Bearer " + bearerToken);
             }
             HttpResponse<String> resp = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() == 200) {
-                return true;
+                return !awaitAck || resp.headers().firstValue("X-EventMesh-Acked").map(Boolean::parseBoolean).orElse(false);
             }
             log.warn("forward to {} for client {} on {} returned {}", targetInstance, clientId, topic, resp.statusCode());
             return false;

@@ -1169,8 +1169,26 @@ public class UniHttpServer {
             byte[] frameBytes = java.util.Base64.getDecoder().decode(frameB64);
             org.apache.eventmesh.common.wire.EventMeshFrame frame =
                 org.apache.eventmesh.common.wire.EventMeshFrame.decode(frameBytes);
-            boolean delivered = ingress.deliverLocal(topic, clientId, frame);
-            if (delivered) {
+            boolean waitForAck = Boolean.parseBoolean(exchange.getRequestHeaders().getFirst("X-EventMesh-Wait-For-Ack"));
+            if (waitForAck) {
+                var receipt = new java.util.concurrent.CompletableFuture<Boolean>();
+                if (!ingress.deliverLocal(topic, clientId, frame, () -> receipt.complete(true))) {
+                    writeJson(exchange, 404, error("no such client"));
+                    return;
+                }
+                receipt.completeOnTimeout(false, 30, TimeUnit.SECONDS).thenAcceptAsync(acked -> {
+                    try {
+                        if (acked) {
+                            exchange.getResponseHeaders().set("X-EventMesh-Acked", "true");
+                            writeJson(exchange, 200, ack("acked"));
+                        } else {
+                            writeJson(exchange, 504, error("subscriber ACK timed out"));
+                        }
+                    } catch (IOException closed) {
+                        exchange.close();
+                    }
+                }, Thread::startVirtualThread);
+            } else if (ingress.deliverLocal(topic, clientId, frame)) {
                 writeJson(exchange, 200, ack("forwarded"));
             } else {
                 writeJson(exchange, 404, error("no such client"));

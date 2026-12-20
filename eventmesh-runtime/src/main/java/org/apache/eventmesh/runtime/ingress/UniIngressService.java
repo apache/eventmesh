@@ -492,7 +492,13 @@ public class UniIngressService {
             io.opentelemetry.api.trace.Span dispatchSpan = UniTrace.startDispatch(topic, f);
             if (cluster != null) {
                 // Multi-instance: route via the cluster coordinator (local vs cross-instance forward).
-                cluster.dispatch(topic, f);
+                String popKey = f.attributes().get("empopck");
+                if (popKey == null) {
+                    cluster.dispatch(topic, f);
+                } else {
+                    cluster.dispatchPop(topic, f, (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
+                        () -> storage.ackPulledMessage(topic, popKey));
+                }
             } else {
                 // develop's OffsetExtensions (CE-extension-carried MQ offset) is superseded by the
                 // Frame architecture: the POP check key rides in frame attributes (empopck) and the
@@ -561,12 +567,16 @@ public class UniIngressService {
      * caller could inject a frame into a buffer it had just created for a foreign client id.</p>
      */
     public boolean deliverLocal(String topic, String clientId, org.apache.eventmesh.common.wire.EventMeshFrame event) {
+        return deliverLocal(topic, clientId, event, null);
+    }
+
+    public boolean deliverLocal(String topic, String clientId, EventMeshFrame event, Runnable onAck) {
         if (!hasLocalClient(clientId)) {
             log.warn("deliverLocal rejected: no local client {} on topic {}", clientId, topic);
             return false;
         }
         long offset = nextOffset(topic);
-        dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId));
+        dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId), onAck);
         return true;
     }
 

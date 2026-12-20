@@ -35,4 +35,9 @@ public interface Forwarder {
      * @return true if the target accepted the delivery (used for retry decisions)
      */
     boolean forward(String targetInstance, String clientId, String topic, org.apache.eventmesh.common.wire.EventMeshFrame event);
+
+    default void forwardWithAck(String targetInstance, String clientId, String topic,
+        org.apache.eventmesh.common.wire.EventMeshFrame event, Runnable complete) {
+        forward(targetInstance, clientId, topic, event);
+    }
 }
