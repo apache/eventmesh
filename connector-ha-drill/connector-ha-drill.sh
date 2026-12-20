@@ -23,11 +23,14 @@
 #   (2) after re-hash onto worker-B the connector RESUMES from its last committed
 #       line (remote offset on the runtime) instead of replaying from line 1.
 #
-# Usage: connector-ha-drill.sh <runtime-url> <admin-token>
-#   e.g. connector-ha-drill.sh http://localhost:10105 drill-token
+# Usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-token>
+#   e.g. connector-ha-drill.sh http://localhost:10105 http://localhost:10106 drill-token
+#
+# The runtime serves traffic (/events/*) on 10105 and the admin plane (/admin/*,
+# /connector/offset) on 10106 — two different HTTP servers, so the drill needs both URLs.
 #
 # The caller (a CI job or an operator) is expected to have started:
-#   - one runtime container on $RUNTIME_URL with `-Deventmesh.admin.token=$TOKEN`
+#   - one runtime container reachable at $TRAFFIC_URL and $ADMIN_URL with `-Deventmesh.admin.token=$TOKEN`
 #   - two connector worker containers registered as worker-1 / worker-2
 #     with CONNECTOR_ADMIN_PORT=8083, -Dconnector.admin.bind=<pod-ip>,
 #     -Dconnector.admin.token=$TOKEN, -Dconnector.worker.id/address set.
@@ -35,8 +38,9 @@
 
 set -u
 
-RUNTIME_URL="${1:?usage: connector-ha-drill.sh <runtime-url> <admin-token>}"
-TOKEN="${2:?usage: connector-ha-drill.sh <runtime-url> <admin-token>}"
+TRAFFIC_URL="${1:?usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-token>}"
+ADMIN_URL="${2:?usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-token>}"
+TOKEN="${3:?usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-token>}"
 AUTH="Authorization: Bearer ${TOKEN}"
 
 SRC_FILE="/tmp/ha-source.txt"
@@ -49,10 +53,10 @@ step() { echo; echo "== [$(now)] $1 =="; }
 
 admin() { # admin <path> <curl args...>
   local path="$1"; shift
-  curl -s -H "$AUTH" "$@" "$RUNTIME_URL${path}"
+  curl -s -H "$AUTH" "$@" "$ADMIN_URL${path}"
 }
 post_admin() { # post_admin <path> <json>
-  curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" -d "$2" "$RUNTIME_URL$1"
+  curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" -d "$2" "$ADMIN_URL$1"
 }
 
 fail() { echo "FAIL: $1"; exit 1; }
@@ -62,7 +66,7 @@ step "0. reset source file"
 printf 'line-0\nline-1\n' > "$SRC_FILE"
 
 step "1. subscribe an observer on the drill topic"
-code=$(curl -s -o /tmp/ha-sub.json -w "%{http_code}" -X POST "$RUNTIME_URL/events/subscribe" \
+code=$(curl -s -o /tmp/ha-sub.json -w "%{http_code}" -X POST "$TRAFFIC_URL/events/subscribe" \
   -H "Content-Type: application/json" \
   -d "{\"clientId\":\"$CLIENT\",\"topic\":\"$TOPIC\",\"mode\":\"BROADCAST\"}")
 echo "subscribe http=$code body=$(cat /tmp/ha-sub.json)"
@@ -86,7 +90,7 @@ step "4. initial production: append two lines, expect 2 events"
 printf 'line-2\nline-3\n' >> "$SRC_FILE"
 : > /tmp/ha-poll.txt
 for r in 1 2 3 4 5; do
-  curl -s "$RUNTIME_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll.txt
+  curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll.txt
   n=$(grep -o 'ha-file-[0-9]*' /tmp/ha-poll.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
   [ "$n" -ge 2 ] && break
@@ -115,7 +119,7 @@ step "8. production continues on the survivor, WITHOUT replay"
 printf 'line-4\nline-5\n' >> "$SRC_FILE"
 : > /tmp/ha-poll2.txt
 for r in 1 2 3 4 5 6; do
-  curl -s "$RUNTIME_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll2.txt
+  curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll2.txt
   n=$(grep -o 'ha-file-[0-9]*' /tmp/ha-poll2.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
   [ "$n" -ge 4 ] && break

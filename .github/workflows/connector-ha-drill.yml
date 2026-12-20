@@ -80,7 +80,7 @@ jobs:
           # The drill registers the workers itself (heartbeat re-registers),
           # creates the connector def, appends lines, kills the owner, and
           # asserts failover + checkpoint resume.
-          bash connector-ha-drill/connector-ha-drill.sh http://localhost:10105 drill-token
+          bash connector-ha-drill/connector-ha-drill.sh http://localhost:10105 http://localhost:10106 drill-token
 
       - name: Dump logs on failure
         if: failure()
