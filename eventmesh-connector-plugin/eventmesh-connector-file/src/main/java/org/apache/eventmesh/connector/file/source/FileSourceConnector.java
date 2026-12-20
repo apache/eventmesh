@@ -53,6 +53,7 @@ public class FileSourceConnector implements SourceConnector {
     private String filePath;
     private long nextLine = 1L;
     private long lastCommittedLine = 0L;
+    private final List<CloudEvent> pending = new ArrayList<>();
 
     @Override
     public void init(Properties props) {
@@ -72,6 +73,8 @@ public class FileSourceConnector implements SourceConnector {
                     break;
                 }
             }
+            pending.clear();
+            lastCommittedLine = skipLines;
             nextLine = skipLines + 1;
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -94,13 +97,15 @@ public class FileSourceConnector implements SourceConnector {
         if (reader == null) {
             return Collections.emptyList();
         }
-        List<CloudEvent> out = new ArrayList<>();
+        if (!pending.isEmpty()) {
+            return new ArrayList<>(pending);
+        }
         try {
             String line;
             int n = 0;
             while (n < 100 && (line = reader.readLine()) != null) {
                 final long lineNo = nextLine++;
-                out.add(CloudEventBuilder.v1()
+                pending.add(CloudEventBuilder.v1()
                     .withId(eventId(lineNo))
                     .withSource(URI.create("file"))
                     .withType("file.line")
@@ -113,7 +118,7 @@ public class FileSourceConnector implements SourceConnector {
         } catch (Exception e) {
             log.warn("file read: {}", e.toString());
         }
-        return out;
+        return new ArrayList<>(pending);
     }
 
     /** Deterministic, restart-stable event id: {@code file-<pathHash>-<lineNo>}. */
@@ -131,7 +136,12 @@ public class FileSourceConnector implements SourceConnector {
             return;
         }
         try {
-            lastCommittedLine = Long.parseLong(ext.toString());
+            long line = Long.parseLong(ext.toString());
+            long count = line - lastCommittedLine;
+            if (count > 0 && count <= pending.size() && eventId(line).equals(lastPublished.getId())) {
+                pending.subList(0, (int) count).clear();
+                lastCommittedLine = line;
+            }
         } catch (NumberFormatException e) {
             log.warn("file source: unparseable {} extension '{}'", EXT_LINE_NUMBER, ext);
         }

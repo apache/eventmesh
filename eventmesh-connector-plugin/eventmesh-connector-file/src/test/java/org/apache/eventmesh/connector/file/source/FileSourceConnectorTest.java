@@ -36,6 +36,31 @@ import io.cloudevents.CloudEvent;
 
 class FileSourceConnectorTest {
 
+    @Test
+    void retriesUncommittedLinesBeforeAdvancingToTheNextBatch(@TempDir Path tmp) throws IOException {
+        Path file = tmp.resolve("source.txt");
+        Files.write(file, java.util.stream.IntStream.rangeClosed(1, 101).mapToObj(String::valueOf).toList());
+        Properties props = new Properties();
+        props.setProperty("connector.filePath", file.toString());
+        FileSourceConnector source = new FileSourceConnector();
+        source.init(props);
+        try {
+            List<CloudEvent> batch = source.poll();
+            assertEquals(100, batch.size());
+            assertEquals(batch, source.poll());
+            source.commit(batch.get(0));
+            List<CloudEvent> retry = source.poll();
+            assertEquals(batch.subList(1, 100), retry);
+            source.commit(retry.get(98));
+            CloudEvent last = source.poll().get(0);
+            assertEquals("101", last.getExtension(FileSourceConnector.EXT_LINE_NUMBER));
+            source.resume(batch.get(0).getId());
+            assertEquals(100, source.poll().size());
+        } finally {
+            source.closeReaderQuietly();
+        }
+    }
+
     /**
      * Three lines in the source file → first poll() returns 3 CloudEvents.
      */
@@ -114,6 +139,7 @@ class FileSourceConnectorTest {
         connector.init(props);
         try {
             List<CloudEvent> first = connector.poll();
+            connector.commit(first.get(first.size() - 1));
             List<CloudEvent> second = connector.poll();
 
             assertEquals(2, first.size());
