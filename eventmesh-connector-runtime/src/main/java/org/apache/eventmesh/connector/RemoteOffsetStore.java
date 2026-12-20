@@ -31,7 +31,8 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Remote {@link ConnectorOffsetStore} — persists connector offsets on the EventMesh Runtime side
- * via HTTP ({@code GET/POST /connector/offset}). This enables:
+ * via HTTP ({@code GET/POST <adminUrl>/connector/offset}). {@code adminUrl} is the runtime admin
+ * plane (port 10106 by default), not the traffic plane — see {@code ConnectorApplication}. This enables:
  * <ul>
  *   <li>Machine-failure survival: offset lives on the Runtime, not the connector process.</li>
  *   <li>Failover: a new connector process on a different machine fetches the offset and resumes.</li>
@@ -47,10 +48,10 @@ public class RemoteOffsetStore implements ConnectorOffsetStore {
     private final String adminUrl;
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public RemoteOffsetStore(String runtimeUrl) {
-        this.adminUrl = runtimeUrl.endsWith("/")
-            ? runtimeUrl.substring(0, runtimeUrl.length() - 1)
-            : runtimeUrl;
+    public RemoteOffsetStore(String adminUrl) {
+        this.adminUrl = adminUrl.endsWith("/")
+            ? adminUrl.substring(0, adminUrl.length() - 1)
+            : adminUrl;
     }
 
     @Override

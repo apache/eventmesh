@@ -23,7 +23,8 @@
 # (unlike the runtime) connector jars MUST be on the -cp.
 #
 # Env vars (all optional):
-#   EVENTMESH_RUNTIME_URL   EventMesh runtime URL          (default http://localhost:10105)
+#   EVENTMESH_RUNTIME_URL   EventMesh runtime traffic URL  (default http://localhost:10105)
+#   EVENTMESH_ADMIN_URL     EventMesh runtime admin URL    (default: runtime host on port 10106)
 #   CONNECTOR_ADMIN_PORT    connector admin HTTP port      (default 0 = off)
 #   CONNECTOR_OFFSET_MODE   remote | rocksdb | inmemory    (default remote)
 #   CONNECTOR_OFFSET_PATH   rocksdb offset path            (default $EVENTMESH_HOME/data/connector-offset)
@@ -37,6 +38,7 @@ EVENTMESH_HOME="${EVENTMESH_HOME:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 cd "$EVENTMESH_HOME"
 
 EVENTMESH_RUNTIME_URL="${EVENTMESH_RUNTIME_URL:-http://localhost:10105}"
+EVENTMESH_ADMIN_URL="${EVENTMESH_ADMIN_URL:-}"
 CONNECTOR_ADMIN_PORT="${CONNECTOR_ADMIN_PORT:-0}"
 CONNECTOR_OFFSET_MODE="${CONNECTOR_OFFSET_MODE:-remote}"
 CONNECTOR_OFFSET_PATH="${CONNECTOR_OFFSET_PATH:-$EVENTMESH_HOME/data/connector-offset}"
@@ -53,6 +55,7 @@ fi
 exec java $JAVA_OPTS \
     -cp "conf:apps/*:lib/*${PLUGIN_CP:+:$PLUGIN_CP}" \
     -Deventmesh.runtime.url="${EVENTMESH_RUNTIME_URL}" \
+    -Deventmesh.admin.url="${EVENTMESH_ADMIN_URL}" \
     -Dconnector.admin.port="${CONNECTOR_ADMIN_PORT}" \
     -Dconnector.offset.mode="${CONNECTOR_OFFSET_MODE}" \
     -Dconnector.offset.path="${CONNECTOR_OFFSET_PATH}" \
