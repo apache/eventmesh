@@ -72,9 +72,11 @@ jobs:
           # Two workers on the shared network. Each publishes lines of the
           # SAME source file (bind-mounted read-only) — whichever worker owns
           # the connector reads from it; the other idles until reassigned.
+          mkdir -p /tmp/ha-drill
           for w in 1 2; do
             docker run -d --name worker-$w --network em-drill \
               -v "$PWD/connector-ha-drill:/drill:ro" \
+              -v "/tmp/ha-drill:/tmp/ha-drill:ro" \
               -e EVENTMESH_RUNTIME_URL=http://runtime:10105 \
               -e EVENTMESH_ADMIN_TOKEN=drill-token \
               -e CONNECTOR_ADMIN_PORT=8083 \

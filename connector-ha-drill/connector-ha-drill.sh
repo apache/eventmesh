@@ -34,7 +34,9 @@
 #   - two connector worker containers registered as worker-1 / worker-2
 #     with CONNECTOR_ADMIN_PORT=8083, -Dconnector.admin.bind=<pod-ip>,
 #     -Dconnector.admin.token=$TOKEN, -Dconnector.worker.id/address set
-#     (worker.address is host:port, no scheme — the scheduler prepends http://).
+#     (worker.address is host:port, no scheme — the scheduler prepends http://)
+#     and a shared /tmp/ha-drill mount (read-only) so the workers see the source file
+#     the drill writes on the host.
 # Exit code 0 = all HA assertions held; nonzero = the drill failed.
 
 set -u
@@ -44,7 +46,7 @@ ADMIN_URL="${2:?usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-to
 TOKEN="${3:?usage: connector-ha-drill.sh <traffic-url> <admin-url> <admin-token>}"
 AUTH="Authorization: Bearer ${TOKEN}"
 
-SRC_FILE="/tmp/ha-source.txt"
+SRC_FILE="/tmp/ha-drill/source.txt"
 TOPIC="ha-drill-topic"
 CONNECTOR_ID="ha-file-source"
 CLIENT="ha-drill-observer"
@@ -64,6 +66,7 @@ fail() { echo "FAIL: $1"; exit 1; }
 require() { eval "$1" || fail "$2"; }
 
 step "0. reset source file"
+mkdir -p "$(dirname "$SRC_FILE")"
 printf 'line-0\nline-1\n' > "$SRC_FILE"
 
 step "1. subscribe an observer on the drill topic"
@@ -83,7 +86,7 @@ require "echo \"$workers\" | grep -q worker-1" "worker-1 did not register"
 require "echo \"$workers\" | grep -q worker-2" "worker-2 did not register"
 
 step "3. create the file source connector def"
-post_admin /admin/connectors "{\"id\":\"$CONNECTOR_ID\",\"className\":\"org.apache.eventmesh.connector.file.source.FileSourceConnector\",\"mode\":\"source\",\"topic\":\"$TOPIC\"}" | tee /tmp/ha-create.json
+post_admin /admin/connectors "{\"id\":\"$CONNECTOR_ID\",\"className\":\"org.apache.eventmesh.connector.file.source.FileSourceConnector\",\"mode\":\"source\",\"topic\":\"$TOPIC\",\"config\":{\"connector.filePath\":\"$SRC_FILE\"}}" | tee /tmp/ha-create.json
 require "grep -q created /tmp/ha-create.json" "connector def create failed"
 sleep 6   # scheduler tick (5s) + a source run cycle
 
@@ -92,7 +95,7 @@ printf 'line-2\nline-3\n' >> "$SRC_FILE"
 : > /tmp/ha-poll.txt
 for r in 1 2 3 4 5; do
   curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll.txt
-  n=$(grep -o 'ha-file-[0-9]*' /tmp/ha-poll.txt | sort -u | wc -l)
+  n=$(grep -oE 'file-[0-9a-f]+-[0-9]+' /tmp/ha-poll.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
   [ "$n" -ge 2 ] && break
 done
@@ -121,7 +124,7 @@ printf 'line-4\nline-5\n' >> "$SRC_FILE"
 : > /tmp/ha-poll2.txt
 for r in 1 2 3 4 5 6; do
   curl -s "$TRAFFIC_URL/events/poll?clientId=$CLIENT&topics=$TOPIC&timeout=3000" >> /tmp/ha-poll2.txt
-  n=$(grep -o 'ha-file-[0-9]*' /tmp/ha-poll2.txt | sort -u | wc -l)
+  n=$(grep -oE 'file-[0-9a-f]+-[0-9]+' /tmp/ha-poll2.txt | sort -u | wc -l)
   echo "round $r: distinct events=$n"
   [ "$n" -ge 4 ] && break
 done
@@ -129,14 +132,14 @@ require "grep -o 'line-4' /tmp/ha-poll2.txt | grep -q ." "line-4 not delivered a
 require "grep -o 'line-5' /tmp/ha-poll2.txt | grep -q ." "line-5 not delivered after failover"
 
 step "9. no replay: event ids must be unique (no line-0/line-1 re-emission)"
-all=$(cat /tmp/ha-poll.txt /tmp/ha-poll2.txt | grep -o 'ha-file-[0-9]*' | sort | uniq -d | wc -l)
+all=$(cat /tmp/ha-poll.txt /tmp/ha-poll2.txt | grep -oE 'file-[0-9a-f]+-[0-9]+' | sort | uniq -d | wc -l)
 echo "duplicate event ids observed: $all"
 require "[ \"$all\" = \"0\" ]" "duplicate delivery (replay) detected — checkpoint resume did not hold"
 
 step "10. verify the remote offset advanced past line-3"
 offsets=$(admin "/connector/offset?connectorId=$CONNECTOR_ID")
 echo "remote offset: $offsets"
-require "echo \"$offsets\" | grep -q '3'" "remote offset did not advance past the pre-kill committed line"
+require "echo \"$offsets\" | grep -qE 'file-[0-9a-f]+-5'" "remote offset did not advance to the post-failover committed line (line-5)"
 
 echo
 echo "== [$(now)] DRILL PASSED: failover produced no duplicate, no loss, resumed from checkpoint =="
