@@ -654,7 +654,12 @@ public class ReliableDispatcher {
 
                 @Override
                 public void ack() {
-                    ReliableDispatcher.this.ack(d.getDeliveryId());
+                    tryAck();
+                }
+
+                @Override
+                public boolean tryAck() {
+                    return ReliableDispatcher.this.ack(d.getDeliveryId());
                 }
 
                 @Override

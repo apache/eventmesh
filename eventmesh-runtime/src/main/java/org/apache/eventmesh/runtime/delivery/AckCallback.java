@@ -29,6 +29,11 @@ public interface AckCallback {
      */
     void ack();
 
+    default boolean tryAck() {
+        ack();
+        return true;
+    }
+
     /**
      * Subscriber rejected the delivery; the dispatcher schedules a retry.
      */

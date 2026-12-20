@@ -1208,6 +1208,8 @@ public class UniHttpServer {
         try {
             if (ingress.ack(deliveryId)) {
                 writeJson(exchange, 200, ack("acked"));
+            } else if (ingress.deliveryOwner(deliveryId) != null) {
+                writeJson(exchange, 503, error("delivery still pending, retry ACK"));
             } else {
                 writeJson(exchange, 404, error("unknown deliveryId"));
             }
