@@ -386,4 +386,32 @@ class ConnectorRuntimeTest {
         assertTrue(endpoint.acked.contains("d-1"));
         assertTrue(endpoint.acked.contains("d-3"));
     }
+
+    @Test
+    void sharedHttpEndpointAcknowledgesEachPollingClient() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        List<String> receipts = new java.util.concurrent.CopyOnWriteArrayList<>();
+        server.createContext("/events/ack", exchange -> {
+            var body = mapper.readTree(exchange.getRequestBody());
+            receipts.add(body.path("clientId").asText() + "/" + body.path("deliveryId").asText());
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            var endpoint = new EventMeshHttpEndpoint("http://127.0.0.1:" + server.getAddress().getPort()) {
+                @Override
+                public List<PollEntry> pollForSink(String sinkClientId, int maxEvents, long timeoutMs) {
+                    return List.of(new PollEntry("delivery-" + sinkClientId, event("event-" + sinkClientId)));
+                }
+            };
+            for (String client : List.of("alpha", "beta")) {
+                new ConnectorRuntime(new FakeSink(), endpoint, client, 1, 100).runSinkOnce();
+            }
+            assertEquals(List.of("alpha/delivery-alpha", "beta/delivery-beta"), receipts);
+        } finally {
+            server.stop(0);
+        }
+    }
 }

@@ -45,4 +45,8 @@ public interface EventMeshEndpoint {
      * Acknowledge a delivery so the EventMesh offset advances.
      */
     boolean ack(String deliveryId);
+
+    default boolean ack(String clientId, String deliveryId) {
+        return ack(deliveryId);
+    }
 }

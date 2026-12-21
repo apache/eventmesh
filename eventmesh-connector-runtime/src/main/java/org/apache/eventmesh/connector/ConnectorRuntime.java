@@ -270,7 +270,7 @@ public class ConnectorRuntime {
         int acked = 0;
         for (PollEntry be : batch) {
             try {
-                if (endpoint.ack(be.getDeliveryId())) {
+                if (endpoint.ack(sinkClientId, be.getDeliveryId())) {
                     acked++;
                 } else {
                     log.warn("sink ACK returned false for deliveryId={} — will be redelivered",
