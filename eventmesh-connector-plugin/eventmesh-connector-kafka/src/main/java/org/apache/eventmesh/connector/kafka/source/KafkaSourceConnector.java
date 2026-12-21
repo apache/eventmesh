@@ -19,16 +19,21 @@ package org.apache.eventmesh.connector.kafka.source;
 
 import org.apache.eventmesh.connector.SourceConnector;
 
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.TopicPartition;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 import io.cloudevents.CloudEvent;
@@ -47,7 +52,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class KafkaSourceConnector implements SourceConnector {
 
-    private KafkaConsumer<String, byte[]> consumer;
+    private Consumer<String, byte[]> consumer;
+    private final List<ConsumerRecord<String, byte[]>> pending = new ArrayList<>();
     private Duration pollTimeout = Duration.ofMillis(1000);
 
     // SPI / config will populate these; for now a simple programmatic init.
@@ -87,11 +93,20 @@ public class KafkaSourceConnector implements SourceConnector {
         if (consumer == null) {
             start();
         }
+        if (!pending.isEmpty()) {
+            Map<TopicPartition, Long> rewind = new HashMap<>();
+            for (ConsumerRecord<String, byte[]> record : pending) {
+                rewind.putIfAbsent(new TopicPartition(record.topic(), record.partition()), record.offset());
+            }
+            rewind.forEach(consumer::seek);
+            pending.clear();
+        }
         ConsumerRecords<String, byte[]> records = consumer.poll(pollTimeout);
         List<CloudEvent> events = new ArrayList<>();
         for (ConsumerRecord<String, byte[]> record : records) {
+            pending.add(record);
             CloudEvent event = CloudEventBuilder.v1()
-                .withId(topic + "-" + record.partition() + "-" + record.offset())
+                .withId(eventId(record))
                 .withSource(URI.create("kafka-source"))
                 .withType("kafka.source")
                 .withSubject(record.topic())
@@ -103,12 +118,26 @@ public class KafkaSourceConnector implements SourceConnector {
         return events;
     }
 
+    private String eventId(ConsumerRecord<String, byte[]> record) {
+        return record.topic() + "-" + record.partition() + "-" + record.offset();
+    }
+
     @Override
     public void commit(CloudEvent lastPublished) {
-        // At-least-once: commit the Kafka consumer offset after EventMesh accepted the publish.
-        if (consumer != null) {
-            consumer.commitSync();
+        if (lastPublished == null || pending.isEmpty()) {
+            return;
         }
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+        for (int index = 0; index < pending.size(); index++) {
+            ConsumerRecord<String, byte[]> record = pending.get(index);
+            offsets.put(new TopicPartition(record.topic(), record.partition()), new OffsetAndMetadata(record.offset() + 1));
+            if (eventId(record).equals(lastPublished.getId())) {
+                consumer.commitSync(offsets);
+                pending.subList(0, index + 1).clear();
+                return;
+            }
+        }
+        throw new IllegalArgumentException("Unknown Kafka checkpoint " + lastPublished.getId());
     }
 
     void stop() {
