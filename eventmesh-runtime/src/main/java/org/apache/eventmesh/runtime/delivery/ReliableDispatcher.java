@@ -103,6 +103,7 @@ public class ReliableDispatcher {
     /** #5449: invoked with the deliveryId when a delivery is retired to the DLQ. */
     private volatile java.util.function.Consumer<String> retiredDeliveryListener;
     private final Map<String, Delivery> liveDeliveries = new ConcurrentHashMap<>();
+    private final java.util.Set<String> deadLetterWrites = ConcurrentHashMap.newKeySet();
     private final AtomicLong deliverySeq = new AtomicLong();
     /** Process boot epoch + per-process random salt: delivery ids stay unique across restarts and
      *  instances, so a stale ACK can never alias a fresh delivery (issue #5291). */
@@ -461,16 +462,17 @@ public class ReliableDispatcher {
      * @return true if the delivery was pending (false = already acked / DLQd / unknown)
      */
     public boolean ack(String deliveryId) {
-        io.opentelemetry.api.trace.Span ackSpan = org.apache.eventmesh.runtime.metrics.UniTrace.startAck(deliveryId);
-        // The store is the source of truth (Sub-PR B). Removing before checking lets a racing
-        // tick skip this delivery (putIfAbsent guard below).
-        Delivery d = currentRecord(deliveryId);
-        if (d == null) {
-            stateStore.remove(deliveryId);
-            liveDeliveries.remove(deliveryId);
-            org.apache.eventmesh.runtime.metrics.UniTrace.end(ackSpan);
+        Delivery delivery = currentRecord(deliveryId);
+        if (delivery == null) {
             return false;
         }
+        synchronized (delivery) {
+            return currentRecord(deliveryId) == delivery && acknowledge(deliveryId, delivery);
+        }
+    }
+
+    private boolean acknowledge(String deliveryId, Delivery d) {
+        io.opentelemetry.api.trace.Span ackSpan = org.apache.eventmesh.runtime.metrics.UniTrace.startAck(deliveryId);
         // #5360: a fenced owner must not write offsets or ACK the broker — the partition has a
         // newer owner in Meta. Drop the delivery (remove from the live/state stores) and let the
         // broker's POP invisibleTime redeliver to the new owner; at-least-once is preserved and
@@ -537,8 +539,13 @@ public class ReliableDispatcher {
         if (d == null) {
             return false;
         }
-        d.scheduleRetryAt(clock.getAsLong() + backoffWithJitter(d.getAttempt()));
-        stateStore.put(toRecord(d));
+        synchronized (d) {
+            if (currentRecord(deliveryId) != d || deadLetterWrites.contains(deliveryId)) {
+                return false;
+            }
+            d.scheduleRetryAt(clock.getAsLong() + backoffWithJitter(d.getAttempt()));
+            stateStore.put(toRecord(d));
+        }
         log.debug("nack delivery={} attempt={} reason={}", deliveryId, d.getAttempt(),
             reason == null ? "nack" : reason.toString());
         return true;
@@ -566,58 +573,22 @@ public class ReliableDispatcher {
             if (stateStore.get(rec.deliveryId) == null) {
                 continue;
             }
-            acted++;
             if (rec.attempt >= maxAttempts) {
-                metrics.incDlq();
-                io.opentelemetry.api.trace.Span dlqSpan =
-                    org.apache.eventmesh.runtime.metrics.UniTrace.startDlq(rec.topic, "retry budget exhausted");
-                // Issue #5292: retire only on durable DLQ confirmation; on failure the delivery
-                // goes back to the state store and the dead-letter transition is retried with backoff.
-                Delivery liveSnapshot = rec.toDelivery();
-                java.util.concurrent.CompletableFuture<Boolean> dlqPersisted =
-                    dlqSink.deadLetter(rec.topic, liveSnapshot.getEvent(), "retry budget exhausted", rec.attempt);
-                dlqPersisted.whenComplete((ok, err) -> {
-                    org.apache.eventmesh.runtime.metrics.UniTrace.end(dlqSpan);
-                    if (Boolean.TRUE.equals(ok)) {
-                        // Sub-PR C: record the durable ledger entry (idempotent --
-                        // putIfAbsent CAS, so a peer that already recorded wins). We
-                        // do NOT block retirement on the ledger result: the downstream
-                        // DLQ topic write has already succeeded, so the message body is
-                        // safe; the ledger is the cluster-visible record for restart.
-                        if (deadLetterStore != null) {
-                            boolean ledgerOk = deadLetterStore.recordDeadLetter(
-                                rec.deliveryId, rec.topic + "_DLQ", -1L);
-                            if (!ledgerOk) {
-                                log.warn(
-                                    "DLQ ledger write failed for delivery {}; sink-side DLQ is confirmed"
-                                        + " but the cluster-wide record is not. Delivery will still be retired; a subsequent"
-                                        + " recover() will see no ledger record and retire via the offset advance (Sub-PR B).",
-                                    rec.deliveryId);
-                            }
-                        }
-                        // DLQ confirmed: remove from the state store so a subsequent recover()
-                        // does not retire a delivery that is already dead-lettered.
-                        stateStore.remove(rec.deliveryId);
-                        liveDeliveries.remove(rec.deliveryId);
-                        // #5449: let the push layer drop the ACK callback it kept for this
-                        // delivery, so a late ACK cannot resolve a dead delivery and the callback
-                        // map does not grow with every dead-lettered event.
-                        java.util.function.Consumer<String> retired = retiredDeliveryListener;
-                        if (retired != null) {
-                            try {
-                                retired.accept(rec.deliveryId);
-                            } catch (RuntimeException e) {
-                                log.warn("retired-delivery listener failed for {}: {}", rec.deliveryId, e.toString());
-                            }
-                        }
-                    } else {
-                        rec.nextAttemptAtMs = clock.getAsLong() + backoffMs(Math.max(1, rec.attempt));
-                        stateStore.put(rec);
-                        log.warn("DLQ persist failed for delivery {} ({}); retained for dead-letter retry",
-                            rec.deliveryId, err == null ? "sink returned false" : err.toString());
+                Delivery delivery = currentRecord(rec.deliveryId);
+                if (delivery == null) {
+                    continue;
+                }
+                synchronized (delivery) {
+                    Record current = stateStore.get(rec.deliveryId);
+                    if (current == null || current.nextAttemptAtMs > now || currentRecord(rec.deliveryId) != delivery
+                            || !deadLetterWrites.add(rec.deliveryId)) {
+                        continue;
                     }
-                });
+                }
+                acted++;
+                submitDeadLetter(rec, delivery);
             } else {
+                acted++;
                 // Bump attempt, open a fresh ACK window, and redeliver immediately through the
                 // live channel (the durable store drops the channel — issue #5291).
                 metrics.incRedelivery();
@@ -632,13 +603,74 @@ public class ReliableDispatcher {
                     org.apache.eventmesh.runtime.metrics.UniTrace.end(retrySpan);
                     continue;
                 }
-                live.reschedule(now + ackTimeoutMs);
-                stateStore.put(toRecord(live));
+                synchronized (live) {
+                    if (currentRecord(rec.deliveryId) != live || live.getNextAttemptAtMs() > now
+                            || deadLetterWrites.contains(rec.deliveryId)) {
+                        org.apache.eventmesh.runtime.metrics.UniTrace.end(retrySpan);
+                        continue;
+                    }
+                    live.reschedule(now + ackTimeoutMs);
+                    stateStore.put(toRecord(live));
+                }
                 doDeliver(live);
                 org.apache.eventmesh.runtime.metrics.UniTrace.end(retrySpan);
             }
         }
         return acted;
+    }
+
+    private void submitDeadLetter(Record record, Delivery delivery) {
+        metrics.incDlq();
+        var span = org.apache.eventmesh.runtime.metrics.UniTrace.startDlq(record.topic, "retry budget exhausted");
+        java.util.concurrent.CompletableFuture<Boolean> result;
+        try {
+            result = java.util.Objects.requireNonNull(dlqSink.deadLetter(record.topic, delivery.getEvent(),
+                "retry budget exhausted", record.attempt));
+        } catch (RuntimeException failure) {
+            result = java.util.concurrent.CompletableFuture.failedFuture(failure);
+        }
+        result.whenComplete((ok, error) -> {
+            try {
+                synchronized (delivery) {
+                    if (currentRecord(record.deliveryId) != delivery) {
+                        return;
+                    }
+                    if (Boolean.TRUE.equals(ok)) {
+                        retireDeadLetter(record);
+                    } else {
+                        delivery.scheduleRetryAt(clock.getAsLong() + backoffMs(delivery.getAttempt()));
+                        stateStore.put(toRecord(delivery));
+                        log.warn("DLQ persist failed for delivery {}: {}", record.deliveryId,
+                            error == null ? "sink returned false" : error.toString());
+                    }
+                }
+            } finally {
+                deadLetterWrites.remove(record.deliveryId);
+                org.apache.eventmesh.runtime.metrics.UniTrace.end(span);
+            }
+        });
+    }
+
+    private void retireDeadLetter(Record record) {
+        if (deadLetterStore != null) {
+            try {
+                if (!deadLetterStore.recordDeadLetter(record.deliveryId, record.topic + "_DLQ", -1L)) {
+                    log.warn("DLQ ledger rejected confirmed delivery {}", record.deliveryId);
+                }
+            } catch (RuntimeException failure) {
+                log.warn("DLQ ledger failed for confirmed delivery {}", record.deliveryId, failure);
+            }
+        }
+        stateStore.remove(record.deliveryId);
+        liveDeliveries.remove(record.deliveryId);
+        var listener = retiredDeliveryListener;
+        if (listener != null) {
+            try {
+                listener.accept(record.deliveryId);
+            } catch (RuntimeException failure) {
+                log.warn("Retirement listener failed for {}", record.deliveryId, failure);
+            }
+        }
     }
 
     /**
