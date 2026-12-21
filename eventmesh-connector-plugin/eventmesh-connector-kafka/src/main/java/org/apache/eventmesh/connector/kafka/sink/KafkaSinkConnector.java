@@ -22,9 +22,13 @@ import org.apache.eventmesh.connector.SinkConnector;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 import io.cloudevents.CloudEvent;
 
@@ -40,6 +44,7 @@ public class KafkaSinkConnector implements SinkConnector {
 
     private org.apache.kafka.clients.producer.Producer<String, byte[]> producer;
     private String targetTopic;
+    private final List<Future<RecordMetadata>> pending = new ArrayList<>();
 
     public void init(Properties props) {
         String bootstrapServers = props.getProperty("bootstrapServers", "localhost:9092");
@@ -55,17 +60,31 @@ public class KafkaSinkConnector implements SinkConnector {
 
     @Override
     public void put(List<CloudEvent> events) {
+        List<Future<RecordMetadata>> batch = new ArrayList<>(events.size());
         for (CloudEvent event : events) {
             String topic = event.getSubject() != null ? event.getSubject() : targetTopic;
             byte[] data = event.getData() != null ? event.getData().toBytes() : new byte[0];
             String key = event.getId();
-            producer.send(new ProducerRecord<>(topic, key, data));
+            batch.add(producer.send(new ProducerRecord<>(topic, key, data)));
         }
+        pending.addAll(batch);
     }
 
     @Override
     public void commit(List<CloudEvent> written) {
-        producer.flush();
+        try {
+            producer.flush();
+            for (Future<RecordMetadata> result : pending) {
+                result.get();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted waiting for Kafka delivery", interrupted);
+        } catch (ExecutionException failed) {
+            throw new IllegalStateException("Kafka delivery failed", failed.getCause());
+        } finally {
+            pending.clear();
+        }
     }
 
     void stop() {
