@@ -81,6 +81,22 @@ class ConnectorSchedulerTest {
     }
 
     @Test
+    void schedulerOverridesStoredGenerationOnUpdateAndRecreation() throws Exception {
+        FakeWorker worker = newWorker("worker");
+        scheduler.heartbeat(worker.id, "localhost:" + worker.port);
+        ConnectorDef definition = def("source");
+        definition.setGeneration(91L);
+        scheduler.createConnector(definition);
+        definition.setTopic("updated");
+        scheduler.createConnector(definition);
+        scheduler.deleteConnector(definition.getId());
+        scheduler.createConnector(definition);
+
+        assertEquals(List.of(1L, 2L, 3L), worker.starts.stream().map(ConnectorDef::getGeneration).toList());
+        assertEquals("updated", worker.starts.get(1).getTopic());
+    }
+
+    @Test
     void deletePushesStopToOwner() throws Exception {
         FakeWorker w1 = newWorker("w1");
         scheduler.registerWorker("w1", "localhost:" + w1.port);
@@ -147,7 +163,8 @@ class ConnectorSchedulerTest {
 
     static final class FakeWorker {
 
-        private static final ObjectMapper MAPPER = new ObjectMapper();
+        private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
         final String id;
         int port;

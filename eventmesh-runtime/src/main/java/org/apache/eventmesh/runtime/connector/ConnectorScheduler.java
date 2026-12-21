@@ -383,13 +383,14 @@ public class ConnectorScheduler {
     }
 
     /** #5382: merge the fencing generation into the def JSON envelope for /control/start. */
-    private static String injectGeneration(String defJson, long generation) {
-        int brace = defJson.indexOf('{');
-        if (brace < 0) {
-            return defJson;
+    private String injectGeneration(String defJson, long generation) {
+        try {
+            var definition = mapper.readValue(defJson, com.fasterxml.jackson.databind.node.ObjectNode.class);
+            definition.put("generation", generation);
+            return mapper.writeValueAsString(definition);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            throw new IllegalArgumentException("Invalid connector definition", invalid);
         }
-        return defJson.substring(0, brace + 1) + "\"generation\":" + generation + ","
-            + defJson.substring(brace + 1);
     }
 
     private String writeJson(ConnectorDef def) {
