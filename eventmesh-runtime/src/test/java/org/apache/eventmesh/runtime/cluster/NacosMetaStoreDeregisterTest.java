@@ -119,6 +119,30 @@ public class NacosMetaStoreDeregisterTest {
     // test doubles
     // ---------------------------------------------------------------------------------------------
 
+    @Test
+    void checkpointBackendSeesRejectedWritesAndUnavailableReads() throws Exception {
+        var store = new NacosMetaStore("test-server:8848") {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("getConfig")) {
+                            throw new com.alibaba.nacos.api.exception.NacosException(500, "unavailable");
+                        }
+                        return false;
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+        var backend = new org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend(store);
+        org.junit.jupiter.api.Assertions.assertFalse(backend.put("file#source", "43"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> backend.get("file#source"));
+    }
+
     /** A NacosMetaStore wired to in-process fakes + the recorder to assert against. */
     private static final class Fixture {
 

@@ -178,9 +178,14 @@ public class NacosMetaStore implements MetaStore {
             return;
         }
         try {
-            config.publishConfig(dataId(key), GROUP, value, "text");
+            if (!config.publishConfig(dataId(key), GROUP, value, "text") && isConnectorOffset(key)) {
+                throw new IllegalStateException("Nacos rejected checkpoint " + key);
+            }
             knownKeys.add(key);
         } catch (NacosException e) {
+            if (isConnectorOffset(key)) {
+                throw new IllegalStateException("Nacos checkpoint write failed", e);
+            }
             log.warn("nacos put failed for {}: {}", key, e.toString());
         }
     }
@@ -212,6 +217,9 @@ public class NacosMetaStore implements MetaStore {
             }
             return v;
         } catch (NacosException e) {
+            if (isConnectorOffset(key)) {
+                throw new IllegalStateException("Nacos checkpoint read failed", e);
+            }
             log.warn("nacos get failed for {}: {}", key, e.toString());
             return null;
         }
@@ -369,6 +377,10 @@ public class NacosMetaStore implements MetaStore {
     }
 
     // ---- NamingService routing for /em/instances/* ----
+
+    private static boolean isConnectorOffset(String key) {
+        return key != null && key.startsWith(org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend.PREFIX);
+    }
 
     private static boolean isInstanceKey(String key) {
         return key != null && key.startsWith(INSTANCE_PREFIX);

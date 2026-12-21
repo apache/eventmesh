@@ -354,7 +354,13 @@ public class UniAdminServer {
                 return;
             }
             Map<String, Object> out = new LinkedHashMap<>();
-            String offset = admin.getIngress().getConnectorOffset(connectorId);
+            String offset;
+            try {
+                offset = admin.getIngress().getConnectorOffset(connectorId);
+            } catch (RuntimeException unavailable) {
+                writeJson(exchange, 503, err("checkpoint store unavailable"));
+                return;
+            }
             out.put("connectorId", connectorId);
             out.put("offset", offset != null ? offset : "");
             writeJson(exchange, 200, out);
