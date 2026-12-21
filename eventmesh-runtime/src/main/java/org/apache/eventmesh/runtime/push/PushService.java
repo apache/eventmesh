@@ -317,7 +317,9 @@ public class PushService {
         }
         // If this throws (e.g. the ownership guard rejecting the ACK), the callback is still
         // registered, so the client's retry can resolve the delivery instead of getting a 404.
-        cb.ack();
+        if (!cb.tryAck()) {
+            return false;
+        }
         // Only a successful ACK consumes the callback.
         callbacksByDeliveryId.remove(deliveryId, cb);
         return true;

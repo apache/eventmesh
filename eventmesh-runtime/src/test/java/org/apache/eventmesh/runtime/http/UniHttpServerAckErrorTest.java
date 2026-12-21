@@ -148,6 +148,46 @@ class UniHttpServerAckErrorTest {
         assertEquals(404, conn.getResponseCode());
     }
 
+    @Test
+    void failedCheckpointKeepsTheSameDeliveryRetryable() throws Exception {
+        var failOnce = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var offsets = new InMemoryOffsetStore() {
+            @Override
+            public boolean writeOffset(String topic, String clientId, int partition, long offset) {
+                return !failOnce.getAndSet(false) && super.writeOffset(topic, clientId, partition, offset);
+            }
+        };
+        var ingress = new org.apache.eventmesh.runtime.ingress.UniIngressService(new InMemoryStorage(), offsets);
+        server = new UniHttpServer(ingress, new UniAdminService(ingress));
+        port = server.start(0);
+        subscribe("c1", "orders");
+        publish("orders", "o-1");
+        ingress.pullAndDispatch("orders", 1, 0);
+        String deliveryId = pollOne("c1");
+        assertEquals(503, acknowledge(deliveryId));
+        assertEquals(1, ingress.dispatcher().pendingCount());
+        assertEquals(-1L, offsets.readOffset("orders", "c1", -1));
+        assertEquals(200, acknowledge(deliveryId));
+        assertEquals(0, ingress.dispatcher().pendingCount());
+        assertTrue(offsets.readOffset("orders", "c1", -1) > 0);
+        assertEquals(404, acknowledge(deliveryId));
+    }
+
+    private int acknowledge(String deliveryId) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL("http://localhost:" + port + "/events/ack").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json");
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(("{\"deliveryId\":\"" + deliveryId + "\",\"clientId\":\"c1\"}").getBytes(StandardCharsets.UTF_8));
+        }
+        try {
+            return conn.getResponseCode();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private void subscribe(String clientId, String topic) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL("http://localhost:" + port + "/events/subscribe")
             .openConnection();
