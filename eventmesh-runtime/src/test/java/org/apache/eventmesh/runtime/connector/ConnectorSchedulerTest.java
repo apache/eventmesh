@@ -145,6 +145,39 @@ class ConnectorSchedulerTest {
     }
 
     @Test
+    void heartbeatRetriesFailedStartUntilConfirmed() throws Exception {
+        FakeWorker worker = newWorker("worker");
+        String address = "localhost:" + worker.port;
+        scheduler.heartbeat(worker.id, address);
+        worker.responseCode = 503;
+        scheduler.createConnector(def("source"));
+        assertTrue(scheduler.assignments().isEmpty());
+        worker.responseCode = 200;
+        scheduler.heartbeat(worker.id, address);
+        scheduler.heartbeat(worker.id, address);
+        assertEquals(2, worker.starts.size());
+        assertEquals(worker.starts.get(0).getGeneration(), worker.starts.get(1).getGeneration());
+        assertEquals(worker.id, scheduler.assignments().get("source"));
+    }
+
+    @Test
+    void retriesFailedStopAndDetectsReplacementAddress() throws Exception {
+        FakeWorker first = newWorker("worker");
+        scheduler.heartbeat(first.id, "localhost:" + first.port);
+        scheduler.createConnector(def("source"));
+        FakeWorker replacement = newWorker(first.id);
+        String address = "localhost:" + replacement.port;
+        scheduler.heartbeat(first.id, address);
+        assertEquals(1, replacement.starts.size());
+        replacement.responseCode = 503;
+        scheduler.deleteConnector("source");
+        replacement.responseCode = 200;
+        scheduler.heartbeat(first.id, address);
+        assertEquals(List.of("source", "source"), replacement.stops);
+        assertTrue(scheduler.assignments().isEmpty());
+    }
+
+    @Test
     void heartbeatRegistersWorkerAndReconcilesImmediately() throws Exception {
         FakeWorker w1 = newWorker("w1");
         scheduler.createConnector(def("c1"));
@@ -169,6 +202,7 @@ class ConnectorSchedulerTest {
         final String id;
         int port;
         private HttpServer server;
+        volatile int responseCode = 200;
         final List<ConnectorDef> starts = Collections.synchronizedList(new ArrayList<>());
         final List<String> stops = Collections.synchronizedList(new ArrayList<>());
 
@@ -217,7 +251,7 @@ class ConnectorSchedulerTest {
         private void writeOk(HttpExchange exchange) throws IOException {
             byte[] out = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, out.length);
+            exchange.sendResponseHeaders(responseCode, out.length);
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(out);
             }
