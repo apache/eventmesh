@@ -17,6 +17,12 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
@@ -29,6 +35,8 @@ import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.naming.NamingService;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.client.config.NacosConfigService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -76,6 +84,9 @@ public class NacosMetaStore implements MetaStore {
     private static final int SUB_INSTANCE_PORT = 0;
     private static final long GET_TIMEOUT_MS = 3000L;
 
+    private final String[] servers;
+    private final HttpClient searchClient = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(GET_TIMEOUT_MS)).build();
+    private final ObjectMapper mapper = new ObjectMapper();
     private final ConfigService config;
     private final NamingService naming;
     private final java.util.Set<String> knownKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -103,6 +114,7 @@ public class NacosMetaStore implements MetaStore {
     public NacosMetaStore(String serverAddr) throws NacosException {
         Properties props = new Properties();
         props.setProperty(PropertyKeyConst.SERVER_ADDR, serverAddr);
+        this.servers = serverAddr.split(",");
         this.config = createConfigService(props);
         this.naming = createNamingService(props);
     }
@@ -207,6 +219,9 @@ public class NacosMetaStore implements MetaStore {
 
     @Override
     public Map<String, String> getWithPrefix(String prefix) {
+        if ("/em/connectors/".equals(prefix) || "/em/connector-workers/".equals(prefix)) {
+            return listConnectorConfigs(prefix);
+        }
         if (INSTANCE_PREFIX.equals(prefix)) {
             // Real cluster-wide instance list via NamingService (the whole point of G6).
             Map<String, String> instances = namingList();
@@ -231,6 +246,56 @@ public class NacosMetaStore implements MetaStore {
             }
         }
         return out;
+    }
+
+    private Map<String, String> listConnectorConfigs(String prefix) {
+        IOException failure = null;
+        for (String address : servers) {
+            try {
+                return searchConfigs(address.trim(), prefix);
+            } catch (IOException unavailable) {
+                failure = unavailable;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Nacos connector query interrupted", interrupted);
+            }
+        }
+        throw new IllegalStateException("Unable to enumerate Nacos keys under " + prefix, failure);
+    }
+
+    private Map<String, String> searchConfigs(String address, String prefix) throws IOException, InterruptedException {
+        String root = address.contains("://") ? address : "http://" + address;
+        if (URI.create(root).getPort() < 0) {
+            root += ":8848";
+        }
+        String idPrefix = dataId(prefix);
+        String query = root + "/nacos/v1/cs/configs?search=blur&group=" + GROUP
+            + "&dataId=" + idPrefix + "*&pageSize=100&pageNo=";
+        Map<String, String> result = new HashMap<>();
+        int pages = 1;
+        for (int number = 1; number <= pages; number++) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(query + number))
+                .timeout(Duration.ofMillis(GET_TIMEOUT_MS)).build();
+            HttpResponse<byte[]> response = searchClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() != 200) {
+                throw new IOException("Nacos search returned HTTP " + response.statusCode());
+            }
+            JsonNode page = mapper.readTree(response.body());
+            if (page == null || !page.path("pageItems").isArray() || !page.path("pagesAvailable").canConvertToInt()) {
+                throw new IOException("Incomplete Nacos config page");
+            }
+            pages = page.get("pagesAvailable").asInt();
+            for (JsonNode item : page.get("pageItems")) {
+                String id = item.path("dataId").asText();
+                if (id.startsWith(idPrefix) && GROUP.equals(item.path("group").asText())) {
+                    if (!item.path("content").isTextual()) {
+                        throw new IOException("Missing Nacos content for " + id);
+                    }
+                    result.put(prefix + id.substring(idPrefix.length()), item.get("content").textValue());
+                }
+            }
+        }
+        return result;
     }
 
     @Override

@@ -229,4 +229,52 @@ public class NacosMetaStoreDeregisterTest {
             new Class<?>[] {ConfigService.class},
             handler);
     }
+
+    @Test
+    void coldSchedulerFindsExistingDefinitionsAndWorkersAcrossPages() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var deleted = new java.util.concurrent.atomic.AtomicBoolean();
+        server.createContext("/nacos/v1/cs/configs", exchange -> {
+            String query = exchange.getRequestURI().getQuery();
+            boolean workers = query.contains("dataId=.em.connector-workers.*");
+            String id = query.contains("pageNo=2") ? "two" : "one";
+            var page = mapper.createObjectNode();
+            page.put("pagesAvailable", workers || deleted.get() ? 1 : 2);
+            var items = page.putArray("pageItems");
+            if (!deleted.get()) {
+                items.addObject().put("group", NacosMetaStore.GROUP)
+                    .put("dataId", workers ? ".em.connector-workers.worker.1" : ".em.connectors." + id)
+                    .put("content", workers ? "1000|localhost:8888" : mapper.writeValueAsString(Map.of("id", id)));
+            }
+            byte[] body = mapper.writeValueAsBytes(page);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            var store = new NacosMetaStore("127.0.0.1:" + server.getAddress().getPort()) {
+                @Override
+                protected ConfigService createConfigService(Properties props) {
+                    return fakeConfigService();
+                }
+
+                @Override
+                protected NamingService createNamingService(Properties props) {
+                    return null;
+                }
+            };
+            var scheduler = new org.apache.eventmesh.runtime.connector.ConnectorScheduler(store, 15000, 5000, () -> 1001L);
+            assertEquals(List.of("one", "two"), scheduler.listConnectors().stream().map(def -> def.getId()).sorted().toList());
+            assertEquals("worker.1", scheduler.liveWorkers().getFirst().id);
+            deleted.set(true);
+            assertTrue(scheduler.listConnectors().isEmpty());
+            assertTrue(scheduler.liveWorkers().isEmpty());
+            server.removeContext("/nacos/v1/cs/configs");
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, scheduler::listConnectors);
+        } finally {
+            server.stop(0);
+        }
+    }
 }
