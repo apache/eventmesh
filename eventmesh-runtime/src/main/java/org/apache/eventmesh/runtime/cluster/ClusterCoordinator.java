@@ -104,6 +104,29 @@ public class ClusterCoordinator {
         return delivered;
     }
 
+    public void dispatchPop(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event,
+        java.util.function.BiConsumer<String, Runnable> deliverLocal, Runnable brokerAck) {
+        List<ClusterSub> targets = subscriptions.targetsFor(topic, event);
+        if (targets.isEmpty()) {
+            return;
+        }
+        List<ClusterSub> selected = selectByMode(targets, event);
+        AtomicInteger remaining = new AtomicInteger(selected.size());
+        for (ClusterSub target : selected) {
+            var acknowledged = new java.util.concurrent.atomic.AtomicBoolean();
+            Runnable complete = () -> {
+                if (acknowledged.compareAndSet(false, true) && remaining.decrementAndGet() == 0) {
+                    brokerAck.run();
+                }
+            };
+            if (selfInstanceId.equals(target.getInstanceId())) {
+                deliverLocal.accept(target.getClientId(), complete);
+            } else {
+                forwarder.forwardWithAck(target.getInstanceId(), target.getClientId(), topic, event, complete);
+            }
+        }
+    }
+
     private List<ClusterSub> selectByMode(List<ClusterSub> targets, org.apache.eventmesh.common.wire.EventMeshFrame event) {
         DistributionMode mode = targets.get(0).getMode();
         switch (mode) {
