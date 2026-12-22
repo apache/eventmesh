@@ -17,7 +17,13 @@
 
 package org.apache.eventmesh.runtime.offset;
 
+import org.apache.eventmesh.api.storage.PhysicalCursor;
+import org.apache.eventmesh.api.storage.SubscriberAckOffset;
+
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * EventMesh's self-managed distribution offset store.
@@ -31,6 +37,8 @@ import java.util.Map;
  * (Phase 2.5) layers a remote copy in Meta on top of this local store.</p>
  */
 public interface OffsetStore {
+
+    String MQ_CURSOR_CLIENT = "__mqcursor__";
 
     /**
      * @return the saved offset, or {@code -1} if no offset has ever been written for this key
@@ -50,6 +58,42 @@ public interface OffsetStore {
      *         {@code false} if the durable write failed — the caller must NOT retire the delivery
      */
     boolean writeOffset(String topic, String clientId, int partition, long offset);
+
+    default Optional<SubscriberAckOffset> readSubscriberAckOffset(String topic, String clientId, int partition) {
+        if (MQ_CURSOR_CLIENT.equals(clientId)) {
+            return Optional.empty();
+        }
+        long offset = readOffset(topic, clientId, partition);
+        return offset < 0 ? Optional.empty() : Optional.of(new SubscriberAckOffset(offset));
+    }
+
+    default boolean writeSubscriberAckOffset(String topic, String clientId, int partition,
+        SubscriberAckOffset offset) {
+        return !MQ_CURSOR_CLIENT.equals(clientId) && writeOffset(topic, clientId, partition, offset.value());
+    }
+
+    default Collection<PhysicalCursor> readPhysicalCursors(String topic) {
+        String prefix = MQ_CURSOR_CLIENT + "#";
+        Map<Integer, PhysicalCursor> cursors = new HashMap<>();
+        readAllOffsets(topic).forEach((key, offset) -> {
+            if (key.startsWith(prefix) && offset != null && offset >= 0) {
+                try {
+                    int partition = Integer.parseInt(key.substring(prefix.length()));
+                    if (partition >= 0) {
+                        cursors.merge(partition, new PhysicalCursor(partition, offset),
+                            (left, right) -> left.offset() <= right.offset() ? left : right);
+                    }
+                } catch (NumberFormatException malformed) {
+                    return;
+                }
+            }
+        });
+        return cursors.values();
+    }
+
+    default boolean writePhysicalCursor(String topic, PhysicalCursor cursor) {
+        return writeOffset(topic, MQ_CURSOR_CLIENT, cursor.partition(), cursor.offset());
+    }
 
     /**
      * All offsets for a topic, keyed by {@code clientId#partition}. Used by the admin view

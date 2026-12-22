@@ -17,7 +17,12 @@
 
 package org.apache.eventmesh.runtime.delivery;
 
+import org.apache.eventmesh.api.storage.DeliveryId;
+import org.apache.eventmesh.api.storage.DispatchCursor;
+import org.apache.eventmesh.api.storage.PhysicalCursor;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+
+import java.util.Optional;
 
 /**
  * A single in-flight (delivered but not yet ACKed) delivery tracked by {@link ReliableDispatcher}.
@@ -31,10 +36,11 @@ import org.apache.eventmesh.common.wire.EventMeshFrame;
  */
 public final class Delivery {
 
-    private final String deliveryId;
+    private final DeliveryId deliveryId;
     private final String topic;
     private final int partition;
-    private final long offset;
+    private final Optional<DispatchCursor> dispatchCursor;
+    private final Optional<PhysicalCursor> physicalCursor;
     private final EventMeshFrame event;
     private final String clientId;
     private final PushChannel channel;
@@ -51,10 +57,11 @@ public final class Delivery {
 
     public Delivery(String deliveryId, String topic, int partition, long offset, EventMeshFrame event,
         String clientId, PushChannel channel, int attempt, long nextAttemptAtMs, Runnable mqAckCallback) {
-        this.deliveryId = deliveryId;
+        this.deliveryId = new DeliveryId(deliveryId);
         this.topic = topic;
         this.partition = partition;
-        this.offset = offset;
+        this.dispatchCursor = offset < 0 ? Optional.empty() : Optional.of(new DispatchCursor(offset));
+        this.physicalCursor = event == null ? Optional.empty() : PhysicalCursor.fromAttributes(event.attributes());
         this.event = event;
         this.clientId = clientId;
         this.channel = channel;
@@ -64,7 +71,19 @@ public final class Delivery {
     }
 
     public String getDeliveryId() {
+        return deliveryId.value();
+    }
+
+    public DeliveryId deliveryId() {
         return deliveryId;
+    }
+
+    public Optional<DispatchCursor> dispatchCursor() {
+        return dispatchCursor;
+    }
+
+    public Optional<PhysicalCursor> physicalCursor() {
+        return physicalCursor;
     }
 
     /**
@@ -75,13 +94,11 @@ public final class Delivery {
      * {@code UniRuntime.alignPullOffsetsToAck} can rewind the plugin's pull cursor on restart.
      */
     public long mqOffset() {
-        String v = event.attributes().get("emmqoffset");
-        return v == null ? -1L : Long.parseLong(v);
+        return physicalCursor.map(PhysicalCursor::offset).orElse(-1L);
     }
 
     public int mqPartition() {
-        String v = event.attributes().get("emmqpartition");
-        return v == null ? -1 : Integer.parseInt(v);
+        return physicalCursor.map(PhysicalCursor::partition).orElse(-1);
     }
 
     public String getTopic() {
@@ -93,7 +110,7 @@ public final class Delivery {
     }
 
     public long getOffset() {
-        return offset;
+        return dispatchCursor.map(DispatchCursor::value).orElse(-1L);
     }
 
     public EventMeshFrame getEvent() {

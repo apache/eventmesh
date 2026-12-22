@@ -69,6 +69,25 @@ The one thing recovery never does is *pretend the absent client ACKed*:
 that would convert an unacknowledged delivery into acknowledged progress and
 skip the event (the bug class fixed by issue #5379).
 
+### Storage plugin compatibility
+
+The storage SPI keeps the existing frame attributes, offset keys and primitive
+methods. The new default methods delegate to those methods, so plugins compiled
+against the previous SPI can run with the updated API without recompilation.
+
+| Value | Scope | Used for |
+| --- | --- | --- |
+| `PhysicalCursor` | Broker partition and offset | Restart alignment, only from a complete, non-negative `emmqpartition` / `emmqoffset` pair |
+| `DispatchCursor` | Logical dispatch sequence | Tracking an in-flight record and explicit dispatch commits |
+| `SubscriberAckOffset` | Subscriber and partition | Monotonic subscriber progress; never a broker seek position |
+| `DeliveryId` | One Runtime delivery | Matching a subscriber ACK to pending state |
+| `BrokerAckToken` | Opaque broker receipt | Deferred POP acknowledgement via `acknowledgeBroker` |
+
+Missing or malformed physical metadata never falls back to a logical offset.
+The subscriber ID `__mqcursor__` is reserved for physical recovery positions.
+If a required offset write fails, the delivery remains pending and the
+broker callback does not run.
+
 ## Push transports: one contract, three wires
 
 Long-polling (`GET /events/poll`), SSE (`GET /events/stream`) and WebSocket

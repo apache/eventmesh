@@ -19,6 +19,8 @@ package org.apache.eventmesh.runtime.ingress;
 
 import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
+import org.apache.eventmesh.api.storage.BrokerAckToken;
+import org.apache.eventmesh.api.storage.DispatchCursor;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.delivery.DeadLetterSink;
@@ -352,7 +354,8 @@ public class UniIngressService {
         // #5481: the state stores key on topic/clientId — reject characters that the legacy
         // encodings could not represent safely (the V2 encodings are lossless, but admission
         // keeps the id space sane and catches accidental separators early).
-        if (!validateIdSegment(topic, "topic") || !validateIdSegment(clientId, "clientId")) {
+        if (!validateIdSegment(topic, "topic") || !validateIdSegment(clientId, "clientId")
+                || OffsetStore.MQ_CURSOR_CLIENT.equals(clientId)) {
             throw new IllegalArgumentException("invalid topic or clientId: "
                 + describeRejected(topic) + " / " + describeRejected(clientId));
         }
@@ -490,32 +493,24 @@ public class UniIngressService {
                 continue;
             }
             io.opentelemetry.api.trace.Span dispatchSpan = UniTrace.startDispatch(topic, f);
+            BrokerAckToken popKey = BrokerAckToken.fromAttributes(f.attributes()).orElse(null);
             if (cluster != null) {
                 // Multi-instance: route via the cluster coordinator (local vs cross-instance forward).
-                String popKey = f.attributes().get("empopck");
                 if (popKey == null) {
                     cluster.dispatch(topic, f);
                 } else {
                     cluster.dispatchPop(topic, f, (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
-                        () -> storage.ackPulledMessage(topic, popKey));
+                        () -> storage.acknowledgeBroker(topic, popKey));
                 }
             } else {
-                // develop's OffsetExtensions (CE-extension-carried MQ offset) is superseded by the
-                // Frame architecture: the POP check key rides in frame attributes (empopck) and the
-                // deferred broker ACK fires on client ACK — same at-least-once goal, Frame-native.
-                long offset = nextOffset(topic);
-                // P2 fix (PR #5316 by zhang-arvin, fixes #5295): if the frame carries a POP check
-                // key (RocketMQ 5.x deferred ACK), build a callback that ACKs the broker on
-                // client ACK (restoring at-least-once).
-                // callback that ACKs the broker on client ACK (restoring at-least-once).
-                String popCk = f.attributes().get("empopck");
+                DispatchCursor offset = new DispatchCursor(nextOffset(topic));
                 List<Subscription> targets = subscriptionManager.targetsFor(topic, f);
-                if (popCk != null && !targets.isEmpty()) {
+                if (popKey != null && !targets.isEmpty()) {
                     java.util.concurrent.atomic.AtomicInteger pending =
                         new java.util.concurrent.atomic.AtomicInteger(targets.size());
                     Runnable mqAck = () -> {
                         if (pending.decrementAndGet() == 0) {
-                            storage.ackPulledMessage(topic, popCk);
+                            storage.acknowledgeBroker(topic, popKey);
                         }
                     };
                     for (Subscription target : targets) {
@@ -575,7 +570,7 @@ public class UniIngressService {
             log.warn("deliverLocal rejected: no local client {} on topic {}", clientId, topic);
             return false;
         }
-        long offset = nextOffset(topic);
+        DispatchCursor offset = new DispatchCursor(nextOffset(topic));
         dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId), onAck);
         return true;
     }

@@ -100,6 +100,10 @@ public interface MeshStoragePlugin extends LifeCycle {
      */
     void commitOffset(String topic, int partition, long offset);
 
+    default void commitOffset(String topic, int partition, DispatchCursor cursor) {
+        commitOffset(topic, partition, cursor.value());
+    }
+
     /**
      * Trigger the MQ-layer ACK for a message that was pulled but not yet broker-acked (P2 fix:
      * RocketMQ 5.x POP mode — ACK broker only after the client ACKs, restoring at-least-once).
@@ -110,6 +114,10 @@ public interface MeshStoragePlugin extends LifeCycle {
      */
     default boolean ackPulledMessage(String topic, String ackKey) {
         return false;
+    }
+
+    default boolean acknowledgeBroker(String topic, BrokerAckToken ackToken) {
+        return ackToken != null && ackPulledMessage(topic, ackToken.value());
     }
 
     /**
@@ -157,5 +165,9 @@ public interface MeshStoragePlugin extends LifeCycle {
      */
     default boolean alignPullOffset(String topic, int partition, long ackOffset) {
         return false;
+    }
+
+    default boolean alignPullOffset(String topic, PhysicalCursor cursor) {
+        return cursor != null && alignPullOffset(topic, cursor.partition(), cursor.offset());
     }
 }
