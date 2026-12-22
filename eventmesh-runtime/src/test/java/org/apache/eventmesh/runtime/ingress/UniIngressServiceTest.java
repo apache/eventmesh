@@ -62,6 +62,25 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 class UniIngressServiceTest {
 
     @Test
+    void emptyPollAndConnectionPumpRenewOnlyTheirClients() {
+        AtomicLong clock = new AtomicLong();
+        var subscriptions = new SubscriptionManager(90_000L, clock::get);
+        var push = new PushService();
+        var ingress = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore(), subscriptions,
+            push, 10_000L, 3, clock::get);
+        for (String client : List.of("idle", "http", "stream")) {
+            ingress.subscribe("orders", client, DistributionMode.BROADCAST, null);
+        }
+        clock.set(85_000L);
+        assertTrue(ingress.poll("http", 1, 0).isEmpty());
+        assertTrue(push.poll("stream", 1, 0).isEmpty());
+        clock.set(95_000L);
+        assertEquals(2, subscriptions.activeSubscriptions("orders").size());
+        clock.set(180_000L);
+        assertTrue(subscriptions.activeSubscriptions("orders").isEmpty());
+    }
+
+    @Test
     void publishPullPollAckEndToEnd() throws Exception {
         InMemoryStorage storage = new InMemoryStorage();
         OffsetStore offsets = new InMemoryOffsetStore();

@@ -167,15 +167,14 @@ class SubscriptionManagerTest {
     void clientHeartbeatRefreshesAllSubscriptions() {
         AtomicLong clock = new AtomicLong(1_000L);
         SubscriptionManager manager = new SubscriptionManager(10_000L, clock::get);
-        String first = manager.subscribe("orders", "client", DistributionMode.BROADCAST, null, e -> { });
-        String second = manager.subscribe("returns", "client", DistributionMode.BROADCAST, null, e -> { });
+        final String first = manager.subscribe("orders", "client", DistributionMode.BROADCAST, null, ignored -> { });
+        final String second = manager.subscribe("returns", "client", DistributionMode.BROADCAST, null, ignored -> { });
 
         clock.set(9_000L);
         assertEquals(2, manager.heartbeatClient("client"));
         clock.set(18_999L);
-        assertTrue(manager.heartbeat(first));
-        assertTrue(manager.heartbeat(second));
-        clock.set(19_001L);
+        assertEquals(9_000L, manager.getSubscription(first).getLastHeartbeatMs());
+        assertEquals(9_000L, manager.getSubscription(second).getLastHeartbeatMs());
         assertEquals(2, manager.activeSubscriptions("orders").size()
             + manager.activeSubscriptions("returns").size());
     }

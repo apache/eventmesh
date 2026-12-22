@@ -122,6 +122,7 @@ public class UniIngressService {
         this.offsetStore = offsetStore;
         this.subscriptionManager = subscriptionManager;
         this.pushService = pushService;
+        pushService.onPoll(subscriptionManager::heartbeatClient);
         this.metrics = new UniMetrics();
         this.dispatcher = new ReliableDispatcher(ackTimeoutMs, maxAttempts, clock, offsetStore, deadLetterSink(),
             metrics, ReliableDispatcher.DEFAULT_JITTER_RATIO);
@@ -841,9 +842,6 @@ public class UniIngressService {
      * Subscriber long-polls its buffered deliveries.
      */
     public List<BufferedEvent> poll(String clientId, int maxEvents, long timeoutMs) {
-        // A successful long-poll is the subscriber heartbeat. Keep the subscription lease and
-        // PushService's poll liveness state in sync so active HTTP clients are not pruned at 90s.
-        subscriptionManager.heartbeatClient(clientId);
         return pushService.poll(clientId, maxEvents, timeoutMs);
     }
 
