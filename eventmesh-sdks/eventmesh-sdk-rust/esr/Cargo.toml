@@ -1,0 +1,221 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+[package]
+name = "eventmesh"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.89.0"
+authors = ["Apache EventMesh <dev@eventmesh.apache.org>"]
+license = "Apache-2.0"
+description = "Apache EventMesh Rust SDK"
+homepage = "https://eventmesh.apache.org"
+repository = "https://github.com/apache/eventmesh"
+keywords = ["eventmesh", "messaging", "cloud-events", "grpc"]
+categories = ["api-bindings", "network-programming"]
+
+[lib]
+name = "eventmesh"
+path = "src/lib.rs"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+# 所有传输协议默认都不开启，保持基础 crate 足够轻量；
+# 如果业务只需要共享的消息模型，就不必编译任何具体协议的实现。
+default = []
+# 传输协议相关 features。
+grpc = [
+    "dep:tonic",
+    "dep:prost",
+    "dep:prost-types",
+    "dep:tonic-prost",
+    "dep:tonic-prost-build",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:rand",
+    "dep:uuid",
+    "dep:http",
+]
+# HTTP 聚合 feature，同时开启客户端和内置回调服务，用起来更省事。
+http = ["http-client", "http-server"]
+# HTTP 发布端、外部 Webhook 注册，以及不绑定任何 Web 框架的回调编解码工具。
+http-client = [
+    "dep:reqwest",
+    "dep:percent-encoding",
+    "dep:serde_urlencoded",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:rand",
+    "dep:http",
+]
+# 可选的托管 axum 回调服务；只需要发消息的客户端可以不开，避免引入 axum 依赖栈。
+http-server = ["http-client", "dep:axum", "dep:bytes"]
+# TCP 传输层（包含 Producer、Consumer 和原生 TCP 二进制协议）。
+# `src/transport/tcp/{codec,connection}.rs` 中的帧编解码依赖 `tokio-util/codec`；
+# 这里必须显式声明，否则在只开 `tcp`、不开 `grpc` 时会编译失败
+# （开 `grpc` 时 tonic 会顺带把 `codec` 带进来，容易掩盖漏配）。
+tcp = [
+    "dep:tokio",
+    "dep:tokio-util",
+    "tokio-util/codec",
+    "dep:futures-util",
+    "dep:tracing",
+    "dep:uuid",
+    "dep:bytes",
+]
+# 消息模型相关 features。
+cloud_events = ["dep:cloudevents", "dep:chrono", "dep:fluent-uri"]
+# 便利聚合项，一次性开启全部传输协议和 CloudEvents 支持。
+full = ["grpc", "http", "tcp", "cloud_events"]
+# 端到端集成测试（tests/e2e/*）。默认关闭，保证普通 `cargo test` 不依赖外部 Runtime。
+# 运行方式：`cargo test --features e2e`。会自动开启全部传输协议和 `cloud_events`，
+# 方便用单个 flag 跑完 gRPC + HTTP + TCP + CloudEvents 全套用例。
+e2e = ["grpc", "http", "tcp", "cloud_events"]
+# 跨 SDK 互操作端到端测试：用 Maven 构建 interop/java-peer 并在宿主机 JVM 上启动。
+# 对端默认固定使用 eventmesh-sdk-java:1.12.0-release。
+interop_e2e = ["e2e"]
+
+[dependencies]
+tokio = { version = "1.54.2", optional = true, features = [
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7.20", optional = true }
+futures-util = { version = "0.3.34", optional = true, default-features = false, features = ["std", "sink", "async-await"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+bytes = { version = "1.12.2", optional = true }
+rand = { version = "0.10.5", optional = true }
+uuid = { version = "1.29.3", optional = true, features = ["v4"] }
+tracing = { version = "0.1.45", optional = true }
+http = { version = "1.6.0", optional = true }
+# gRPC 传输层依赖。
+tonic = { version = "0.14.10", optional = true, default-features = false, features = ["channel", "codegen"] }
+tonic-prost = { version = "0.14.10", optional = true }
+prost = { version = "0.14.6", optional = true }
+prost-types = { version = "0.14.6", optional = true }
+# CloudEvents 互操作依赖。
+cloudevents = { package = "cloudevents-sdk", version = "0.9.0", optional = true }
+fluent-uri = { version = "0.4.1", default-features = false, optional = true }
+chrono = { version = "0.4.46", optional = true, default-features = false, features = ["std", "clock"] }
+# HTTP 传输层依赖。
+# 沿用 reqwest 0.12 时期的 native TLS 后端。
+reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
+    "native-tls-no-alpn",
+    "charset",
+    "http2",
+    "system-proxy",
+    "form",
+] }
+percent-encoding = { version = "2.3.2", optional = true }
+serde_urlencoded = { version = "0.7.1", optional = true }
+axum = { version = "0.8.9", optional = true }
+
+[build-dependencies]
+tonic-prost-build = { version = "0.14.10", optional = true }
+
+[dev-dependencies]
+# 用于针对本地模拟 gRPC 对端测试 HTTP/2 响应分帧和流控行为。
+h2 = "0.4.21"
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3.24", features = ["fmt"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query"] }
+dtor = "1.0.7"
+
+[[example]]
+name = "grpc_producer"
+path = "examples/grpc/producer.rs"
+required-features = ["grpc"]
+
+[[example]]
+name = "grpc_consumer"
+path = "examples/grpc/consumer.rs"
+required-features = ["grpc"]
+
+[[example]]
+name = "grpc_webhook_consumer"
+path = "examples/grpc/webhook_consumer.rs"
+required-features = ["grpc"]
+
+[[example]]
+name = "grpc_producer_cloud_events"
+path = "examples/grpc/producer_cloud_events.rs"
+required-features = ["grpc", "cloud_events"]
+
+[[example]]
+name = "grpc_batch"
+path = "examples/grpc/batch.rs"
+required-features = ["grpc"]
+
+[[example]]
+name = "grpc_request_reply"
+path = "examples/grpc/request_reply.rs"
+required-features = ["grpc"]
+
+[[example]]
+name = "http_producer"
+path = "examples/http/producer.rs"
+required-features = ["http-client"]
+
+[[example]]
+name = "http_producer_cloud_events"
+path = "examples/http/producer_cloud_events.rs"
+required-features = ["http-client", "cloud_events"]
+
+[[example]]
+name = "http_consumer_server"
+path = "examples/http/consumer_server.rs"
+required-features = ["http-server"]
+
+[[example]]
+name = "http_consumer_custom"
+path = "examples/http/consumer_custom.rs"
+required-features = ["http-server"]
+
+[[example]]
+name = "tcp_producer"
+path = "examples/tcp/producer.rs"
+required-features = ["tcp"]
+
+[[example]]
+name = "tcp_consumer"
+path = "examples/tcp/consumer.rs"
+required-features = ["tcp"]
+
+[[example]]
+name = "tcp_producer_cloud_events"
+path = "examples/tcp/producer_cloud_events.rs"
+required-features = ["tcp", "cloud_events"]
+
+[[example]]
+name = "tcp_broadcast"
+path = "examples/tcp/broadcast.rs"
+required-features = ["tcp"]
+
+[[example]]
+name = "tcp_request_reply"
+path = "examples/tcp/request_reply.rs"
+required-features = ["tcp"]

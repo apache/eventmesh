@@ -1,0 +1,842 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::config::{Credentials, Endpoint, GrpcConfig, Identity};
+
+const PRODUCER_GROUP: &str = "pg";
+const CONSUMER_GROUP: &str = "cg";
+
+fn cfg() -> GrpcConfig {
+    GrpcConfig::new(Endpoint::new("127.0.0.1", 10_205).unwrap())
+        .with_identity(Identity::default().with_env("env").with_idc("idc"))
+}
+
+#[test]
+fn native_publishes_get_distinct_envelope_ids() {
+    let message = EventMeshMessage::new("orders", "created").unwrap();
+    let config = cfg();
+    let encode = || from_event_mesh_message(message.clone(), &config, PRODUCER_GROUP).unwrap();
+    let first = encode().id;
+    assert!(uuid::Uuid::parse_str(&first).is_ok());
+    assert_ne!(first, encode().id);
+}
+
+#[test]
+fn native_publish_reuses_payload_allocation() {
+    for content_type in ["text/plain", "application/octet-stream"] {
+        let message = EventMeshMessage::new("orders", "x".repeat(4096))
+            .unwrap()
+            .with_data_content_type(content_type);
+        let payload = message.content().as_ptr();
+        let wire = from_event_mesh_message(message, &cfg(), PRODUCER_GROUP).unwrap();
+        match wire.data.unwrap() {
+            PbData::TextData(text) => assert_eq!(payload, text.as_ptr()),
+            PbData::BinaryData(bytes) => assert_eq!(payload, bytes.as_ptr()),
+            _ => panic!("unexpected data variant"),
+        }
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloud_event_publish_reuses_binary_payload_allocation() {
+    use cloudevents::{EventBuilder, EventBuilderV10};
+
+    let bytes = vec![0xff; 4096];
+    let payload = bytes.as_ptr();
+    let event = EventBuilderV10::new()
+        .id("id")
+        .ty("binary")
+        .source("/orders")
+        .subject("orders")
+        .data("application/octet-stream", bytes)
+        .build()
+        .unwrap();
+    let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
+    let Some(PbData::BinaryData(bytes)) = wire.data else {
+        panic!("expected binary data");
+    };
+    assert_eq!(payload, bytes.as_ptr());
+}
+
+#[test]
+fn native_text_preserves_the_rust_1_9_grpc_wire_contract() {
+    // Rust SDK 1.9.0（commit da665d1d3）对两个 ID、TTL 和 subject 都使用
+    // 字符串属性，且其消费者在分发消息前要求两个 ID 必须同时存在。
+    let fields = [
+        ("protocoltype", "eventmeshmessage"),
+        ("protocoldesc", "grpc-cloud-event"),
+        ("subject", "orders"),
+        ("seqnum", "order-42"),
+        ("uniqueid", "dedup-42"),
+        ("ttl", "7000"),
+        ("datacontenttype", "text/plain"),
+        ("region", "east"),
+    ];
+    let legacy = PbCloudEvent {
+        id: "envelope-42".into(),
+        source: "/".into(),
+        spec_version: "1.0".into(),
+        r#type: "org.apache.eventmesh".into(),
+        attributes: fields
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), attr_str(v)))
+            .collect(),
+        data: Some(PbData::TextData("订单 42".into())),
+    };
+    let message = decode_stream_frame(legacy.clone(), false)
+        .unwrap()
+        .unwrap()
+        .into_event_mesh()
+        .unwrap();
+    assert_eq!(message.topic(), "orders");
+    assert_eq!(message.content(), "订单 42");
+    assert_eq!(message.biz_seq_no(), Some("order-42"));
+    assert_eq!(message.unique_id(), Some("dedup-42"));
+    assert_eq!(message.ttl_millis(), Some(7000));
+    assert_eq!(message.get_prop("region"), Some("east"));
+    let wire = from_event_mesh_message(message, &cfg(), PRODUCER_GROUP).unwrap();
+    for (key, value) in fields {
+        assert_eq!(
+            wire.attributes[key].attr,
+            Some(PbAttr::CeString(value.into()))
+        );
+    }
+    assert_eq!(wire.data, legacy.data);
+}
+
+#[test]
+fn stream_control_frames_require_an_explicit_status() {
+    let subscription =
+        build_subscription_event(&cfg(), CONSUMER_GROUP, None, &[Subscription::new("orders")])
+            .unwrap();
+    assert!(matches!(
+        decode_stream_frame(subscription, false),
+        Err(Error::Protocol {
+            transport: "grpc",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn stream_rejections_are_not_deliveries_even_when_reply_ids_are_echoed() {
+    let mut reply = from_event_mesh_message(
+        EventMeshMessage::new("orders", "").unwrap(),
+        &cfg(),
+        PRODUCER_GROUP,
+    )
+    .unwrap();
+    mark_as_reply(&mut reply);
+    let subscription =
+        build_subscription_event(&cfg(), CONSUMER_GROUP, None, &[Subscription::new("orders")])
+            .unwrap();
+    for mut frame in [reply, subscription] {
+        frame.attributes.insert("statuscode".into(), attr_str("7"));
+        frame
+            .attributes
+            .insert("responsemessage".into(), attr_str("invalid body"));
+        assert!(matches!(
+            decode_stream_frame(frame.clone(), false),
+            Err(Error::Server { code: 7, message }) if message == "invalid body"
+        ));
+        frame.attributes.insert("statuscode".into(), attr_int(0));
+        assert!(decode_stream_frame(frame.clone(), false).unwrap().is_none());
+        frame
+            .attributes
+            .insert("statuscode".into(), attr_str("bad"));
+        assert!(matches!(
+            decode_stream_frame(frame, false),
+            Err(Error::Protocol { .. })
+        ));
+    }
+}
+
+#[test]
+fn unary_status_requires_a_marked_delivery_to_be_a_business_extension() {
+    let mut event = from_event_mesh_message(
+        EventMeshMessage::new("orders", "reply").unwrap(),
+        &cfg(),
+        PRODUCER_GROUP,
+    )
+    .unwrap();
+    event.attributes.insert("statuscode".into(), attr_str("22"));
+    // Runtime 报错时可能会把整个请求（包括其中的 ID）原样回显回来。
+    assert!(matches!(
+        decode_request_reply(event.clone()),
+        Err(Error::Server { code: 22, .. })
+    ));
+    mark_as_reply(&mut event);
+    let reply = decode_request_reply(event.clone())
+        .unwrap()
+        .into_event_mesh()
+        .unwrap();
+    assert_eq!(
+        reply.delivery_context().unwrap().attribute("statuscode"),
+        Some("22")
+    );
+    event.attributes.remove("seqnum");
+    event.attributes.remove("uniqueid");
+    assert!(matches!(
+        decode_request_reply(event),
+        Err(Error::Server { code: 22, .. })
+    ));
+}
+
+#[test]
+fn stream_delivery_accepts_either_id_and_a_status_extension() {
+    let mut delivery = from_event_mesh_message(
+        EventMeshMessage::new("orders", "created").unwrap(),
+        &cfg(),
+        PRODUCER_GROUP,
+    )
+    .unwrap();
+    delivery.attributes.insert("statuscode".into(), attr_int(3));
+    for key in ["uniqueid", "seqnum"] {
+        let mut frame = delivery.clone();
+        frame.attributes.remove(key);
+        let message = decode_stream_frame(frame, false).unwrap().unwrap();
+        assert_eq!(message.into_event_mesh().unwrap().content(), "created");
+    }
+}
+
+#[test]
+fn native_payload_requires_valid_utf8_even_in_binary_and_any_fields() {
+    let mut event = from_event_mesh_message(
+        EventMeshMessage::new("orders", "created").unwrap(),
+        &cfg(),
+        PRODUCER_GROUP,
+    )
+    .unwrap();
+    event.data = Some(PbData::BinaryData("订单".as_bytes().to_vec()));
+    let message = decode_message(event.clone(), false)
+        .unwrap()
+        .into_event_mesh()
+        .unwrap();
+    assert_eq!(message.content(), "订单");
+    for data in [
+        PbData::BinaryData(vec![0xff]),
+        PbData::ProtoData(PbAny {
+            type_url: "urn:test".into(),
+            value: vec![0xff],
+        }),
+    ] {
+        event.data = Some(data);
+        assert!(matches!(
+            decode_message(event.clone(), false),
+            Err(Error::InvalidMessage(_))
+        ));
+    }
+}
+
+#[test]
+fn binary_cloud_event_never_decodes_as_native_text() {
+    let mut event = base_event(HashMap::new(), Some(PbData::BinaryData(vec![0, 128, 255])));
+    for (key, value) in [
+        ("protocoltype", "cloudevents"),
+        ("subject", "orders"),
+        ("datacontenttype", "application/octet-stream"),
+    ] {
+        event.attributes.insert(key.into(), attr_str(value));
+    }
+    #[cfg(feature = "cloud_events")]
+    assert!(matches!(
+        decode_message(event, false),
+        Ok(Message::CloudEvent(event))
+            if event.data() == Some(&cloudevents::Data::Binary(vec![0, 128, 255]))
+    ));
+    #[cfg(not(feature = "cloud_events"))]
+    assert!(matches!(
+        decode_message(event, false),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn new_config_fields_and_role_groups_reach_wire_attributes() {
+    let config = cfg()
+        .with_identity(
+            Identity::default()
+                .with_env("prod")
+                .with_idc("east")
+                .with_system("checkout")
+                .with_process_id("42")
+                .with_ip("192.0.2.10"),
+        )
+        .with_credentials(
+            Credentials::new()
+                .with_basic("alice", "secret")
+                .with_token("token"),
+        );
+    let publish = from_event_mesh_message(
+        EventMeshMessage::new("orders", "created").unwrap(),
+        &config,
+        PRODUCER_GROUP,
+    )
+    .unwrap();
+    let subscriptions = [Subscription::new("orders")];
+    let subscribe =
+        build_subscription_event(&config, CONSUMER_GROUP, None, &subscriptions).unwrap();
+
+    for (key, expected) in [
+        (ProtocolKey::ENV, "prod"),
+        (ProtocolKey::IDC, "east"),
+        (ProtocolKey::SYS, "checkout"),
+        (ProtocolKey::PID, "42"),
+        (ProtocolKey::IP, "192.0.2.10"),
+        (ProtocolKey::USERNAME, "alice"),
+        (ProtocolKey::PASSWD, "secret"),
+    ] {
+        assert_eq!(
+            publish.attributes.get(key).map(attr_as_str).as_deref(),
+            Some(expected)
+        );
+    }
+    assert!(!publish.attributes.contains_key("token"));
+    assert!(!subscribe.attributes.contains_key("token"));
+    assert_eq!(
+        publish
+            .attributes
+            .get(ProtocolKey::PRODUCERGROUP)
+            .map(attr_as_str)
+            .as_deref(),
+        Some(PRODUCER_GROUP)
+    );
+    assert_eq!(
+        subscribe
+            .attributes
+            .get(ProtocolKey::CONSUMERGROUP)
+            .map(attr_as_str)
+            .as_deref(),
+        Some(CONSUMER_GROUP)
+    );
+}
+
+#[test]
+fn timestamp_extensions_preserve_nanoseconds_across_the_epoch() {
+    for (seconds, expected) in [
+        (1, "1970-01-01T00:00:01.000000001Z"),
+        (-1, "1969-12-31T23:59:59.000000001Z"),
+    ] {
+        let mut wire = from_event_mesh_message(
+            EventMeshMessage::new("orders", "order").unwrap(),
+            &cfg(),
+            PRODUCER_GROUP,
+        )
+        .unwrap();
+        wire.attributes.insert(
+            "expires".into(),
+            PbCloudEventAttributeValue {
+                attr: Some(PbAttr::CeTimestamp(prost_types::Timestamp {
+                    seconds,
+                    nanos: 1,
+                })),
+            },
+        );
+
+        #[cfg(feature = "cloud_events")]
+        {
+            let event = to_cloudevent(wire.clone(), false).unwrap();
+            assert_eq!(event.extension("expires").unwrap().to_string(), expected);
+        }
+        let message = to_event_mesh_message(wire).unwrap();
+        assert_eq!(message.get_prop("expires"), Some(expected));
+    }
+}
+
+#[test]
+fn round_trips_message_to_cloud_event() {
+    let cfg = cfg();
+    let msg = EventMeshMessage::new("test-topic", "hello")
+        .unwrap()
+        .with_biz_seq_no("seq-1")
+        .with_unique_id("uid-1")
+        .with_property("custom", "val")
+        .unwrap();
+    let ce = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
+    assert_eq!(get_subject(&ce), "test-topic");
+    assert_eq!(get_seq_num(&ce), "seq-1");
+    assert_eq!(ce.data, Some(PbData::TextData("hello".into())));
+    assert_eq!(ce.attributes.get("custom").map(attr_as_str).unwrap(), "val");
+
+    let back = to_event_mesh_message(ce).unwrap();
+    assert_eq!(back.topic(), "test-topic");
+    assert_eq!(back.content(), "hello");
+}
+
+#[test]
+fn decodes_java_compatible_whitespace_content_and_unbounded_ttl() {
+    let cfg = cfg();
+    let msg = EventMeshMessage::new("test-topic", " \t").unwrap();
+    let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
+    // Java 对端发来的某些 TTL 值虽会在 Rust 侧新建出站请求时被拒绝，
+    // 但接收解码时仍必须原样保留。
+    wire.attributes
+        .insert(ProtocolKey::TTL.into(), attr_str("2147483648"));
+    let decoded = to_event_mesh_message(wire).unwrap();
+    assert_eq!(decoded.content(), " \t");
+    assert_eq!(decoded.get_prop(ProtocolKey::TTL), None);
+    assert_eq!(decoded.ttl_millis(), Some(2_147_483_648));
+
+    let msg = EventMeshMessage::new("test-topic", "payload")
+        .unwrap()
+        .with_ttl_millis(4000);
+    let mut wire = from_event_mesh_message(msg, &cfg, PRODUCER_GROUP).unwrap();
+    wire.attributes
+        .insert(ProtocolKey::TTL.into(), attr_str("java-specific"));
+    assert!(to_event_mesh_message(wire).is_err());
+}
+
+#[test]
+fn builds_subscription_event_with_url() {
+    let cfg = cfg();
+    let items = vec![Subscription::new("t")];
+    let ce = build_subscription_event(&cfg, CONSUMER_GROUP, Some("http://x/y"), &items).unwrap();
+    assert_eq!(
+        ce.attributes.get("url").map(attr_as_str).unwrap(),
+        "http://x/y"
+    );
+    assert_eq!(
+        ce.attributes.get("consumergroup").map(attr_as_str).unwrap(),
+        "cg"
+    );
+    // Topic 列表以 JSON 形式放在 text_data 中传递。
+    assert!(get_text_data(ce.data).unwrap().contains("\"topic\":\"t\""));
+}
+
+#[test]
+fn parses_response_code() {
+    let mut ce = PbCloudEvent::default();
+    ce.attributes
+        .insert(ProtocolKey::GRPC_RESPONSE_CODE.into(), attr_str("0"));
+    ce.attributes
+        .insert(ProtocolKey::GRPC_RESPONSE_MESSAGE.into(), attr_str("ok"));
+    let resp = to_response(&ce);
+    assert!(resp.is_success());
+    assert_eq!(resp.message.as_deref(), Some("ok"));
+}
+
+#[test]
+fn response_time_decodes_java_timestamps_as_epoch_millis() {
+    let mut wire = PbCloudEvent::default();
+    for (seconds, nanos, expected) in [
+        (1_735_689_600, 987_654_321, Some(1_735_689_600_987)),
+        (-1, 999_999_999, Some(-1)),
+        (0, -1, None),
+        (0, 1_000_000_000, None),
+        (i64::MAX, 0, None),
+        (i64::MAX / 1_000, 999_000_000, None),
+    ] {
+        wire.attributes.insert(
+            ProtocolKey::GRPC_RESPONSE_TIME.into(),
+            PbCloudEventAttributeValue {
+                attr: Some(PbAttr::CeTimestamp(prost_types::Timestamp {
+                    seconds,
+                    nanos,
+                })),
+            },
+        );
+        assert_eq!(to_response(&wire).time, expected);
+    }
+    wire.attributes.insert("time".into(), attr_str("1234"));
+    assert_eq!(to_response(&wire).time, Some(1234));
+}
+
+#[test]
+fn encoders_reject_invalid_java_extension_names_without_renaming() {
+    let message = EventMeshMessage::new("orders", "payload")
+        .unwrap()
+        .with_property("order-id", "42")
+        .unwrap();
+    assert!(matches!(
+        from_event_mesh_message(message, &cfg(), PRODUCER_GROUP),
+        Err(Error::InvalidMessage(reason)) if reason.contains("order-id")
+    ));
+    #[cfg(feature = "cloud_events")]
+    {
+        use cloudevents::{EventBuilder, EventBuilderV10};
+        let event = EventBuilderV10::new()
+            .id("id")
+            .source("/")
+            .ty("orders")
+            .subject("orders")
+            .data("text/plain", "payload")
+            .extension("orderId", "42")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            from_cloudevent(event, &cfg(), PRODUCER_GROUP),
+            Err(Error::InvalidMessage(reason)) if reason.contains("orderId")
+        ));
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn malformed_json_remains_an_error_outside_java_reply_compatibility() {
+    let mut wire = base_event(HashMap::new(), Some(PbData::TextData("pong".into())));
+    wire.attributes.insert("uniqueid".into(), attr_str("id"));
+    wire.attributes
+        .insert("datacontenttype".into(), attr_str("application/json"));
+    assert!(matches!(
+        to_cloudevent(wire.clone(), false),
+        Err(Error::Codec(_))
+    ));
+    mark_as_reply(&mut wire);
+    wire.attributes
+        .insert("datacontenttype".into(), attr_str("application/order+json"));
+    assert!(matches!(
+        to_cloudevent(wire.clone(), false),
+        Err(Error::Codec(_))
+    ));
+    wire.attributes.remove("datacontenttype");
+    assert!(matches!(to_cloudevent(wire, false), Err(Error::Codec(_))));
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloudevent_v03_roundtrip_uses_schemaurl_and_preserves_version() {
+    use cloudevents::{event::SpecVersion, AttributesReader, EventBuilder, EventBuilderV03};
+
+    let original = EventBuilderV03::new()
+        .id("ce-03")
+        .source("urn:orders")
+        .ty("order.created")
+        .subject("orders")
+        .data_with_schema("text/plain", "https://example.com/schema", "order")
+        .extension("priority", 1_i64)
+        .build()
+        .unwrap();
+    let wire = from_cloudevent(original.clone(), &cfg(), PRODUCER_GROUP).unwrap();
+    assert_eq!(wire.spec_version, "0.3");
+    assert_eq!(
+        attr_as_str(&wire.attributes[ProtocolKey::PROTOCOL_VERSION]),
+        "0.3"
+    );
+    assert_eq!(
+        attr_as_str(&wire.attributes["schemaurl"]),
+        "https://example.com/schema"
+    );
+    assert!(!wire.attributes.contains_key(ProtocolKey::DATA_SCHEMA));
+    let received = to_cloudevent(wire, false).unwrap();
+    assert_eq!(received.specversion(), SpecVersion::V03);
+    assert_eq!(received.dataschema(), original.dataschema());
+    assert_eq!(received.extension("schemaurl"), None);
+    assert_eq!(
+        received.extension("priority"),
+        original.extension("priority")
+    );
+    assert_eq!(received.data(), original.data());
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn unknown_cloud_event_versions_are_not_silently_upgraded() {
+    let mut wire = base_event(HashMap::new(), None);
+    wire.spec_version = "2.0".into();
+    assert!(matches!(
+        to_cloudevent(wire, false),
+        Err(Error::Unsupported(message)) if message.contains("2.0")
+    ));
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloudevent_roundtrip_preserves_fields() {
+    use cloudevents::{event::ExtensionValue, AttributesReader, EventBuilder, EventBuilderV10};
+
+    let original = EventBuilderV10::new()
+        .id("my-ce-id")
+        .source("http://example.com/src")
+        .ty("com.example.event")
+        .time("2023-07-13T12:00:00Z")
+        .data_with_schema(
+            "application/json",
+            "http://example.com/schema",
+            r#"{"k":"v"}"#.to_string(),
+        )
+        .extension("boolext", true)
+        .extension("intext", 42i64)
+        .extension("strext", "hello")
+        .build()
+        .unwrap();
+
+    let cfg = cfg();
+    let pb = from_cloudevent(original, &cfg, PRODUCER_GROUP).unwrap();
+
+    // 保留原有的 id，而不是替换为随机 UUID。
+    assert_eq!(pb.id, "my-ce-id");
+
+    // 保留 time，编码为 CeTimestamp。
+    match pb
+        .attributes
+        .get(ProtocolKey::TIME)
+        .and_then(|v| v.attr.as_ref())
+    {
+        Some(PbAttr::CeTimestamp(_)) => {}
+        other => panic!("expected CeTimestamp for time, got {other:?}"),
+    }
+
+    // 保留 dataschema，编码为 CeUri。
+    match pb
+        .attributes
+        .get(ProtocolKey::DATA_SCHEMA)
+        .and_then(|v| v.attr.as_ref())
+    {
+        Some(PbAttr::CeUri(s)) => assert_eq!(s, "http://example.com/schema"),
+        other => panic!("expected CeUri for dataschema, got {other:?}"),
+    }
+
+    // 带类型的扩展属性在协议传输格式中保持原有类型。
+    match pb.attributes.get("boolext").and_then(|v| v.attr.as_ref()) {
+        Some(PbAttr::CeBoolean(true)) => {}
+        other => panic!("expected CeBoolean(true) for boolext, got {other:?}"),
+    }
+    match pb.attributes.get("intext").and_then(|v| v.attr.as_ref()) {
+        Some(PbAttr::CeInteger(42)) => {}
+        other => panic!("expected CeInteger(42) for intext, got {other:?}"),
+    }
+
+    // 反向解码回原生 CloudEvent，验证往返一致。
+    let back = to_cloudevent(pb, false).unwrap();
+    assert_eq!(back.id(), "my-ce-id");
+    assert_eq!(back.ty(), "com.example.event");
+    assert!(back.time().is_some());
+    assert!(back.dataschema().is_some());
+    assert!(matches!(
+        back.extension("boolext"),
+        Some(ExtensionValue::Boolean(true))
+    ));
+    assert!(matches!(
+        back.extension("intext"),
+        Some(ExtensionValue::Integer(42))
+    ));
+    assert!(matches!(
+        back.data(),
+        Some(cloudevents::Data::Json(value)) if value == &serde_json::json!({"k": "v"})
+    ));
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloud_event_payload_uses_the_runtime_content_type_field() {
+    use cloudevents::{Data, EventBuilder, EventBuilderV10};
+
+    let json = br#"{"value":1}"#;
+    for (content_type, data, expected) in [
+        (
+            "application/json",
+            Data::Binary(json.to_vec()),
+            PbData::TextData(String::from_utf8(json.to_vec()).unwrap()),
+        ),
+        (
+            "text/plain",
+            Data::Binary(b"hello".to_vec()),
+            PbData::TextData("hello".into()),
+        ),
+        (
+            "application/octet-stream",
+            Data::String("hello".into()),
+            PbData::BinaryData(b"hello".to_vec()),
+        ),
+        (
+            // Java 的 ProtoSupport 会把这种带参数的 MIME 类型按二进制处理。
+            "application/json; charset=utf-8",
+            Data::Json(serde_json::json!({"value": 1})),
+            PbData::BinaryData(json.to_vec()),
+        ),
+    ] {
+        let event = EventBuilderV10::new()
+            .id("payload")
+            .source("urn:test")
+            .ty("test")
+            .subject("orders")
+            .data(content_type, data)
+            .build()
+            .unwrap();
+        let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
+        assert_eq!(wire.data, Some(expected), "{content_type}");
+        assert_eq!(
+            attr_as_str(&wire.attributes[ProtocolKey::DATA_CONTENT_TYPE]),
+            content_type
+        );
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloud_event_protobuf_payload_preserves_any_envelope_when_forwarded() {
+    use cloudevents::{Data, EventBuilder, EventBuilderV10};
+
+    let any = PbAny {
+        type_url: "type.googleapis.com/example.Payload".into(),
+        value: vec![0xff, 0x00, 0x80, 0x01],
+    };
+    let event = EventBuilderV10::new()
+        .id("protobuf")
+        .source("urn:test")
+        .ty("test")
+        .subject("orders")
+        .data(DataContentType::PROTOBUF, Data::Binary(any.encode_to_vec()))
+        .build()
+        .unwrap();
+    let wire = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap();
+    assert_eq!(wire.data, Some(PbData::ProtoData(any.clone())));
+    let received = to_cloudevent(wire, false).unwrap();
+    let forwarded = from_cloudevent(received, &cfg(), PRODUCER_GROUP).unwrap();
+    assert_eq!(forwarded.data, Some(PbData::ProtoData(any)));
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn cloud_event_payload_rejects_invalid_text_or_protobuf_locally() {
+    use cloudevents::{Data, EventBuilder, EventBuilderV10};
+
+    for (content_type, expected_error) in [
+        ("text/plain", "UTF-8"),
+        ("application/json; charset=utf-8", "valid JSON"),
+        (DataContentType::PROTOBUF, "google.protobuf.Any"),
+    ] {
+        let event = EventBuilderV10::new()
+            .id("invalid-payload")
+            .source("urn:test")
+            .ty("test")
+            .subject("orders")
+            .data(content_type, Data::Binary(vec![0xff]))
+            .build()
+            .unwrap();
+        let error = from_cloudevent(event, &cfg(), PRODUCER_GROUP).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidMessage(message) if message.contains(expected_error))
+        );
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn received_cloud_event_has_one_subject_when_rerouted_as_json() {
+    use cloudevents::{AttributesReader, AttributesWriter, EventBuilder, EventBuilderV10};
+
+    let original = EventBuilderV10::new()
+        .id("forwarded-event")
+        .source("urn:test")
+        .ty("test")
+        .subject("original-topic")
+        .data("application/json", serde_json::json!({"value": 1}))
+        .build()
+        .unwrap();
+    let wire = from_cloudevent(original.clone(), &cfg(), PRODUCER_GROUP).unwrap();
+    let mut received = to_cloudevent(wire, false).unwrap();
+    assert_eq!(received.extension("subject"), None);
+    received.set_subject(Some("forwarded-topic"));
+
+    // HTTP 和 TCP 使用 CloudEvents JSON；过去残留的 subject 扩展属性会
+    // 排在标准属性之后序列化，从而把新的路由覆盖掉。
+    let json = serde_json::to_string(&received).unwrap();
+    assert_eq!(json.matches("\"subject\":").count(), 1);
+    let forwarded: cloudevents::Event = serde_json::from_str(&json).unwrap();
+    assert_eq!(forwarded.subject(), Some("forwarded-topic"));
+    assert_eq!(forwarded.id(), original.id());
+    assert_eq!(forwarded.data(), original.data());
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn rejects_cloudevent_integer_extensions_outside_int32_range() {
+    use cloudevents::{EventBuilder, EventBuilderV10};
+
+    let event = EventBuilderV10::new()
+        .id("id")
+        .source("/")
+        .ty("test")
+        .extension("toolarge", i64::from(i32::MAX) + 1)
+        .build()
+        .unwrap();
+
+    assert!(matches!(
+        from_cloudevent(event, &cfg(), PRODUCER_GROUP),
+        Err(Error::InvalidMessage(message))
+            if message.contains("toolarge") && message.contains("int32")
+    ));
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn to_cloudevent_leaves_missing_data_absent() {
+    let pb = PbCloudEvent {
+        id: "empty-id".into(),
+        source: "/".into(),
+        spec_version: "1.0".into(),
+        r#type: "com.example.empty".into(),
+        ..Default::default()
+    };
+
+    assert!(to_cloudevent(pb, false).unwrap().data().is_none());
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn to_cloudevent_preserves_complete_protobuf_any_as_binary() {
+    let any = PbAny {
+        type_url: "type.googleapis.com/example.Payload".into(),
+        value: vec![0xff, 0x00, 0x80, 0x01],
+    };
+    let expected = any.encode_to_vec();
+    let mut pb = PbCloudEvent {
+        id: "proto-id".into(),
+        source: "/".into(),
+        spec_version: "1.0".into(),
+        r#type: "com.example.proto".into(),
+        data: Some(PbData::ProtoData(any)),
+        ..Default::default()
+    };
+    pb.attributes.insert(
+        ProtocolKey::DATA_CONTENT_TYPE.into(),
+        attr_str(DataContentType::PROTOBUF),
+    );
+
+    match to_cloudevent(pb, false).unwrap().data() {
+        Some(cloudevents::Data::Binary(bytes)) => assert_eq!(bytes, &expected),
+        other => panic!("expected encoded protobuf Any bytes, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "cloud_events")]
+#[test]
+fn to_cloudevent_preserves_binary_data() {
+    use cloudevents::AttributesReader;
+    let mut pb = PbCloudEvent {
+        id: "bin-id".into(),
+        source: "/".into(),
+        spec_version: "1.0".into(),
+        r#type: "com.example.binary".into(),
+        ..Default::default()
+    };
+    pb.attributes.insert(
+        ProtocolKey::DATA_CONTENT_TYPE.into(),
+        attr_str("application/octet-stream"),
+    );
+    pb.data = Some(PbData::BinaryData(vec![0, 1, 2, 3]));
+
+    let ce = to_cloudevent(pb, false).unwrap();
+    assert_eq!(ce.ty(), "com.example.binary");
+    match ce.data() {
+        Some(cloudevents::Data::Binary(b)) => assert_eq!(b, &[0, 1, 2, 3]),
+        other => panic!("expected binary data, got {other:?}"),
+    }
+}

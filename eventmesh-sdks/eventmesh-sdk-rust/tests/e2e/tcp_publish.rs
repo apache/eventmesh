@@ -1,0 +1,182 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! 端到端测试：通过 v2 外观接口验证 TCP 生产者操作。
+
+use eventmesh::{
+    config::{Credentials, Endpoint, ReconnectPolicy, TcpConfig},
+    subscription::{DeliveryMode, Subscription},
+    EventMeshMessage, TcpClient,
+};
+
+use crate::harness::{
+    consumer_group, ensure_topic, let_tcp_subscription_settle, producer_group, serialize_tcp_e2e,
+    tcp_client, tcp_producer, tcp_warm_topic, unique_topic, CollectingListener,
+};
+use crate::require_runtime;
+use crate::runtime::{host, TCP_PORT};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+async fn receive(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<EventMeshMessage>,
+) -> EventMeshMessage {
+    tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .expect("timed out waiting for TCP delivery")
+        .expect("handler channel closed")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_publish_single() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-pub-single");
+    ensure_topic(&topic).await;
+    let (_consumer, mut receiver) = tcp_warm_topic(&topic).await;
+
+    let producer = tcp_producer().await;
+    producer
+        .publish(
+            EventMeshMessage::new(&topic, " \t ")
+                .unwrap()
+                .with_ttl_millis(2_147_483_648)
+                .with_property("msgtype", "persistent")
+                .unwrap(),
+        )
+        .await
+        .expect("TCP publish");
+    let received = receive(&mut receiver).await;
+    assert_eq!(received.content(), " \t ");
+    assert_eq!(received.ttl_millis(), Some(2_147_483_648));
+    assert_eq!(
+        received.delivery_context().unwrap().attribute("msgtype"),
+        Some("persistent")
+    );
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_serialized_publish_acknowledges_concurrent_callers() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-serial");
+    ensure_topic(&topic).await;
+    let (consumer, mut receiver) = tcp_warm_topic(&topic).await;
+    let client = TcpClient::new(
+        TcpConfig::new(Endpoint::new(host(), TCP_PORT).unwrap())
+            .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"))
+            .with_serialized_publish(true),
+    )
+    .unwrap();
+    let producer = Arc::new(client.producer(producer_group()).await.unwrap());
+    let mut pending = tokio::task::JoinSet::new();
+    let expected: BTreeSet<_> = (0..8).map(|i| format!("order-{i}")).collect();
+    for id in &expected {
+        let message = EventMeshMessage::new(&topic, id).unwrap();
+        let producer = producer.clone();
+        pending.spawn(async move { producer.publish(message).await });
+    }
+    while let Some(result) = pending.join_next().await {
+        result.unwrap().unwrap();
+    }
+    let mut delivered = BTreeSet::new();
+    for _ in &expected {
+        delivered.insert(receive(&mut receiver).await.content().to_owned());
+    }
+    assert_eq!(delivered, expected);
+    producer.shutdown();
+    producer.join().await.unwrap();
+    consumer.shutdown();
+    consumer.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_broadcast_300() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-broadcast-acks");
+    ensure_topic(&topic).await;
+    let client = TcpClient::new(
+        TcpConfig::new(Endpoint::new(host(), TCP_PORT).unwrap())
+            .with_credentials(Credentials::new().with_basic("eventmesh", "eventmesh"))
+            .with_reconnect(ReconnectPolicy::default().with_max_retries(0)),
+    )
+    .unwrap();
+    let producer = client
+        .producer(producer_group())
+        .await
+        .expect("open TCP producer without reconnect");
+    let message = EventMeshMessage::new(topic, "broadcast").unwrap();
+    // Runtime 会给每条广播都回一个 ACK。稍微控制一下发送节奏，让驱动任务有时间
+    // 持续消费掉超过其 256 槽位推送队列容量的 ACK。
+    for index in 1..=300 {
+        producer
+            .broadcast(message.clone())
+            .await
+            .unwrap_or_else(|error| panic!("broadcast #{index} failed: {error}"));
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    // 普通 publish 会在同一条连接上等待属于自己的 ACK。
+    producer
+        .publish(message)
+        .await
+        .expect("publish after 300 broadcasts");
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_broadcast() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+    let topic = unique_topic("tcp-broadcast");
+    ensure_topic(&topic).await;
+    let producer = tcp_producer().await;
+    producer
+        .publish(EventMeshMessage::new(&topic, "warm TCP broadcast topic").unwrap())
+        .await
+        .expect("warm TCP broadcast topic");
+
+    let (listener, mut receiver) = CollectingListener::new();
+    let consumer = tcp_client()
+        .consumer(consumer_group(), listener)
+        .await
+        .expect("open TCP broadcast consumer");
+    consumer
+        .subscribe(Subscription::new(&topic).with_delivery_mode(DeliveryMode::Broadcast))
+        .await
+        .expect("subscribe TCP broadcast consumer");
+    let_tcp_subscription_settle().await;
+
+    producer
+        .broadcast(EventMeshMessage::new(&topic, "broadcast from rust TCP e2e").unwrap())
+        .await
+        .expect("TCP broadcast");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(35), receiver.recv())
+            .await
+            .expect("timed out waiting for TCP broadcast delivery")
+            .expect("broadcast handler channel closed")
+            .content(),
+        "broadcast from rust TCP e2e"
+    );
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
+    consumer.shutdown();
+    consumer.join().await.expect("join TCP consumer");
+}

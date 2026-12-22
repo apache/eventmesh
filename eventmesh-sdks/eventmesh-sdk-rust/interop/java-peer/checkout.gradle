@@ -1,0 +1,38 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Optional init script for the Rust E2E tests. Use the Java SDK built by this
+// checkout without installing a snapshot over the published Maven artifact.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def sdk = root.project(':eventmesh-sdks:eventmesh-sdk-java')
+    def peer = root.file('eventmesh-sdks/eventmesh-sdk-rust/interop/java-peer')
+    def output = new File(peer, 'target/checkout')
+    def classpathFile = new File(output, 'classpath.txt')
+    root.tasks.register('rustInteropPeer', JavaCompile) {
+        source new File(peer, 'src/main/java')
+        classpath = root.files(sdk.jar, sdk.configurations.runtimeClasspath)
+        destinationDirectory.set(new File(output, 'classes'))
+        sourceCompatibility = '1.8'
+        targetCompatibility = '1.8'
+        options.encoding = 'UTF-8'
+        outputs.file(classpathFile)
+        doLast {
+            classpathFile.text = root.files(destinationDirectory, classpath).asPath
+        }
+    }
+}
