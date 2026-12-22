@@ -95,7 +95,7 @@ public class HttpForwarder implements Forwarder {
     @Override
     public boolean forwardReliable(String deliveryId, String targetInstance, String clientId, String topic,
         EventMeshFrame event) {
-        return send(targetInstance, clientId, topic, event, false, deliveryId);
+        return deliveryId != null && !deliveryId.isBlank() && send(targetInstance, clientId, topic, event, false, deliveryId);
     }
 
     @Override

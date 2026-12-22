@@ -1190,7 +1190,7 @@ public class UniHttpServer {
                     }
                 }, Thread::startVirtualThread);
             } else if (deliveryId != null) {
-                if (!deliveryId.matches("out-d-[0-9a-f]+-[0-9a-f]+-[0-9]+")) {
+                if (!deliveryId.matches("out-(d-[0-9a-f]+-[0-9a-f]+-[0-9]+|v1-[0-9a-f]{32})")) {
                     writeJson(exchange, 400, error("invalid handoff id"));
                     return;
                 }

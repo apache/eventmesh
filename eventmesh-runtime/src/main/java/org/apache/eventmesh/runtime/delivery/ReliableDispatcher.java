@@ -25,9 +25,11 @@ import org.apache.eventmesh.runtime.state.DeliveryStateStore;
 import org.apache.eventmesh.runtime.state.DeliveryStateStore.Record;
 import org.apache.eventmesh.runtime.state.InMemoryDeliveryStateStore;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
@@ -459,8 +461,23 @@ public class ReliableDispatcher {
         if (forwardResolver == null) {
             throw new IllegalStateException("Cluster forward resolver is not installed");
         }
-        dispatch(DeliveryStateStore.OUTBOUND + nextDeliveryId(), topic, partition, -1, event, clientId,
+        dispatch(handoffId(topic, clientId, event), topic, partition, -1, event, clientId,
             forwardResolver.apply(topic, clientId), null);
+    }
+
+    private String handoffId(String topic, String clientId, EventMeshFrame event) {
+        var attributes = event.attributes();
+        String partition = attributes.get("emmqpartition");
+        String offset = attributes.get("emmqoffset");
+        if (partition == null || offset == null || !partition.matches("[0-9]+") || !offset.matches("[0-9]+")) {
+            return DeliveryStateStore.OUTBOUND + nextDeliveryId();
+        }
+        String source = attributes.getOrDefault("source", "");
+        String eventId = attributes.getOrDefault("id", "");
+        String identity = topic.length() + ":" + topic + clientId.length() + ":" + clientId
+            + partition + ":" + offset + ":" + source.length() + ":" + source + eventId.length() + ":" + eventId;
+        return DeliveryStateStore.OUTBOUND + "v1-" + UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8))
+            .toString().replace("-", "");
     }
 
     public void acceptForward(String handoffId, String topic, long offset, EventMeshFrame event, String clientId, PushChannel channel) {
@@ -482,8 +499,15 @@ public class ReliableDispatcher {
         // Keep the live delivery (channel + MQ ACK callback) for the life of the in-flight
         // delivery; the durable store mirrors only its persistable fields. tick() redelivers
         // through the live channel; ack() fires the live MQ callback.
-        stateStore.put(toRecord(delivery));
-        liveDeliveries.put(deliveryId, delivery);
+        if (liveDeliveries.putIfAbsent(deliveryId, delivery) != null) {
+            return deliveryId;
+        }
+        try {
+            stateStore.put(toRecord(delivery));
+        } catch (RuntimeException failure) {
+            liveDeliveries.remove(deliveryId, delivery);
+            throw failure;
+        }
         doDeliver(delivery);
         return deliveryId;
     }
@@ -503,14 +527,31 @@ public class ReliableDispatcher {
                 return false;
             }
             if (deliveryId.startsWith(DeliveryStateStore.OUTBOUND)) {
-                if (!stateStore.remove(deliveryId)) {
-                    return false;
-                }
-                liveDeliveries.remove(deliveryId);
-                return true;
+                return false;
             }
             return acknowledge(deliveryId, delivery);
         }
+    }
+
+    private boolean completeHandoff(Delivery delivery) {
+        String deliveryId = delivery.getDeliveryId();
+        if (currentRecord(deliveryId) != delivery) {
+            return false;
+        }
+        java.util.function.BiPredicate<String, Integer> guard = ownershipGuard;
+        if (guard != null && delivery.getPartition() >= 0 && !guard.test(delivery.getTopic(), delivery.getPartition())) {
+            stateStore.remove(deliveryId);
+            liveDeliveries.remove(deliveryId, delivery);
+            return false;
+        }
+        long mqOffset = delivery.mqOffset();
+        int mqPartition = delivery.mqPartition();
+        if (mqOffset >= 0 && mqPartition >= 0
+                && !offsetStore.writeOffset(delivery.getTopic(), MQ_CURSOR_CLIENT, mqPartition, mqOffset)) {
+            nack(deliveryId, null);
+            return false;
+        }
+        return stateStore.remove(deliveryId) && liveDeliveries.remove(deliveryId, delivery);
     }
 
     private boolean acknowledge(String deliveryId, Delivery d) {
@@ -733,6 +774,11 @@ public class ReliableDispatcher {
 
                 @Override
                 public boolean tryAck() {
+                    if (d.getDeliveryId().startsWith(DeliveryStateStore.OUTBOUND)) {
+                        synchronized (d) {
+                            return completeHandoff(d);
+                        }
+                    }
                     return ReliableDispatcher.this.ack(d.getDeliveryId());
                 }
 
