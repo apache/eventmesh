@@ -594,7 +594,7 @@ public class ReliableDispatcher {
         // reserved clientId so it never collides with per-subscriber logical offsets.
         long mqOffset = d.mqOffset();
         int mqPartition = d.mqPartition();
-        if (!deliveryId.startsWith(DeliveryStateStore.INBOUND) && mqOffset >= 0 && mqPartition >= 0) {
+        if (mqOffset >= 0 && mqPartition >= 0) {
             offsetStore.writeOffset(d.getTopic(), MQ_CURSOR_CLIENT, mqPartition, mqOffset);
         }
         // P2 fix: ACK the MQ broker AFTER the client ACKs (not on poll). This restores

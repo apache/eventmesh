@@ -335,7 +335,8 @@ class UniIngressServiceTest {
         var meta = new InMemoryMetaStore();
         var subscriptions = new ClusterSubscriptionStore(meta);
         subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
-        var peer = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        var peerOffsets = new InMemoryOffsetStore();
+        var peer = new UniIngressService(new InMemoryStorage(), peerOffsets);
         peer.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
         var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
         int port = server.start(0);
@@ -377,6 +378,8 @@ class UniIngressServiceTest {
             assertEquals(1, entries.size());
             assertEquals("in-" + handoff, entries.getFirst().getDeliveryId());
             assertTrue(peer.ack(entries.getFirst().getDeliveryId()));
+            assertEquals(91L, offsets.readOffset("orders", org.apache.eventmesh.runtime.delivery.ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+            assertEquals(-1L, peerOffsets.readOffset("orders", org.apache.eventmesh.runtime.delivery.ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
             assertTrue(forwarder.forwardReliable(handoff, "peer", "remote", "orders", frame));
             assertTrue(peer.poll("remote", 1, 0).isEmpty());
             peerStore.close();

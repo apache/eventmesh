@@ -587,7 +587,8 @@ public class UniIngressService {
         if (!subscriptionManager.topicsForClient(clientId).contains(topic)) {
             return false;
         }
-        dispatcher.acceptForward(handoffId, topic, nextOffset(topic), event, clientId, channelFor(clientId));
+        EventMeshFrame localFrame = event.withAttribute("emmqpartition", null).withAttribute("emmqoffset", null);
+        dispatcher.acceptForward(handoffId, topic, nextOffset(topic), localFrame, clientId, channelFor(clientId));
         return true;
     }
 
