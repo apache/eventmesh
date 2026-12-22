@@ -1,0 +1,236 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! 端到端测试：服务端断开连接及处理函数失败后的 TCP 订阅恢复，
+//! 覆盖真实场景下未确认消息的重投以及 TTL 过期行为。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eventmesh::message::{EventMeshMessage, Message};
+use tokio::sync::{mpsc, Notify};
+
+use crate::harness::{
+    consumer_group, ensure_topic, let_tcp_subscription_settle, producer_group,
+    reject_tcp_subsystem, serialize_tcp_e2e, tcp_client_with_system, unique_topic,
+    wait_for_tcp_session_count, CollectingListener,
+};
+use crate::require_runtime;
+
+#[derive(Clone, Copy)]
+enum HandlerFailure {
+    Panic,
+    Error,
+}
+
+async fn handler_failure_redelivers_and_recovers(failure: HandlerFailure, hold_for: Duration) {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+
+    let topic = unique_topic("tcp-handler-failure");
+    let other_topic = unique_topic("tcp-handler-replay");
+    ensure_topic(&topic).await;
+    ensure_topic(&other_topic).await;
+    let client = tcp_client_with_system(&unique_topic("tcp-handler-subsystem"));
+    let group = consumer_group();
+    let release = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    let (failed_tx, mut failed_rx) = mpsc::unbounded_channel();
+    let (recovered_tx, mut recovered_rx) = mpsc::unbounded_channel();
+    let consumer = client
+        .consumer(group.clone(), {
+            let release = Arc::clone(&release);
+            move |message: Message| {
+                let release = Arc::clone(&release);
+                let first = Arc::clone(&first);
+                let failed_tx = failed_tx.clone();
+                let recovered_tx = recovered_tx.clone();
+                async move {
+                    let message = message.into_event_mesh()?;
+                    if first.swap(false, Ordering::SeqCst) {
+                        failed_tx.send(message).expect("report first delivery");
+                        release.notified().await;
+                        return match failure {
+                            HandlerFailure::Panic => panic!("intentional TCP E2E handler panic"),
+                            HandlerFailure::Error => Err(eventmesh::Error::handler(
+                                "intentional TCP E2E handler error",
+                            )),
+                        };
+                    }
+                    recovered_tx
+                        .send(message)
+                        .expect("report recovered delivery");
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .expect("open failing TCP consumer");
+    for subscribed_topic in [&topic, &other_topic] {
+        consumer
+            .subscribe(eventmesh::Subscription::new(subscribed_topic))
+            .await
+            .expect("subscribe failing TCP consumer");
+    }
+    let producer = client
+        .producer(producer_group())
+        .await
+        .expect("open handler failure test producer");
+    let_tcp_subscription_settle().await;
+
+    let original = EventMeshMessage::new(&topic, "failed-delivery")
+        .unwrap()
+        .with_unique_id(unique_topic("failed-message"))
+        .with_ttl_millis(60_000);
+    producer
+        .publish(original.clone())
+        .await
+        .expect("publish failed delivery");
+    let failed = tokio::time::timeout(Duration::from_secs(35), failed_rx.recv())
+        .await
+        .expect("first consumer must receive the original delivery")
+        .expect("failed delivery channel closed");
+    assert_eq!(failed.unique_id(), original.unique_id());
+    assert_eq!(failed.ttl_millis(), Some(60_000));
+
+    // 等第一个处理函数已经收到消息后再加入第二个会话，这样既能确定性地触发失败，
+    // 又能保证 Runtime 手头有可用的重试投递目标。
+    let (listener, mut redelivered_rx) = CollectingListener::new();
+    let peer = client
+        .consumer(group, listener)
+        .await
+        .expect("open redelivery target");
+    peer.subscribe(eventmesh::Subscription::new(&topic))
+        .await
+        .expect("subscribe redelivery target");
+    wait_for_tcp_session_count(&topic, 2).await;
+    tokio::time::sleep(hold_for).await;
+    release.notify_one();
+
+    let redelivered = tokio::time::timeout(Duration::from_secs(15), redelivered_rx.recv())
+        .await
+        .expect("Runtime must redeliver the unacknowledged message to the other session")
+        .expect("redelivery channel closed");
+    assert_eq!(redelivered.content(), original.content());
+    assert_eq!(redelivered.unique_id(), original.unique_id());
+    assert_eq!(redelivered.ttl_millis(), Some(60_000));
+
+    // 失败的会话在重投前已被移除。现在会话数回到 2，说明它已经重连并重放了订阅；
+    // 校验第二个 Topic 可以进一步确认所有已生效的订阅都已完整恢复。
+    wait_for_tcp_session_count(&topic, 2).await;
+    wait_for_tcp_session_count(&other_topic, 1).await;
+    peer.shutdown();
+    peer.join().await.expect("join redelivery target");
+    wait_for_tcp_session_count(&topic, 1).await;
+
+    for subscribed_topic in [&topic, &other_topic] {
+        producer
+            .publish(EventMeshMessage::new(subscribed_topic, "after-handler-failure").unwrap())
+            .await
+            .expect("publish after subscription replay");
+    }
+    let mut topics = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let delivered = tokio::time::timeout(Duration::from_secs(35), recovered_rx.recv())
+            .await
+            .expect("recovered consumer must process both subscriptions")
+            .expect("recovered delivery channel closed");
+        assert_eq!(delivered.content(), "after-handler-failure");
+        topics.insert(delivered.topic().to_owned());
+    }
+    assert_eq!(topics, [topic, other_topic].into_iter().collect());
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
+    consumer.shutdown();
+    consumer.join().await.expect("join recovered TCP consumer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_handler_panic_redelivers_and_recovers_subscriptions() {
+    handler_failure_redelivers_and_recovers(HandlerFailure::Panic, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_handler_error_redelivers_and_recovers_subscriptions() {
+    handler_failure_redelivers_and_recovers(HandlerFailure::Error, Duration::ZERO).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Runtime 1.12.0 and master da665d1d3 ignore lowercase ttl for TCP delivery expiry"]
+async fn tcp_explicit_ttl_keeps_delivery_unacked_past_default_timeout() {
+    // 如果 Runtime 只认大写 "TTL" 而不认小写 "ttl"，投递会在 3 秒后过期。
+    // 这里在断开前故意等待超过两个完整的 5 秒清理周期（14 秒），该时长远小于
+    // 原始投递已确认携带的 60 秒 TTL。
+    handler_failure_redelivers_and_recovers(HandlerFailure::Panic, Duration::from_secs(14)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tcp_reconnect_replays_subscription_after_server_disconnect() {
+    let _tcp_e2e_guard = serialize_tcp_e2e().await;
+    require_runtime!();
+
+    let topic = unique_topic("tcp-real-reconnect");
+    let subsystem = unique_topic("tcp-reconnect-subsystem");
+    ensure_topic(&topic).await;
+    let client = tcp_client_with_system(&subsystem);
+    let (listener, mut receiver) = CollectingListener::new();
+    let consumer = client
+        .consumer(consumer_group(), listener)
+        .await
+        .expect("open reconnect test consumer");
+    consumer
+        .subscribe(eventmesh::Subscription::new(&topic))
+        .await
+        .expect("subscribe reconnect test consumer");
+    let producer = client
+        .producer(producer_group())
+        .await
+        .expect("open reconnect test producer");
+    let_tcp_subscription_settle().await;
+
+    reject_tcp_subsystem(&subsystem).await;
+    // Runtime 会先发 SERVER_GOODBYE_REQUEST，收到客户端 ACK 后还要经过一个 30 秒的
+    // 兜底定时器才会真正关闭会话。先等过这段既有的服务端行为，再留出重连、订阅重放
+    // 和 Broker Rebalance 的稳定时间。
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    let_tcp_subscription_settle().await;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match producer
+            .publish(EventMeshMessage::new(&topic, "after-real-reconnect").unwrap())
+            .await
+        {
+            Ok(_) => break,
+            Err(error) if Instant::now() < deadline => {
+                tracing::debug!(%error, "TCP producer still reconnecting");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => panic!("TCP producer did not recover after runtime restart: {error}"),
+        }
+    }
+    let delivered = tokio::time::timeout(Duration::from_secs(35), receiver.recv())
+        .await
+        .expect("timed out waiting for replayed TCP subscription")
+        .expect("TCP handler channel closed");
+    assert_eq!(delivered.content(), "after-real-reconnect");
+    producer.shutdown();
+    producer.join().await.expect("join TCP producer");
+    consumer.shutdown();
+    consumer.join().await.expect("join TCP consumer");
+}
