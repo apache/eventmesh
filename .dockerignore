@@ -1,12 +1,9 @@
 dist/
 build/
-**/build/
 
-# VCS and Gradle caches
+# VCS
 .git/
 .gitignore
-.gradle/
-**/.gradle/
 
 # Non-Java SDKs (not included in Gradle build)
 eventmesh-sdks/eventmesh-sdk-rust/
@@ -14,15 +11,13 @@ eventmesh-sdks/eventmesh-sdk-go/
 eventmesh-sdks/eventmesh-sdk-c/
 
 # Rust / Node build artifacts
-**/target
+**/target/
 **/node_modules/
 
 # IDE
 .idea/
 .vscode/
 *.iml
-*.ipr
-*.iws
 
 # Docs & misc
 docs/
