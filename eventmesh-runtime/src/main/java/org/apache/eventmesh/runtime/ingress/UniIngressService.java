@@ -356,6 +356,8 @@ public class UniIngressService {
             throw new IllegalArgumentException("invalid topic or clientId: "
                 + describeRejected(topic) + " / " + describeRejected(clientId));
         }
+        String filterSpec = cluster != null && mode == DistributionMode.MULTICAST && filter != null
+            ? filter.clusterSpec() : null;
         pushService.register(clientId);
         String subId = subscriptionManager.subscribe(topic, clientId, mode, filter, event -> {
             // No-op: the reliability layer (ReliableDispatcher) owns delivery, not this fire-and-
@@ -366,7 +368,7 @@ public class UniIngressService {
         // Without this the HTTP /events/subscribe path is local-only and a publish on a peer
         // never reaches this subscriber.
         if (cluster != null) {
-            cluster.subscribe(topic, clientId, mode, null);
+            cluster.subscribe(topic, clientId, mode, filterSpec);
         }
         return subId;
     }

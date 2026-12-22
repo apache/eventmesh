@@ -37,6 +37,18 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 class ClusterCoordinatorTest {
 
     @Test
+    void clusteredMulticastPreservesFilterSpec() {
+        InMemoryMetaStore meta = new InMemoryMetaStore();
+        ClusterSubscriptionStore store = new ClusterSubscriptionStore(meta);
+        store.put("orders", "c1", "A", DistributionMode.MULTICAST, "type:t");
+        EventMeshFrame matching = event("x");
+        EventMeshFrame nonMatching = EventMeshFrame.fromCloudEvent(CloudEventBuilder.v1()
+            .withId("x2").withSource(URI.create("test")).withType("payment.completed").build());
+        assertEquals(1, store.targetsFor("orders", matching).size());
+        assertEquals(0, store.targetsFor("orders", nonMatching).size());
+    }
+
+    @Test
     void subscribeOnADispatchOnBDeliversViaForward() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         Map<String, List<EventMeshFrame>> onA = new HashMap<>();

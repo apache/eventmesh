@@ -40,6 +40,7 @@ import org.apache.eventmesh.runtime.offset.OffsetStore;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.push.PushService;
 import org.apache.eventmesh.runtime.state.InMemoryDeliveryStateStore;
+import org.apache.eventmesh.runtime.subscription.CloudEventFilter;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
@@ -324,6 +325,25 @@ class UniIngressServiceTest {
         origin.pullAndDispatch("orders", 1, 0);
         assertTrue(origin.ack(origin.poll("local", 1, 1000).getFirst().getDeliveryId()));
         assertTrue(storage.receipts.isEmpty());
+    }
+
+    @Test
+    void multicastFiltersReachPeerAndUnsupportedPredicatesDoNotRegister() {
+        var meta = new InMemoryMetaStore();
+        var ingress = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        ingress.withCluster(new ClusterCoordinator("local", new ClusterSubscriptionStore(meta),
+            ingress::deliverLocal, (target, client, topic, frame) -> false));
+        ingress.subscribe("orders", "type", DistributionMode.MULTICAST, CloudEventFilter.byType("order.created"));
+        ingress.subscribe("orders", "subject", DistributionMode.MULTICAST, CloudEventFilter.bySubject("a:b|c"));
+        var peer = new ClusterSubscriptionStore(meta);
+        var frame = EventMeshFrame.fromCloudEvent(event("one"));
+        assertEquals("type", peer.targetsFor("orders", frame).getFirst().getClientId());
+        assertEquals(1, peer.targetsFor("orders", frame).size());
+        assertEquals(2, peer.targetsFor("orders", frame.withAttribute("subject", "a:b|c")).size());
+        assertTrue(peer.targetsFor("orders", frame.withAttribute("type", "other")).isEmpty());
+        assertThrows(IllegalArgumentException.class,
+            () -> ingress.subscribe("other", "custom", DistributionMode.MULTICAST, ignored -> false));
+        assertTrue(ingress.getSubscriptionManager().activeSubscriptions("other").isEmpty());
     }
 
     private static CloudEvent event(String id) {
