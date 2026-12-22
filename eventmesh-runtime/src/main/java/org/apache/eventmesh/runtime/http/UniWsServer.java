@@ -72,6 +72,7 @@ public class UniWsServer {
     private final UniIngressService ingress;
     private SSLContext sslContext;
     private volatile org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
+    private volatile boolean needClientAuth;
     private EventLoopGroup boss;
     private EventLoopGroup worker;
     private Channel serverChannel;
@@ -83,6 +84,12 @@ public class UniWsServer {
     /** Enable TLS (wss://) on the WebSocket port. */
     public UniWsServer withTls(SSLContext sslContext) {
         this.sslContext = sslContext;
+        return this;
+    }
+
+    /** Require a client certificate (mTLS) on the WebSocket port. No-op when TLS isn't enabled. */
+    public UniWsServer withClientAuth(boolean needClientAuth) {
+        this.needClientAuth = needClientAuth;
         return this;
     }
 
@@ -117,7 +124,7 @@ public class UniWsServer {
                     if (sslContext != null) {
                         SSLEngine engine = sslContext.createSSLEngine();
                         engine.setUseClientMode(false);
-                        engine.setNeedClientAuth(false);
+                        engine.setNeedClientAuth(needClientAuth);
                         p.addLast(new SslHandler(engine));
                     }
                     p.addLast(new HttpServerCodec());

@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.it;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
@@ -27,15 +28,23 @@ import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.http.TlsContextFactory;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
+import org.apache.eventmesh.runtime.http.UniWsServer;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
@@ -72,6 +81,9 @@ class TlsIntegrationTest {
     private int port;
     private InMemoryStorage storage;
     private Path keystore;
+    private Path truststore;
+    private UniIngressService ingress;
+    private SSLContext serverContext;
 
     @AfterEach
     void tearDown() {
@@ -81,6 +93,13 @@ class TlsIntegrationTest {
         if (keystore != null) {
             try {
                 Files.deleteIfExists(keystore);
+            } catch (Exception ignored) {
+                // best-effort
+            }
+        }
+        if (truststore != null) {
+            try {
+                Files.deleteIfExists(truststore);
             } catch (Exception ignored) {
                 // best-effort
             }
@@ -113,7 +132,90 @@ class TlsIntegrationTest {
         assertEquals(1, got.size(), "the TLS-published event should reach storage");
     }
 
+    @Test
+    void httpsRejectsClientWithoutCertificateWhenClientAuthRequired() throws Exception {
+        boot(true);
+
+        assertThrows(IOException.class, () -> publishStatus(clientContext(false)),
+            "a client without a certificate must not be served");
+        assertTrue(storage.poll("tls", -1, -1, 100, 0).isEmpty(), "nothing may reach storage");
+        assertEquals(202, publishStatus(clientContext(true)), "a trusted client certificate is accepted");
+    }
+
+    @Test
+    void wssRejectsClientWithoutCertificateWhenClientAuthRequired() throws Exception {
+        boot(true);
+        UniWsServer ws = new UniWsServer(ingress).withTls(serverContext).withClientAuth(true);
+        int wsPort = ws.start(0);
+        try {
+            assertThrows(IOException.class, () -> wsUpgradeStatusLine(wsPort, clientContext(false)));
+            assertTrue(wsUpgradeStatusLine(wsPort, clientContext(true)).contains("101"));
+        } finally {
+            ws.stop();
+        }
+    }
+
+    private int publishStatus(SSLContext client) throws Exception {
+        byte[] body = EventFormatProvider.getInstance().resolveFormat(JsonFormat.CONTENT_TYPE)
+            .serialize(CloudEventBuilder.v1().withId("e1").withSource(URI.create("it")).withType("it.event").build());
+        HttpsURLConnection conn =
+            (HttpsURLConnection) new URL("https://localhost:" + port + "/events/publish?topic=tls").openConnection();
+        conn.setSSLSocketFactory(client.getSocketFactory());
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(5000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/cloudevents+json");
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(body);
+        }
+        return conn.getResponseCode();
+    }
+
+    private static String wsUpgradeStatusLine(int wsPort, SSLContext client) throws Exception {
+        try (Socket socket = client.getSocketFactory().createSocket("localhost", wsPort)) {
+            socket.setSoTimeout(5000);
+            socket.getOutputStream().write(("GET /events/stream?clientId=c1 HTTP/1.1\r\nHost: localhost\r\n"
+                + "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            String line = new BufferedReader(
+                new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII)).readLine();
+            if (line == null) {
+                throw new IOException("connection closed by server");
+            }
+            return line;
+        }
+    }
+
+    /** Export the generated certificate as a trusted entry (a private key entry is no trust anchor). */
+    private Path trustStoreFromKeystore() throws Exception {
+        KeyStore keys = KeyStore.getInstance("PKCS12");
+        try (InputStream is = Files.newInputStream(keystore)) {
+            keys.load(is, STOREPASS.toCharArray());
+        }
+        KeyStore trust = KeyStore.getInstance("PKCS12");
+        trust.load(null, null);
+        trust.setCertificateEntry("client", keys.getCertificate("server"));
+        truststore = Files.createTempFile("em-tls-it-trust-", ".p12");
+        try (OutputStream os = Files.newOutputStream(truststore)) {
+            trust.store(os, STOREPASS.toCharArray());
+        }
+        return truststore;
+    }
+
+    /** A client that trusts any server and optionally presents the certificate the server trusts. */
+    private SSLContext clientContext(boolean withCertificate) throws Exception {
+        if (!withCertificate) {
+            return trustAllContext();
+        }
+        return TlsContextFactory.fromKeystore(keystore.toString(), STOREPASS.toCharArray(), truststore.toString());
+    }
+
     private void boot() throws Exception {
+        boot(false);
+    }
+
+    private void boot(boolean needClientAuth) throws Exception {
         // Generate a self-signed PKCS12 keystore via keytool (avoids sun.security.x509 module exports).
         keystore = Files.createTempFile("em-tls-it-", ".p12");
         Files.delete(keystore); // keytool refuses to overwrite; let it create the file.
@@ -124,12 +226,13 @@ class TlsIntegrationTest {
             "-storepass", STOREPASS, "-keypass", STOREPASS)
             .redirectErrorStream(true).start().waitFor();
 
-        SSLContext ctx = TlsContextFactory.fromKeystore(keystore.toString(), STOREPASS.toCharArray(), null);
+        serverContext = TlsContextFactory.fromKeystore(keystore.toString(), STOREPASS.toCharArray(),
+            needClientAuth ? trustStoreFromKeystore().toString() : null);
 
         storage = new InMemoryStorage();
-        UniIngressService ingress = new UniIngressService(storage, new InMemoryOffsetStore());
+        ingress = new UniIngressService(storage, new InMemoryOffsetStore());
         UniAdminService admin = new UniAdminService(ingress);
-        server = new UniHttpServer(ingress, admin).withTls(ctx);
+        server = new UniHttpServer(ingress, admin).withTls(serverContext).withClientAuth(needClientAuth);
         port = server.start(0);
     }
 
