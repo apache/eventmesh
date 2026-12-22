@@ -1,0 +1,149 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# EventMesh Runtime 的 Docker Compose 配置。
+#
+# 提供两套 profile，启动时必须通过 `--profile` 二选一：
+#
+#   1. Standalone（内存存储，无外部依赖）：
+#        docker compose --profile standalone up -d
+#
+#   2. RocketMQ（namesrv + broker + runtime，持久化存储）：
+#        docker compose --profile rocketmq up -d
+#
+# 说明：
+#   - EventMesh 镜像地址：https://hub.docker.com/r/apache/eventmesh
+#   - Runtime 暴露端口：TCP 10000、HTTP 10105、gRPC 10205、Admin 10106。
+#   - 可通过 IMAGE 环境变量覆盖默认镜像，例如：
+#       IMAGE=yourname/eventmesh:tag docker compose --profile standalone up -d
+#
+# 默认固定为 Apache EventMesh 1.12.0 正式版镜像，与本 SDK 的协议兼容测试套件对齐。
+#   - 直接运行 `docker compose up`（不带 profile）刻意什么都不起，防止误启错存储后端。
+#   - Rust 测试框架每次运行都会使用独立项目名和私有配置副本，容器名交给 Compose 按项目隔离。
+
+services:
+
+  # ====================================================================
+  # Profile: standalone
+  # ====================================================================
+  eventmesh-standalone:
+    image: ${IMAGE:-apache/eventmesh:v1.12.0}
+    profiles: ["standalone"]
+    ports:
+      - "10000:10000"
+      - "10105:10105"
+      - "10106:10106"
+      - "10205:10205"
+    # 让 Runtime 容器能够访问宿主机上运行的 Webhook 服务（HTTP 消费 E2E 测试需要）。
+    # `host-gateway` 是 Docker 20.10+ 的内置关键字，会自动解析为宿主机 IP。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./docker/conf/eventmesh-standalone.properties:/data/app/eventmesh/conf/eventmesh.properties:ro,z
+      - eventmesh-standalone-logs:/data/app/eventmesh/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q 'server state:RUNNING' /data/app/eventmesh/logs/eventmesh.out || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  # ====================================================================
+  # Profile: rocketmq
+  # ====================================================================
+  namesrv:
+    image: apache/rocketmq:4.9.4
+    profiles: ["rocketmq"]
+    command: sh mqnamesrv
+    ports:
+      - "9876:9876"
+    volumes:
+      - namesrv-logs:/home/rocketmq/logs
+      - namesrv-store:/home/rocketmq/store
+    environment:
+      JAVA_OPT_EXT: "-server -Xms256m -Xmx256m -Xmn128m"
+    restart: unless-stopped
+
+  broker:
+    image: apache/rocketmq:4.9.4
+    profiles: ["rocketmq"]
+    depends_on:
+      - namesrv
+    command: sh mqbroker -c /etc/rocketmq/broker.conf
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+    volumes:
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/broker.conf:/etc/rocketmq/broker.conf:ro,z
+      # 注意：这里刻意不挂载 broker-logs / broker-store 命名卷。
+      # RocketMQ 镜像本身没有预建 /home/rocketmq/{logs,store}，挂载命名卷会让目录归属 root，
+      # 导致 broker（uid 3000）无权写入并在初始化存储时崩溃（退出码 253）。
+      # 直接让 broker 自己在容器层里创建归属 rocketmq 用户的目录即可。
+    environment:
+      NAMESRV_ADDR: "namesrv:9876"
+      # 否则 runbroker.sh 会按宿主机总内存自动计算堆大小并加上 -XX:+AlwaysPreTouch，
+      # 启动时直接预占整块堆内存；在内存紧张的宿主机上会导致 broker 静默退出（退出码 253）。
+      # 这里主动压小堆占用，并显式限制直接内存上限。
+      JAVA_OPT_EXT: "-server -Xms128m -Xmx256m -Xmn96m -XX:MaxDirectMemorySize=256m"
+    restart: unless-stopped
+
+  eventmesh-rocketmq:
+    image: ${IMAGE:-apache/eventmesh:v1.12.0}
+    profiles: ["rocketmq"]
+    depends_on:
+      - namesrv
+      - broker
+    # 官方发布镜像把 rocketmq-*.jar 放在了 lib/（系统 classpath）下。
+    # 由于双亲委派类加载机制，JVM 总会优先加载 rocketmq-client 自带的
+    # ConsumeMessageConcurrentlyService，而不是 EventMesh 存储插件里的 shadow 版本，
+    # 从而触发 ClassCastException 并静默丢弃所有消费消息（apache/eventmesh#5213）。
+    # 插件类加载器（JarExtensionClassLoader）按字母序排序加载 URL，因此把 rocketmq-*.jar
+    # 移到 plugin/storage/rocketmq/ 下与 eventmesh-storage-rocketmq.jar 同级后，
+    # shadow 类就会优先加载，消费恢复正常。启动 Runtime 前先挪过去。
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p plugin/storage/rocketmq
+        mv lib/rocketmq-*.jar plugin/storage/rocketmq/ 2>/dev/null || true
+        exec bash bin/start.sh
+    ports:
+      - "10000:10000"
+      - "10105:10105"
+      - "10106:10106"
+      - "10205:10205"
+    # 让 Runtime 容器能够访问宿主机上的 Webhook 服务（HTTP 消费 E2E 测试需要）。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/eventmesh-rocketmq.properties:/data/app/eventmesh/conf/eventmesh.properties:ro,z
+      - ${EVENTMESH_E2E_CONF_DIR:-./docker/conf}/rocketmq-client.properties:/data/app/eventmesh/conf/rocketmq-client.properties:ro,z
+      - eventmesh-rocketmq-logs:/data/app/eventmesh/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q 'server state:RUNNING' /data/app/eventmesh/logs/eventmesh.out || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  eventmesh-standalone-logs:
+  eventmesh-rocketmq-logs:
+  namesrv-logs:
+  namesrv-store:
