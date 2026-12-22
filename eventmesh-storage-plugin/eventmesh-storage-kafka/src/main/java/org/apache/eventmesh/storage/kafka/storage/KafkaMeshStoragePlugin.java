@@ -218,8 +218,6 @@ public class KafkaMeshStoragePlugin
             consumer.poll(java.time.Duration.ofMillis(timeoutMs));
         for (var record : records) {
             bufferFrame(record.topic(), record.partition(), decodeFrame(record));
-            pullOffsets.computeIfAbsent(record.topic(), k -> new ConcurrentHashMap<>())
-                .put(record.partition(), record.offset());
         }
         // First drain (above) is the latency fix (#5486): the buffered frames of THIS pair are
         // returned without ever blocking. After a blocking poll the pair may ALSO have frames
@@ -266,6 +264,7 @@ public class KafkaMeshStoragePlugin
                 EventMeshFrame f;
                 while (out.size() < maxEvents && (f = queue.poll()) != null) {
                     out.add(f);
+                    recordDeliveredOffset(topic, partition, f);
                 }
                 if (queue.isEmpty()) {
                     byPartition.remove(partition, queue);
@@ -286,6 +285,7 @@ public class KafkaMeshStoragePlugin
                 EventMeshFrame f = queue.poll();
                 if (f != null) {
                     out.add(f);
+                    recordDeliveredOffset(topic, entry.getKey(), f);
                     progress = true;
                 }
                 if (queue.isEmpty()) {
@@ -294,6 +294,24 @@ public class KafkaMeshStoragePlugin
             }
         }
         return out;
+    }
+
+    /**
+     * Advance the restart cursor only when a frame leaves the prefetch buffer. Kafka's shared
+     * consumer can fetch records for several topics/partitions in one poll, but records that remain
+     * buffered have not been handed to Runtime and must be replayable after a crash.
+     */
+    private void recordDeliveredOffset(String topic, int partition, EventMeshFrame frame) {
+        String offset = frame.attributes().get("emmqoffset");
+        if (offset == null) {
+            return;
+        }
+        try {
+            pullOffsets.computeIfAbsent(topic, k -> new ConcurrentHashMap<>())
+                .put(partition, Long.parseLong(offset));
+        } catch (NumberFormatException ignored) {
+            log.warn("ignoring malformed Kafka offset {} for {}#{}", offset, topic, partition);
+        }
     }
 
     /**

@@ -127,6 +127,15 @@ class KafkaSharedConsumerPollLatencyTest {
         return new ConsumerRecords<>(byPartition);
     }
 
+    @SuppressWarnings("unchecked")
+    private Long trackedOffset(String topic, int partition) throws Exception {
+        Field f = KafkaMeshStoragePlugin.class.getDeclaredField("pullOffsets");
+        f.setAccessible(true);
+        Map<String, Map<Integer, Long>> offsets = (Map<String, Map<Integer, Long>>) f.get(plugin);
+        Map<Integer, Long> topicOffsets = offsets.get(topic);
+        return topicOffsets == null ? null : topicOffsets.get(partition);
+    }
+
     @Test
     void bufferedFramesForLaterTopicsReturnWithoutAnotherBlockingPoll() {
         warmUp("topic-a", "topic-b", "topic-c");
@@ -215,5 +224,23 @@ class KafkaSharedConsumerPollLatencyTest {
         List<EventMeshFrame> again = plugin.poll("topic-a", -1, -1, 100, 5_000L);
         assertEquals(0, again.size());
         assertEquals(before + 1, pollTimeouts.size(), "fully-drained buffer falls back to a blocking poll");
+    }
+
+    @Test
+    void prefetchedSuffixDoesNotAdvanceRestartCursor() throws Exception {
+        warmUp("topic-a");
+        nextPollResults.add(fetch(
+            rec("topic-a", 0, 10, "a-10"),
+            rec("topic-a", 0, 11, "a-11"),
+            rec("topic-a", 0, 12, "a-12")));
+
+        List<EventMeshFrame> first = plugin.poll("topic-a", 0, -1, 1, 5_000L);
+        assertEquals(List.of("a-10"), first.stream().map(f -> f.attributes().get("id")).toList());
+        assertEquals(10L, trackedOffset("topic-a", 0));
+
+        List<EventMeshFrame> second = plugin.poll("topic-a", 0, -1, 10, 0L);
+        assertEquals(List.of("a-11", "a-12"),
+            second.stream().map(f -> f.attributes().get("id")).toList());
+        assertEquals(12L, trackedOffset("topic-a", 0));
     }
 }
