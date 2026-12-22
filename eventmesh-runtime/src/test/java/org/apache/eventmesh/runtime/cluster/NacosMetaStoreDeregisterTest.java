@@ -120,6 +120,49 @@ public class NacosMetaStoreDeregisterTest {
     // ---------------------------------------------------------------------------------------------
 
     @Test
+    void taskCreationUsesOneAtomicWriteAndSurfacesBackendFailure() throws Exception {
+        var values = new java.util.concurrent.ConcurrentHashMap<String, String>();
+        var store = new NacosMetaStore("unused:8848") {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
+                        String key = (String) args[0];
+                        if (method.getName().equals("getConfig")) {
+                            return values.get(key);
+                        }
+                        assertEquals("publishConfigCas", method.getName());
+                        String marker = "eventmesh:pending-create:v1";
+                        String value = (String) args[2];
+                        if (marker.equals(value)) {
+                            values.putIfAbsent(key, value);
+                            return true;
+                        }
+                        return !key.endsWith(".rejected") && values.replace(key, marker, value);
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+        var tasks = new org.apache.eventmesh.runtime.state.MetaBackedTaskStore(store);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> tasks.createTask("shared", "agent", "client", "one"));
+            var second = pool.submit(() -> tasks.createTask("shared", "agent", "client", "two"));
+            assertTrue((first.get() == null) != (second.get() == null));
+        }
+        assertEquals(MetaStore.CreateResult.EXISTS, store.createIfAbsent("/em/tasks/shared", "other"));
+        assertEquals(MetaStore.CreateResult.FAILED, store.createIfAbsent("/em/tasks/rejected", "other"));
+        org.junit.jupiter.api.Assertions.assertNull(store.get("/em/tasks/rejected"));
+        values.put(".em.tasks.interrupted", "eventmesh:pending-create:v1");
+        assertEquals(MetaStore.CreateResult.CREATED, store.createIfAbsent("/em/tasks/interrupted", "recovered"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+            () -> tasks.createTask("rejected", "agent", "client", "three"));
+    }
+
+    @Test
     void checkpointBackendSeesRejectedWritesAndUnavailableReads() throws Exception {
         var store = new NacosMetaStore("test-server:8848") {
             @Override
@@ -261,12 +304,16 @@ public class NacosMetaStoreDeregisterTest {
         var deleted = new java.util.concurrent.atomic.AtomicBoolean();
         server.createContext("/nacos/v1/cs/configs", exchange -> {
             String query = exchange.getRequestURI().getQuery();
+            boolean tasks = query.contains("dataId=.em.tasks.*");
             boolean workers = query.contains("dataId=.em.connector-workers.*");
             String id = query.contains("pageNo=2") ? "two" : "one";
             var page = mapper.createObjectNode();
             page.put("pagesAvailable", workers || deleted.get() ? 1 : 2);
             var items = page.putArray("pageItems");
             if (!deleted.get()) {
+                if (tasks) {
+                    items.addObject().put("group", NacosMetaStore.GROUP).put("dataId", ".em.tasks." + id).put("content", id);
+                }
                 items.addObject().put("group", NacosMetaStore.GROUP)
                     .put("dataId", workers ? ".em.connector-workers.worker.1" : ".em.connectors." + id)
                     .put("content", workers ? "1000|localhost:8888" : mapper.writeValueAsString(Map.of("id", id)));
@@ -292,6 +339,7 @@ public class NacosMetaStoreDeregisterTest {
             var scheduler = new org.apache.eventmesh.runtime.connector.ConnectorScheduler(store, 15000, 5000, () -> 1001L);
             assertEquals(List.of("one", "two"), scheduler.listConnectors().stream().map(def -> def.getId()).sorted().toList());
             assertEquals("worker.1", scheduler.liveWorkers().getFirst().id);
+            assertEquals(Map.of("/em/tasks/one", "one", "/em/tasks/two", "two"), store.getWithPrefix("/em/tasks/"));
             deleted.set(true);
             assertTrue(scheduler.listConnectors().isEmpty());
             assertTrue(scheduler.liveWorkers().isEmpty());

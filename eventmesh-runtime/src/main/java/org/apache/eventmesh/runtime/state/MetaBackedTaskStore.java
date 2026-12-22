@@ -184,7 +184,11 @@ public class MetaBackedTaskStore implements TaskStore {
         long epoch = (now << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
         TaskRecord rec = new TaskRecord(taskId, agentId, clientId, Status.PENDING,
             now, now, input, null, epoch, contextId);
-        if (!meta.putIfAbsent(key(taskId), encode(rec))) {
+        MetaStore.CreateResult result = meta.createIfAbsent(key(taskId), encode(rec));
+        if (result == MetaStore.CreateResult.FAILED) {
+            throw new IllegalStateException("Unable to persist task " + taskId);
+        }
+        if (result == MetaStore.CreateResult.EXISTS) {
             return null;
         }
         return rec;

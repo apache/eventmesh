@@ -57,10 +57,8 @@ import lombok.extern.slf4j.Slf4j;
  * carries instanceId/timestamp/address); {@code getWithPrefix("/em/instances/")} lists all registered
  * instances and reassembles the {@code timestamp|address} value; {@code delete} deregisters.</p>
  *
- * <p><b>Limitations</b>: ConfigService has no prefix-scan for non-instance prefixes; {@code putIfAbsent}
- * is read-then-write (non-atomic). Partition ownership fencing uses {@link #tryAcquire} (Nacos 2.x
- * {@code publishConfigCas}), which is a true atomic CAS. This impl is compile-verified; runtime
- * verification needs a live Nacos server.</p>
+ * <p>Config records use publishConfigCas for atomic creation. Connector, task and DLQ
+ * discovery uses paginated configuration search, independently of keys observed locally.</p>
  */
 @Slf4j
 public class NacosMetaStore implements MetaStore {
@@ -83,6 +81,7 @@ public class NacosMetaStore implements MetaStore {
     private static final String SUB_INSTANCE_IP = "127.0.0.1";
     private static final int SUB_INSTANCE_PORT = 0;
     private static final long GET_TIMEOUT_MS = 3000L;
+    private static final String CREATE_PENDING = "eventmesh:pending-create:v1";
 
     private final String[] servers;
     private final HttpClient searchClient = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(GET_TIMEOUT_MS)).build();
@@ -192,14 +191,61 @@ public class NacosMetaStore implements MetaStore {
 
     @Override
     public boolean putIfAbsent(String key, String value) {
-        // ConfigService has no CAS — read-then-write (non-atomic). For atomic acquire use
-        // {@link #tryAcquire} (publishConfigCas). putIfAbsent is acceptable for instance/sub keys
-        // (NamingService registerInstance is idempotent last-writer-wins).
-        if (get(key) != null) {
-            return false;
+        CreateResult result = createIfAbsent(key, value);
+        if (result == CreateResult.FAILED) {
+            throw new IllegalStateException("Nacos could not confirm create for " + key);
         }
-        put(key, value);
-        return true;
+        return result == CreateResult.CREATED;
+    }
+
+    /**
+     * Nacos can acknowledge both concurrent inserts of an absent key. Bootstrap a shared,
+     * recoverable marker first; only the CAS replacing that existing marker elects a writer.
+     */
+    @Override
+    public CreateResult createIfAbsent(String key, String value) {
+        if (isInstanceKey(key) || isSubKey(key) || CREATE_PENDING.equals(value)) {
+            return CreateResult.FAILED;
+        }
+        try {
+            String id = dataId(key);
+            String existing = config.getConfig(id, GROUP, GET_TIMEOUT_MS);
+            if (existing != null && !CREATE_PENDING.equals(existing)) {
+                return CreateResult.EXISTS;
+            }
+            if (existing == null && !config.publishConfigCas(id, GROUP, CREATE_PENDING, md5Hex(""))) {
+                return confirmExisting(id);
+            }
+            if (config.publishConfigCas(id, GROUP, value, md5Hex(CREATE_PENDING))) {
+                knownKeys.add(key);
+                return CreateResult.CREATED;
+            }
+            return confirmExisting(id);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return CreateResult.FAILED;
+        } catch (NacosException failure) {
+            log.warn("Nacos create failed for {}", key, failure);
+            return CreateResult.FAILED;
+        }
+    }
+
+    private CreateResult confirmExisting(String id) throws NacosException, InterruptedException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(GET_TIMEOUT_MS);
+        for (long delay = 10; delay <= 640; delay *= 2) {
+            long remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remaining <= 0) {
+                break;
+            }
+            String content = config.getConfig(id, GROUP, remaining);
+            if (content != null && !CREATE_PENDING.equals(content)) {
+                return CreateResult.EXISTS;
+            }
+            if (delay < 640) {
+                Thread.sleep(delay);
+            }
+        }
+        return CreateResult.FAILED;
     }
 
     @Override
@@ -212,6 +258,9 @@ public class NacosMetaStore implements MetaStore {
         }
         try {
             String v = config.getConfig(dataId(key), GROUP, GET_TIMEOUT_MS);
+            if (isCreationMarker(key, v)) {
+                return null;
+            }
             if (v != null) {
                 knownKeys.add(key);
             }
@@ -227,8 +276,9 @@ public class NacosMetaStore implements MetaStore {
 
     @Override
     public Map<String, String> getWithPrefix(String prefix) {
-        if ("/em/connectors/".equals(prefix) || "/em/connector-workers/".equals(prefix)) {
-            return listConnectorConfigs(prefix);
+        if ("/em/connectors/".equals(prefix) || "/em/connector-workers/".equals(prefix)
+            || "/em/tasks/".equals(prefix) || "/em/dlq/".equals(prefix)) {
+            return listConfigs(prefix);
         }
         if (INSTANCE_PREFIX.equals(prefix)) {
             // Real cluster-wide instance list via NamingService (the whole point of G6).
@@ -256,7 +306,7 @@ public class NacosMetaStore implements MetaStore {
         return out;
     }
 
-    private Map<String, String> listConnectorConfigs(String prefix) {
+    private Map<String, String> listConfigs(String prefix) {
         IOException failure = null;
         for (String address : servers) {
             try {
@@ -265,7 +315,7 @@ public class NacosMetaStore implements MetaStore {
                 failure = unavailable;
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IllegalStateException("Nacos connector query interrupted", interrupted);
+                throw new IllegalStateException("Nacos config query interrupted", interrupted);
             }
         }
         throw new IllegalStateException("Unable to enumerate Nacos keys under " + prefix, failure);
@@ -299,7 +349,10 @@ public class NacosMetaStore implements MetaStore {
                     if (!item.path("content").isTextual()) {
                         throw new IOException("Missing Nacos content for " + id);
                     }
-                    result.put(prefix + id.substring(idPrefix.length()), item.get("content").textValue());
+                    String content = item.get("content").textValue();
+                    if (!isCreationMarker(prefix, content)) {
+                        result.put(prefix + id.substring(idPrefix.length()), content);
+                    }
                 }
             }
         }
@@ -377,6 +430,10 @@ public class NacosMetaStore implements MetaStore {
     }
 
     // ---- NamingService routing for /em/instances/* ----
+
+    private static boolean isCreationMarker(String key, String value) {
+        return (key.startsWith("/em/tasks/") || key.startsWith("/em/dlq/")) && CREATE_PENDING.equals(value);
+    }
 
     private static boolean isConnectorOffset(String key) {
         return key != null && key.startsWith(org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend.PREFIX);
