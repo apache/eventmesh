@@ -841,6 +841,9 @@ public class UniIngressService {
      * Subscriber long-polls its buffered deliveries.
      */
     public List<BufferedEvent> poll(String clientId, int maxEvents, long timeoutMs) {
+        // A successful long-poll is the subscriber heartbeat. Keep the subscription lease and
+        // PushService's poll liveness state in sync so active HTTP clients are not pruned at 90s.
+        subscriptionManager.heartbeatClient(clientId);
         return pushService.poll(clientId, maxEvents, timeoutMs);
     }
 
