@@ -81,6 +81,29 @@ class CloudEventsClientTest {
         assertEquals("o-1", received.get(0).getId());
     }
 
+    @Test
+    void sameTypeOnTwoTopicsUsesSeparateHandlersAndAckPolicies() throws Exception {
+        boot();
+        var orders = new java.util.concurrent.LinkedBlockingQueue<String>();
+        var returns = new java.util.concurrent.LinkedBlockingQueue<String>();
+        client.subscribe("orders", "BROADCAST", event -> orders.add(event.getId()));
+        client.subscribeWithAck("returns", "BROADCAST", event -> {
+            returns.add(event.getId());
+            return false;
+        });
+        assertTrue(client.publish("orders", CloudEventsClient.event("first", "svc", "same", new byte[0])));
+        assertTrue(client.publish("returns", CloudEventsClient.event("second", "svc", "same", new byte[0])));
+        assertEquals("first", orders.poll(5, TimeUnit.SECONDS));
+        assertEquals("second", returns.poll(5, TimeUnit.SECONDS));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (runtime.ingress().dispatcher().pendingCount() != 1 && System.nanoTime() < deadline) {
+            Thread.sleep(20L);
+        }
+        var pending = runtime.ingress().dispatcher().pendingIdsForTest();
+        assertEquals(1, pending.size());
+        assertEquals("returns", runtime.ingress().dispatcher().topicOf(pending.iterator().next()));
+    }
+
     private void boot() throws Exception {
         runtime = new UniRuntime(new InMemStorage(), new InMemoryOffsetStore(), 50L, 200L, 100, 500L);
         runtime.start();

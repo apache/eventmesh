@@ -1270,6 +1270,7 @@ public class UniHttpServer {
             byte[] serialized = org.apache.eventmesh.protocol.api.FrameAdaptors.toCloudEventsJson(be.getEvent());
             ObjectNode entry = mapper.createObjectNode();
             entry.put("deliveryId", be.getDeliveryId());
+            entry.put("topic", ingress.dispatcher().topicOf(be.getDeliveryId()));
             entry.set("event", mapper.readTree(serialized));
             out.add(entry);
         }

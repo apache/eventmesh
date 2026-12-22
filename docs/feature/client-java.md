@@ -617,6 +617,8 @@ client-visible consequences for **subscription semantics** under failure:
 | `publish` / `subscribe` / `request` / `reply` | consistent | consistent | consistent |
 | Lite Topic | not supported | supported | not supported |
 
+One long-poll client can mix automatic and manual ACK handlers across topics. Upgrade the Runtime first: the poll envelope now includes the delivery topic, independently of the CloudEvent type. On an older Runtime without that field, only single-topic use is unambiguous; the client leaves ambiguous deliveries unacknowledged.
+
 The `publish` / `subscribe` / `subscribeWithAck` / `request` / `reply` API
 contract is identical across all three backends — that is the point of the
 abstraction.

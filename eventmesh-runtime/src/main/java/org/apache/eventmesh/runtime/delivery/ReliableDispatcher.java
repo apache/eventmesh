@@ -417,6 +417,11 @@ public class ReliableDispatcher {
         return d == null ? null : d.getClientId();
     }
 
+    public String topicOf(String deliveryId) {
+        Delivery delivery = currentRecord(deliveryId);
+        return delivery == null ? null : delivery.getTopic();
+    }
+
     /** Test accessors for the injected stores (#5378). */
     public DeliveryStateStore stateStoreForTest() {
         return stateStore;
