@@ -35,13 +35,13 @@ import org.apache.eventmesh.runtime.cluster.FencingToken;
 import org.apache.eventmesh.runtime.cluster.Forwarder;
 import org.apache.eventmesh.runtime.cluster.HttpForwarder;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.delivery.ReliableDispatcher;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.push.PushService;
 import org.apache.eventmesh.runtime.state.InMemoryDeliveryStateStore;
-import org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
@@ -283,54 +283,6 @@ class UniIngressServiceTest {
     }
 
     @Test
-    void clusteredPopWaitsForBothLocalAndForwardedClientAcks() throws Exception {
-        var meta = new InMemoryMetaStore();
-        var subscriptions = new ClusterSubscriptionStore(meta);
-        var storage = new InMemoryStorage();
-        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
-        var peer = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
-        peer.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
-        var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
-        int port = server.start(0);
-        try {
-            var membership = new ClusterMembership(meta, "peer", "127.0.0.1:" + port,
-                15000L, System::currentTimeMillis, new FencingToken());
-            membership.heartbeat();
-            origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
-                new HttpForwarder(membership, "test-token")));
-            origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
-            subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
-            origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
-            origin.pullAndDispatch("orders", 1, 0);
-            String localId = origin.poll("local", 1, 1000).getFirst().getDeliveryId();
-            final String remoteId = peer.poll("remote", 1, 5000).getFirst().getDeliveryId();
-            assertTrue(origin.ack(localId));
-            assertFalse(origin.ack(localId));
-            assertTrue(storage.receipts.isEmpty());
-            assertTrue(peer.ack(remoteId));
-            assertEquals("key", storage.receipts.poll(5, java.util.concurrent.TimeUnit.SECONDS));
-            assertTrue(storage.receipts.isEmpty());
-        } finally {
-            server.stop();
-        }
-    }
-
-    @Test
-    void clusterDoesNotAckPopOnFailedForward() throws Exception {
-        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
-        var storage = new InMemoryStorage();
-        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
-        origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
-            (target, client, topic, frame) -> false));
-        origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
-        subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
-        origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
-        origin.pullAndDispatch("orders", 1, 0);
-        assertTrue(origin.ack(origin.poll("local", 1, 1000).getFirst().getDeliveryId()));
-        assertTrue(storage.receipts.isEmpty());
-    }
-
-    @Test
     void failedForwardRetriesAfterOwnerRestartAndDeduplicatesAtPeer(@TempDir Path root) throws Exception {
         var meta = new InMemoryMetaStore();
         var subscriptions = new ClusterSubscriptionStore(meta);
@@ -347,8 +299,8 @@ class UniIngressServiceTest {
         final var offsets = new InMemoryOffsetStore();
         final String ownerPath = root.resolve("owner").toString();
         final String peerPath = root.resolve("peer").toString();
-        var ownerStore = new RocksDBDeliveryStateStore(ownerPath);
-        var peerStore = new RocksDBDeliveryStateStore(peerPath);
+        var ownerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(ownerPath);
+        var peerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(peerPath);
         try {
             var owner = new UniIngressService(storage, offsets);
             owner.withCluster(new ClusterCoordinator("owner", subscriptions, owner::deliverLocal, forwarder));
@@ -361,7 +313,7 @@ class UniIngressServiceTest {
             assertEquals(0, peer.dispatcher().pendingCount());
             final String handoff = owner.dispatcher().pendingIdsForTest().iterator().next();
             ownerStore.close();
-            ownerStore = new RocksDBDeliveryStateStore(ownerPath);
+            ownerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(ownerPath);
             peer.dispatcher().withStateStore(peerStore);
             var restarted = new UniIngressService(storage, offsets);
             restarted.dispatcher().withStateStore(ownerStore);
@@ -378,12 +330,12 @@ class UniIngressServiceTest {
             assertEquals(1, entries.size());
             assertEquals("in-" + handoff, entries.getFirst().getDeliveryId());
             assertTrue(peer.ack(entries.getFirst().getDeliveryId()));
-            assertEquals(91L, offsets.readOffset("orders", org.apache.eventmesh.runtime.delivery.ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
-            assertEquals(-1L, peerOffsets.readOffset("orders", org.apache.eventmesh.runtime.delivery.ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+            assertEquals(91L, offsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+            assertEquals(-1L, peerOffsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
             assertTrue(forwarder.forwardReliable(handoff, "peer", "remote", "orders", frame));
             assertTrue(peer.poll("remote", 1, 0).isEmpty());
             peerStore.close();
-            peerStore = new RocksDBDeliveryStateStore(peerPath);
+            peerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(peerPath);
             var recovered = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
             recovered.dispatcher().withStateStore(peerStore);
             recovered.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
@@ -459,6 +411,54 @@ class UniIngressServiceTest {
         origin.dispatcherTickUnchecked();
         assertEquals(0, origin.dispatcher().pendingCount());
         assertEquals("one", storage.poll("orders_DLQ", -1, -1, 1, 0).getFirst().attributes().get("id"));
+    }
+
+    @Test
+    void clusteredPopWaitsForBothLocalAndForwardedClientAcks() throws Exception {
+        var meta = new InMemoryMetaStore();
+        var subscriptions = new ClusterSubscriptionStore(meta);
+        var storage = new InMemoryStorage();
+        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
+        var peer = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        peer.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
+        var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
+        int port = server.start(0);
+        try {
+            var membership = new ClusterMembership(meta, "peer", "127.0.0.1:" + port,
+                15000L, System::currentTimeMillis, new FencingToken());
+            membership.heartbeat();
+            origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
+                new HttpForwarder(membership, "test-token")));
+            origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
+            subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+            origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
+            origin.pullAndDispatch("orders", 1, 0);
+            String localId = origin.poll("local", 1, 1000).getFirst().getDeliveryId();
+            final String remoteId = peer.poll("remote", 1, 5000).getFirst().getDeliveryId();
+            assertTrue(origin.ack(localId));
+            assertFalse(origin.ack(localId));
+            assertTrue(storage.receipts.isEmpty());
+            assertTrue(peer.ack(remoteId));
+            assertEquals("key", storage.receipts.poll(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(storage.receipts.isEmpty());
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void clusterDoesNotAckPopOnFailedForward() throws Exception {
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        var storage = new InMemoryStorage();
+        var origin = new UniIngressService(storage, new InMemoryOffsetStore());
+        origin.withCluster(new ClusterCoordinator("origin", subscriptions, origin::deliverLocal,
+            (target, client, topic, frame) -> false));
+        origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
+        subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+        origin.publish("orders", EventMeshFrame.fromCloudEvent(event("one")).withAttribute("empopck", "key")).get();
+        origin.pullAndDispatch("orders", 1, 0);
+        assertTrue(origin.ack(origin.poll("local", 1, 1000).getFirst().getDeliveryId()));
+        assertTrue(storage.receipts.isEmpty());
     }
 
     private static CloudEvent event(String id) {
