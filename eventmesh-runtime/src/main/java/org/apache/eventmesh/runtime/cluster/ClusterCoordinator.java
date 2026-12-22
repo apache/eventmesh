@@ -17,6 +17,8 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
+import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.delivery.PushChannel;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.List;
@@ -83,7 +85,11 @@ public class ClusterCoordinator {
      *
      * @return number of subscribers the event was handed to (locally or forwarded)
      */
-    public int dispatch(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event) {
+    public int dispatch(String topic, EventMeshFrame event) {
+        return dispatch(topic, event, target -> forwarder.forward(target.getInstanceId(), target.getClientId(), topic, event));
+    }
+
+    public int dispatch(String topic, EventMeshFrame event, java.util.function.Predicate<ClusterSub> remoteDelivery) {
         List<ClusterSub> targets = subscriptions.targetsFor(topic, event);
         if (targets.isEmpty()) {
             return 0;
@@ -95,13 +101,22 @@ public class ClusterCoordinator {
                 if (localDeliverer.deliver(topic, target.getClientId(), event)) {
                     delivered++;
                 }
-            } else {
-                if (forwarder.forward(target.getInstanceId(), target.getClientId(), topic, event)) {
-                    delivered++;
-                }
+            } else if (remoteDelivery.test(target)) {
+                delivered++;
             }
         }
         return delivered;
+    }
+
+    public PushChannel forwardChannel(String topic, String clientId) {
+        return (deliveryId, event, callback) -> {
+            String target = subscriptions.instanceOf(topic, clientId);
+            if (target != null && forwarder.forwardReliable(deliveryId, target, clientId, topic, event)) {
+                callback.ack();
+            } else {
+                callback.nack(null);
+            }
+        };
     }
 
     public void dispatchPop(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event,

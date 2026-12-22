@@ -258,6 +258,12 @@ public class EventMeshApplication {
         this.adminPort = adminPort;
     }
 
+    public EventMeshApplication withDeliveryState(org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore store) {
+        runtime.ingress().dispatcher().withStateStore(store);
+        durableDeliveryState = store;
+        return this;
+    }
+
     /** Enable multi-instance coordination via a Meta-backed ClusterCoordinator (§13.2). */
     public void enableCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
         this.selfInstanceId = selfInstanceId;
@@ -807,7 +813,6 @@ public class EventMeshApplication {
         org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore deliveryState =
             new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(
                 new java.io.File(offsetPath).getParentFile().getAbsolutePath() + java.io.File.separator + "delivery-state");
-        app.runtime().ingress().dispatcher().withStateStore(deliveryState);
         org.apache.eventmesh.runtime.state.MetaBackedDeadLetterStore dlqLedger = null;
         if (clustered) {
             dlqLedger = new org.apache.eventmesh.runtime.state.MetaBackedDeadLetterStore(metaStore);
@@ -854,6 +859,8 @@ public class EventMeshApplication {
         if (clustered) {
             app.enableCluster(metaStore, selfInstance);
         }
+
+        app.withDeliveryState(deliveryState);
 
         // TLS (optional, §13.4.1): -Deventmesh.tls.keystore=<path> [+ .password / .truststore / .truststore.password / .protocol]
         String tlsKeystore = System.getProperty("eventmesh.tls.keystore", "");

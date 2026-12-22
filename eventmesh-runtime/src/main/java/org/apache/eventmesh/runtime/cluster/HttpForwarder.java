@@ -89,19 +89,26 @@ public class HttpForwarder implements Forwarder {
 
     @Override
     public boolean forward(String targetInstance, String clientId, String topic, EventMeshFrame event) {
-        return send(targetInstance, clientId, topic, event, false);
+        return send(targetInstance, clientId, topic, event, false, null);
+    }
+
+    @Override
+    public boolean forwardReliable(String deliveryId, String targetInstance, String clientId, String topic,
+        EventMeshFrame event) {
+        return send(targetInstance, clientId, topic, event, false, deliveryId);
     }
 
     @Override
     public void forwardWithAck(String targetInstance, String clientId, String topic, EventMeshFrame event, Runnable complete) {
         Thread.startVirtualThread(() -> {
-            if (send(targetInstance, clientId, topic, event, true)) {
+            if (send(targetInstance, clientId, topic, event, true, null)) {
                 complete.run();
             }
         });
     }
 
-    private boolean send(String targetInstance, String clientId, String topic, EventMeshFrame event, boolean awaitAck) {
+    private boolean send(String targetInstance, String clientId, String topic, EventMeshFrame event,
+        boolean awaitAck, String deliveryId) {
         String address = membership.addressOf(targetInstance);
         if (address == null || address.isEmpty()) {
             log.warn("forward failed: no live address for instance {} (membership churn?)", targetInstance);
@@ -118,11 +125,17 @@ public class HttpForwarder implements Forwarder {
             if (awaitAck) {
                 req.header("X-EventMesh-Wait-For-Ack", "true");
             }
+            if (deliveryId != null) {
+                req.header("X-EventMesh-Delivery-Id", deliveryId);
+            }
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 req.header("Authorization", "Bearer " + bearerToken);
             }
             HttpResponse<String> resp = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() == 200) {
+                if (deliveryId != null) {
+                    return resp.headers().firstValue("X-EventMesh-Accepted").filter(deliveryId::equals).isPresent();
+                }
                 return !awaitAck || resp.headers().firstValue("X-EventMesh-Acked").map(Boolean::parseBoolean).orElse(false);
             }
             log.warn("forward to {} for client {} on {} returned {}", targetInstance, clientId, topic, resp.statusCode());

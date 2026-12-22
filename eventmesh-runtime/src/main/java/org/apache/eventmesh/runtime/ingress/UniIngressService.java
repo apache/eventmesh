@@ -494,7 +494,10 @@ public class UniIngressService {
                 // Multi-instance: route via the cluster coordinator (local vs cross-instance forward).
                 String popKey = f.attributes().get("empopck");
                 if (popKey == null) {
-                    cluster.dispatch(topic, f);
+                    cluster.dispatch(topic, f, target -> {
+                        dispatcher.forward(topic, partition, f, target.getClientId());
+                        return true;
+                    });
                 } else {
                     cluster.dispatchPop(topic, f, (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
                         () -> storage.ackPulledMessage(topic, popKey));
@@ -580,6 +583,14 @@ public class UniIngressService {
         return true;
     }
 
+    public boolean acceptForward(String topic, String clientId, EventMeshFrame event, String handoffId) {
+        if (!subscriptionManager.topicsForClient(clientId).contains(topic)) {
+            return false;
+        }
+        dispatcher.acceptForward(handoffId, topic, nextOffset(topic), event, clientId, channelFor(clientId));
+        return true;
+    }
+
     /**
      * #5453: does this instance hold any state for {@code clientId} — a subscription, a registered
      * push channel, or a push buffer? Used to fail closed on delivery injection for unknown clients.
@@ -599,6 +610,9 @@ public class UniIngressService {
      */
     public void withCluster(org.apache.eventmesh.runtime.cluster.ClusterCoordinator cluster) {
         this.cluster = cluster;
+        if (cluster != null) {
+            dispatcher.withForwardResolver(cluster::forwardChannel);
+        }
     }
 
     /**
