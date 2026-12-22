@@ -52,6 +52,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class KafkaSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.CONNECTOR_NATIVE;
+    }
+
     private Consumer<String, byte[]> consumer;
     private final List<ConsumerRecord<String, byte[]>> pending = new ArrayList<>();
     private Duration pollTimeout = Duration.ofMillis(1000);

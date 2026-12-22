@@ -39,6 +39,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class PulsarSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.BROKER_ACK_ON_POLL;
+    }
+
     private Consumer<byte[]> consumer;
 
     @Override

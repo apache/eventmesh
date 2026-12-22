@@ -289,6 +289,9 @@ public class ConnectorManager {
             e.put("id", id);
             e.put("running", rt.isRunning());
             e.put("source", rt.hasSource());
+            if (rt.hasSource()) {
+                e.put("sourceCheckpointMode", rt.sourceCheckpointMode().name());
+            }
             e.put("sink", rt.hasSink());
             e.put("sourcePublished", rt.getSourcePublishedCount());
             // #5442: operators must be able to alert on events the runtime could not publish and

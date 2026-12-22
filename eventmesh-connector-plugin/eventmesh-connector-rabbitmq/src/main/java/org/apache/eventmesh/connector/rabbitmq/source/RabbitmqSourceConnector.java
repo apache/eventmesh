@@ -38,6 +38,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class RabbitmqSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.BROKER_ACK_ON_POLL;
+    }
+
     private LinkedBlockingQueue<byte[]> buffer;
 
     @Override

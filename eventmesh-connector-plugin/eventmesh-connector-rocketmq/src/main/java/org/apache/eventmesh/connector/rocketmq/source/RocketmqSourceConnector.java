@@ -37,6 +37,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class RocketmqSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.CONNECTOR_NATIVE;
+    }
+
     private DefaultLitePullConsumer consumer;
 
     @Override

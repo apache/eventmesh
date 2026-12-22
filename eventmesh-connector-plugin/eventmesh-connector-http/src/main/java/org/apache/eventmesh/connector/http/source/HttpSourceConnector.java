@@ -79,6 +79,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class HttpSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.CONNECTOR_NATIVE;
+    }
+
     private static final String SPOOL_PREFIX = "ev-";
     private static final String SPOOL_SUFFIX = ".body";
     private static final String SPOOL_TMP_SUFFIX = ".tmp";

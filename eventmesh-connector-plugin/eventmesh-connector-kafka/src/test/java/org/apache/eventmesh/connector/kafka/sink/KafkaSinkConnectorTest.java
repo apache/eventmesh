@@ -57,6 +57,7 @@ class KafkaSinkConnectorTest {
         consumer.assign(List.of(first, second));
         consumer.updateBeginningOffsets(Map.of(first, 10L, second, 20L));
         var source = new KafkaSourceConnector();
+        assertEquals(KafkaSourceConnector.CheckpointMode.CONNECTOR_NATIVE, source.checkpointMode());
         source.init("unused", "input", "group");
         setField(source, "consumer", consumer);
         consumer.addRecord(new ConsumerRecord<>("input", 0, 10, "a", new byte[0]));

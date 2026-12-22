@@ -127,6 +127,9 @@ public class ConnectorAdminServer {
             Map<String, Object> r = new LinkedHashMap<>();
             r.put("running", rt.isRunning());
             r.put("source", rt.hasSource());
+            if (rt.hasSource()) {
+                r.put("sourceCheckpointMode", rt.sourceCheckpointMode().name());
+            }
             r.put("sink", rt.hasSink());
             runtimes.add(r);
         }
