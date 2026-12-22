@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.concurrent.CountDownLatch;
@@ -55,6 +56,45 @@ import org.junit.jupiter.api.Test;
  * atomic version must preserve.</p>
  */
 class ClusterSubscriptionStoreConvergenceTest {
+
+    @Test
+    void slashInDifferentSegmentsDoesNotAliasOrChangeFlatKeys() {
+        var meta = new InMemoryMetaStore();
+        var writer = new ClusterSubscriptionStore(meta);
+        writer.put("v2", "flat", "first", DistributionMode.BROADCAST, null);
+        writer.put("a/b", "c", "second", DistributionMode.BROADCAST, null);
+        writer.put("a", "b/c", "third", DistributionMode.BROADCAST, null);
+        var peer = new ClusterSubscriptionStore(meta);
+        assertNotNull(meta.get("/em/subs/v2/flat"));
+        assertEquals("first", peer.instanceOf("flat"));
+        assertEquals("second", peer.instanceOf("c"));
+        assertEquals("third", peer.instanceOf("b/c"));
+        assertTrue(writer.remove("a/b", "c"));
+        assertNull(peer.instanceOf("c"));
+        assertEquals("third", peer.instanceOf("b/c"));
+    }
+
+    @Test
+    void slashTopicsRoundTripAndDeleteAcrossInstances() {
+        InMemoryMetaStore meta = new InMemoryMetaStore();
+        ClusterSubscriptionStore writer = new ClusterSubscriptionStore(meta);
+        ClusterSubscriptionStore peer = new ClusterSubscriptionStore(meta);
+        final String topic = "demo/a2a/v1/gateway/response/gateway/task-1";
+        String clientId = "gateway/client/1";
+        final EventMeshFrame frame = EventMeshFrame.fromCloudEvent(
+            io.cloudevents.core.builder.CloudEventBuilder.v1().withId("one")
+                .withSource(java.net.URI.create("test")).withType("task.reply").build());
+
+        writer.put(topic, clientId, "node-a", DistributionMode.BROADCAST, null);
+
+        assertTrue(peer.topics().contains(topic));
+        assertEquals("node-a", peer.instanceOf(clientId));
+        assertEquals(clientId, peer.targetsFor(topic, frame).getFirst().getClientId());
+        assertEquals(1, meta.getWithPrefix(ClusterSubscriptionStore.SUB_PREFIX).size());
+
+        assertTrue(writer.remove(topic, clientId));
+        assertTrue(peer.topics().isEmpty());
+    }
 
     /**
      * Two writers on one (topic, clientId) released together, many rounds. After each round both

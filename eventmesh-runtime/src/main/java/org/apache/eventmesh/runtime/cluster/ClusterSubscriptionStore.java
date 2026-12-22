@@ -33,7 +33,8 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Cluster-wide subscription view backed by {@link MetaStore} (§13.2.6).
  *
- * <p>Subscriptions live under {@code /em/subs/<topic>/<clientId>}; every instance watches that
+ * <p>Flat subscriptions keep their legacy keys. Hierarchical IDs use two Base64URL segments
+ * under {@code /em/subs/#v2/}. Every instance watches the common subscription
  * prefix and maintains a local cache, so a message pulled on the partition-owner instance can be
  * dispatched to a subscriber that registered on a different instance. This is what lets
  * "subscribe on A, pull on B" still deliver.</p>
@@ -118,14 +119,30 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
     }
 
     private void applyChange(String key, String value, boolean deleted) {
-        // key = /em/subs/<topic>/<clientId>
         String rest = key.substring(SUB_PREFIX.length());
-        int sep = rest.indexOf('/');
-        if (sep < 0) {
-            return;
+        String topic;
+        String clientId;
+        if (rest.startsWith("#v2/")) {
+            String[] segments = rest.split("/", -1);
+            if (segments.length != 3) {
+                log.warn("ignoring malformed cluster subscription key {}", key);
+                return;
+            }
+            try {
+                topic = decodeId(segments[1]);
+                clientId = decodeId(segments[2]);
+            } catch (IllegalArgumentException e) {
+                log.warn("ignoring malformed cluster subscription key {}", key);
+                return;
+            }
+        } else {
+            int sep = rest.indexOf('/');
+            if (sep < 0) {
+                return;
+            }
+            topic = rest.substring(0, sep);
+            clientId = rest.substring(sep + 1);
         }
-        String topic = rest.substring(0, sep);
-        String clientId = rest.substring(sep + 1);
         if (deleted) {
             // Remove and drop the bucket inside compute(): ConcurrentHashMap serializes it per key
             // against the concurrent put on the same topic below.
@@ -166,6 +183,18 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
     }
 
     private static String key(String topic, String clientId) {
-        return SUB_PREFIX + topic + "/" + clientId;
+        if (!topic.contains("/") && !clientId.contains("/")) {
+            return SUB_PREFIX + topic + "/" + clientId;
+        }
+        return SUB_PREFIX + "#v2/" + encodeId(topic) + "/" + encodeId(clientId);
+    }
+
+    private static String encodeId(String value) {
+        return java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String decodeId(String value) {
+        return new String(java.util.Base64.getUrlDecoder().decode(value), java.nio.charset.StandardCharsets.UTF_8);
     }
 }
