@@ -62,14 +62,6 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 class UniIngressServiceTest {
 
     @Test
-    void rejectsReservedCursorClientBeforeCreatingASubscription() {
-        var service = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
-        assertThrows(IllegalArgumentException.class,
-            () -> service.subscribe("orders", OffsetStore.MQ_CURSOR_CLIENT, DistributionMode.BROADCAST, null));
-        assertTrue(service.getSubscriptionManager().activeTopics().isEmpty());
-    }
-
-    @Test
     void publishPullPollAckEndToEnd() throws Exception {
         InMemoryStorage storage = new InMemoryStorage();
         OffsetStore offsets = new InMemoryOffsetStore();
@@ -86,6 +78,14 @@ class UniIngressServiceTest {
 
         assertTrue(svc.ack(delivered.get(0).getDeliveryId()));
         assertTrue(offsets.readOffset("orders", "client-1", -1) >= 1, "offset advances only on ACK");
+    }
+
+    @Test
+    void rejectsReservedCursorClientBeforeCreatingASubscription() {
+        var service = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        assertThrows(IllegalArgumentException.class,
+            () -> service.subscribe("orders", OffsetStore.MQ_CURSOR_CLIENT, DistributionMode.BROADCAST, null));
+        assertTrue(service.getSubscriptionManager().activeTopics().isEmpty());
     }
 
     @Test
