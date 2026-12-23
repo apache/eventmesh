@@ -42,6 +42,14 @@ public interface MetaStore {
      */
     boolean putIfAbsent(String key, String value);
 
+    enum CreateResult {
+        CREATED, EXISTS, FAILED
+    }
+
+    default CreateResult createIfAbsent(String key, String value) {
+        return putIfAbsent(key, value) ? CreateResult.CREATED : CreateResult.EXISTS;
+    }
+
     String get(String key);
 
     /**
