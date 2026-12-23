@@ -134,6 +134,39 @@ class MetaBackedTaskStoreTest {
     }
 
     @Test
+    void reaperDoesNotDeleteAnUpdateAfterTheScan() {
+        class RacingMetaStore extends InMemoryMetaStore {
+            private Runnable afterScan;
+
+            @Override
+            public java.util.Map<String, String> getWithPrefix(String prefix) {
+                var snapshot = super.getWithPrefix(prefix);
+                if (afterScan != null) {
+                    Runnable update = afterScan;
+                    afterScan = null;
+                    update.run();
+                }
+                return snapshot;
+            }
+        }
+
+        var shared = new RacingMetaStore();
+        AtomicLong clock = new AtomicLong(1000);
+        var reaper = new MetaBackedTaskStore(shared, clock::get);
+        var writer = new MetaBackedTaskStore(shared, clock::get);
+        TaskRecord task = writer.createTask("race", "agent", "client", "input");
+        clock.addAndGet(2000);
+        shared.afterScan = () -> assertTrue(writer.updateStatus("race", task.taskEpoch, Status.RUNNING, "fresh"));
+        assertTrue(reaper.expireStale(1000).isEmpty());
+        assertEquals("fresh", writer.getTask("race").output);
+        clock.addAndGet(2000);
+        assertEquals(List.of("race"), reaper.expireStale(1000));
+        assertTrue(reaper.expireStale(1000).isEmpty());
+        assertNotNull(writer.createTask("race", "agent", "client", "new"));
+        assertFalse(writer.updateStatus("race", task.taskEpoch, Status.COMPLETED, "old"));
+    }
+
+    @Test
     void expireStaleKeepsRecordsUpdatedInsideTheWindow() {
         // The boundary the sleep-based version could not test reliably: a record refreshed
         // inside the window survives even when its creation is far older.

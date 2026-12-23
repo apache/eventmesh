@@ -163,6 +163,41 @@ public class NacosMetaStoreDeregisterTest {
     }
 
     @Test
+    void conditionalTaskExpiryIsAtomicAndAllowsRecreation() throws Exception {
+        var current = new java.util.concurrent.atomic.AtomicReference<>("fresh");
+        var store = new NacosMetaStore("unused:8848") {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("getConfig")) {
+                            return current.get();
+                        }
+                        assertEquals("publishConfigCas", method.getName());
+                        String snapshot = current.get();
+                        byte[] bytes = snapshot.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        String expected = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("MD5").digest(bytes));
+                        return expected.equals(args[3]) && current.compareAndSet(snapshot, (String) args[2]);
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+        String key = "/em/tasks/expiry";
+        assertEquals(false, store.deleteIfValue(key, "stale"));
+        assertEquals("fresh", store.get(key));
+        assertTrue(store.deleteIfValue(key, "fresh"));
+        org.junit.jupiter.api.Assertions.assertNull(store.get(key));
+        assertEquals(false, store.deleteIfValue(key, "fresh"));
+        assertEquals(MetaStore.CreateResult.CREATED, store.createIfAbsent(key, "recreated"));
+        assertEquals(false, store.deleteIfValue(key, "fresh"));
+        assertEquals("recreated", store.get(key));
+    }
+
+    @Test
     void checkpointBackendSeesRejectedWritesAndUnavailableReads() throws Exception {
         var store = new NacosMetaStore("test-server:8848") {
             @Override
