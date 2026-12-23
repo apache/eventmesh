@@ -18,7 +18,12 @@
 package org.apache.eventmesh.runtime.delivery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.api.storage.DispatchCursor;
+import org.apache.eventmesh.api.storage.PhysicalCursor;
+import org.apache.eventmesh.api.storage.SubscriberAckOffset;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.metrics.UniMetrics;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
@@ -85,6 +90,54 @@ class MqCursorRecordingTest {
 
         assertEquals(-1L, offsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 0),
             "no emmqoffset on frame → no cursor entry (5.x POP needs none)");
+    }
+
+    @Test
+    void invalidOrPartialMetadataNeverBecomesARecoveryPosition() {
+        var offsets = new InMemoryOffsetStore();
+        var dispatcher = new ReliableDispatcher(offsets, null);
+        var valid = frame("valid", 101, 2);
+        var unstamped = frame("none", -1, -1);
+        long sequence = 1000;
+        for (var message : java.util.List.of(unstamped, unstamped.withAttribute("emmqpartition", "2"),
+            unstamped.withAttribute("emmqoffset", "1"), valid.withAttribute("emmqoffset", "-1"),
+            valid.withAttribute("emmqoffset", "9223372036854775808"), valid.withAttribute("emmqpartition", "2147483648"),
+            valid.withAttribute("emmqpartition", "bad"), valid.withAttribute("emmqpartition", "-1"))) {
+            var cursor = new DispatchCursor(++sequence);
+            var id = dispatcher.deliver("orders", -1, cursor, message, "client", new RecordingChannel(), null);
+            assertTrue(dispatcher.acknowledgeDelivery(id));
+            assertEquals(new SubscriberAckOffset(sequence), offsets.readSubscriberAckOffset("orders", "client", -1).orElseThrow());
+            assertTrue(offsets.readPhysicalCursors("orders").isEmpty());
+        }
+        assertFalse(offsets.writeSubscriberAckOffset("orders", OffsetStore.MQ_CURSOR_CLIENT, 2, new SubscriberAckOffset(10)));
+    }
+
+    @Test
+    void failedPhysicalWriteRetainsTheDeliveryAndDefersBrokerAck() {
+        var offsets = new InMemoryOffsetStore() {
+            private boolean reject = true;
+
+            @Override
+            public boolean writePhysicalCursor(String topic, PhysicalCursor cursor) {
+                if (reject) {
+                    reject = false;
+                    return false;
+                }
+                return super.writePhysicalCursor(topic, cursor);
+            }
+        };
+        var dispatcher = new ReliableDispatcher(offsets, null);
+        var receipts = new AtomicInteger();
+        var id = dispatcher.deliver("orders", -1, new DispatchCursor(7), frame("test", 505, 3), "client",
+            new RecordingChannel(), receipts::incrementAndGet);
+        assertFalse(dispatcher.acknowledgeDelivery(id));
+        assertEquals(1, dispatcher.pendingCount());
+        assertEquals(0, receipts.get());
+        assertTrue(dispatcher.acknowledgeDelivery(id));
+        assertEquals(0, dispatcher.pendingCount());
+        assertEquals(1, receipts.get());
+        assertEquals(7, offsets.readOffset("orders", "client", -1));
+        assertEquals(505, offsets.readOffset("orders", OffsetStore.MQ_CURSOR_CLIENT, 3));
     }
 
     @Test

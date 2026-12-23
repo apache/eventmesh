@@ -202,6 +202,25 @@ class RestartCursorAlignmentTest {
     }
 
     @Test
+    void restartIgnoresSubscriberProgressAndInvalidPhysicalPartitions() throws Exception {
+        var storage = new TrackingStorage();
+        var offsets = new InMemoryOffsetStore();
+        offsets.writeOffset("orders", "subscriber", 0, 2);
+        offsets.writeOffset("orders", OffsetStore.MQ_CURSOR_CLIENT, 0, 4242);
+        offsets.writeOffset("orders", OffsetStore.MQ_CURSOR_CLIENT, -1, 1);
+        offsets.writeOffset("orders", OffsetStore.MQ_CURSOR_CLIENT + "#bad", 2, 0);
+        offsets.writeOffset("other", "subscriber", 0, 111);
+        var runtime = new UniRuntime(storage, offsets, 50L, 50L, 10, 0L);
+        runtime.start();
+        try {
+            assertEquals(java.util.Set.of("orders"), storage.pullOffsets.keySet());
+            assertEquals(4242L, storage.pullOffsets.get("orders").get(0));
+        } finally {
+            runtime.shutdown();
+        }
+    }
+
+    @Test
     void firstRunWithNoOffsetsSkipsAlignment() throws Exception {
         TrackingStorage storage = new TrackingStorage();
         storage.put("fresh", 0, 0);

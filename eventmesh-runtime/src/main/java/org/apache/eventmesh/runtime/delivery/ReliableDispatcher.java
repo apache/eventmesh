@@ -17,6 +17,9 @@
 
 package org.apache.eventmesh.runtime.delivery;
 
+import org.apache.eventmesh.api.storage.DeliveryId;
+import org.apache.eventmesh.api.storage.DispatchCursor;
+import org.apache.eventmesh.api.storage.SubscriberAckOffset;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.metrics.UniMetrics;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
@@ -69,7 +72,7 @@ public class ReliableDispatcher {
      * {@code UniRuntime.alignPullOffsetsToAck} on restart). The reserved-prefix form makes it
      * impossible to collide with a real subscriber's id.
      */
-    public static final String MQ_CURSOR_CLIENT = "__mqcursor__";
+    public static final String MQ_CURSOR_CLIENT = OffsetStore.MQ_CURSOR_CLIENT;
     static final long BACKOFF_CAP_MS = 16_000L;
 
     private final long ackTimeoutMs;
@@ -218,46 +221,6 @@ public class ReliableDispatcher {
             // retry state machine (tick) keeps the at-least-once bound if the poll never comes.
             metrics.incRedelivery();
         };
-    }
-
-    /**
-     * @deprecated kept for source compatibility; the old retire-on-recover semantics is gone.
-     */
-    @Deprecated
-    private int recoverLegacyRetireOffsets() {
-        int[] retired = {0};
-        stateStore.iterate(rec -> {
-            // Write the stored offset as if the client had ACKed.
-            boolean persisted = offsetStore.writeOffset(rec.topic, rec.clientId, rec.partition, rec.offset);
-            if (!persisted) {
-                // #5290: offset write failed — do not retire, leave for a later pass.
-                log.warn("recovery: offset write failed for delivery={} ({}#{}/{}); retained",
-                    rec.deliveryId, rec.topic, rec.partition, rec.offset);
-                return;
-            }
-            // Advance the MQ physical cursor if the event carried one.
-            EventMeshFrame event = rec.encodedEvent.length == 0
-                ? null : EventMeshFrame.decode(rec.encodedEvent);
-            if (event != null) {
-                String mqOff = event.attributes().get("emmqoffset");
-                String mqPart = event.attributes().get("emmqpartition");
-                if (mqOff != null && mqPart != null) {
-                    try {
-                        offsetStore.writeOffset(rec.topic, MQ_CURSOR_CLIENT,
-                            Integer.parseInt(mqPart), Long.parseLong(mqOff));
-                    } catch (NumberFormatException ignored) {
-                        // malformed stamps on the frame — skip the cursor write
-                    }
-                }
-            }
-            stateStore.remove(rec.deliveryId);
-            liveDeliveries.remove(rec.deliveryId);
-            retired[0]++;
-        });
-        if (retired[0] > 0) {
-            log.info("ReliableDispatcher recovered {} in-flight deliveries on startup", retired[0]);
-        }
-        return retired[0];
     }
 
     /**
@@ -453,6 +416,11 @@ public class ReliableDispatcher {
         return deliver(topic, partition, offset, event, clientId, channel, null);
     }
 
+    public DeliveryId deliver(String topic, int partition, DispatchCursor cursor, EventMeshFrame event,
+        String clientId, PushChannel channel, Runnable mqAckCallback) {
+        return new DeliveryId(deliver(topic, partition, cursor.value(), event, clientId, channel, mqAckCallback));
+    }
+
     /**
      * Deliver with an optional MQ-layer ACK callback (P2 fix: RocketMQ 5.x POP mode defers broker
      * ACK until the client ACKs). The callback runs inside {@link #ack(String)} after offset advance.
@@ -515,6 +483,10 @@ public class ReliableDispatcher {
         }
         doDeliver(delivery);
         return deliveryId;
+    }
+
+    public boolean acknowledgeDelivery(DeliveryId deliveryId) {
+        return ack(deliveryId.value());
     }
 
     /**
@@ -580,7 +552,11 @@ public class ReliableDispatcher {
             org.apache.eventmesh.runtime.metrics.UniTrace.end(ackSpan);
             throw new StaleOwnerException(d.getTopic(), d.getPartition());
         }
-        boolean persisted = offsetStore.writeOffset(d.getTopic(), d.getClientId(), d.getPartition(), d.getOffset());
+        boolean persisted = d.dispatchCursor().map(cursor -> offsetStore.writeSubscriberAckOffset(d.getTopic(),
+            d.getClientId(), d.getPartition(), new SubscriberAckOffset(cursor.value()))).orElse(true);
+        if (persisted && d.physicalCursor().isPresent()) {
+            persisted = offsetStore.writePhysicalCursor(d.getTopic(), d.physicalCursor().orElseThrow());
+        }
         if (!persisted) {
             // Issue #5290: the offset is NOT durable — do not retire the delivery. Put it back
             // with backoff so tick() redelivers; the message stays in flight until its progress
@@ -593,15 +569,6 @@ public class ReliableDispatcher {
         // Offset is durably persisted — retire the delivery from the state store.
         stateStore.remove(deliveryId);
         liveDeliveries.remove(deliveryId);
-        // Record the MQ PHYSICAL offset (stamped on the frame by the storage plugin at poll time)
-        // so UniRuntime.alignPullOffsetsToAck can rewind the plugin's pull cursor on restart
-        // (at-least-once for broker-unmanaged backends: Kafka / RocketMQ 4.x). Keyed under a
-        // reserved clientId so it never collides with per-subscriber logical offsets.
-        long mqOffset = d.mqOffset();
-        int mqPartition = d.mqPartition();
-        if (mqOffset >= 0 && mqPartition >= 0) {
-            offsetStore.writeOffset(d.getTopic(), MQ_CURSOR_CLIENT, mqPartition, mqOffset);
-        }
         // P2 fix: ACK the MQ broker AFTER the client ACKs (not on poll). This restores
         // at-least-once — if EventMesh crashes between poll and client ACK, the broker's
         // POP invisibleTime expires and the message is redelivered (not lost).

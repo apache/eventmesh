@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.boot;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.api.storage.PhysicalCursor;
 import org.apache.eventmesh.runtime.cluster.ClusterMembership;
 import org.apache.eventmesh.runtime.cluster.DeliveryTopology;
 import org.apache.eventmesh.runtime.cluster.FencingToken;
@@ -290,28 +291,11 @@ public class UniRuntime {
         // must never be passed to alignPullOffset as MQ offsets.
         int aligned = 0;
         for (String topic : topicsWithAckOffsets) {
-            java.util.Map<Integer, Long> cursorByPartition = new java.util.HashMap<>();
-            String prefix = org.apache.eventmesh.runtime.delivery.ReliableDispatcher.MQ_CURSOR_CLIENT + "#";
-            for (java.util.Map.Entry<String, Long> e : offsetStore.readAllOffsets(topic).entrySet()) {
-                if (!e.getKey().startsWith(prefix)) {
-                    continue; // per-subscriber logical offset — not a physical cursor
-                }
-                try {
-                    int partition = Integer.parseInt(e.getKey().substring(prefix.length()));
-                    cursorByPartition.merge(partition, e.getValue(), Math::min);
-                } catch (NumberFormatException ignored) {
-                    // key format mismatch — skip
-                }
-            }
-
-            for (java.util.Map.Entry<Integer, Long> e : cursorByPartition.entrySet()) {
-                long ackOffset = e.getValue();
-                if (ackOffset >= 0) {
-                    boolean rewound = storage.alignPullOffset(topic, e.getKey(), ackOffset);
-                    if (rewound) {
-                        aligned++;
-                        log.info("pull-offset alignment: {}#{} rewound to MQ offset {}", topic, e.getKey(), ackOffset);
-                    }
+            for (PhysicalCursor cursor : offsetStore.readPhysicalCursors(topic)) {
+                if (storage.alignPullOffset(topic, cursor)) {
+                    aligned++;
+                    log.info("pull-offset alignment: {}#{} rewound to MQ offset {}",
+                        topic, cursor.partition(), cursor.offset());
                 }
             }
         }
