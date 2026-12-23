@@ -35,6 +35,13 @@ public interface CloudEventFilter {
 
     boolean match(EventMeshFrame event);
 
+    default String clusterSpec() {
+        if (this == ACCEPT_ALL) {
+            return "";
+        }
+        throw new IllegalArgumentException("Clustered multicast requires a type or subject filter");
+    }
+
     /**
      * A filter that accepts every event.
      */
@@ -45,7 +52,7 @@ public interface CloudEventFilter {
      */
     static CloudEventFilter byType(String type) {
         Objects.requireNonNull(type, "type");
-        return event -> type.equals(event.attributes().get("type"));
+        return new AttributeEquals("type", type);
     }
 
     /**
@@ -53,6 +60,18 @@ public interface CloudEventFilter {
      */
     static CloudEventFilter bySubject(String subject) {
         Objects.requireNonNull(subject, "subject");
-        return event -> subject.equals(event.attributes().get("subject"));
+        return new AttributeEquals("subject", subject);
+    }
+
+    record AttributeEquals(String attribute, String value) implements CloudEventFilter {
+        @Override
+        public boolean match(EventMeshFrame event) {
+            return value.equals(event.attributes().get(attribute));
+        }
+
+        @Override
+        public String clusterSpec() {
+            return "v1:" + attribute + ":" + value;
+        }
     }
 }

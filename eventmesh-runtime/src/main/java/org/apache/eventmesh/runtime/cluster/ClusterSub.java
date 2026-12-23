@@ -51,11 +51,17 @@ public final class ClusterSub {
     }
 
     public CloudEventFilter filter() {
-        if (filterSpec.isEmpty() || filterSpec.startsWith("type:")) {
-            return filterSpec.isEmpty() ? CloudEventFilter.ACCEPT_ALL
-                : CloudEventFilter.byType(filterSpec.substring("type:".length()));
+        if (filterSpec.isEmpty()) {
+            return CloudEventFilter.ACCEPT_ALL;
         }
-        return CloudEventFilter.ACCEPT_ALL;
+        String spec = filterSpec.startsWith("v1:") ? filterSpec.substring(3) : filterSpec;
+        if (spec.startsWith("type:")) {
+            return CloudEventFilter.byType(spec.substring("type:".length()));
+        }
+        if (spec.startsWith("subject:")) {
+            return CloudEventFilter.bySubject(spec.substring("subject:".length()));
+        }
+        return ignored -> false;
     }
 
     /** Serialize as {@code clientId|instanceId|mode|filterSpec}. */
