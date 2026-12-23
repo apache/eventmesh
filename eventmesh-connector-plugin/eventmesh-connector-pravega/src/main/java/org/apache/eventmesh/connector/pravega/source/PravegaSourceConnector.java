@@ -48,6 +48,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class PravegaSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.CONNECTOR_NATIVE;
+    }
+
     private String scope;
     private String streamName;
     private String controllerUri;

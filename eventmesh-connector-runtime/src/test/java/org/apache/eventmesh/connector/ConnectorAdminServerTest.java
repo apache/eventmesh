@@ -132,6 +132,9 @@ class ConnectorAdminServerTest {
         assertEquals(1, arr.size());
         assertEquals("c1", arr.get(0).get("id").asText());
         assertTrue(arr.get(0).get("running").asBoolean());
+        assertEquals("REPLAY_ONLY", arr.get(0).path("sourceCheckpointMode").asText());
+        JsonNode health = MAPPER.readTree(authed(http, "GET", "/health", null).body());
+        assertEquals("REPLAY_ONLY", health.at("/runtimes/0/sourceCheckpointMode").asText());
 
         assertEquals(200, authed(http, "POST", "/control/stop",
             MAPPER.writeValueAsString(Map.of("id", "c1"))).statusCode());

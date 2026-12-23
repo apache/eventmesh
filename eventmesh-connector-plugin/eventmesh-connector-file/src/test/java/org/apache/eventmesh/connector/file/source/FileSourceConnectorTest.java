@@ -43,6 +43,7 @@ class FileSourceConnectorTest {
         Properties props = new Properties();
         props.setProperty("connector.filePath", file.toString());
         FileSourceConnector source = new FileSourceConnector();
+        assertEquals(FileSourceConnector.CheckpointMode.RUNTIME_RESUME, source.checkpointMode());
         source.init(props);
         try {
             List<CloudEvent> batch = source.poll();

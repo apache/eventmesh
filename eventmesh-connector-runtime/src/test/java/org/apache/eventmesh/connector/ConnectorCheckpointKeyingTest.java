@@ -74,10 +74,11 @@ class ConnectorCheckpointKeyingTest {
 
     @Test
     void sinkCheckpointIsScopedByConnectorId() {
-        InMemoryOffsetStore store = new InMemoryOffsetStore();
+        final InMemoryOffsetStore store = new InMemoryOffsetStore();
         FakeEndpoint endpoint = new FakeEndpoint();
         endpoint.sinkBatch = List.of(new PollEntry("d-1", event("s-1")));
         ConnectorRuntime runtime = new ConnectorRuntime(new FakeSink(), endpoint, "sink-1", 10, 0L);
+        assertNull(runtime.sourceCheckpointMode());
         runtime.setConnectorId("connector-s");
         runtime.setOffsetStore(store);
 
@@ -141,6 +142,7 @@ class ConnectorCheckpointKeyingTest {
         store.put("connector-a#source", "e-99");
         ResumableSource source = new ResumableSource(true);
         ConnectorRuntime runtime = new ConnectorRuntime(source, new FakeEndpoint(), "orders");
+        assertEquals(SourceConnector.CheckpointMode.RUNTIME_RESUME, runtime.sourceCheckpointMode());
         runtime.setConnectorId("connector-a");
         runtime.setOffsetStore(store);
         try {
@@ -157,6 +159,7 @@ class ConnectorCheckpointKeyingTest {
         store.put("connector-a#source", "e-99");
         ResumableSource source = new ResumableSource(false);
         ConnectorRuntime runtime = new ConnectorRuntime(source, new FakeEndpoint(), "orders");
+        assertEquals(SourceConnector.CheckpointMode.REPLAY_ONLY, runtime.sourceCheckpointMode());
         runtime.setConnectorId("connector-a");
         runtime.setOffsetStore(store);
         try {
@@ -164,6 +167,30 @@ class ConnectorCheckpointKeyingTest {
             assertNull(source.resumedFrom, "a connector that cannot seek must not be handed a checkpoint");
         } finally {
             runtime.stop();
+        }
+    }
+
+    @Test
+    void checkpointModeContract() {
+        for (SourceConnector.CheckpointMode mode : SourceConnector.CheckpointMode.values()) {
+            InMemoryOffsetStore store = new InMemoryOffsetStore();
+            store.put("connector-a#source", "e-99");
+            ResumableSource source = new ResumableSource(false) {
+                @Override
+                public CheckpointMode checkpointMode() {
+                    return mode;
+                }
+            };
+            ConnectorRuntime runtime = new ConnectorRuntime(source, new FakeEndpoint(), "orders");
+            runtime.setConnectorId("connector-a");
+            runtime.setOffsetStore(store);
+            try {
+                runtime.start();
+                assertEquals(mode, runtime.sourceCheckpointMode());
+                assertEquals(mode == SourceConnector.CheckpointMode.RUNTIME_RESUME ? "e-99" : null, source.resumedFrom);
+            } finally {
+                runtime.stop();
+            }
         }
     }
 
@@ -208,7 +235,7 @@ class ConnectorCheckpointKeyingTest {
         }
     }
 
-    private static final class ResumableSource implements SourceConnector {
+    private static class ResumableSource implements SourceConnector {
 
         private final boolean supportsResume;
         String resumedFrom;

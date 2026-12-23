@@ -447,6 +447,10 @@ public class ConnectorRuntime {
         return source != null;
     }
 
+    public SourceConnector.CheckpointMode sourceCheckpointMode() {
+        return source == null ? null : source.checkpointMode();
+    }
+
     public boolean hasSink() {
         return sink != null;
     }
@@ -478,9 +482,13 @@ public class ConnectorRuntime {
                     log.warn("Starting {} without a readable checkpoint by explicit request", connectorId, failure);
                 }
                 if (lastOffset != null) {
-                    if (source.supportsResume()) {
+                    if (sourceCheckpointMode() == SourceConnector.CheckpointMode.RUNTIME_RESUME) {
                         log.info("resuming source from offset: {}", lastOffset);
                         source.resume(lastOffset);
+                    } else if (sourceCheckpointMode() == SourceConnector.CheckpointMode.CONNECTOR_NATIVE) {
+                        log.info("source connector {} manages its own checkpoint", connectorId);
+                    } else if (sourceCheckpointMode() == SourceConnector.CheckpointMode.BROKER_ACK_ON_POLL) {
+                        log.warn("source connector {} acknowledges input before publish; the saved marker cannot recover it", connectorId);
                     } else {
                         // #5444: say so instead of implying recovery works.
                         log.error("source connector {} does not support resume() — the stored checkpoint '{}'"

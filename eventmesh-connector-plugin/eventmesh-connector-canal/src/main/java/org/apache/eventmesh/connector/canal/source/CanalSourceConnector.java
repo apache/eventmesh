@@ -46,6 +46,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class CanalSourceConnector implements SourceConnector {
 
+    @Override
+    public CheckpointMode checkpointMode() {
+        return CheckpointMode.CONNECTOR_NATIVE;
+    }
+
     private String canalHost;
     private int canalPort;
     private String destination;

@@ -103,6 +103,7 @@ class ConnectorManagerTest {
 
         List<Map<String, Object>> status = manager.status();
         assertEquals(2, status.size());
+        assertTrue(status.stream().allMatch(entry -> "REPLAY_ONLY".equals(entry.get("sourceCheckpointMode"))));
         assertTrue(status.stream().anyMatch(e -> "c1".equals(e.get("id"))));
         assertTrue(status.stream().anyMatch(e -> "c2".equals(e.get("id"))));
 

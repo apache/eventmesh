@@ -31,6 +31,14 @@ import io.cloudevents.CloudEvent;
  */
 public interface SourceConnector {
 
+    enum CheckpointMode {
+        RUNTIME_RESUME, CONNECTOR_NATIVE, BROKER_ACK_ON_POLL, REPLAY_ONLY
+    }
+
+    default CheckpointMode checkpointMode() {
+        return supportsResume() ? CheckpointMode.RUNTIME_RESUME : CheckpointMode.REPLAY_ONLY;
+    }
+
     /** Initialize with config properties (bootstrap, topic, credentials…). */
     void init(Properties props);
 

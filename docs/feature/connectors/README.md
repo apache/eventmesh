@@ -28,9 +28,23 @@ The contract lives in `eventmesh-connector-api`:
 | `put(List<CloudEvent>)` | — | write a batch (throw on failure → no ACK → redelivery) |
 | `commit(...)` | checkpoint after EventMesh accepted the publish | checkpoint after the write |
 
-Delivery semantics are **at-least-once**: sources checkpoint only after the
-runtime accepted the publish, and a failing sink write leaves the delivery
-un-ACKed so EventMesh redelivers (dedup by event id downstream).
+The worker reports **sourceCheckpointMode** in /health and /control/status
+for sources, including combined source/sink workers. Sink-only entries omit it.
+
+| Mode | Restart behavior | Operator check |
+| --- | --- | --- |
+| RUNTIME_RESUME | Runtime passes the saved marker to the source (File). | Keep checkpoint storage and source data available on failover. |
+| CONNECTOR_NATIVE | The connector or broker manages progress: Kafka/RocketMQ group, HTTP spool, Canal batch or Pravega reader group. | Preserve the group, destination or spool across restarts. Batch and automatic checkpoints may cover unpublished records. |
+| BROKER_ACK_ON_POLL | The broker acknowledges input before Runtime confirms publish (Pulsar batch receive, RabbitMQ auto-ack). | This cannot guarantee at-least-once delivery; avoid for loss-sensitive pipelines. |
+| REPLAY_ONLY | No runtime seek or native checkpoint is declared. | Expect replay if the external system retains input; deduplicate by event ID. |
+
+The mode describes how a source resumes, not a delivery guarantee. A stored
+marker alone does not make a plugin resumable. Existing plugins inherit
+RUNTIME_RESUME if they implement supportsResume() as true, otherwise REPLAY_ONLY.
+Connector authors should override checkpointMode() only when recovery semantics match
+the declared mode. In particular, polling-time broker acknowledgement is not native
+checkpointing aligned to EventMesh publish.
+Failing sink writes leave the delivery unacknowledged for redelivery.
 
 ## Running a connector
 
