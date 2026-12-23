@@ -43,6 +43,32 @@ class SubscriptionManagerTest {
 
     private static final String TOPIC = "orders";
 
+    @Test
+    void mixedSubscriptionsRespectFiltersAndBalanceOnlyWorkers() {
+        for (boolean reverse : List.of(false, true)) {
+            var manager = new SubscriptionManager();
+            List<String> clients = List.of("audit", "worker-b", "alerts", "worker-a");
+            for (String client : reverse ? clients.reversed() : clients) {
+                DistributionMode mode = switch (client) {
+                    case "audit" -> DistributionMode.BROADCAST;
+                    case "alerts" -> DistributionMode.MULTICAST;
+                    default -> DistributionMode.LOAD_BALANCE;
+                };
+                manager.subscribe(TOPIC, client, mode, CloudEventFilter.byType("created"), ignored -> { });
+            }
+            var created = EventMeshFrame.fromCloudEvent(event("created", "1"));
+            var changed = created.withAttribute("type", "changed");
+            assertEquals(List.of("alerts", "audit", "worker-a"), selectedClients(manager, created));
+            assertEquals(List.of("audit", "worker-b"), selectedClients(manager, changed));
+            assertEquals(List.of("audit", "worker-a"), selectedClients(manager, changed.withAttribute("partitionkey", "b")));
+            assertEquals(List.of("alerts", "audit", "worker-a"), selectedClients(manager, created.withAttribute("partitionkey", "b")));
+        }
+    }
+
+    private static List<String> selectedClients(SubscriptionManager manager, EventMeshFrame frame) {
+        return manager.targetsFor(TOPIC, frame).stream().map(Subscription::getClientId).sorted().toList();
+    }
+
     /**
      * LOAD_BALANCE: one batch of three events, three subscribers — round-robin gives each exactly one.
      */

@@ -302,26 +302,10 @@ public class SubscriptionManager {
             return Collections.emptyList();
         }
 
-        // Route by the mode of the active set. When a topic is shared by subscribers in different
-        // modes, the mode of the first live subscriber wins (documented limitation for Phase 2;
-        // mixed-mode topics are not a target use case).
-        // §13.3.3: LOAD_BALANCE absorbs the former LOAD_BALANCE_STICKY behaviour — if the event
-        // carries a partitionkey attribute we hash into the same subscriber, otherwise round-robin.
-        switch (active.get(0).getMode()) {
-            case BROADCAST:
-                return active;
-            case MULTICAST:
-                List<Subscription> matched = new ArrayList<>(active.size());
-                for (Subscription s : active) {
-                    if (s.getFilter().match(event)) {
-                        matched.add(s);
-                    }
-                }
-                return matched;
-            case LOAD_BALANCE:
-            default:
-                return Collections.singletonList(active.get(stickyOrRoundRobin(event, active.size())));
-        }
+        active.removeIf(subscriber -> subscriber.getMode() == DistributionMode.MULTICAST
+            && !subscriber.getFilter().match(event));
+        return DistributionMode.selectMatched(active, Subscription::getMode, Subscription::getClientId,
+            event.attributes().get("partitionkey"), roundRobinCounter);
     }
 
     private void deliver(Subscription target, org.apache.eventmesh.common.wire.EventMeshFrame event) {
@@ -331,17 +315,6 @@ public class SubscriptionManager {
             // A single broken delivery must not abort the batch or starve other subscribers.
             log.warn("delivery to subscription {} failed: {}", target.getSubscriptionId(), e.toString());
         }
-    }
-
-    private int stickyOrRoundRobin(org.apache.eventmesh.common.wire.EventMeshFrame event, int size) {
-        // §13.3.3: hash(partitionkey) when present → stable routing (same key → same subscriber);
-        // otherwise round-robin so LOAD_BALANCE absorbs the former LOAD_BALANCE_STICKY behaviour.
-        String key = event.attributes().get("partitionkey");
-        if (key == null) {
-            // Math.abs(Integer.MIN_VALUE) is negative; mask instead.
-            return (roundRobinCounter.getAndIncrement() & 0x7fffffff) % size;
-        }
-        return Math.floorMod(key.hashCode(), size);
     }
 
     private void removeInternal(Subscription sub) {
