@@ -74,6 +74,7 @@ public class ReliableDispatcher {
      */
     public static final String MQ_CURSOR_CLIENT = OffsetStore.MQ_CURSOR_CLIENT;
     static final long BACKOFF_CAP_MS = 16_000L;
+    private static final int DLQ_PUBLISHED = -1;
 
     private final long ackTimeoutMs;
     private final int maxAttempts;
@@ -169,6 +170,9 @@ public class ReliableDispatcher {
             // Idempotency: a record that is already live (recover() called twice, or the
             // record raced a fresh deliver()) must not be re-dispatched a second time.
             if (liveDeliveries.containsKey(rec.deliveryId)) {
+                return;
+            }
+            if (rec.attempt == DLQ_PUBLISHED) {
                 return;
             }
             EventMeshFrame event = rec.encodedEvent.length == 0
@@ -628,6 +632,11 @@ public class ReliableDispatcher {
             if (stateStore.get(rec.deliveryId) == null) {
                 continue;
             }
+            if (rec.attempt == DLQ_PUBLISHED) {
+                retryDeadLetterLedger(rec);
+                acted++;
+                continue;
+            }
             if (rec.attempt >= maxAttempts) {
                 Delivery delivery = currentRecord(rec.deliveryId);
                 if (delivery == null) {
@@ -691,7 +700,7 @@ public class ReliableDispatcher {
                         return;
                     }
                     if (Boolean.TRUE.equals(ok)) {
-                        retireDeadLetter(record);
+                        recordConfirmedDeadLetter(record, delivery);
                     } else {
                         delivery.scheduleRetryAt(clock.getAsLong() + backoffMs(delivery.getAttempt()));
                         stateStore.put(toRecord(delivery));
@@ -706,24 +715,60 @@ public class ReliableDispatcher {
         });
     }
 
-    private void retireDeadLetter(Record record) {
+    private void recordConfirmedDeadLetter(Record record, Delivery delivery) {
         if (deadLetterStore != null) {
             try {
                 if (!deadLetterStore.recordDeadLetter(record.deliveryId, record.topic + "_DLQ", -1L)) {
                     log.warn("DLQ ledger rejected confirmed delivery {}", record.deliveryId);
+                    retainConfirmedDeadLetter(record, delivery);
+                    return;
                 }
             } catch (RuntimeException failure) {
                 log.warn("DLQ ledger failed for confirmed delivery {}", record.deliveryId, failure);
+                retainConfirmedDeadLetter(record, delivery);
+                return;
             }
         }
-        stateStore.remove(record.deliveryId);
-        liveDeliveries.remove(record.deliveryId);
+        retireDeadLetter(record.deliveryId);
+    }
+
+    private void retainConfirmedDeadLetter(Record record, Delivery delivery) {
+        liveDeliveries.remove(record.deliveryId, delivery);
+        stateStore.put(new Record(record.deliveryId, record.topic, record.partition, record.offset,
+            record.clientId, DLQ_PUBLISHED, clock.getAsLong(), record.encodedEvent));
+    }
+
+    private void retryDeadLetterLedger(Record record) {
+        if (!deadLetterWrites.add(record.deliveryId)) {
+            return;
+        }
+        try {
+            if (deadLetterStore != null
+                    && deadLetterStore.recordDeadLetter(record.deliveryId, record.topic + "_DLQ", -1L)) {
+                retireDeadLetter(record.deliveryId);
+                return;
+            }
+            stateStore.put(new Record(record.deliveryId, record.topic, record.partition, record.offset,
+                record.clientId, DLQ_PUBLISHED, clock.getAsLong() + BACKOFF_BASE_MS, record.encodedEvent));
+            log.warn("DLQ ledger retry failed for confirmed delivery {}", record.deliveryId);
+        } catch (RuntimeException failure) {
+            stateStore.put(new Record(record.deliveryId, record.topic, record.partition, record.offset,
+                record.clientId, DLQ_PUBLISHED, clock.getAsLong() + BACKOFF_BASE_MS, record.encodedEvent));
+            log.warn("DLQ ledger retry failed for confirmed delivery {}", record.deliveryId, failure);
+        } finally {
+            deadLetterWrites.remove(record.deliveryId);
+        }
+    }
+
+    private void retireDeadLetter(String deliveryId) {
+        stateStore.remove(deliveryId);
+        liveDeliveries.remove(deliveryId);
         var listener = retiredDeliveryListener;
         if (listener != null) {
             try {
-                listener.accept(record.deliveryId);
+                listener.accept(deliveryId);
             } catch (RuntimeException failure) {
-                log.warn("Retirement listener failed for {}", record.deliveryId, failure);
+                log.warn("Retirement listener failed for {}", deliveryId, failure);
             }
         }
     }
