@@ -1170,6 +1170,7 @@ public class UniHttpServer {
             org.apache.eventmesh.common.wire.EventMeshFrame frame =
                 org.apache.eventmesh.common.wire.EventMeshFrame.decode(frameBytes);
             boolean waitForAck = Boolean.parseBoolean(exchange.getRequestHeaders().getFirst("X-EventMesh-Wait-For-Ack"));
+            String deliveryId = exchange.getRequestHeaders().getFirst("X-EventMesh-Delivery-Id");
             if (waitForAck) {
                 var receipt = new java.util.concurrent.CompletableFuture<Boolean>();
                 if (!ingress.deliverLocal(topic, clientId, frame, () -> receipt.complete(true))) {
@@ -1188,6 +1189,23 @@ public class UniHttpServer {
                         exchange.close();
                     }
                 }, Thread::startVirtualThread);
+            } else if (deliveryId != null) {
+                if (!deliveryId.matches("out-(d-[0-9a-f]+-[0-9a-f]+-[0-9]+|v1-[0-9a-f]{32})")) {
+                    writeJson(exchange, 400, error("invalid handoff id"));
+                    return;
+                }
+                try {
+                    if (!ingress.acceptForward(topic, clientId, frame, deliveryId)) {
+                        writeJson(exchange, 404, error("no such subscription"));
+                        return;
+                    }
+                } catch (IllegalStateException failure) {
+                    log.warn("Cannot persist handoff {}", deliveryId, failure);
+                    writeJson(exchange, 503, error("handoff persistence unavailable"));
+                    return;
+                }
+                exchange.getResponseHeaders().set("X-EventMesh-Accepted", deliveryId);
+                writeJson(exchange, 200, ack("accepted"));
             } else if (ingress.deliverLocal(topic, clientId, frame)) {
                 writeJson(exchange, 200, ack("forwarded"));
             } else {

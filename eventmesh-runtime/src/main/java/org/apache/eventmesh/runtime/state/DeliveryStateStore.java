@@ -56,6 +56,13 @@ import java.util.function.Consumer;
  */
 public interface DeliveryStateStore {
 
+    String OUTBOUND = "out-";
+    String INBOUND = "in-";
+
+    default boolean acceptForward(Record record) {
+        throw new IllegalStateException("A durable delivery store is required for incoming handoffs");
+    }
+
     /**
      * Per-delivery record. Only the dispatch-relevant fields are persisted; channel / mqAck
      * callbacks are runtime references that do not survive restart.

@@ -58,6 +58,9 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 @EnabledIfSystemProperty(named = "it.nacos", matches = ".+")
 class MultiInstanceRocketMqIntegrationTest {
 
+    @org.junit.jupiter.api.io.TempDir
+    java.nio.file.Path deliveryRoot;
+
     private static final String TOPIC = "em-it-multi-" + System.nanoTime();
     private static final int MSG_COUNT = 5;
     /** Fixed ports + advertised addresses so cross-instance /internal/forward is routable. */
@@ -167,6 +170,7 @@ class MultiInstanceRocketMqIntegrationTest {
         app.runtime().withStorageConfig(props);
         try {
             app.enableCluster(new NacosMetaStore(nacos), "it-multi-" + tag + "-" + System.nanoTime());
+            app.withDeliveryState(new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(deliveryRoot.resolve(tag).toString()));
             app.start();
         } finally {
             System.clearProperty("eventmesh.http.advertisedAddr");

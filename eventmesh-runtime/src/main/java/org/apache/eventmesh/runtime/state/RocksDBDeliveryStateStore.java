@@ -27,6 +27,8 @@ import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.WriteBatch;
+import org.rocksdb.WriteOptions;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -70,6 +72,9 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
     private final java.util.concurrent.atomic.AtomicLong quarantinedRecords =
         new java.util.concurrent.atomic.AtomicLong();
 
+    private static final byte[] RECEIPTS = {(byte) 0xff};
+    private static final long RECEIPT_TTL_MS = java.time.Duration.ofHours(24).toMillis();
+    private long nextSweep;
     private final RocksDB db;
     private volatile boolean closed = false;
 
@@ -84,6 +89,47 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
     }
 
     @Override
+    public synchronized boolean acceptForward(Record record) {
+        if (closed) {
+            throw new IllegalStateException("store is closed");
+        }
+        byte[] key = record.deliveryId.getBytes(StandardCharsets.UTF_8);
+        byte[] receipt = receiptKey(record.deliveryId);
+        long now = System.currentTimeMillis();
+        try (WriteBatch batch = new WriteBatch(); WriteOptions writes = new WriteOptions().setSync(true)) {
+            if (now >= nextSweep) {
+                sweepReceipts(now);
+                nextSweep = now + java.time.Duration.ofMinutes(10).toMillis();
+            }
+            if (db.get(receipt) != null || db.get(key) != null) {
+                return false;
+            }
+            batch.put(key, encode(record));
+            batch.put(receipt, java.nio.ByteBuffer.allocate(Long.BYTES).putLong(now + RECEIPT_TTL_MS).array());
+            db.write(writes, batch);
+            return true;
+        } catch (RocksDBException failure) {
+            throw new IllegalStateException("Could not persist handoff " + record.deliveryId, failure);
+        }
+    }
+
+    private void sweepReceipts(long now) throws RocksDBException {
+        try (RocksIterator entries = db.newIterator()) {
+            for (entries.seek(RECEIPTS); entries.isValid(); entries.next()) {
+                if (java.nio.ByteBuffer.wrap(entries.value()).getLong() <= now) {
+                    db.delete(entries.key());
+                }
+            }
+            entries.status();
+        }
+    }
+
+    private static byte[] receiptKey(String deliveryId) {
+        byte[] id = deliveryId.getBytes(StandardCharsets.UTF_8);
+        return java.nio.ByteBuffer.allocate(id.length + 1).put(RECEIPTS).put(id).array();
+    }
+
+    @Override
     public void put(Record record) {
         if (closed) {
             throw new IllegalStateException("store is closed");
@@ -91,7 +137,13 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
         byte[] key = record.deliveryId.getBytes(StandardCharsets.UTF_8);
         byte[] value = encode(record);
         try {
-            db.put(key, value);
+            if (record.deliveryId.startsWith(OUTBOUND) && record.attempt == 1) {
+                try (WriteOptions writes = new WriteOptions().setSync(true)) {
+                    db.put(writes, key, value);
+                }
+            } else {
+                db.put(key, value);
+            }
         } catch (RocksDBException e) {
             throw new IllegalStateException("RocksDB put failed for " + record.deliveryId, e);
         }
@@ -126,9 +178,12 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
         try (RocksIterator it = db.newIterator()) {
             for (it.seekToFirst(); it.isValid(); it.next()) {
                 byte[] keyBytes = it.key();
-                byte[] value = it.value();
+                if (keyBytes.length > 0 && keyBytes[0] == RECEIPTS[0]) {
+                    break;
+                }
+                Record record;
                 try {
-                    visitor.accept(decode(value));
+                    record = decode(it.value());
                 } catch (RuntimeException e) {
                     // #5481: one corrupt record must never fail recover() (and thus startup) on
                     // every restart. Quarantine it — delete the record and count it — so the next
@@ -142,7 +197,9 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
                     } catch (RocksDBException delEx) {
                         log.warn("quarantined record {} but delete failed: {}", key, delEx.toString());
                     }
+                    continue;
                 }
+                visitor.accept(record);
             }
         }
     }
@@ -157,6 +214,10 @@ public class RocksDBDeliveryStateStore implements DeliveryStateStore {
         int[] n = {0};
         try (RocksIterator it = db.newIterator()) {
             for (it.seekToFirst(); it.isValid(); it.next()) {
+                byte[] key = it.key();
+                if (key.length > 0 && key[0] == RECEIPTS[0]) {
+                    break;
+                }
                 n[0]++;
             }
         }

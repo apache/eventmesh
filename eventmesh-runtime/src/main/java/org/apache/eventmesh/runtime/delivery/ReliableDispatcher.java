@@ -25,9 +25,11 @@ import org.apache.eventmesh.runtime.state.DeliveryStateStore;
 import org.apache.eventmesh.runtime.state.DeliveryStateStore.Record;
 import org.apache.eventmesh.runtime.state.InMemoryDeliveryStateStore;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
@@ -92,6 +94,7 @@ public class ReliableDispatcher {
      * and embedders that do not have a push buffer.
      */
     private Function<String, PushChannel> recoveryChannelResolver;
+    private java.util.function.BiFunction<String, String, PushChannel> forwardResolver;
     /** Sub-PR C: durable DLQ ledger. When non-null, every confirmed DLQ transition is
      *  recorded via {@link DeadLetterStore#recordDeadLetter} before the delivery is
      *  retired. Null = legacy behaviour (Sub-PR A/B), the sink is the only durable
@@ -177,8 +180,12 @@ public class ReliableDispatcher {
                 return;
             }
             Function<String, PushChannel> resolver = recoveryChannelResolver;
-            PushChannel recoveredChannel = resolver == null
-                ? channelFor(rec.clientId) : resolver.apply(rec.clientId);
+            PushChannel recoveredChannel;
+            if (rec.deliveryId.startsWith(DeliveryStateStore.OUTBOUND)) {
+                recoveredChannel = forwardResolver == null ? null : forwardResolver.apply(rec.topic, rec.clientId);
+            } else {
+                recoveredChannel = resolver == null ? channelFor(rec.clientId) : resolver.apply(rec.clientId);
+            }
             if (recoveredChannel == null) {
                 // No channel for this subscriber (e.g. it no longer exists): keep the record
                 // in flight for a later recovery pass instead of silently stranding it.
@@ -377,6 +384,11 @@ public class ReliableDispatcher {
         return this;
     }
 
+    public void withForwardResolver(java.util.function.BiFunction<String, String, PushChannel> resolver) {
+        this.forwardResolver = resolver;
+        recover();
+    }
+
     /** #5378: attach the DLQ ledger post-construction (null keeps the legacy behaviour). */
     public ReliableDispatcher withDeadLetterStore(DeadLetterStore dlqLedger) {
         this.deadLetterStore = dlqLedger;
@@ -447,7 +459,44 @@ public class ReliableDispatcher {
      */
     public String deliver(String topic, int partition, long offset, EventMeshFrame event,
         String clientId, PushChannel channel, Runnable mqAckCallback) {
-        String deliveryId = nextDeliveryId();
+        return dispatch(nextDeliveryId(), topic, partition, offset, event, clientId, channel, mqAckCallback);
+    }
+
+    public void forward(String topic, int partition, EventMeshFrame event, String clientId) {
+        if (forwardResolver == null) {
+            throw new IllegalStateException("Cluster forward resolver is not installed");
+        }
+        dispatch(handoffId(topic, clientId, event), topic, partition, -1, event, clientId,
+            forwardResolver.apply(topic, clientId), null);
+    }
+
+    private String handoffId(String topic, String clientId, EventMeshFrame event) {
+        var attributes = event.attributes();
+        String partition = attributes.get("emmqpartition");
+        String offset = attributes.get("emmqoffset");
+        if (partition == null || offset == null || !partition.matches("[0-9]+") || !offset.matches("[0-9]+")) {
+            return DeliveryStateStore.OUTBOUND + nextDeliveryId();
+        }
+        String source = attributes.getOrDefault("source", "");
+        String eventId = attributes.getOrDefault("id", "");
+        String identity = topic.length() + ":" + topic + clientId.length() + ":" + clientId
+            + partition + ":" + offset + ":" + source.length() + ":" + source + eventId.length() + ":" + eventId;
+        return DeliveryStateStore.OUTBOUND + "v1-" + UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8))
+            .toString().replace("-", "");
+    }
+
+    public void acceptForward(String handoffId, String topic, long offset, EventMeshFrame event, String clientId, PushChannel channel) {
+        String deliveryId = DeliveryStateStore.INBOUND + handoffId;
+        Delivery delivery = new Delivery(deliveryId, topic, -1, offset, event, clientId, channel,
+            1, clock.getAsLong() + ackTimeoutMs);
+        if (stateStore.acceptForward(toRecord(delivery))) {
+            liveDeliveries.put(deliveryId, delivery);
+            doDeliver(delivery);
+        }
+    }
+
+    private String dispatch(String deliveryId, String topic, int partition, long offset, EventMeshFrame event,
+        String clientId, PushChannel channel, Runnable mqAckCallback) {
         long now = clock.getAsLong();
         // First attempt waits the full ACK window; tick() redelivers if it expires unacked.
         Delivery delivery = new Delivery(deliveryId, topic, partition, offset, event, clientId, channel,
@@ -455,8 +504,15 @@ public class ReliableDispatcher {
         // Keep the live delivery (channel + MQ ACK callback) for the life of the in-flight
         // delivery; the durable store mirrors only its persistable fields. tick() redelivers
         // through the live channel; ack() fires the live MQ callback.
-        liveDeliveries.put(deliveryId, delivery);
-        stateStore.put(toRecord(delivery));
+        if (liveDeliveries.putIfAbsent(deliveryId, delivery) != null) {
+            return deliveryId;
+        }
+        try {
+            stateStore.put(toRecord(delivery));
+        } catch (RuntimeException failure) {
+            liveDeliveries.remove(deliveryId, delivery);
+            throw failure;
+        }
         doDeliver(delivery);
         return deliveryId;
     }
@@ -472,8 +528,35 @@ public class ReliableDispatcher {
             return false;
         }
         synchronized (delivery) {
-            return currentRecord(deliveryId) == delivery && acknowledge(deliveryId, delivery);
+            if (currentRecord(deliveryId) != delivery) {
+                return false;
+            }
+            if (deliveryId.startsWith(DeliveryStateStore.OUTBOUND)) {
+                return false;
+            }
+            return acknowledge(deliveryId, delivery);
         }
+    }
+
+    private boolean completeHandoff(Delivery delivery) {
+        String deliveryId = delivery.getDeliveryId();
+        if (currentRecord(deliveryId) != delivery) {
+            return false;
+        }
+        java.util.function.BiPredicate<String, Integer> guard = ownershipGuard;
+        if (guard != null && delivery.getPartition() >= 0 && !guard.test(delivery.getTopic(), delivery.getPartition())) {
+            stateStore.remove(deliveryId);
+            liveDeliveries.remove(deliveryId, delivery);
+            return false;
+        }
+        long mqOffset = delivery.mqOffset();
+        int mqPartition = delivery.mqPartition();
+        if (mqOffset >= 0 && mqPartition >= 0
+                && !offsetStore.writeOffset(delivery.getTopic(), MQ_CURSOR_CLIENT, mqPartition, mqOffset)) {
+            nack(deliveryId, null);
+            return false;
+        }
+        return stateStore.remove(deliveryId) && liveDeliveries.remove(deliveryId, delivery);
     }
 
     private boolean acknowledge(String deliveryId, Delivery d) {
@@ -696,6 +779,11 @@ public class ReliableDispatcher {
 
                 @Override
                 public boolean tryAck() {
+                    if (d.getDeliveryId().startsWith(DeliveryStateStore.OUTBOUND)) {
+                        synchronized (d) {
+                            return completeHandoff(d);
+                        }
+                    }
                     return ReliableDispatcher.this.ack(d.getDeliveryId());
                 }
 

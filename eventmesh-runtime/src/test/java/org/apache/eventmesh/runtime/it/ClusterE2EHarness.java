@@ -285,6 +285,8 @@ abstract class ClusterE2EHarness {
         System.setProperty("eventmesh.http.advertisedAddr", "localhost:" + port);
         try {
             app.enableCluster(new NacosMetaStore(NACOS), instanceId);
+            app.withDeliveryState(new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(
+                Files.createDirectories(dataRoot.resolve(subdir).resolve("delivery-state")).toString()));
             app.start();
         } finally {
             System.clearProperty("eventmesh.http.advertisedAddr");

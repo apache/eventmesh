@@ -114,6 +114,12 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
         return null;
     }
 
+    String instanceOf(String topic, String clientId) {
+        var bucket = cache.get(topic);
+        ClusterSub target = bucket == null ? null : bucket.get(clientId);
+        return target == null ? null : target.getInstanceId();
+    }
+
     public Set<String> topics() {
         return new HashSet<>(cache.keySet());
     }

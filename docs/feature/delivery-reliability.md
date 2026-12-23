@@ -38,6 +38,28 @@ keys).
   (RocketMQ 5.x POP "deferred broker ACK"), so a crash between poll and ACK
   is covered by broker-side redelivery — not message loss.
 
+## Cross-instance handoff
+
+For non-POP records the partition owner persists one outbound delivery per
+remote subscriber before sending it. For stamped records the topic, subscriber,
+physical partition and offset, event source and ID identify a handoff even on
+broker replay. Unstamped records reuse a generated ID on ledger recovery only.
+An HTTP 200 alone is not a
+receipt: the peer must echo the ID in X-EventMesh-Accepted after recording
+both the pending delivery and a deduplication receipt in one synchronous
+RocksDB write. A missing receipt, timeout or HTTP error retries only that
+target and ultimately uses the normal DLQ policy. A handoff receipt is not
+a subscriber ACK. The owner saves the physical cursor before retiring an
+accepted handoff; the peer never advances that cursor. POP still waits for
+all subscriber ACKs.
+
+Use durable local volumes on both sides. The standard launcher wires the
+store; embedders can use EventMeshApplication.withDeliveryState before
+startup. Upgrade receivers before senders: old receivers may deliver but
+cannot confirm persistence. Deduplication covers retries of one handoff on
+the same receiver store for 24 hours, not migration to another store.
+Consumers still need application-level idempotency.
+
 ## Retries and dead-letter
 
 Retry policy per delivery (defaults in `ReliableDispatcher`):

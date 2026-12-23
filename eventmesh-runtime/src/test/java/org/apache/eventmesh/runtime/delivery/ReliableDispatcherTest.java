@@ -19,6 +19,7 @@ package org.apache.eventmesh.runtime.delivery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
@@ -38,6 +39,44 @@ class ReliableDispatcherTest {
 
     private static final long ACK_TIMEOUT = 10_000L;
     private static final int MAX_ATTEMPTS = 3;
+
+    @Test
+    void outboundHandoffDurablyAdvancesPhysicalCursorBeforeRetiring() {
+        OffsetStore offsets = new InMemoryOffsetStore() {
+            private boolean reject = true;
+
+            @Override
+            public boolean writeOffset(String topic, String clientId, int partition, long offset) {
+                if (reject) {
+                    reject = false;
+                    return false;
+                }
+                return super.writeOffset(topic, clientId, partition, offset);
+            }
+        };
+        ReliableDispatcher dispatcher = newDispatcher(offsets, new FakeChannel());
+        FakeChannel peer = new FakeChannel();
+        dispatcher.withForwardResolver((topic, clientId) -> peer);
+        EventMeshFrame stamped = EventMeshFrame.fromCloudEvent(event("e-physical"))
+            .withAttribute("emmqpartition", "2").withAttribute("emmqoffset", "91");
+
+        dispatcher.forward("orders", 2, stamped, "remote-client");
+        final String id = dispatcher.pendingIdsForTest().iterator().next();
+        assertFalse(dispatcher.ack(id));
+        assertFalse(peer.last().tryAck());
+        assertEquals(-1L, offsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+        dispatcher.forward("orders", 2, stamped, "remote-client");
+        assertEquals(1, peer.deliverCount);
+        assertEquals(1, dispatcher.pendingCount());
+        assertTrue(peer.last().tryAck());
+        assertEquals(0, dispatcher.pendingCount());
+        assertEquals(91L, offsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+        assertEquals(-1L, offsets.readOffset("orders", "remote-client", 2));
+        ReliableDispatcher restarted = newDispatcher(offsets, peer);
+        restarted.withForwardResolver((topic, client) -> peer);
+        restarted.forward("orders", 2, stamped, "remote-client");
+        assertTrue(restarted.pendingIdsForTest().contains(id));
+    }
 
     @Test
     void ackAdvancesOffsetAndRetiresDelivery() {

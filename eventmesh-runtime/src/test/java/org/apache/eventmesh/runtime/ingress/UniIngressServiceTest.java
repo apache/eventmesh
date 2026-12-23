@@ -32,8 +32,10 @@ import org.apache.eventmesh.runtime.cluster.ClusterCoordinator;
 import org.apache.eventmesh.runtime.cluster.ClusterMembership;
 import org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore;
 import org.apache.eventmesh.runtime.cluster.FencingToken;
+import org.apache.eventmesh.runtime.cluster.Forwarder;
 import org.apache.eventmesh.runtime.cluster.HttpForwarder;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.delivery.ReliableDispatcher;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
@@ -45,6 +47,7 @@ import org.apache.eventmesh.runtime.subscription.DistributionMode;
 import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -56,6 +59,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -296,6 +300,137 @@ class UniIngressServiceTest {
 
         assertEquals(1, svc.dropAllClusterSubscriptions());
         assertTrue(svc.getSubscriptionManager().activeTopics().isEmpty());
+    }
+
+    @Test
+    void failedForwardRetriesAfterOwnerRestartAndDeduplicatesAtPeer(@TempDir Path root) throws Exception {
+        var meta = new InMemoryMetaStore();
+        var subscriptions = new ClusterSubscriptionStore(meta);
+        subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+        var peerOffsets = new InMemoryOffsetStore();
+        var peer = new UniIngressService(new InMemoryStorage(), peerOffsets);
+        peer.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
+        var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
+        int port = server.start(0);
+        var membership = new ClusterMembership(meta, "peer", "127.0.0.1:" + port,
+            15000L, System::currentTimeMillis, new FencingToken());
+        var forwarder = new HttpForwarder(membership, "test-token");
+        final var storage = new InMemoryStorage();
+        final var offsets = new InMemoryOffsetStore();
+        final String ownerPath = root.resolve("owner").toString();
+        final String peerPath = root.resolve("peer").toString();
+        var ownerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(ownerPath);
+        var peerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(peerPath);
+        try {
+            var owner = new UniIngressService(storage, offsets);
+            owner.withCluster(new ClusterCoordinator("owner", subscriptions, owner::deliverLocal, forwarder));
+            owner.dispatcher().withStateStore(ownerStore);
+            final var frame = EventMeshFrame.fromCloudEvent(event("one"))
+                .withAttribute("emmqpartition", "2").withAttribute("emmqoffset", "91");
+            owner.publish("orders", frame).get();
+            assertEquals(1, owner.pullAndDispatch("orders", 1, 0));
+            assertEquals(1, ownerStore.count(), "HTTP 503 from a volatile receiver must retain the handoff");
+            assertEquals(0, peer.dispatcher().pendingCount());
+            final String handoff = owner.dispatcher().pendingIdsForTest().iterator().next();
+            ownerStore.close();
+            ownerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(ownerPath);
+            peer.dispatcher().withStateStore(peerStore);
+            var restarted = new UniIngressService(storage, offsets);
+            restarted.dispatcher().withStateStore(ownerStore);
+            assertTrue(restarted.poll("remote", 1, 0).isEmpty());
+            restarted.withCluster(new ClusterCoordinator("owner", subscriptions, restarted::deliverLocal, forwarder));
+            assertEquals(0, ownerStore.count());
+            assertEquals(-1L, offsets.readOffset("orders", "remote", -1));
+            assertEquals(1, peerStore.count());
+            restarted.publish("orders", frame).get();
+            assertEquals(1, restarted.pullAndDispatch("orders", 1, 0));
+            assertEquals(0, ownerStore.count());
+            assertTrue(forwarder.forwardReliable(handoff, "peer", "remote", "orders", frame));
+            var entries = peer.poll("remote", 10, 1000);
+            assertEquals(1, entries.size());
+            assertEquals("in-" + handoff, entries.getFirst().getDeliveryId());
+            assertTrue(peer.ack(entries.getFirst().getDeliveryId()));
+            assertEquals(91L, offsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+            assertEquals(-1L, peerOffsets.readOffset("orders", ReliableDispatcher.MQ_CURSOR_CLIENT, 2));
+            assertTrue(forwarder.forwardReliable(handoff, "peer", "remote", "orders", frame));
+            assertTrue(peer.poll("remote", 1, 0).isEmpty());
+            peerStore.close();
+            peerStore = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(peerPath);
+            var recovered = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+            recovered.dispatcher().withStateStore(peerStore);
+            recovered.subscribe("orders", "remote", DistributionMode.BROADCAST, null);
+            assertTrue(recovered.acceptForward("orders", "remote", frame, handoff));
+            assertEquals(0, peerStore.count());
+            assertTrue(recovered.poll("remote", 1, 0).isEmpty());
+        } finally {
+            server.stop();
+            ownerStore.close();
+            peerStore.close();
+        }
+    }
+
+    @Test
+    void legacyAndUnconfirmedForwardersCannotConfirmHandoffs() throws Exception {
+        var frame = EventMeshFrame.fromCloudEvent(event("one"));
+        Forwarder legacy = (target, client, topic, message) -> true;
+        assertFalse(legacy.forwardReliable("out-d-1-2-3", "peer", "remote", "orders", frame));
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/internal/forward", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                if ("out-d-1-2-4".equals(exchange.getRequestHeaders().getFirst("X-EventMesh-Delivery-Id"))) {
+                    exchange.getResponseHeaders().set("X-EventMesh-Accepted", "out-d-1-2-3");
+                }
+                exchange.sendResponseHeaders(200, -1);
+            }
+        });
+        server.start();
+        try {
+            var membership = new ClusterMembership(new InMemoryMetaStore(), "peer", "127.0.0.1:" + server.getAddress().getPort(),
+                15000L, System::currentTimeMillis, new FencingToken());
+            var forwarder = new HttpForwarder(membership);
+            assertFalse(forwarder.forwardReliable("out-d-1-2-3", "peer", "remote", "orders", frame));
+            assertFalse(forwarder.forwardReliable("out-d-1-2-4", "peer", "remote", "orders", frame));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void forwardingFailureRetriesOnlyTheRemoteTargetThenDeadLetters() throws Exception {
+        final var clock = new AtomicLong();
+        var storage = new InMemoryStorage();
+        var origin = new UniIngressService(storage, new InMemoryOffsetStore(), new SubscriptionManager(),
+            new PushService(), 30000, 2, clock::get);
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        final List<String> attempts = new ArrayList<>();
+        origin.withCluster(new ClusterCoordinator("owner", subscriptions, origin::deliverLocal, new Forwarder() {
+            @Override
+            public boolean forward(String target, String client, String topic, EventMeshFrame frame) {
+                throw new AssertionError("legacy forward");
+            }
+
+            @Override
+            public boolean forwardReliable(String id, String target, String client, String topic, EventMeshFrame frame) {
+                attempts.add(target);
+                return false;
+            }
+        }));
+        origin.subscribe("orders", "local", DistributionMode.BROADCAST, null);
+        subscriptions.put("orders", "remote", "peer", DistributionMode.BROADCAST, null);
+        origin.publish("orders", event("one")).get();
+        origin.pullAndDispatch("orders", 1, 0);
+        assertTrue(origin.ack(origin.poll("local", 1, 1000).getFirst().getDeliveryId()));
+        assertEquals(1, origin.dispatcher().pendingCount());
+        subscriptions.put("orders", "remote", "new-peer", DistributionMode.BROADCAST, null);
+        clock.set(2000);
+        origin.dispatcherTickUnchecked();
+        assertEquals(List.of("peer", "new-peer"), attempts);
+        assertTrue(origin.poll("local", 1, 0).isEmpty());
+        clock.set(5000);
+        origin.dispatcherTickUnchecked();
+        assertEquals(0, origin.dispatcher().pendingCount());
+        assertEquals("one", storage.poll("orders_DLQ", -1, -1, 1, 0).getFirst().attributes().get("id"));
     }
 
     @Test

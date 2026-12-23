@@ -28,6 +28,11 @@ package org.apache.eventmesh.runtime.cluster;
 @FunctionalInterface
 public interface Forwarder {
 
+    default boolean forwardReliable(String deliveryId, String targetInstance, String clientId, String topic,
+        org.apache.eventmesh.common.wire.EventMeshFrame event) {
+        return false;
+    }
+
     /**
      * Forward {@code event} to {@code clientId} on {@code targetInstance}.
      *
