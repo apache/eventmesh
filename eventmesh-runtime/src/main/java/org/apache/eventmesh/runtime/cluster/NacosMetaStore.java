@@ -81,6 +81,7 @@ public class NacosMetaStore implements MetaStore {
     private static final String SUB_INSTANCE_IP = "127.0.0.1";
     private static final int SUB_INSTANCE_PORT = 0;
     private static final long GET_TIMEOUT_MS = 3000L;
+    private static final String ENCODED_DATA_ID_PREFIX = "emv2";
     private static final String CREATE_PENDING = "eventmesh:pending-create:v1";
 
     private final String[] servers;
@@ -145,7 +146,7 @@ public class NacosMetaStore implements MetaStore {
         }
         // Other prefixes use ConfigService per-key listeners.
         try {
-            config.addListener(dataId(prefix), GROUP, new Listener() {
+            config.addListener(findDataId(prefix), GROUP, new Listener() {
 
                 @Override
                 public void receiveConfigInfo(String configInfo) {
@@ -177,7 +178,7 @@ public class NacosMetaStore implements MetaStore {
             return;
         }
         try {
-            if (!config.publishConfig(dataId(key), GROUP, value, "text") && isConnectorOffset(key)) {
+            if (!config.publishConfig(findDataId(key), GROUP, value, "text") && isConnectorOffset(key)) {
                 throw new IllegalStateException("Nacos rejected checkpoint " + key);
             }
             knownKeys.add(key);
@@ -208,7 +209,7 @@ public class NacosMetaStore implements MetaStore {
             return CreateResult.FAILED;
         }
         try {
-            String id = dataId(key);
+            String id = findDataId(key);
             String existing = config.getConfig(id, GROUP, GET_TIMEOUT_MS);
             if (existing != null && !CREATE_PENDING.equals(existing)) {
                 return CreateResult.EXISTS;
@@ -257,7 +258,7 @@ public class NacosMetaStore implements MetaStore {
             return namingSubList().get(key);
         }
         try {
-            String v = config.getConfig(dataId(key), GROUP, GET_TIMEOUT_MS);
+            String v = readConfig(key);
             if (isCreationMarker(key, v)) {
                 return null;
             }
@@ -272,6 +273,23 @@ public class NacosMetaStore implements MetaStore {
             log.warn("nacos get failed for {}: {}", key, e.toString());
             return null;
         }
+    }
+
+    private String readConfig(String key) throws NacosException {
+        String value = config.getConfig(dataId(key), GROUP, GET_TIMEOUT_MS);
+        if (value != null || !canReadLegacy(key)) {
+            return value;
+        }
+        return config.getConfig(legacyDataId(key), GROUP, GET_TIMEOUT_MS);
+    }
+
+    private String findDataId(String key) throws NacosException {
+        String encoded = dataId(key);
+        if (!canReadLegacy(key) || config.getConfig(encoded, GROUP, GET_TIMEOUT_MS) != null) {
+            return encoded;
+        }
+        String legacy = legacyDataId(key);
+        return config.getConfig(legacy, GROUP, GET_TIMEOUT_MS) == null ? encoded : legacy;
     }
 
     @Override
@@ -326,10 +344,16 @@ public class NacosMetaStore implements MetaStore {
         if (URI.create(root).getPort() < 0) {
             root += ":8848";
         }
-        String idPrefix = dataId(prefix);
+        Map<String, String> result = new HashMap<>();
+        searchConfigs(root, prefix, legacyDataId(prefix), result, false);
+        searchConfigs(root, prefix, dataId(prefix), result, true);
+        return result;
+    }
+
+    private void searchConfigs(String root, String prefix, String idPrefix, Map<String, String> result,
+        boolean encoded) throws IOException, InterruptedException {
         String query = root + "/nacos/v1/cs/configs?search=blur&group=" + GROUP
             + "&dataId=" + idPrefix + "*&pageSize=100&pageNo=";
-        Map<String, String> result = new HashMap<>();
         int pages = 1;
         for (int number = 1; number <= pages; number++) {
             HttpRequest request = HttpRequest.newBuilder(URI.create(query + number))
@@ -350,13 +374,16 @@ public class NacosMetaStore implements MetaStore {
                         throw new IOException("Missing Nacos content for " + id);
                     }
                     String content = item.get("content").textValue();
+                    String key = encoded ? decodeDataId(id) : prefix + id.substring(idPrefix.length());
+                    if (key == null || !key.startsWith(prefix)) {
+                        continue;
+                    }
                     if (!isCreationMarker(prefix, content)) {
-                        result.put(prefix + id.substring(idPrefix.length()), content);
+                        result.put(key, content);
                     }
                 }
             }
         }
-        return result;
     }
 
     @Override
@@ -368,7 +395,7 @@ public class NacosMetaStore implements MetaStore {
             return namingSubDeregister(key);
         }
         try {
-            boolean ok = config.removeConfig(dataId(key), GROUP);
+            boolean ok = config.removeConfig(findDataId(key), GROUP);
             knownKeys.remove(key);
             return ok;
         } catch (NacosException e) {
@@ -391,7 +418,7 @@ public class NacosMetaStore implements MetaStore {
             // current content (MD5("") for "key absent"), giving us a true atomic CAS.
             String expectedContent = expectedOldValue == null ? "" : expectedOldValue;
             String casMd5 = md5Hex(expectedContent);
-            boolean ok = config.publishConfigCas(dataId(key), GROUP, newValue, casMd5);
+            boolean ok = config.publishConfigCas(findDataId(key), GROUP, newValue, casMd5);
             if (ok) {
                 knownKeys.add(key);
             }
@@ -418,15 +445,35 @@ public class NacosMetaStore implements MetaStore {
         }
     }
 
-    /**
-     * Nacos ConfigService dataIds reject {@code /}, {@code #} and several other path chars with
-     * "dataId invalid". The MetaStore key space uses slash-delimited paths
-     * ({@code /em/subs/<topic>/<clientId>}, {@code /em/assignments/<topic>#<partition>}, etc.), so
-     * encode both {@code /} and {@code #} → {@code .} for the dataId. {@code knownKeys} keeps the
-     * original key, so {@code getWithPrefix} matching is unaffected.
-     */
-    private static String dataId(String key) {
-        return key == null ? null : key.replace('/', '.').replace('#', '.');
+    static String dataId(String key) {
+        return ENCODED_DATA_ID_PREFIX + java.util.Arrays.stream(key.split("/", -1))
+            .map(NacosMetaStore::b64).collect(java.util.stream.Collectors.joining("."));
+    }
+
+    static String decodeDataId(String id) {
+        if (!id.startsWith(ENCODED_DATA_ID_PREFIX)) {
+            return null;
+        }
+        String key = java.util.Arrays.stream(id.substring(ENCODED_DATA_ID_PREFIX.length()).split("[.]", -1))
+            .map(NacosMetaStore::unb64).collect(java.util.stream.Collectors.joining("/"));
+        return id.equals(dataId(key)) ? key : null;
+    }
+
+    private static String legacyDataId(String key) {
+        return key.replace('/', '.').replace('#', '.');
+    }
+
+    private static boolean canReadLegacy(String key) {
+        if (!key.startsWith("/em/") || !key.matches("[A-Za-z0-9_./#-]+")) {
+            return false;
+        }
+        if (key.startsWith("/em/assignments/")) {
+            return key.matches("/em/assignments/[^/#]+#[0-9]+");
+        }
+        if (key.startsWith("/em/offsets/")) {
+            return key.matches("/em/offsets/[^/#]+#[^/#]+#-?[0-9]+");
+        }
+        return key.indexOf('/', 4) == key.lastIndexOf('/') && key.indexOf('#') < 0;
     }
 
     // ---- NamingService routing for /em/instances/* ----
