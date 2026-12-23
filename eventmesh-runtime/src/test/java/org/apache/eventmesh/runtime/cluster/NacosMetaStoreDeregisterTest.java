@@ -120,6 +120,63 @@ public class NacosMetaStoreDeregisterTest {
     // ---------------------------------------------------------------------------------------------
 
     @Test
+    void coldRegistryLoadsCardsFromAnotherNacosClient() throws Exception {
+        var configs = new java.util.concurrent.ConcurrentHashMap<String, String>();
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        server.createContext("/nacos/v1/cs/configs", exchange -> {
+            var page = mapper.createObjectNode().put("pagesAvailable", 1);
+            var items = page.putArray("pageItems");
+            configs.forEach((id, value) -> items.addObject().put("group", NacosMetaStore.GROUP)
+                .put("dataId", id).put("content", value));
+            byte[] body = mapper.writeValueAsBytes(page);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String address = "127.0.0.1:" + server.getAddress().getPort();
+            var writer = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(cardStore(address, configs));
+            writer.registerCard(new org.apache.eventmesh.protocol.a2a.AgentIdentity("org", "unit", "agent.one"),
+                org.apache.eventmesh.protocol.a2a.model.AgentCard.builder().name("agent.one").version("1").build());
+            var reader = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(cardStore(address, configs));
+            assertEquals("agent.one", reader.getCard("agent.one").getName());
+            server.removeContext("/nacos/v1/cs/configs");
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(cardStore(address, configs)));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static NacosMetaStore cardStore(String address, Map<String, String> configs) throws Exception {
+        return new NacosMetaStore(address) {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
+                        String id = (String) args[0];
+                        return switch (method.getName()) {
+                            case "getConfig" -> configs.get(id);
+                            case "publishConfig" -> {
+                                configs.put(id, (String) args[2]);
+                                yield true;
+                            }
+                            case "addListener" -> null;
+                            default -> throw new AssertionError(method);
+                        };
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+    }
+
+    @Test
     void taskCreationUsesOneAtomicWriteAndSurfacesBackendFailure() throws Exception {
         var values = new java.util.concurrent.ConcurrentHashMap<String, String>();
         var store = new NacosMetaStore("unused:8848") {
