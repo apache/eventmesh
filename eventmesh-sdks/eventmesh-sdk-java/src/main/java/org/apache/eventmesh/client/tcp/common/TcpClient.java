@@ -54,6 +54,7 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.util.concurrent.Future;
 
 import com.google.common.base.Preconditions;
 
@@ -82,9 +83,9 @@ public abstract class TcpClient implements Closeable {
 
     private final transient EventLoopGroup workers = new NioEventLoopGroup();
 
-    private transient Channel channel;
+    private transient volatile Channel channel;
 
-    private transient ScheduledFuture<?> heartTask;
+    private transient volatile ScheduledFuture<?> heartTask;
 
     protected static final ScheduledExecutorService scheduler = ThreadPoolFactory.createScheduledExecutor(Runtime.getRuntime().availableProcessors(),
         new EventMeshThreadFactory("TCPClientScheduler", true));
@@ -125,26 +126,61 @@ public abstract class TcpClient implements Closeable {
         });
 
         ChannelFuture f = bootstrap.connect(host, port).sync();
-        InetSocketAddress localAddress = (InetSocketAddress) f.channel().localAddress();
         channel = f.channel();
-        log.info("connected|local={}:{}|server={}", localAddress.getAddress().getHostAddress(), localAddress.getPort(), host + ":" + port);
+        InetSocketAddress localAddress = (InetSocketAddress) channel.localAddress();
+        if (localAddress != null) {
+            log.info("connected|local={}:{}|server={}", localAddress.getAddress().getHostAddress(), localAddress.getPort(), host + ":" + port);
+        }
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        ScheduledFuture<?> currentHeartTask = heartTask;
+        if (currentHeartTask != null) {
+            currentHeartTask.cancel(false);
+            heartTask = null;
+        }
+        Channel currentChannel = channel;
+        Object remoteAddress = remoteAddress(currentChannel);
         try {
-
-            goodbye();
-
-            channel.disconnect().sync();
-            workers.shutdownGracefully().sync();
-            if (heartTask != null) {
-                heartTask.cancel(false);
+            if (currentChannel != null) {
+                if (currentChannel.isActive()) {
+                    try {
+                        goodbye();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        log.warn("send goodbye failed when closing tcp client.|remote address={}", remoteAddress, e);
+                    } catch (Exception e) {
+                        log.warn("send goodbye failed when closing tcp client.|remote address={}", remoteAddress, e);
+                    }
+                }
+                if (currentChannel.isOpen()) {
+                    ChannelFuture closeFuture = currentChannel.close();
+                    if (!Thread.currentThread().isInterrupted()) {
+                        closeFuture.sync();
+                    }
+                }
             }
-
-        } catch (Exception e) {
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("close tcp client failed.|remote address={}", channel.remoteAddress(), e);
+            log.warn("close tcp client failed.|remote address={}", remoteAddress, e);
+        } catch (Exception e) {
+            log.warn("close tcp client failed.|remote address={}", remoteAddress, e);
+        } finally {
+            channel = null;
+            if (!workers.isShuttingDown()) {
+                try {
+                    Future<?> shutdownFuture = workers.shutdownGracefully();
+                    if (!Thread.currentThread().isInterrupted()) {
+                        shutdownFuture.sync();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    log.warn("shutdown tcp client workers failed.|remote address={}", remoteAddress, e);
+                } catch (Exception e) {
+                    log.warn("shutdown tcp client workers failed.|remote address={}", remoteAddress, e);
+                }
+            }
         }
     }
 
@@ -173,18 +209,23 @@ public abstract class TcpClient implements Closeable {
     }
 
     protected boolean isActive() {
-        return (channel != null) && (channel.isActive());
+        Channel currentChannel = channel;
+        return currentChannel != null && currentChannel.isActive();
     }
 
     protected void send(Package msg) throws Exception {
-        if (channel.isWritable()) {
-            channel.writeAndFlush(msg).addListener((ChannelFutureListener) future -> {
+        Channel currentChannel = channel;
+        if (currentChannel == null) {
+            throw new IllegalStateException("TCP channel is not initialized");
+        }
+        if (currentChannel.isWritable()) {
+            currentChannel.writeAndFlush(msg).addListener((ChannelFutureListener) future -> {
                 if (!future.isSuccess()) {
                     log.warn("send msg failed", future.cause());
                 }
             });
         } else {
-            channel.writeAndFlush(msg).sync();
+            currentChannel.writeAndFlush(msg).sync();
         }
     }
 
@@ -216,6 +257,13 @@ public abstract class TcpClient implements Closeable {
     protected void goodbye() throws Exception {
         Package msg = MessageUtils.goodbye();
         this.io(msg, EventMeshCommon.DEFAULT_TIME_OUT_MILLS);
+    }
+
+    private Object remoteAddress(Channel currentChannel) {
+        if (currentChannel != null && currentChannel.remoteAddress() != null) {
+            return currentChannel.remoteAddress();
+        }
+        return host + ":" + port;
     }
 
     private ChannelDuplexHandler newExceptionHandler() {
