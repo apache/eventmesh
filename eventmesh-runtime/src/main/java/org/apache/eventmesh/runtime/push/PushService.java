@@ -67,6 +67,7 @@ public class PushService {
     private final ConcurrentHashMap<String, AtomicInteger> stalledCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> lastPollTime = new ConcurrentHashMap<>();
     private final int maxPendingPerClient;
+    private volatile java.util.function.Consumer<String> pollListener;
     private volatile OverflowPolicy overflowPolicy = OverflowPolicy.BLOCK;
 
     public PushService() {
@@ -75,6 +76,10 @@ public class PushService {
 
     public PushService(int maxPendingPerClient) {
         this.maxPendingPerClient = maxPendingPerClient;
+    }
+
+    public void onPoll(java.util.function.Consumer<String> listener) {
+        this.pollListener = listener;
     }
 
     /**
@@ -280,11 +285,15 @@ public class PushService {
      * @return a possibly-empty list; never null
      */
     public List<BufferedEvent> poll(String clientId, int maxEvents, long timeoutMs) {
-        lastPollTime.put(clientId, System.currentTimeMillis());
         LinkedBlockingQueue<BufferedEvent> queue = buffers.get(clientId);
         if (queue == null) {
             // No subscription registered for this client — nothing to wait on.
             return new ArrayList<>();
+        }
+        lastPollTime.put(clientId, System.currentTimeMillis());
+        var listener = pollListener;
+        if (listener != null) {
+            listener.accept(clientId);
         }
         List<BufferedEvent> out = new ArrayList<>(Math.min(maxEvents, 64));
         try {

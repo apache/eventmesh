@@ -163,6 +163,22 @@ class SubscriptionManagerTest {
         assertEquals(List.of("alive"), received);
     }
 
+    @Test
+    void clientHeartbeatRefreshesAllSubscriptions() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        SubscriptionManager manager = new SubscriptionManager(10_000L, clock::get);
+        final String first = manager.subscribe("orders", "client", DistributionMode.BROADCAST, null, ignored -> { });
+        final String second = manager.subscribe("returns", "client", DistributionMode.BROADCAST, null, ignored -> { });
+
+        clock.set(9_000L);
+        assertEquals(2, manager.heartbeatClient("client"));
+        clock.set(18_999L);
+        assertEquals(9_000L, manager.getSubscription(first).getLastHeartbeatMs());
+        assertEquals(9_000L, manager.getSubscription(second).getLastHeartbeatMs());
+        assertEquals(2, manager.activeSubscriptions("orders").size()
+            + manager.activeSubscriptions("returns").size());
+    }
+
     /**
      * unsubscribe(topic, clientId) removes only that client's subscription on the topic; other clients
      * on the same topic remain. This backs the HTTP {@code /events/unsubscribe {clientId, topic}} path.

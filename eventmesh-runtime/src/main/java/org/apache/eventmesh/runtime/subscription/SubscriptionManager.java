@@ -168,6 +168,22 @@ public class SubscriptionManager {
         return true;
     }
 
+    /** Refresh every subscription owned by a client after transport activity. */
+    public int heartbeatClient(String clientId) {
+        if (clientId == null) {
+            return 0;
+        }
+        long now = clock.getAsLong();
+        int refreshed = 0;
+        for (Subscription subscription : subscriptionsById.values()) {
+            if (clientId.equals(subscription.getClientId())) {
+                subscription.refreshHeartbeat(now);
+                refreshed++;
+            }
+        }
+        return refreshed;
+    }
+
     /**
      * Pull a batch from the storage plugin and dispatch each event to the matching subscribers.
      *
