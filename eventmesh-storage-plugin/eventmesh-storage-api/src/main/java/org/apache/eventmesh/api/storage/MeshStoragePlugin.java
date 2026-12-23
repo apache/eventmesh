@@ -123,13 +123,22 @@ public interface MeshStoragePlugin extends LifeCycle {
     /**
      * Number of physical partitions for {@code topic}, or {@code -1} if unknown. Used by the
      * multi-instance partition assigner (§13.2.3) to compute which partitions this instance owns;
-     * {@code -1} makes the assigner treat the topic as single-partition (poll-all fallback).
+     * {@code -1} suspends polling unless the broker manages partition assignment.
      *
      * <p>Default {@code -1} for backends that don't expose partition metadata (e.g. RocketMQ queue
      * model differs from Kafka partitions — its native assign is tracked separately).</p>
      */
     default int partitionCount(String topic) {
         return -1;
+    }
+
+    /**
+     * Whether partition ownership is managed by the broker instead of this runtime. In that mode,
+     * an unknown partition count remains eligible for poll-all; otherwise unknown metadata must
+     * fail closed while cluster partition ownership is active.
+     */
+    default boolean usesBrokerManagedPartitionAssignment() {
+        return false;
     }
 
     /**

@@ -304,6 +304,11 @@ public class RocketMQ5RemotingStoragePlugin
     }
 
     @Override
+    public boolean usesBrokerManagedPartitionAssignment() {
+        return true;
+    }
+
+    @Override
     public void assignPartitions(String topic, List<Integer> partitions) {
         // No-op: POP assigns at the broker.
     }

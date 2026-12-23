@@ -19,6 +19,7 @@ package org.apache.eventmesh.runtime.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
@@ -54,6 +55,8 @@ class PartitionOwnershipConvergenceTest {
     private static final class RecordingStorage implements MeshStoragePlugin {
 
         private volatile List<Integer> lastAssigned = List.of();
+        private int count = 4;
+        private int polls;
 
         @Override
         public void init(Properties properties) {
@@ -77,6 +80,7 @@ class PartitionOwnershipConvergenceTest {
 
         @Override
         public List<EventMeshFrame> poll(String topic, int partition, long startOffset, int maxEvents, long timeoutMs) {
+            polls++;
             return Collections.emptyList();
         }
 
@@ -101,7 +105,10 @@ class PartitionOwnershipConvergenceTest {
 
         @Override
         public int partitionCount(String topic) {
-            return 4;
+            if (count == -2) {
+                throw new IllegalStateException("metadata unavailable");
+            }
+            return count;
         }
     }
 
@@ -345,5 +352,44 @@ class PartitionOwnershipConvergenceTest {
         assertEquals("B", ownerOf(strict, 1), "partition #1 must name B");
         assertEquals("C", ownerOf(strict, 2), "partition #2 must name C — the release A had to make");
         assertEquals("A", ownerOf(strict, 3), "partition #3 must name A — the release B had to make");
+    }
+
+    @Test
+    void failedMetadataSuspendsPullsUntilPartitionsAreKnown() {
+        var member = new ClusterMembership(meta, "A", "localhost:1", TTL_MS, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        var storage = new RecordingStorage();
+        var owner = new PartitionOwnership(member, meta, storage, "A", 5_000L, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        var ingress = new org.apache.eventmesh.runtime.ingress.UniIngressService(storage,
+            new org.apache.eventmesh.runtime.offset.InMemoryOffsetStore());
+        ingress.withPartitionOwnership(owner);
+        assertEquals(List.of(), owner.ownedPartitions(TOPIC));
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(0, 1, 2, 3), owner.ownedPartitions(TOPIC));
+        for (int badCount : List.of(-2, -1, 0)) {
+            storage.count = badCount;
+            owner.refreshOnce(Set.of(TOPIC));
+            assertEquals(List.of(), owner.ownedPartitions(TOPIC));
+            assertEquals(List.of(), storage.lastAssigned);
+            ingress.pullAndDispatch(TOPIC, 1, 0);
+            assertEquals(0, storage.polls);
+        }
+        storage.count = 2;
+        owner.refreshOnce(Set.of(TOPIC));
+        ingress.pullAndDispatch(TOPIC, 1, 0);
+        assertEquals(List.of(0, 1), storage.lastAssigned);
+        assertEquals(2, storage.polls);
+    }
+
+    @Test
+    void brokerManagedPopRetainsPollAll() {
+        var member = new ClusterMembership(meta, "A", "localhost:1", TTL_MS, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        var storage = new org.apache.eventmesh.storage.rocketmq5.storage.RocketMQ5RemotingStoragePlugin();
+        var owner = new PartitionOwnership(member, meta, storage, "A", 5_000L, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        owner.refreshOnce(Set.of(TOPIC));
+        assertNull(owner.ownedPartitions(TOPIC));
     }
 }
