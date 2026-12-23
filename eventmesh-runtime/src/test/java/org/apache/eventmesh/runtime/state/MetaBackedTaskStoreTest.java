@@ -85,6 +85,51 @@ class MetaBackedTaskStoreTest {
     }
 
     @Test
+    void terminalStatusesCannotBeRegressedOrResurrected() {
+        assertTerminalTransitions(new MetaBackedTaskStore(new InMemoryMetaStore()));
+    }
+
+    static void assertTerminalTransitions(TaskStore store) {
+        for (Status terminal : List.of(Status.COMPLETED, Status.FAILED, Status.CANCELED)) {
+            TaskRecord task = store.createTask(terminal.name(), "agent", "client", "input");
+            assertTrue(store.updateStatus(task.taskId, task.taskEpoch, terminal, "original"));
+            for (Status next : Status.values()) {
+                if (terminal != Status.CANCELED || next != Status.CANCELED) {
+                    assertFalse(store.updateStatus(task.taskId, task.taskEpoch, next, "late"));
+                }
+            }
+            assertEquals(terminal, store.getTask(task.taskId).status);
+            assertEquals("original", store.getTask(task.taskId).output);
+        }
+    }
+
+    @Test
+    void cancellationBetweenReadAndCasWinsOverCompletion() {
+        class RacingMetaStore extends InMemoryMetaStore {
+            private Runnable afterRead;
+
+            @Override
+            public String get(String key) {
+                String snapshot = super.get(key);
+                Runnable action = afterRead;
+                if (action != null) {
+                    afterRead = null;
+                    action.run();
+                }
+                return snapshot;
+            }
+        }
+
+        var shared = new RacingMetaStore();
+        var writer = new MetaBackedTaskStore(shared);
+        var peer = new MetaBackedTaskStore(shared);
+        TaskRecord task = writer.createTask("race", "agent", "client", "input");
+        shared.afterRead = () -> assertTrue(peer.updateStatus(task.taskId, task.taskEpoch, Status.CANCELED, null));
+        assertFalse(writer.updateStatus(task.taskId, task.taskEpoch, Status.COMPLETED, "late"));
+        assertEquals(Status.CANCELED, writer.getTask(task.taskId).status);
+    }
+
+    @Test
     void clusterSharedTwoInstancesSeeSameTask() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         TaskStore a = new MetaBackedTaskStore(meta);

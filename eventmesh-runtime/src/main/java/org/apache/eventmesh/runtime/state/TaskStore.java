@@ -45,6 +45,11 @@ public interface TaskStore {
         PENDING, RUNNING, COMPLETED, FAILED, CANCELED
     }
 
+    static boolean isValidTransition(Status current, Status next) {
+        return current != Status.COMPLETED && current != Status.FAILED
+            && (current != Status.CANCELED || next == Status.CANCELED);
+    }
+
     /**
      * A persisted A2A task.
      */
