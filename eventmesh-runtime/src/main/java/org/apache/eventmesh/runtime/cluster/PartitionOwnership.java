@@ -132,8 +132,12 @@ public class PartitionOwnership {
     }
 
     private void refresh() {
-        Set<String> topics = topicSource == null ? Collections.emptySet() : topicSource.get();
-        refreshOnce(topics);
+        try {
+            refreshOnce(topicSource == null ? Collections.emptySet() : topicSource.get());
+        } catch (RuntimeException failure) {
+            leaseValid = false;
+            log.warn("Cannot refresh ownership topics", failure);
+        }
     }
 
     /**
@@ -151,12 +155,12 @@ public class PartitionOwnership {
                 leaseValid = false;
                 return;
             }
-            leaseValid = true;
             if (topics == null || topics.isEmpty()) {
                 return;
             }
             List<String> live = membership.liveInstances();
             if (live.isEmpty()) {
+                leaseValid = false;
                 return;
             }
             for (String topic : topics) {
@@ -179,14 +183,13 @@ public class PartitionOwnership {
                         fenced.add(p);
                     }
                 }
+                storage.assignPartitions(topic, fenced);
                 owned.put(topic, fenced);
-                try {
-                    storage.assignPartitions(topic, fenced);
-                } catch (Exception e) {
-                    log.warn("assignPartitions failed for {}: {}", topic, e.toString());
-                }
             }
+            owned.keySet().retainAll(topics);
+            leaseValid = true;
         } catch (Exception e) {
+            leaseValid = false;
             log.warn("partition ownership refresh failed: {}", e.toString());
         }
     }
@@ -227,6 +230,7 @@ public class PartitionOwnership {
                 log.warn("assignment read failed for {} ({} more suppressed): {}",
                     key, metaReadFailures.suppressed(), e.toString());
             }
+            throw new IllegalStateException("assignment read failed for " + key, e);
         }
 
         FencingToken myToken = fencingToken.next();
@@ -317,6 +321,7 @@ public class PartitionOwnership {
                     log.warn("assignment read failed for {} ({} more suppressed): {}",
                         key, metaReadFailures.suppressed(), e.toString());
                 }
+                throw new IllegalStateException("assignment read failed for " + key, e);
             }
             if (selfInstanceId.equals(ownerOf(rec))) {
                 boolean released = false;
@@ -329,6 +334,7 @@ public class PartitionOwnership {
                         log.warn("assignment release failed for {} ({} more suppressed): {}",
                             key, metaReleaseFailures.suppressed(), e.toString());
                     }
+                    throw new IllegalStateException("assignment release failed for " + key, e);
                 }
                 if (released) {
                     log.info("released assignment {} — the plan moved the partition to a peer", key);

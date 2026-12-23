@@ -269,6 +269,9 @@ public class NacosMetaStore implements MetaStore {
             if (isConnectorOffset(key)) {
                 throw new IllegalStateException("Nacos checkpoint read failed", e);
             }
+            if (key.startsWith("/em/assignments/")) {
+                throw new IllegalStateException("Nacos assignment read failed for " + key, e);
+            }
             log.warn("nacos get failed for {}: {}", key, e.toString());
             return null;
         }
@@ -397,6 +400,9 @@ public class NacosMetaStore implements MetaStore {
             }
             return ok;
         } catch (NacosException e) {
+            if (key.startsWith("/em/assignments/")) {
+                throw new IllegalStateException("Nacos assignment CAS failed for " + key, e);
+            }
             log.warn("nacos tryAcquire (publishConfigCas) failed for {}: {}", key, e.toString());
             return false;
         }
@@ -660,7 +666,7 @@ public class NacosMetaStore implements MetaStore {
                 out.put(INSTANCE_PREFIX + instanceId, timestamp + "|" + address);
             }
         } catch (NacosException e) {
-            log.warn("naming selectInstances failed: {}", e.toString());
+            throw new IllegalStateException("Nacos membership read failed", e);
         }
         return out;
     }
