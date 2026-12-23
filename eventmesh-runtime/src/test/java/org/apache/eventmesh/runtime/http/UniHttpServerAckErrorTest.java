@@ -65,6 +65,7 @@ class UniHttpServerAckErrorTest {
     private UniRuntime runtime;
     private UniHttpServer server;
     private int port;
+    private volatile List<Integer> assigned = List.of(0);
 
     @AfterEach
     void tearDown() {
@@ -81,16 +82,17 @@ class UniHttpServerAckErrorTest {
         runtime = new UniRuntime(storage, new InMemoryOffsetStore(), 20L, 50L, 100, 50L,
             DeliveryTopology.LOCAL_STICKY_PULL, "self", "self:10105");
 
-        // Cluster mode: install the ownership view so the dispatcher gets an ownership guard.
-        // The ownership state machine is deliberately NOT started (LOCAL_STICKY_PULL never
-        // starts it), so this instance holds no partition assignment — every ack on a real
-        // partition is rejected by the guard, which is exactly the fenced case of #5432.
         InMemoryMetaStore meta = new InMemoryMetaStore();
         FencingToken token = new FencingToken();
         ClusterMembership membership = new ClusterMembership(meta, "self", "self:10105",
             15_000L, System::currentTimeMillis, token);
         PartitionOwnership ownership = new PartitionOwnership(
-            membership, meta, storage, "self", 5_000L, System::currentTimeMillis, token);
+            membership, meta, storage, "self", 5_000L, System::currentTimeMillis, token) {
+            @Override
+            public List<Integer> ownedPartitions(String topic) {
+                return assigned;
+            }
+        };
         runtime.ingress().withPartitionOwnership(ownership);
 
         runtime.start();
@@ -114,19 +116,8 @@ class UniHttpServerAckErrorTest {
         String deliveryId = pollOne("c1");
         assertTrue(deliveryId != null && !deliveryId.isEmpty(), "the subscriber received a delivery");
 
-        HttpURLConnection conn = (HttpURLConnection) new URL("http://localhost:" + port + "/events/ack")
-            .openConnection();
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json");
-        try (OutputStream out = conn.getOutputStream()) {
-            out.write(("{\"deliveryId\":\"" + deliveryId + "\",\"clientId\":\"c1\"}").getBytes(StandardCharsets.UTF_8));
-        }
-
-        // Reading the response code must not blow up with a closed connection.
-        int status = conn.getResponseCode();
-        assertTrue(status >= 200 && status < 600,
-            "the ACK must be answered with an HTTP status, got " + status);
+        assigned = List.of();
+        assertEquals(409, acknowledge(deliveryId));
     }
 
     /**
