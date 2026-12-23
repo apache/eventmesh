@@ -476,7 +476,7 @@ public class EventMeshApplication {
         if (wsPort >= 0) {
             wsServer = new org.apache.eventmesh.runtime.http.UniWsServer(runtime.ingress());
             if (sslContext != null) {
-                wsServer.withTls(sslContext);
+                wsServer.withTls(sslContext).withClientAuth(needClientAuth);
             }
             // #5452: the WebSocket plane is an ingress path too — authenticate the handshake.
             if (securityGate != null) {

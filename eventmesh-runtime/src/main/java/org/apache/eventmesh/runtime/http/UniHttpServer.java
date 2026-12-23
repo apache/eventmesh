@@ -287,7 +287,11 @@ public class UniHttpServer {
                 public void configure(com.sun.net.httpserver.HttpsParameters params) {
                     params.setNeedClientAuth(clientAuth);
                     try {
-                        params.setSSLParameters(sslContext.getDefaultSSLParameters());
+                        // HttpsServer ignores params.setNeedClientAuth(..) once SSLParameters are set,
+                        // so the client-auth requirement has to be part of the SSLParameters.
+                        javax.net.ssl.SSLParameters sslParameters = sslContext.getDefaultSSLParameters();
+                        sslParameters.setNeedClientAuth(clientAuth);
+                        params.setSSLParameters(sslParameters);
                     } catch (Exception e) {
                         log.warn("failed to apply SSL parameters: {}", e.toString());
                     }
