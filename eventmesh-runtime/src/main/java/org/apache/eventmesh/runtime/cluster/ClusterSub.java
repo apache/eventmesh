@@ -26,6 +26,8 @@ import org.apache.eventmesh.runtime.subscription.DistributionMode;
  */
 public final class ClusterSub {
 
+    static final CloudEventFilter UNSUPPORTED_FILTER = ignored -> false;
+
     private final String clientId;
     private final String instanceId;
     private final DistributionMode mode;
@@ -61,7 +63,7 @@ public final class ClusterSub {
         if (spec.startsWith("subject:")) {
             return CloudEventFilter.bySubject(spec.substring("subject:".length()));
         }
-        return ignored -> false;
+        return UNSUPPORTED_FILTER;
     }
 
     /** Serialize as {@code clientId|instanceId|mode|filterSpec}. */

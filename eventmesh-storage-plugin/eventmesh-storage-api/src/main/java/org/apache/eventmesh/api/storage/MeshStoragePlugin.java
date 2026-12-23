@@ -120,6 +120,9 @@ public interface MeshStoragePlugin extends LifeCycle {
         return ackToken != null && ackPulledMessage(topic, ackToken.value());
     }
 
+    default void releaseBrokerToken(String topic, BrokerAckToken ackToken) {
+    }
+
     /**
      * Number of physical partitions for {@code topic}, or {@code -1} if unknown. Used by the
      * multi-instance partition assigner (§13.2.3) to compute which partitions this instance owns;

@@ -88,17 +88,31 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
      * responsibility (the coordinator picks one of the returned subscribers).
      */
     public List<ClusterSub> targetsFor(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event) {
+        return match(topic, event).targets();
+    }
+
+    record Match(List<ClusterSub> targets, boolean filteredOut) {
+    }
+
+    Match match(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event) {
         ConcurrentHashMap<String, ClusterSub> subs = cache.get(topic);
         if (subs == null || subs.isEmpty()) {
-            return new ArrayList<>();
+            return new Match(new ArrayList<>(), false);
         }
         List<ClusterSub> matched = new ArrayList<>();
-        for (ClusterSub s : subs.values()) {
-            if (s.getMode() == DistributionMode.BROADCAST || s.filter().match(event)) {
-                matched.add(s);
+        boolean rejected = false;
+        boolean unknown = false;
+        for (ClusterSub subscriber : subs.values()) {
+            var filter = subscriber.filter();
+            if (subscriber.getMode() == DistributionMode.BROADCAST || filter.match(event)) {
+                matched.add(subscriber);
+            } else if (filter == ClusterSub.UNSUPPORTED_FILTER) {
+                unknown = true;
+            } else {
+                rejected = true;
             }
         }
-        return matched;
+        return new Match(matched, matched.isEmpty() && rejected && !unknown);
     }
 
     /**

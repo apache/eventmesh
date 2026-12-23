@@ -79,6 +79,23 @@ class ClusterCoordinatorTest {
     }
 
     @Test
+    void popOnlyAcknowledgesDefiniteFilterMisses() {
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        var coordinator = new ClusterCoordinator("A", subscriptions, (topic, client, frame) -> false,
+            (target, client, topic, frame) -> false);
+        List<String> receipts = new ArrayList<>();
+        java.util.function.BiConsumer<String, Runnable> unexpected = (client, complete) -> {
+            throw new AssertionError("unexpected delivery to " + client);
+        };
+        coordinator.dispatchPop("orders", event("empty"), unexpected, () -> receipts.add("empty"));
+        subscriptions.put("orders", "filtered", "A", DistributionMode.MULTICAST, "v1:type:other");
+        coordinator.dispatchPop("orders", event("filtered"), unexpected, () -> receipts.add("filtered"));
+        subscriptions.put("orders", "future", "B", DistributionMode.MULTICAST, "v2:type:t");
+        coordinator.dispatchPop("orders", event("unknown"), unexpected, () -> receipts.add("unknown"));
+        assertEquals(List.of("filtered"), receipts);
+    }
+
+    @Test
     void localSubscriberDeliveredWithoutForward() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         Map<String, List<EventMeshFrame>> onA = new HashMap<>();
