@@ -378,6 +378,31 @@ class UniIngressServiceTest {
     }
 
     @Test
+    void reliableHttpForwardPreservesEscapedIdentifiers(@TempDir Path root) throws Exception {
+        String client = "client-\"" + '\\' + (char) 0x53f0;
+        String topic = "orders/\"" + '\\' + (char) 0x6771 + (char) 0x4eac;
+        var peer = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        var ledger = new org.apache.eventmesh.runtime.state.RocksDBDeliveryStateStore(root.toString());
+        var server = new UniHttpServer(peer, new UniAdminService(peer)).withInternalToken("test-token");
+        try {
+            peer.dispatcher().withStateStore(ledger);
+            peer.subscribe(topic, client, DistributionMode.BROADCAST, null);
+            int port = server.start(0);
+            var membership = new ClusterMembership(new InMemoryMetaStore(), "peer", "127.0.0.1:" + port,
+                15000L, System::currentTimeMillis, new FencingToken());
+            var forwarder = new HttpForwarder(membership, "test-token");
+            assertTrue(forwarder.forwardReliable("out-d-1-2-3", "peer", client, topic, EventMeshFrame.fromCloudEvent(event("one"))));
+            var delivered = peer.poll(client, 1, 1000).getFirst();
+            assertEquals("one", delivered.getEvent().attributes().get("id"));
+            assertEquals(topic, peer.dispatcher().topicOf(delivered.getDeliveryId()));
+            assertTrue(peer.ack(delivered.getDeliveryId()));
+        } finally {
+            server.stop();
+            ledger.close();
+        }
+    }
+
+    @Test
     void legacyAndUnconfirmedForwardersCannotConfirmHandoffs() throws Exception {
         var frame = EventMeshFrame.fromCloudEvent(event("one"));
         Forwarder legacy = (target, client, topic, message) -> true;
