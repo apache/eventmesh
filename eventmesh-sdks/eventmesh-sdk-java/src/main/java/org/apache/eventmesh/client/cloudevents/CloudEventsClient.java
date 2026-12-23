@@ -79,13 +79,12 @@ public class CloudEventsClient {
     /** SSE loop's own active flag (separate from {@link #polling} — the poll-loop CAS must not be
      *  blocked by SSE/WS being active). */
     private final AtomicBoolean sseActive = new AtomicBoolean(false);
-    private volatile Consumer<CloudEvent> autoHandler;
-    private volatile java.util.function.Predicate<CloudEvent> manualAckHandler;
     private java.net.http.WebSocket webSocket;
     private java.net.http.HttpClient wsHttpClient;
     /** Tracked normal-topic subscriptions ({@code subscribe}/{@code subscribeWithAck}), for per-topic
      *  {@link #unsubscribe(String)}: when this empties, the shared long-poll loop is stopped. */
-    private final java.util.Set<String> subscribedTopics = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.function.Predicate<CloudEvent>> handlers =
+        new java.util.concurrent.ConcurrentHashMap<>();
     /** Active lite subscriptions: {@code parent#lite → per-subscription stop flag} for {@link #unsubscribeLite}. */
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean> liteSubs =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -476,15 +475,10 @@ public class CloudEventsClient {
      * ACKed automatically after the handler returns.
      */
     public void subscribe(String topic, String mode, Consumer<CloudEvent> handler) {
-        this.autoHandler = handler;
-        this.manualAckHandler = null;
-        ObjectNode body = mapper.createObjectNode();
-        body.put("clientId", clientId);
-        body.put("topic", topic);
-        body.put("mode", mode);
-        capturePollInstance(postBytes(baseUrl + "/events/subscribe", json(body), "application/json"));
-        subscribedTopics.add(topic);
-        startPollLoop();
+        subscribeWithAck(topic, mode, event -> {
+            handler.accept(event);
+            return true;
+        });
     }
 
     /**
@@ -494,14 +488,12 @@ public class CloudEventsClient {
      * reliability-correct alternative to {@link #subscribe}, which auto-ACKs on handler return.
      */
     public void subscribeWithAck(String topic, String mode, java.util.function.Predicate<CloudEvent> handler) {
-        this.manualAckHandler = handler;
-        this.autoHandler = null;
+        handlers.put(topic, handler);
         ObjectNode body = mapper.createObjectNode();
         body.put("clientId", clientId);
         body.put("topic", topic);
         body.put("mode", mode);
         capturePollInstance(postBytes(baseUrl + "/events/subscribe", json(body), "application/json"));
-        subscribedTopics.add(topic);
         startPollLoop();
     }
 
@@ -647,8 +639,8 @@ public class CloudEventsClient {
         body.put("clientId", clientId);
         body.put("topic", topic);
         post(baseUrl + "/events/unsubscribe", json(body), "application/json");
-        subscribedTopics.remove(topic);
-        if (subscribedTopics.isEmpty()) {
+        handlers.remove(topic);
+        if (handlers.isEmpty()) {
             polling.set(false); // no normal topics left → stop the shared long-poll loop
         }
     }
@@ -664,7 +656,7 @@ public class CloudEventsClient {
         post(baseUrl + "/events/unsubscribe", json(body), "application/json");
         polling.set(false);
         sseActive.set(false);
-        subscribedTopics.clear();
+        handlers.clear();
         for (java.util.concurrent.atomic.AtomicBoolean stop : liteSubs.values()) {
             stop.set(true);
         }
@@ -721,13 +713,11 @@ public class CloudEventsClient {
                         if (event == null) {
                             continue;
                         }
-                        if (manualAckHandler != null) {
-                            if (manualAckHandler.test(event)) {
-                                ack(deliveryId); // processed → ack, offset advances
-                            }
-                            // else: don't ack — dispatcher redelivers after ACK timeout (at-least-once)
-                        } else if (autoHandler != null) {
-                            autoHandler.accept(event);
+                        var handler = entry.hasNonNull("topic") ? handlers.get(entry.get("topic").asText()) : null;
+                        if (!entry.has("topic") && handlers.size() == 1) {
+                            handler = handlers.values().stream().findFirst().orElse(null);
+                        }
+                        if (handler != null && handler.test(event)) {
                             ack(deliveryId);
                         }
                     }
