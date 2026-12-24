@@ -35,13 +35,9 @@ import lombok.extern.slf4j.Slf4j;
  * when {@link #shutdown()} is called. The cadence and TTL are configurable; the
  * default is to scan every 60s and expire tasks idle for more than 24h.</p>
  *
- * <p>The reaper is intentionally <b>not</b> wired into the gateway's start()
- * path by default. The A2A gateway already has a per-task timeout
- * ({@code A2AGatewayService.taskTimeoutMs}, default 2 minutes) that auto-fails
- * tasks that miss a response. The reaper is for the OTHER stale case: a task
- * that has a terminal status (COMPLETED / FAILED / CANCELED) but no caller
- * ever asked to retire it. The reaper is opt-in so existing deployments that
- * do not want a background scanner are not affected.</p>
+ * <p>The gateway task deadline auto-fails unanswered active work. This reaper
+ * separately removes old terminal history. The application starts it when the
+ * A2A gateway is enabled; embedders may start it independently.</p>
  */
 @Slf4j
 public final class TaskExpirer {
