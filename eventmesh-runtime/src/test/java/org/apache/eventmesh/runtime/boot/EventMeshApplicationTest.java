@@ -23,6 +23,8 @@ import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.cluster.MetaListener;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
 import java.util.ArrayList;
@@ -37,6 +39,36 @@ import org.junit.jupiter.api.Test;
 import io.cloudevents.CloudEvent;
 
 class EventMeshApplicationTest {
+
+    @Test
+    void clusterWatchesAreScopedToOneApplication() throws Exception {
+        var meta = new InMemoryMetaStore() {
+            int active;
+
+            @Override
+            public void watch(String prefix, MetaListener listener) {
+                super.watch(prefix, listener);
+                active++;
+            }
+
+            @Override
+            public void unwatch(String prefix, MetaListener listener) {
+                super.unwatch(prefix, listener);
+                active--;
+            }
+        };
+        for (int cycle = 0; cycle < 3; cycle++) {
+            var app = new EventMeshApplication(new InMemStorage(), new InMemoryOffsetStore(), 0, 0);
+            try {
+                app.enableCluster(meta, "node-" + cycle);
+                app.start();
+                assertEquals(2, meta.active);
+            } finally {
+                app.shutdown();
+            }
+            assertEquals(0, meta.active);
+        }
+    }
 
     @Test
     void bootsTrafficAndAdminPortsAndShutsDown() throws Exception {

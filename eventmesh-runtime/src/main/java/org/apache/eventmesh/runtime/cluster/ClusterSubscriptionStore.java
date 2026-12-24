@@ -41,7 +41,9 @@ import lombok.extern.slf4j.Slf4j;
  * "subscribe on A, pull on B" still deliver.</p>
  */
 @Slf4j
-public class ClusterSubscriptionStore implements SubscriptionStore {
+public class ClusterSubscriptionStore implements SubscriptionStore, AutoCloseable {
+
+    private final MetaStore.Registration registration;
 
     public static final String SUB_PREFIX = "/em/subs/";
 
@@ -59,10 +61,15 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
         for (Map.Entry<String, String> e : meta.getWithPrefix(SUB_PREFIX).entrySet()) {
             applyChange(e.getKey(), e.getValue(), false);
         }
-        meta.watch(SUB_PREFIX, (key, value, deleted) -> awaitingWatch.compute(key, (ignored, pending) -> {
+        registration = meta.subscribe(SUB_PREFIX, (key, value, deleted) -> awaitingWatch.compute(key, (ignored, pending) -> {
             applyChange(key, value, deleted);
             return null;
         }));
+    }
+
+    @Override
+    public void close() {
+        registration.close();
     }
 
     /**
