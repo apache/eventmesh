@@ -622,21 +622,21 @@ public class NacosMetaStore implements MetaStore {
      * ({@code sub:<base64 key> = <base64 value>}), so one registration per runtime carries them
      * all and a change is a cheap re-registration of the same instance.</p>
      */
-    private synchronized void publishSubInstance() {
-        if (localSubs.isEmpty()) {
+    private void publishSubInstance(Map<String, String> subscriptions) {
+        if (subscriptions.isEmpty()) {
             if (subInstancePublished) {
                 try {
                     naming.deregisterInstance(SUB_SERVICE, subInstance());
                     subInstancePublished = false;
                 } catch (NacosException e) {
-                    log.warn("naming sub deregister failed: {}", e.toString());
+                    throw new IllegalStateException("Nacos subscription deregistration failed", e);
                 }
             }
             return;
         }
         Instance inst = subInstance();
         Map<String, String> meta = new HashMap<>();
-        for (Map.Entry<String, String> e : localSubs.entrySet()) {
+        for (Map.Entry<String, String> e : subscriptions.entrySet()) {
             meta.put("sub:" + b64(e.getKey()), b64(e.getValue()));
         }
         inst.setMetadata(meta);
@@ -644,26 +644,28 @@ public class NacosMetaStore implements MetaStore {
             naming.registerInstance(SUB_SERVICE, inst);
             subInstancePublished = true;
         } catch (NacosException e) {
-            log.warn("naming sub register failed ({} subscription(s)): {}", localSubs.size(), e.toString());
+            throw new IllegalStateException("Nacos subscription registration failed", e);
         }
     }
 
-    private void namingSubRegister(String key, String value) {
+    private synchronized void namingSubRegister(String key, String value) {
+        Map<String, String> next = new HashMap<>(localSubs);
+        next.put(key, value);
+        publishSubInstance(next);
         localSubs.put(key, value);
         subSnapshot.put(key, value);
-        publishSubInstance();
     }
 
-    private boolean namingSubDeregister(String key) {
-        if (localSubs.remove(key) == null) {
-            // Not ours (another runtime owns it) — nothing this client can deregister.
-            subSnapshot.remove(key);
-            knownKeys.remove(key);
+    private synchronized boolean namingSubDeregister(String key) {
+        if (!localSubs.containsKey(key)) {
             return false;
         }
+        Map<String, String> next = new HashMap<>(localSubs);
+        next.remove(key);
+        publishSubInstance(next);
+        localSubs.remove(key);
         subSnapshot.remove(key);
         knownKeys.remove(key);
-        publishSubInstance();
         return true;
     }
 

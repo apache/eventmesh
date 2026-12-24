@@ -26,7 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -45,6 +46,9 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
     public static final String SUB_PREFIX = "/em/subs/";
 
     private final MetaStore meta;
+    private final ReentrantLock[] writers = java.util.stream.Stream.generate(ReentrantLock::new)
+        .limit(64).toArray(ReentrantLock[]::new);
+    private final ConcurrentHashMap<String, Boolean> awaitingWatch = new ConcurrentHashMap<>();
 
     /** topic → clientId → ClusterSub (rebuilt from Meta on watch). */
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, ClusterSub>> cache = new ConcurrentHashMap<>();
@@ -55,31 +59,46 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
         for (Map.Entry<String, String> e : meta.getWithPrefix(SUB_PREFIX).entrySet()) {
             applyChange(e.getKey(), e.getValue(), false);
         }
-        meta.watch(SUB_PREFIX, this::applyChange);
+        meta.watch(SUB_PREFIX, (key, value, deleted) -> awaitingWatch.compute(key, (ignored, pending) -> {
+            applyChange(key, value, deleted);
+            return null;
+        }));
     }
 
     /**
      * Register a subscription cluster-wide.
      */
     public void put(String topic, String clientId, String instanceId, DistributionMode mode, String filterSpec) {
-        ClusterSub sub = new ClusterSub(clientId, instanceId, mode, filterSpec);
-        String k = key(topic, clientId);
-        // Apply locally BEFORE the Meta write (#5376): with a synchronously-notifying store
-        // (InMemoryMetaStore), meta.put() fans the event out to every watcher INCLUDING this one,
-        // in the authoritative Meta order. A trailing own-apply after the write would escape that
-        // order and could resurrect a concurrently-deleted value in the local cache (divergent
-        // views across instances). Applying first keeps immediate local visibility for stores
-        // whose watch may not reflect own writes (Nacos per-dataId listeners) while letting the
-        // Meta-ordered notification re-assert the final value.
-        applyChange(k, sub.encode(), false);
-        meta.put(k, sub.encode());
+        String value = new ClusterSub(clientId, instanceId, mode, filterSpec).encode();
+        String key = key(topic, clientId);
+        mutate(key, value, () -> {
+            meta.put(key, value);
+            return true;
+        });
     }
 
     public boolean remove(String topic, String clientId) {
-        String k = key(topic, clientId);
-        // Apply locally BEFORE the Meta delete — see put() for the ordering argument (#5376).
-        applyChange(k, null, true);
-        return meta.delete(k);
+        String key = key(topic, clientId);
+        return mutate(key, null, () -> meta.delete(key));
+    }
+
+    private boolean mutate(String key, String value, BooleanSupplier mutation) {
+        ReentrantLock writer = writers[Math.floorMod(key.hashCode(), writers.length)];
+        writer.lock();
+        try {
+            awaitingWatch.put(key, Boolean.TRUE);
+            boolean changed = mutation.getAsBoolean();
+            if (changed) {
+                awaitingWatch.computeIfPresent(key, (ignored, pending) -> {
+                    applyChange(key, value, value == null);
+                    return null;
+                });
+            }
+            return changed;
+        } finally {
+            awaitingWatch.remove(key);
+            writer.unlock();
+        }
     }
 
     /**

@@ -20,6 +20,7 @@ package org.apache.eventmesh.runtime.cluster;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
@@ -58,6 +59,63 @@ import org.junit.jupiter.api.Test;
  * atomic version must preserve.</p>
  */
 class ClusterSubscriptionStoreConvergenceTest {
+
+    @Test
+    void failedWritesDoNotPublishSpeculativeOwnersOrLoseThePreviousOwner() {
+        var meta = new InMemoryMetaStore() {
+            @Override
+            public void put(String key, String value) {
+                if (value.contains("|failed|")) {
+                    throw new IllegalStateException("put failed");
+                }
+                super.put(key, value);
+            }
+
+            @Override
+            public boolean delete(String key) {
+                throw new IllegalStateException("delete failed");
+            }
+        };
+        var store = new ClusterSubscriptionStore(meta);
+        assertThrows(IllegalStateException.class,
+            () -> store.put("orders", "client", "failed", DistributionMode.BROADCAST, null));
+        assertTrue(store.topics().isEmpty());
+        store.put("orders", "client", "owner", DistributionMode.LOAD_BALANCE, null);
+        assertThrows(IllegalStateException.class,
+            () -> store.put("orders", "client", "failed", DistributionMode.BROADCAST, null));
+        assertEquals("owner", store.instanceOf("orders", "client"));
+        assertThrows(IllegalStateException.class, () -> store.remove("orders", "client"));
+        assertEquals("owner", store.instanceOf("orders", "client"));
+    }
+
+    @Test
+    void watchDeliveredDuringWriteWinsEvenWhenWriterFailsOrReturnsLate() {
+        var meta = new InMemoryMetaStore() {
+            @Override
+            public void put(String key, String value) {
+                super.put(key, value);
+                super.put(key, "client|peer|BROADCAST|");
+                if (value.contains("|failed|")) {
+                    throw new IllegalStateException("ambiguous result");
+                }
+            }
+
+            @Override
+            public boolean delete(String key) {
+                super.delete(key);
+                super.put(key, "client|new-owner|BROADCAST|");
+                return true;
+            }
+        };
+        var store = new ClusterSubscriptionStore(meta);
+        store.put("orders", "client", "old", DistributionMode.BROADCAST, null);
+        assertEquals("peer", store.instanceOf("orders", "client"));
+        assertThrows(IllegalStateException.class,
+            () -> store.put("orders", "client", "failed", DistributionMode.BROADCAST, null));
+        assertEquals("peer", store.instanceOf("orders", "client"));
+        assertTrue(store.remove("orders", "client"));
+        assertEquals("new-owner", store.instanceOf("orders", "client"));
+    }
 
     @Test
     void ownershipIsTopicScopedAndClientOnlyLookupRequiresAgreement() {
