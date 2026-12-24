@@ -17,6 +17,8 @@
 
 package org.apache.eventmesh.runtime.it;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.SendCallback;
@@ -168,6 +170,13 @@ class RocketMQ5BrokerIntegrationTest {
             List<EventMeshFrame> batch = s.poll(topic, -1, -1, 100, 500L);
             for (EventMeshFrame f : batch) {
                 all.add(f.toCloudEvent());
+                if (id.equals(f.attributes().get("id"))) {
+                    String token = f.attributes().get("empopck");
+                    assertNotNull(token, "first POP must have a deferred ACK");
+                    assertFalse(s.ackPulledMessage(topic + "-other", token));
+                    assertTrue(s.ackPulledMessage(topic, token));
+                    assertFalse(s.ackPulledMessage(topic, token), "receipt must be consumed only once");
+                }
             }
             if (all.stream().anyMatch(e -> id.equals(e.getId()))) {
                 return all;

@@ -25,7 +25,9 @@ import org.apache.eventmesh.api.storage.BrokerAckToken;
 import org.apache.eventmesh.api.storage.LiteTopicCapable;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.api.storage.StorageCapabilities;
+import org.apache.eventmesh.common.wire.EventMeshFrame;
 
+import org.apache.rocketmq.common.KeyBuilder;
 import org.apache.rocketmq.common.message.MessageConst;
 import org.apache.rocketmq.common.message.MessageDecoder;
 import org.apache.rocketmq.common.message.MessageExt;
@@ -36,7 +38,9 @@ import org.apache.rocketmq.remoting.protocol.RequestCode;
 import org.apache.rocketmq.remoting.protocol.ResponseCode;
 import org.apache.rocketmq.remoting.protocol.header.AckMessageRequestHeader;
 import org.apache.rocketmq.remoting.protocol.header.CreateTopicRequestHeader;
+import org.apache.rocketmq.remoting.protocol.header.ExtraInfoUtil;
 import org.apache.rocketmq.remoting.protocol.header.PopMessageRequestHeader;
+import org.apache.rocketmq.remoting.protocol.header.PopMessageResponseHeader;
 import org.apache.rocketmq.remoting.protocol.header.PullMessageRequestHeader;
 import org.apache.rocketmq.remoting.protocol.header.SendMessageRequestHeader;
 import org.apache.rocketmq.remoting.protocol.header.SendMessageResponseHeader;
@@ -47,14 +51,15 @@ import org.apache.rocketmq.remoting.protocol.route.TopicRouteData;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.cloudevents.CloudEvent;
 
@@ -116,8 +121,15 @@ public class RocketMQ5RemotingStoragePlugin
     private final ConcurrentHashMap<String, Boolean> brokerReachable = new ConcurrentHashMap<>();
     /** parent#lite → per-queueId pull offset, for classic-pull lite consumption. */
     private final ConcurrentHashMap<String, ConcurrentHashMap<Integer, Long>> litePullOffsets = new ConcurrentHashMap<>();
-    /** P2 fix: POP check key → deferred ACK callback. Keyed by PROPERTY_POP_CK (unique per popped message). */
-    private final ConcurrentHashMap<String, Runnable> pendingPopAcks = new ConcurrentHashMap<>();
+
+    private record PopKey(String topic, String receipt) {
+    }
+
+    private record PendingAck(String brokerAddr, AckMessageRequestHeader header, long deadline) {
+    }
+
+    private final ConcurrentHashMap<PopKey, PendingAck> pendingPopAcks = new ConcurrentHashMap<>();
+    private final AtomicLong lastSweep = new AtomicLong(System.nanoTime());
     static final String POP_CK_KEY = "empopck";
     private java.nio.file.Path pullOffsetFile;
     /** Periodic lite-offset checkpoint so a crash loses at most one interval of progress. */
@@ -223,18 +235,24 @@ public class RocketMQ5RemotingStoragePlugin
 
     /**
      * Pop a batch from {@code topic} using 5.x POP mode ({@code POP_MESSAGE}). The broker assigns
-     * messages across queues; each popped message is best-effort acked ({@code ACK_MESSAGE}) so it
-     * does not redeliver after {@code invisibleTime}. {@code partition}/{@code startOffset} are
+     * messages across queues; the runtime triggers the deferred ACK after delivery completes.
+     * {@code partition}/{@code startOffset} are
      * ignored (broker-managed) — consistent with {@link #partitionCount} returning -1 (poll-all).
      */
     @Override
-    public List<org.apache.eventmesh.common.wire.EventMeshFrame> poll(String topic, int partition, long startOffset, int maxEvents, long timeoutMs) {
-        List<org.apache.eventmesh.common.wire.EventMeshFrame> frames = new ArrayList<>();
-        List<String> brokers = reachableBrokerAddrs(topic);
-        if (brokers.isEmpty()) {
+    public List<EventMeshFrame> poll(String topic, int partition, long startOffset, int maxEvents, long timeoutMs) {
+        List<EventMeshFrame> frames = new ArrayList<>();
+        long now = System.nanoTime();
+        long previous = lastSweep.get();
+        if (now - previous >= TimeUnit.SECONDS.toNanos(5) && lastSweep.compareAndSet(previous, now)) {
+            pendingPopAcks.values().removeIf(pending -> now - pending.deadline() >= 0);
+        }
+        TopicRouteData route = fetchRoute(topic);
+        if (route == null) {
             return frames;
         }
-        for (String brokerAddr : brokers) {
+        for (var broker : reachableBrokerNameToAddr(route).entrySet()) {
+            String brokerAddr = broker.getValue();
             if (frames.size() >= maxEvents) {
                 break;
             }
@@ -252,42 +270,28 @@ public class RocketMQ5RemotingStoragePlugin
                 RemotingCommand request = RemotingCommand.createRequestCommand(RequestCode.POP_MESSAGE, header);
                 RemotingCommand response = remotingClient.invokeSync(brokerAddr, request, POP_TIMEOUT_MS);
 
-                if (response.getBody() != null && response.getBody().length > 0) {
-                    for (MessageExt msg : decodeMessages(response.getBody())) {
-                        if (msg.getTopic() == null || !msg.getTopic().equals(topic)) {
-                            continue;
-                        }
-                        // P2 fix: do NOT ackNormal here (was At-Most-Once). Instead store the ACK
-                        // callback keyed by POP check key; ReliableDispatcher.ack() will trigger it
-                        // after the client ACKs, restoring at-least-once. If EventMesh crashes before
-                        // client ACK, the broker's POP invisibleTime expires and redelivers.
-                        String popCk = msg.getProperty(MessageConst.PROPERTY_POP_CK);
-                        if (popCk != null) {
-                            final String brokerAddrFinal = brokerAddr;
-                            final MessageExt msgFinal = msg;
-                            pendingPopAcks.put(popCk, () -> ack(brokerAddrFinal, CONSUMER_GROUP, topic, msgFinal, null, RequestCode.ACK_MESSAGE));
-                        }
-                        // Decode the frame and stamp the POP check key (if any) so ReliableDispatcher
-                        // can find the deferred ACK callback.
+                if (response.getCode() == ResponseCode.SUCCESS && response.getBody() != null) {
+                    PopMessageResponseHeader pop = (PopMessageResponseHeader)
+                        response.decodeCommandCustomHeader(PopMessageResponseHeader.class);
+                    PopBatch batch = new PopBatch(pop, broker.getKey());
+                    for (MessageExt message : decodeMessages(response.getBody())) {
                         try {
-                            org.apache.eventmesh.common.wire.EventMeshFrame frame =
-                                org.apache.eventmesh.common.wire.EventMeshFrame.decode(msg.getBody());
-                            // Frames are immutable and attributes() is an unmodifiable view, so
-                            // stamping in place threw UnsupportedOperationException — which the
-                            // catch-all below misread as a decode failure and dropped the event.
-                            if (popCk != null) {
-                                frame = frame.withAttribute(POP_CK_KEY, popCk);
+                            AckMessageRequestHeader receipt = batch.receipt(topic, message);
+                            EventMeshFrame frame = decodePopFrame(message.getBody());
+                            if (frame == null) {
+                                continue;
                             }
-                            frames.add(frame);
+                            String token = receipt.getExtraInfo();
+                            long invisible = ExtraInfoUtil.getInvisibleTime(ExtraInfoUtil.split(token));
+                            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(invisible);
+                            pendingPopAcks.put(new PopKey(topic, token), new PendingAck(brokerAddr, receipt, deadline));
+                            frames.add(frame.withAttribute(POP_CK_KEY, token));
                             if (frames.size() >= maxEvents) {
                                 break;
                             }
-                        } catch (Exception decodeEx) {
-                            // fall back: legacy CloudEvents-JSON → CE → frame
-                            CloudEvent legacy = deserialize(msg.getBody());
-                            if (legacy != null) {
-                                frames.add(org.apache.eventmesh.common.wire.EventMeshFrame.fromCloudEvent(legacy));
-                            }
+                        } catch (IllegalArgumentException invalid) {
+                            log.warn("Invalid POP receipt for {} queue {} offset {}; leaving unacknowledged", topic,
+                                message.getQueueId(), message.getQueueOffset(), invalid);
                         }
                     }
                 }
@@ -321,19 +325,13 @@ public class RocketMQ5RemotingStoragePlugin
 
     @Override
     public void releaseBrokerToken(String topic, BrokerAckToken ackToken) {
-        pendingPopAcks.remove(ackToken.value());
+        pendingPopAcks.remove(new PopKey(topic, ackToken.value()));
     }
 
     @Override
     public boolean ackPulledMessage(String topic, String ackKey) {
-        // P2 fix: execute the deferred POP ACK that was stored during poll(). This runs AFTER the
-        // client ACKs (via ReliableDispatcher.ack), restoring at-least-once.
-        Runnable callback = pendingPopAcks.remove(ackKey);
-        if (callback != null) {
-            callback.run();
-            return true;
-        }
-        return false;
+        PendingAck pending = pendingPopAcks.remove(new PopKey(topic, ackKey));
+        return pending != null && System.nanoTime() - pending.deadline() < 0 && ack(pending);
     }
 
     /**
@@ -423,6 +421,7 @@ public class RocketMQ5RemotingStoragePlugin
 
     @Override
     public void shutdown() {
+        pendingPopAcks.clear();
         if (offsetCheckpoint != null) {
             offsetCheckpoint.shutdownNow();
             offsetCheckpoint = null;
@@ -542,46 +541,88 @@ public class RocketMQ5RemotingStoragePlugin
 
     // ===================== send/poll ack helpers =====================
 
-    private void ackNormal(String brokerAddr, MessageExt msg) {
-        ack(brokerAddr, CONSUMER_GROUP, msg.getTopic(), msg, null, RequestCode.ACK_MESSAGE);
+    private EventMeshFrame decodePopFrame(byte[] body) {
+        try {
+            return EventMeshFrame.decode(body);
+        } catch (Exception decodeFailure) {
+            CloudEvent legacy = deserialize(body);
+            return legacy == null ? null : EventMeshFrame.fromCloudEvent(legacy);
+        }
     }
 
-    private void ack(String brokerAddr, String group, String topic, MessageExt msg, String liteTopic, int requestCode) {
-        // P1-8 fix: retry ACK up to 3 times with backoff. If all fail, the broker's POP
-        // invisibleTime will eventually redeliver (at-least-once), but retrying avoids
-        // unnecessary duplicate deliveries.
+    static final class PopBatch {
+        private final PopMessageResponseHeader pop;
+        private final String brokerName;
+        private final Map<String, Long> starts;
+        private final Map<String, List<Long>> offsets;
+
+        PopBatch(PopMessageResponseHeader pop, String brokerName) {
+            this.pop = pop;
+            this.brokerName = brokerName;
+            this.starts = ExtraInfoUtil.parseStartOffsetInfo(pop.getStartOffsetInfo());
+            this.offsets = ExtraInfoUtil.parseMsgOffsetInfo(pop.getMsgOffsetInfo());
+        }
+
+        AckMessageRequestHeader receipt(String topic, MessageExt message) {
+            String actual = message.getTopic();
+            if (!topic.equals(actual) && !KeyBuilder.buildPopRetryTopicV1(topic, CONSUMER_GROUP).equals(actual)
+                && !KeyBuilder.buildPopRetryTopicV2(topic, CONSUMER_GROUP).equals(actual)) {
+                throw new IllegalArgumentException("Unexpected POP topic");
+            }
+            String token = message.getProperty(MessageConst.PROPERTY_POP_CK);
+            if (token == null || token.isBlank()) {
+                String key = ExtraInfoUtil.getStartOffsetInfoMapKey(actual, message.getQueueId());
+                Long start = starts == null ? null : starts.get(key);
+                List<Long> batchOffsets = offsets == null ? null : offsets.get(key);
+                if (start == null || batchOffsets == null || !batchOffsets.contains(message.getQueueOffset())) {
+                    throw new IllegalArgumentException("Missing POP checkpoint or message offset");
+                }
+                token = ExtraInfoUtil.buildExtraInfo(start, pop.getPopTime(), pop.getInvisibleTime(), pop.getReviveQid(),
+                    actual, brokerName, message.getQueueId(), message.getQueueOffset());
+            }
+            String[] parts = ExtraInfoUtil.split(token);
+            if (ExtraInfoUtil.getCkQueueOffset(parts) < 0 || ExtraInfoUtil.getPopTime(parts) <= 0
+                || ExtraInfoUtil.getInvisibleTime(parts) <= 0 || ExtraInfoUtil.getReviveQid(parts) < 0
+                || ExtraInfoUtil.getQueueId(parts) < 0 || ExtraInfoUtil.getQueueOffset(parts) < ExtraInfoUtil.getCkQueueOffset(parts)
+                || !brokerName.equals(ExtraInfoUtil.getBrokerName(parts))) {
+                throw new IllegalArgumentException("Inconsistent POP receipt");
+            }
+            String physical = ExtraInfoUtil.getRealTopic(topic, CONSUMER_GROUP, ExtraInfoUtil.getRetry(parts));
+            if (!actual.equals(topic) && !actual.equals(physical)) {
+                throw new IllegalArgumentException("Inconsistent POP retry topic");
+            }
+            AckMessageRequestHeader header = new AckMessageRequestHeader();
+            header.setConsumerGroup(CONSUMER_GROUP);
+            header.setBrokerName(brokerName);
+            header.setTopic(physical);
+            header.setQueueId(ExtraInfoUtil.getQueueId(parts));
+            header.setOffset(ExtraInfoUtil.getQueueOffset(parts));
+            header.setExtraInfo(token);
+            return header;
+        }
+    }
+
+    private boolean ack(PendingAck pending) {
+        AckMessageRequestHeader header = pending.header();
         for (int attempt = 0; attempt < 3; attempt++) {
             try {
-                AckMessageRequestHeader h = new AckMessageRequestHeader();
-                h.setConsumerGroup(group);
-                h.setTopic(topic);
-                h.setQueueId(msg.getQueueId());
-                h.setOffset(msg.getQueueOffset());
-                h.setExtraInfo(msg.getProperty(MessageConst.PROPERTY_POP_CK));
-                if (liteTopic != null) {
-                    try {
-                        h.getClass().getMethod("setLiteTopic", String.class).invoke(h, liteTopic);
-                    } catch (NoSuchMethodException ignored) {
-                        // older broker remoting header without lite-topic support: fall back to the plain ACK
-                    }
+                if (attempt > 0) {
+                    Thread.sleep(100L << (attempt - 1));
                 }
-                RemotingCommand request = RemotingCommand.createRequestCommand(requestCode, h);
-                remotingClient.invokeSync(brokerAddr, request, RPC_TIMEOUT_MS);
-                return; // success
-            } catch (Exception e) {
-                if (attempt < 2) {
-                    log.warn("ack attempt {} failed for {} offset {}: {}", attempt + 1, topic, msg.getQueueOffset(), e.toString());
-                    try {
-                        Thread.sleep(100L * (1L << attempt));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                } else {
-                    log.error("ack exhausted retries for {} offset {}: {}", topic, msg.getQueueOffset(), e.toString());
+                RemotingCommand request = RemotingCommand.createRequestCommand(RequestCode.ACK_MESSAGE, header);
+                RemotingCommand response = remotingClient.invokeSync(pending.brokerAddr(), request, RPC_TIMEOUT_MS);
+                if (response.getCode() == ResponseCode.SUCCESS) {
+                    return true;
                 }
+                log.warn("Broker rejected POP ACK for {} offset {}: code={}", header.getTopic(), header.getOffset(), response.getCode());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (Exception failure) {
+                log.warn("POP ACK attempt {} failed for {} offset {}", attempt + 1, header.getTopic(), header.getOffset(), failure);
             }
         }
+        return false;
     }
 
     // ===================== routing helpers (ported from 4.9, 5.5.0 packages) =====================
@@ -644,18 +685,6 @@ public class RocketMQ5RemotingStoragePlugin
             queueBrokerCache.put(topic, newCache);
         }
         return newCache.get(queueId);
-    }
-
-    private List<String> reachableBrokerAddrs(String topic) {
-        TopicRouteData route = fetchRoute(topic);
-        if (route == null || route.getBrokerDatas() == null) {
-            return Collections.emptyList();
-        }
-        List<String> addrs = new ArrayList<>();
-        for (String addr : reachableBrokerNameToAddr(route).values()) {
-            addrs.add(addr);
-        }
-        return addrs;
     }
 
     private TopicRouteData fetchRoute(String topic) {
