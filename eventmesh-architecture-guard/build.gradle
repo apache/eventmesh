@@ -34,37 +34,15 @@ configurations.all {
 dependencies {
     implementation 'com.tngtech.archunit:archunit-junit5:1.3.0'
     testImplementation 'com.tngtech.archunit:archunit-junit5:1.3.0'
-    // Classes under analysis: eventmesh-common carries the protocol/internal
-    // packages the rules target; eventmesh-spi provides a guaranteed
-    // "outside of common" package so that-clauses never match empty.
+    // These project dependencies provide classes used by the negative canaries.
+    // Production modules are imported from their class output directories below.
     testImplementation project(':eventmesh-common')
     testImplementation project(':eventmesh-spi')
-    // :eventmesh-runtime added for issue #5297 so the runtime.* ArchUnit
-    // rules (ruleRuntimeTcpInternalHidden, ruleRuntimeEngineIsolatedFromInfra,
-    // ruleRuntimePushDoesNotImportCodec, ruleRuntimeSubscriptionStateIsolated)
-    // have classes in scope for the that()-clause. Without this, ArchUnit's
-    // default failOnEmptyShould=true throws AssertionError because the
-    // rule's that()-predicate matches no classes.
     testImplementation project(':eventmesh-runtime')
-    // :eventmesh-connector-api + :eventmesh-connector-runtime + one plugin under
-    // test so the connector SPI boundary rule (plugins must not reach into runtime
-    // internals) has classes in scope. Full plugin matrix enforced in CI via the
-    // module graph; the guard samples one plugin (file) as the canary.
     testImplementation project(':eventmesh-connector-plugin:eventmesh-connector-api')
     testImplementation project(':eventmesh-connector-runtime')
     testImplementation project(':eventmesh-connector-plugin:eventmesh-connector-file')
-    // :eventmesh-storage-plugin:eventmesh-storage-kafka added for issue #5342 Q7
-    // (storage plugin canary for ruleStoragePluginsIsolated /
-    // ruleStoragePluginsDependOnlyOnApi). The other storage plugins
-    // (rocketmq, rocketmq5) are pulled in transitively via
-    // testImplementation project(':eventmesh-storage-plugin:eventmesh-storage-kafka')?
-    // -- NO, they are NOT. Add them explicitly if a future canary
-    // needs the other plugins in scope. For now, kafka is the
-    // only plugin we sample, matching the connector-file pattern.
     testImplementation project(':eventmesh-storage-plugin:eventmesh-storage-kafka')
-    // :eventmesh-storage-plugin:eventmesh-storage-rocketmq5 added with #5367: the
-    // FakeStorageCanary (#5348) imports a class from the rocketmq5 plugin package,
-    // which is not on the classpath via kafka (no transitive deps between plugins).
     testImplementation project(':eventmesh-storage-plugin:eventmesh-storage-rocketmq5')
 }
 
@@ -72,12 +50,54 @@ tasks.named('test') {
     useJUnitPlatform()
 }
 
-tasks.register('architectureCheck', Test) {
+def architectureGraphFile = layout.buildDirectory.file('architecture/project-dependencies.tsv')
+def generateArchitectureGraph = tasks.register('generateArchitectureGraph') {
     group = 'verification'
-    description = 'Run ArchUnit rules that enforce eventmesh-common internal package boundaries.'
+    description = 'Captures the project dependency graph for architecture validation.'
+    outputs.file(architectureGraphFile)
+    outputs.upToDateWhen { false }
+    doLast {
+        def rows = rootProject.subprojects
+                .findAll { it.plugins.hasPlugin('java') && it.file('src/main/java').exists() }
+                .sort { it.path }
+                .collect { subProject ->
+                    def projectDependencies = new TreeSet<String>()
+                    subProject.configurations.
+                            findAll { !it.name.toLowerCase(Locale.ROOT).contains('test') }.
+                            each { configuration ->
+                                configuration.dependencies.
+                                        withType(org.gradle.api.artifacts.ProjectDependency).
+                                        each { dependency -> projectDependencies.add(dependency.dependencyProject.path) }
+                            }
+                    def pluginType = subProject.findProperty('pluginType')?.toString() ?: ''
+                    [subProject.path, pluginType, projectDependencies.join(',')].join('\t')
+                }
+        def output = architectureGraphFile.get().asFile
+        output.parentFile.mkdirs()
+        output.write(rows.join('\n') + (rows.isEmpty() ? '' : '\n'), 'UTF-8')
+    }
+}
+
+def architectureCheck = tasks.register('architectureCheck', Test) {
+    group = 'verification'
+    description = 'Run project and bytecode rules across all production modules.'
     useJUnitPlatform()
     include '**/ArchitectureRulesTest.class'
+    include '**/ProjectDependencyGraphTest.class'
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
+    dependsOn(generateArchitectureGraph)
+    systemProperty 'eventmesh.architecture.graph', architectureGraphFile.get().asFile.absolutePath
     shouldRunAfter(tasks.named('test'))
+}
+
+gradle.projectsEvaluated {
+    def analyzedProjects = rootProject.subprojects.findAll {
+        it.plugins.hasPlugin('java') && it.file('src/main/java').exists()
+    }
+    architectureCheck.configure {
+        dependsOn(analyzedProjects.collect { it.tasks.named('classes') })
+        systemProperty 'eventmesh.architecture.productionClasses',
+                analyzedProjects.collectMany { it.sourceSets.main.output.classesDirs.files }.join(File.pathSeparator)
+    }
 }

@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 
 /**
@@ -144,7 +145,14 @@ class ArchitectureRulesTest {
         // explicitly and assert the rule fails with the canary named in
         // the violation report.
         JavaClasses withCanary = new com.tngtech.archunit.core.importer.ClassFileImporter()
-                .importPackages("org.apache.eventmesh.storage.kafka");
+                .importPackages("org.apache.eventmesh.storage.kafka", "org.apache.eventmesh.storage.rocketmq5");
+        JavaClass canary = withCanary.stream()
+            .filter(javaClass -> javaClass.getName().equals("org.apache.eventmesh.storage.kafka.FakeStorageCanary"))
+            .findFirst()
+            .orElseThrow();
+        assertTrue(canary.getDirectDependenciesFromSelf().stream()
+            .anyMatch(dependency -> dependency.getTargetClass().getName()
+                .equals("org.apache.eventmesh.storage.rocketmq5.storage.RocketMQ5RemotingStoragePlugin")));
         AssertionError expected = assertThrows(AssertionError.class,
             () -> ArchitectureRules.ruleStoragePluginsIsolated.check(withCanary));
         assertTrue(expected.getMessage().contains("FakeStorageCanary"),

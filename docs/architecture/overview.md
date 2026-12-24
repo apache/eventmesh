@@ -359,18 +359,23 @@ build** if a module violates the layering rules. It runs in two places
 * on every PR via `.github/workflows/architecture-guard.yml` (Ubuntu-only)
   with a path filter to skip irrelevant pushes.
 
-The current rule set covers:
+The check combines two views:
 
-* `eventmesh-common` may not depend on `eventmesh-runtime` (and vice versa
-  for any runtime-only class).
-* `eventmesh-storage-api` may not depend on any concrete backend.
-* `eventmesh-protocol-plugin/*` is partitioned into `public` (SPI) and
-  `internal` (implementation) — the `public → internal` direction is
-  allowed; the reverse is not.
-* `eventmesh-connector-plugin/*` plugins may not depend on
-  `eventmesh-runtime`; they only see the CloudEvents HTTP contract.
-* `eventmesh-agent` is allowed to depend on `eventmesh-sdks` and
-  `eventmesh-protocol-api` only.
+* The build graph validation enumerates every project with production Java
+  sources and all direct project dependencies outside test configurations.
+  Core modules have explicit allowed dependencies, while plugin types
+  restrict what connector, storage, protocol and agent-tool modules may use.
+  A new dependency is rejected until this allowlist is deliberately changed.
+* ArchUnit imports the compiled production classes of every module rather
+  than sampling a few implementations on the guard's classpath. Its package
+  rules cover common internals and wire types, protocol boundaries, Runtime
+  isolation constraints and cross-storage-plugin dependencies. Plugin SPI
+  rules for Connector and Storage also run against negative test fixtures so
+  that a rule which stops reporting violations fails the check.
+
+The workflow path filters include the root build and settings files, all
+module source trees, Connector Runtime, Agent, SDK and architecture-guard.
+Test-only dependencies are outside the project dependency graph.
 
 If a future change needs a cross-module dependency, the rule must be
 **amended in code review**, not bypassed. The 30-second local loop and the
