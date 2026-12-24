@@ -155,6 +155,57 @@ class A2AGatewaySyncSubmitNonBlockingTest {
     }
 
     @Test
+    void lateResponseStillCompletesTaskAfterHttpDeadline() throws Exception {
+        final String taskId = submitAndAwaitHttpTimeout();
+        transport.deliverResponse(CloudEventBuilder.v1().withId(taskId)
+            .withType("org.apache.eventmesh.a2a.task.response").withSource(java.net.URI.create("agent/agent-A"))
+            .withData("late".getBytes(StandardCharsets.UTF_8)).build());
+        assertEquals(Status.COMPLETED, gateway.getTaskStore().getTask(taskId).status);
+        assertTrue(transport.subs.isEmpty());
+        channel.runPendingTasks();
+        assertNull(channel.readOutbound());
+    }
+
+    @Test
+    void gatewayCanStillFailAnUnansweredTaskAfterHttpDeadline() throws Exception {
+        gateway.shutdown();
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, gateway.getTaskStore(),
+            gateway.getAgentCardRegistry(), 1000);
+        gateway.start();
+        final String taskId = submitAndAwaitHttpTimeout();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!transport.subs.isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(Status.FAILED, gateway.getTaskStore().getTask(taskId).status);
+        assertTrue(transport.subs.isEmpty());
+        channel.runPendingTasks();
+        assertNull(channel.readOutbound());
+    }
+
+    private String submitAndAwaitHttpTimeout() throws Exception {
+        channel.finishAndReleaseAll();
+        channel = new EmbeddedChannel(new A2AGatewayHttpHandler(gateway, 20));
+        channel.writeInbound(submitRequest("agent-A", true));
+        final String taskId = transport.awaitTaskId(1, TimeUnit.SECONDS);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (channel.outboundMessages().isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+            channel.runPendingTasks();
+        }
+        FullHttpResponse response = soleResponse();
+        assertNotNull(response);
+        try {
+            assertEquals(HttpResponseStatus.GATEWAY_TIMEOUT, response.status());
+        } finally {
+            response.release();
+        }
+        assertEquals(Status.PENDING, gateway.getTaskStore().getTask(taskId).status);
+        assertEquals(2, transport.subs.size());
+        return taskId;
+    }
+
+    @Test
     void syncSubmitFailureAnswersWithoutBlocking() {
         // A rejected submit (unknown agent) completes the future exceptionally.
         // The old path called .get() on the event loop, the raw ExecutionException

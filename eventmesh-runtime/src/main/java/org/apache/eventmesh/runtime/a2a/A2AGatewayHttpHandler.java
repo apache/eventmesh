@@ -72,6 +72,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
     private final A2AGatewayService gatewayService;
+    private final long syncWaitMs;
 
     // NOTE (@Sharable): one handler instance is shared across every connection channel (the
     // server adds it to each pipeline in initChannel). Safe because all fields are either
@@ -84,7 +85,12 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     private volatile String a2aToken;
 
     public A2AGatewayHttpHandler(A2AGatewayService gatewayService) {
+        this(gatewayService, TimeUnit.SECONDS.toMillis(10));
+    }
+
+    A2AGatewayHttpHandler(A2AGatewayService gatewayService, long syncWaitMs) {
         this.gatewayService = gatewayService;
+        this.syncWaitMs = syncWaitMs;
     }
 
     /** #5405: require {@code Authorization: Bearer <token>} on every gateway endpoint. */
@@ -308,7 +314,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 // future instead: Netty schedules writes from foreign threads back onto the
                 // event loop, so the reply semantics are unchanged while the loop stays free.
                 gatewayService.submitTask(targetAgent, message, parentTaskId)
-                    .orTimeout(10, TimeUnit.SECONDS)
+                    .copy().orTimeout(syncWaitMs, TimeUnit.MILLISECONDS)
                     .whenComplete((result, ex) -> {
                         if (ex != null) {
                             Throwable cause = ex instanceof java.util.concurrent.CompletionException
