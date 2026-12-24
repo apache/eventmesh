@@ -29,7 +29,6 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 import lombok.extern.slf4j.Slf4j;
@@ -74,7 +73,7 @@ public class EventMeshExtensionFactory {
         }
         EventMeshSPI eventMeshSPIAnnotation = extensionClass.getAnnotation(EventMeshSPI.class);
         if (eventMeshSPIAnnotation.isSingleton()) {
-            return getSingletonExtension(extensionClass, eventMeshSPIAnnotation, extensionName);
+            return getSingletonExtension(extensionClass, extensionName);
         }
         return getPrototypeExtension(extensionClass, extensionName);
     }
@@ -83,14 +82,12 @@ public class EventMeshExtensionFactory {
      * Get a singleton instance of an extension plugin.
      *
      * @param extensionClass the type of the extension plugin
-     * @param spi the type of the spi
      * @param extensionInstanceName the name of the extension instance
      * @param <T> the type of the extension plugin
      * @return a singleton instance of the extension plugin
      */
-    @SuppressWarnings("unchecked")
-    private static <T> T getSingletonExtension(Class<T> extensionClass, EventMeshSPI spi, String extensionInstanceName) {
-        return (T) EXTENSION_INSTANCE_CACHE.computeIfAbsent(new Extension(spi, extensionInstanceName), name -> {
+    private static <T> T getSingletonExtension(Class<T> extensionClass, String extensionInstanceName) {
+        Object instance = EXTENSION_INSTANCE_CACHE.computeIfAbsent(new Extension(extensionClass, extensionInstanceName), name -> {
             Class<T> extensionInstanceClass = getExtensionInstanceClass(extensionClass, extensionInstanceName);
             if (extensionInstanceClass == null) {
                 log.warn("Get extension instance class {} is null", extensionClass.getName());
@@ -111,6 +108,7 @@ public class EventMeshExtensionFactory {
                 throw new ExtensionException("Extension initialize error", e);
             }
         });
+        return extensionClass.cast(instance);
     }
 
     /**
@@ -156,38 +154,12 @@ public class EventMeshExtensionFactory {
             Map<String, Class<?>> extensionInstanceClassMap = extensionClassLoader.loadExtensionClass(extensionType, extensionInstanceName);
             Class<?> instanceClass = extensionInstanceClassMap.get(extensionInstanceName);
             if (instanceClass != null) {
-                return (Class<T>) instanceClass;
+                return (Class<T>) instanceClass.asSubclass(extensionType);
             }
         }
         return null;
     }
 
-    private static class Extension {
-
-        private EventMeshSPI spi;
-
-        private String extensionInstanceName;
-
-        public Extension(EventMeshSPI spi, String extensionInstanceName) {
-            this.spi = spi;
-            this.extensionInstanceName = extensionInstanceName;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof Extension)) {
-                return false;
-            }
-            Extension extension = (Extension) o;
-            return Objects.equals(spi, extension.spi) && Objects.equals(extensionInstanceName, extension.extensionInstanceName);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(spi, extensionInstanceName);
-        }
+    private record Extension(Class<?> type, String name) {
     }
 }
