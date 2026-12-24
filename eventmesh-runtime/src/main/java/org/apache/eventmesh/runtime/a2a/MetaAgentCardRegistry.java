@@ -21,7 +21,13 @@ import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
 import org.apache.eventmesh.runtime.cluster.MetaStore;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -53,17 +59,62 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
 
     private final MetaStore meta;
     private final ObjectMapper json = new ObjectMapper();
+    private final LongSupplier clock;
+    private final Executor refreshExecutor;
+    private final AtomicBoolean refreshing = new AtomicBoolean();
+    private volatile long lastAttempt;
+    private volatile long lastSuccess;
+    private volatile boolean refreshFailed;
+    private long revision;
 
     /** agentId -> AgentCard (rebuilt from Meta on watch). */
-    private final ConcurrentHashMap<String, AgentCard> cache = new ConcurrentHashMap<>();
+    private volatile Map<String, AgentCard> cache = new ConcurrentHashMap<>();
 
     public MetaAgentCardRegistry(MetaStore meta) {
+        this(meta, System::nanoTime, Thread::startVirtualThread);
+    }
+
+    MetaAgentCardRegistry(MetaStore meta, LongSupplier clock, Executor refreshExecutor) {
         this.meta = meta;
-        // Seed the cache with the current Meta state, then keep it fresh via watch.
-        for (java.util.Map.Entry<String, String> e : meta.getWithPrefix(PREFIX).entrySet()) {
-            applyChange(e.getKey(), e.getValue(), false);
-        }
+        this.clock = clock;
+        this.refreshExecutor = refreshExecutor;
+        reconcile();
         meta.watch(PREFIX, this::applyChange);
+    }
+
+    private void reconcile() {
+        long before;
+        synchronized (this) {
+            before = revision;
+        }
+        Map<String, AgentCard> snapshot = new ConcurrentHashMap<>();
+        meta.getWithPrefix(PREFIX).forEach((key, value) -> decode(snapshot, key, value));
+        synchronized (this) {
+            if (revision == before) {
+                cache = snapshot;
+            }
+            lastSuccess = clock.getAsLong();
+            lastAttempt = lastSuccess;
+            refreshFailed = false;
+        }
+    }
+
+    private Map<String, AgentCard> currentCards() {
+        long now = clock.getAsLong();
+        if (now - lastAttempt >= TimeUnit.SECONDS.toNanos(30) && refreshing.compareAndSet(false, true)) {
+            lastAttempt = now;
+            refreshExecutor.execute(() -> {
+                try {
+                    reconcile();
+                } catch (RuntimeException failure) {
+                    refreshFailed = true;
+                    log.warn("Cannot reconcile AgentCards from Meta", failure);
+                } finally {
+                    refreshing.set(false);
+                }
+            });
+        }
+        return refreshFailed && now - lastSuccess >= TimeUnit.MINUTES.toNanos(2) ? Map.of() : cache;
     }
 
     @Override
@@ -103,23 +154,32 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
 
     @Override
     public boolean isAgentRegistered(String agentName) {
-        return agentName != null && cache.containsKey(agentName);
+        return agentName != null && currentCards().containsKey(agentName);
     }
 
     @Override
     public AgentCard getCard(String agentName) {
-        return agentName == null ? null : cache.get(agentName);
+        return agentName == null ? null : currentCards().get(agentName);
     }
 
-    private void applyChange(String key, String value, boolean deleted) {
-        String agentId = key.substring(PREFIX.length());
+    @Override
+    public List<String> listAgentIds() {
+        return List.copyOf(currentCards().keySet());
+    }
+
+    private synchronized void applyChange(String key, String value, boolean deleted) {
+        revision++;
         if (deleted) {
-            cache.remove(agentId);
-            return;
+            cache.remove(key.substring(PREFIX.length()));
+        } else {
+            decode(cache, key, value);
         }
+    }
+
+    private void decode(Map<String, AgentCard> target, String key, String value) {
         try {
             AgentCard card = json.readValue(value, AgentCard.class);
-            cache.put(agentId, card);
+            target.put(key.substring(PREFIX.length()), card);
         } catch (Exception e) {
             log.warn("ignoring malformed agent card {}: {}", key, e.getMessage());
         }

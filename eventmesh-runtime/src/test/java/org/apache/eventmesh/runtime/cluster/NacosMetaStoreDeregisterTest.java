@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.DisplayName;
@@ -150,20 +151,101 @@ public class NacosMetaStoreDeregisterTest {
         }
     }
 
-    private static NacosMetaStore cardStore(String address, Map<String, String> configs) throws Exception {
+    @Test
+    void activeRegistryTracksAgentCardChangesFromAnotherClient() throws Exception {
+        var configs = new ConcurrentHashMap<String, String>();
+        var listeners = new ConcurrentHashMap<String, com.alibaba.nacos.api.config.listener.Listener>();
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        server.createContext("/nacos/v1/cs/configs", exchange -> {
+            String query = exchange.getRequestURI().getQuery();
+            var page = mapper.createObjectNode().put("pagesAvailable", 1);
+            var items = page.putArray("pageItems");
+            String encodedPrefix = NacosMetaStore.dataId("/em/agent-cards/");
+            String idPrefix = query.contains(encodedPrefix + "*") ? encodedPrefix : ".em.agent-cards.";
+            configs.forEach((id, value) -> {
+                if (id.startsWith(idPrefix)) {
+                    items.addObject().put("group", NacosMetaStore.GROUP).put("dataId", id).put("content", value);
+                }
+            });
+            byte[] body = mapper.writeValueAsBytes(page);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String address = "127.0.0.1:" + server.getAddress().getPort();
+            var writer = watchableCardStore(address, configs, new ConcurrentHashMap<>());
+            var reader = watchableCardStore(address, configs, listeners);
+            var registry = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(reader);
+            String key = "/em/agent-cards/agent.live";
+            String notification = NacosMetaStore.dataId("/em/watch/agent-cards");
+
+            writer.put(key, mapper.writeValueAsString(Map.of("name", "agent.live", "version", "1")));
+            listeners.get(notification).receiveConfigInfo("added");
+            assertTrue(registry.isAgentRegistered("agent.live"));
+            assertTrue(registry.listAgentIds().contains("agent.live"));
+
+            writer.put(key, mapper.writeValueAsString(Map.of("name", "agent.live", "version", "2")));
+            listeners.get(notification).receiveConfigInfo("updated");
+            assertEquals("2", registry.getCard("agent.live").getVersion());
+
+            assertTrue(writer.delete(key));
+            listeners.get(notification).receiveConfigInfo("removed");
+            assertTrue(!registry.isAgentRegistered("agent.live"));
+            assertTrue(!registry.listAgentIds().contains("agent.live"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void agentCardPutReportsNacosWriteFailure() throws Exception {
+        var store = new NacosMetaStore("unused:8848") {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("publishConfig")) {
+                            return false;
+                        }
+                        if (method.getName().equals("getConfig")) {
+                            return null;
+                        }
+                        throw new AssertionError(method);
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+            () -> store.put("/em/agent-cards/rejected", "{}"));
+    }
+
+    private static NacosMetaStore watchableCardStore(String address, Map<String, String> configs,
+            Map<String, com.alibaba.nacos.api.config.listener.Listener> listeners) throws Exception {
         return new NacosMetaStore(address) {
             @Override
             protected ConfigService createConfigService(Properties props) {
                 return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
                     new Class<?>[] {ConfigService.class}, (proxy, method, args) -> {
-                        String id = (String) args[0];
+                        String dataId = (String) args[0];
                         return switch (method.getName()) {
-                            case "getConfig" -> configs.get(id);
+                            case "getConfig" -> configs.get(dataId);
+                            case "addListener" -> {
+                                listeners.put(dataId, (com.alibaba.nacos.api.config.listener.Listener) args[2]);
+                                yield null;
+                            }
                             case "publishConfig" -> {
-                                configs.put(id, (String) args[2]);
+                                configs.put(dataId, (String) args[2]);
                                 yield true;
                             }
-                            case "addListener" -> null;
+                            case "removeConfig" -> configs.remove(dataId) != null;
                             default -> throw new AssertionError(method);
                         };
                     });
@@ -174,6 +256,10 @@ public class NacosMetaStoreDeregisterTest {
                 return null;
             }
         };
+    }
+
+    private static NacosMetaStore cardStore(String address, Map<String, String> configs) throws Exception {
+        return watchableCardStore(address, configs, new ConcurrentHashMap<>());
     }
 
     @Test

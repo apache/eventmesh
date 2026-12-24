@@ -270,10 +270,10 @@ To support MCP on an Event Bus, synchronous RPC concepts are mapped to asynchron
 *   **Solution**: `TaskExpirer` sweeps terminal-state tasks older than the configured TTL; `RocksDBTaskStore`/`MetaBackedTaskStore` back the state durably.
 
 #### F. AgentCard Discovery & Heartbeat (Gateway)
-*   **Registration**: `POST /a2a/agents` registers an `AgentCard` (agent id = `card.name`; idempotent — re-registering replaces the card and resets the liveness window). Default liveness TTL 90s (2× the SDK's 30s heartbeat interval).
-*   **Heartbeat**: `POST /a2a/agents/{agentId}/heartbeat` refresh the agent's liveness window (body may carry `{"ttlMs":n}`). A heartbeat arriving after expiry is rejected with 404 — the agent must re-register.
-*   **Discovery**: `GET /a2a/agents` lists live agent ids (only cards within their liveness TTL); `GET /a2a/agents/{agentId}` returns one card.
-*   **Registry backend**: `-Deventmesh.a2a.registry=memory` (default, TTL liveness) or `-Deventmesh.a2a.registry=meta` (cluster-shared `MetaAgentCardRegistry`, requires a wired MetaStore — fails fast otherwise).
+*   **Registration**: `POST /a2a/agents` registers or replaces a card by `card.name`. `GET /a2a/agents` and `GET /a2a/agents/{agentId}` use the same registry as task submission.
+*   **Memory** (default): the liveness TTL defaults to 90s (twice the SDK heartbeat interval). `POST /a2a/agents/{agentId}/heartbeat` refreshes it; after expiry the agent must register again.
+*   **Meta** (`-Deventmesh.a2a.registry=meta`, requires a shared MetaStore): registrations persist until explicitly removed. A successful heartbeat confirms registration, not a renewed liveness lease. Nacos writers publish a change hint after storing or removing a card. Other running gateways refresh their local views from the shared records, not from the hint itself.
+*   **Freshness**: after the initial scan, Meta registry reads use the local cache. To repair missed hints (including writes from older runtimes), reads trigger at most one background reconciliation every 30 seconds. The triggering read may still see the previous state. If scans fail and the last successful scan is at least two minutes old, discovery and task submission treat agents as unavailable until a scan succeeds. This is a cache safety limit, not an agent TTL.
 
 ## 5. Usage Examples
 
