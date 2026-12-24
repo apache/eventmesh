@@ -204,7 +204,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
-    .token(token)              // #5482: optional bearer token (Authorization header)
+    .bearerToken(token)
     .heartbeatInterval(30_000)
     .build();
 client.start();
@@ -271,7 +271,8 @@ To support MCP on an Event Bus, synchronous RPC concepts are mapped to asynchron
 
 #### F. AgentCard Discovery & Heartbeat (Gateway)
 *   **Registration**: `POST /a2a/agents` registers or replaces a card by `card.name`. `GET /a2a/agents` and `GET /a2a/agents/{agentId}` use the same registry as task submission.
-*   **Memory** (default): the liveness TTL defaults to 90s (twice the SDK heartbeat interval). `POST /a2a/agents/{agentId}/heartbeat` refreshes it; after expiry the agent must register again.
+*   **Memory** (default): the server default TTL is 90s. The SDK sends three times the configured heartbeat interval on registration and renewal. After expiry call `registerAgentCard()` again; a heartbeat cannot resurrect a stale card.
+*   **SDK lifecycle**: `agentName` is the routing key and the registered card name. Use a distinct name per independent owner. `start()` registers and starts heartbeats; `close()` stops them and deletes a successfully registered card by name. The registry does not distinguish two owners of the same name.
 *   **Meta** (`-Deventmesh.a2a.registry=meta`, requires a shared MetaStore): registrations persist until explicitly removed. A successful heartbeat confirms registration, not a renewed liveness lease. Nacos writers publish a change hint after storing or removing a card. Other running gateways refresh their local views from the shared records, not from the hint itself.
 *   **Freshness**: after the initial scan, Meta registry reads use the local cache. To repair missed hints (including writes from older runtimes), reads trigger at most one background reconciliation every 30 seconds. The triggering read may still see the previous state. If scans fail and the last successful scan is at least two minutes old, discovery and task submission treat agents as unavailable until a scan succeeds. This is a cache safety limit, not an agent TTL.
 
@@ -471,7 +472,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
-    .token(token)              // #5482: optional bearer token (Authorization header)
+    .bearerToken(token)
     .heartbeatInterval(30_000)
     .build();
 
@@ -813,15 +814,10 @@ recovery: a matching gateway port is not proof of exclusive ownership.
 
 ### Agent discovery and liveness
 
-- Cards live in the Meta-backed registry at `/em/agent-cards/<agentId>`,
-  shared by every gateway instance; each instance serves reads from a
-  local cache refreshed by a prefix watch, so a card registered on
-  instance A is visible on instance B without restart.
-- Registration (`POST /a2a/agents`) is idempotent: re-registering
-  replaces the card and resets the liveness window. Default TTL is 90s
-  (2x the SDK's 30s heartbeat); `ttlMs` overrides it.
-- Heartbeat (`POST /a2a/agents/{id}/heartbeat`) refreshes the TTL; an
-  unknown or expired agent returns `404` and must re-register.
+- The in-memory registry applies the liveness TTL (90s by default).
+  Heartbeats refresh it; a `404` requires a fresh registration.
+- The optional Meta registry shares cards across gateways and retains them
+  until deletion. Heartbeat success there does not imply TTL enforcement.
 - Submits to an unregistered agent fail fast with `400` (not a timeout):
   the gateway checks `isAgentRegistered` before creating any task.
 
@@ -1023,7 +1019,7 @@ A2AClient client = A2AClient.builder()
     .namespace("global")
     .agentName("my-agent")
     .agentCard(card)
-    .token(token)              // #5482: optional bearer token (Authorization header)
+    .bearerToken(token)
     .heartbeatInterval(30_000)
     .build();
 

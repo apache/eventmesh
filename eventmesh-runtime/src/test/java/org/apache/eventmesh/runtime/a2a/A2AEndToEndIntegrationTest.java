@@ -18,10 +18,13 @@
 package org.apache.eventmesh.runtime.a2a;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.protocol.a2a.A2AClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
@@ -35,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -99,6 +103,58 @@ class A2AEndToEndIntegrationTest {
                 // best effort
             }
         }
+    }
+
+    @Test
+    void sdkRenewsTheRoutingNameAndDeregistersOnClose() throws Exception {
+        var card = org.apache.eventmesh.protocol.a2a.model.AgentCard.builder().name("display-name").description("sample").build();
+        String agent = "sdk-echo";
+        AtomicReference<String> token = new AtomicReference<>("incorrect");
+        try (A2AClient client = A2AClient.builder().gatewayUrl("http://127.0.0.1:" + a2aPort)
+            .agentName(agent).agentCard(card).heartbeatInterval(400).bearerToken(token::get).socketTimeoutMs(3000).build()) {
+            Exception denied = assertThrows(Exception.class, client::start);
+            assertTrue(denied.getMessage().contains("401"), denied::getMessage);
+            token.set(authToken);
+            client.start();
+            assertEquals("display-name", card.getName());
+            var registered = app.a2aGatewayService().getAgentCardRegistry().getCard(agent);
+            assertNotNull(registered);
+            assertEquals("sample", registered.getDescription());
+            Thread.sleep(1800);
+            assertTrue(client.listAgents().contains(agent));
+            token.set("incorrect");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (app.a2aGatewayService().getAgentCardRegistry().isAgentRegistered(agent) && System.nanoTime() < deadline) {
+                Thread.sleep(50);
+            }
+            assertFalse(app.a2aGatewayService().getAgentCardRegistry().isAgentRegistered(agent));
+            token.set(authToken);
+            client.registerAgentCard();
+            assertTrue(client.listAgents().contains(agent));
+        }
+        assertFalse(app.a2aGatewayService().getAgentCardRegistry().isAgentRegistered(agent));
+    }
+
+    @Test
+    void failedDeregistrationIsReportedAndCloseIsIdempotent() throws Exception {
+        AtomicReference<String> token = new AtomicReference<>(authToken);
+        try (A2AClient client = A2AClient.builder().gatewayUrl("http://127.0.0.1:" + a2aPort)
+            .agentName("rejected-delete").bearerToken(token::get).build()) {
+            client.registerAgentCard();
+            token.set("incorrect");
+            Exception denied = assertThrows(Exception.class, client::shutdown);
+            assertTrue(denied.getMessage().contains("401"), denied::getMessage);
+        }
+    }
+
+    @Test
+    void gatewayAcceptsBothCardEnvelopesAndFlatTtl() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"card\":{\"name\":\"wrapped\"},\"ttlMs\":1234}", true),
+            () -> lastResponseBody);
+        assertTrue(lastResponseBody.contains("\"ttlMs\":1234"));
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"flat\",\"ttlMs\":4567}", true));
+        assertTrue(lastResponseBody.contains("\"ttlMs\":4567"));
+        assertEquals(400, postJson("/a2a/agents", "{\"card\":null}", true));
     }
 
     @Test

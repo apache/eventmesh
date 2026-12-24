@@ -20,10 +20,13 @@ package org.apache.eventmesh.protocol.a2a;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
 
 import org.apache.http.HttpResponse;
+import org.apache.http.client.HttpResponseException;
 import org.apache.http.client.config.RequestConfig;
+import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpDelete;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
+import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
@@ -49,6 +52,7 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * A2A Java SDK client for Agent developers.
@@ -71,6 +75,9 @@ public class A2AClient implements AutoCloseable {
     private final String agentName;
     private final AgentCard agentCard;
     private final long heartbeatIntervalMs;
+    private final long agentTtlMs;
+    private final RequestConfig registryConfig;
+    private boolean registered;
     private final CloseableHttpClient httpClient;
 
     private volatile boolean started = false;
@@ -92,11 +99,14 @@ public class A2AClient implements AutoCloseable {
         this.agentName = builder.agentName;
         this.agentCard = builder.agentCard;
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
+        this.agentTtlMs = heartbeatIntervalMs * 3;
         this.tokenSupplier = builder.tokenSupplier;
         RequestConfig config = RequestConfig.custom()
             .setConnectTimeout(10_000)
             .setSocketTimeout(builder.socketTimeoutMs)
             .build();
+        this.registryConfig = RequestConfig.copy(config).setConnectionRequestTimeout(10_000)
+            .setSocketTimeout(builder.socketTimeoutMs > 0 ? builder.socketTimeoutMs : 10_000).build();
         this.httpClient = HttpClients.custom().setDefaultRequestConfig(config).build();
     }
 
@@ -108,7 +118,7 @@ public class A2AClient implements AutoCloseable {
     // Lifecycle
     // =========================================================================
 
-    public void start() throws Exception {
+    public synchronized void start() throws Exception {
         if (started) {
             return;
         }
@@ -118,17 +128,26 @@ public class A2AClient implements AutoCloseable {
         log.info("A2AClient started: agent={}, namespace={}", agentName, namespace);
     }
 
-    public void shutdown() throws Exception {
+    public synchronized void shutdown() throws Exception {
         if (heartbeatExecutor != null) {
             heartbeatExecutor.shutdownNow();
+            heartbeatExecutor = null;
         }
         asyncExecutor.shutdownNow();
-        if (transport != null && requestSubscriptionId != null) {
-            transport.unsubscribe(requestSubscriptionId);
-            requestSubscriptionId = null;
-        }
-        httpClient.close();
         started = false;
+        try (httpClient) {
+            try {
+                if (registered) {
+                    registered = false;
+                    executeRegistryRequest(new HttpDelete(gatewayUrl + "/a2a/agents/" + agentName));
+                }
+            } finally {
+                if (transport != null && requestSubscriptionId != null) {
+                    transport.unsubscribe(requestSubscriptionId);
+                    requestSubscriptionId = null;
+                }
+            }
+        }
         log.info("A2AClient shutdown: agent={}", agentName);
     }
 
@@ -141,7 +160,7 @@ public class A2AClient implements AutoCloseable {
     // AgentCard Registration
     // =========================================================================
 
-    private HttpResponse executeWithAuth(org.apache.http.client.methods.HttpRequestBase req) throws IOException {
+    private CloseableHttpResponse executeWithAuth(HttpRequestBase req) throws IOException {
         if (tokenSupplier != null) {
             String token = tokenSupplier.get();
             if (token != null && !token.isBlank()) {
@@ -151,28 +170,31 @@ public class A2AClient implements AutoCloseable {
         return httpClient.execute(req);
     }
 
-    public void registerAgentCard() throws Exception {
-        String[] parts = agentName.split("/");
-        String orgId = parts.length >= 1 ? parts[0] : "default";
-        String unitId = parts.length >= 2 ? parts[1] : "default";
-        String agentId = parts.length >= 3 ? parts[2] : agentName;
+    public synchronized void registerAgentCard() throws Exception {
+        A2ATopicFactory.agentRequestTopic(namespace, agentName);
+        ObjectNode card = objectMapper.valueToTree(agentCard);
+        card.put("name", agentName);
+        postRegistryRequest("/a2a/agents", Map.of("card", card, "ttlMs", agentTtlMs));
+        registered = true;
+        log.info("AgentCard registered: {}", agentName);
+    }
 
-        String url = String.format("%s/a2a/cards/card/%s/%s/%s", gatewayUrl, orgId, unitId, agentId);
-        String body = objectMapper.writeValueAsString(agentCard);
-
-        HttpPost post = new HttpPost(url);
+    private void postRegistryRequest(String path, Map<String, Object> body) throws IOException {
+        HttpPost post = new HttpPost(gatewayUrl + path);
         post.setHeader("Content-Type", "application/json");
-        post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
+        post.setEntity(new StringEntity(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8));
+        executeRegistryRequest(post);
+    }
 
-        HttpResponse response = executeWithAuth(post);
-        int statusCode = response.getStatusLine().getStatusCode();
-        if (statusCode >= 400) {
-            String respBody = response.getEntity() != null
-                ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-                : "";
-            throw new RuntimeException("Failed to register agent card: " + statusCode + " " + respBody);
+    private void executeRegistryRequest(HttpRequestBase request) throws IOException {
+        request.setConfig(registryConfig);
+        try (CloseableHttpResponse response = executeWithAuth(request)) {
+            int status = response.getStatusLine().getStatusCode();
+            EntityUtils.consume(response.getEntity());
+            if (status < 200 || status >= 300) {
+                throw new HttpResponseException(status, "Agent registry request failed: HTTP " + status);
+            }
         }
-        log.info("AgentCard registered: {} -> {}", agentName, statusCode);
     }
 
     // =========================================================================
@@ -191,24 +213,15 @@ public class A2AClient implements AutoCloseable {
 
     private void sendHeartbeat() {
         try {
-            String[] parts = agentName.split("/");
-            String orgId = parts.length >= 1 ? parts[0] : "default";
-            String unitId = parts.length >= 2 ? parts[1] : "default";
-            String agentId = parts.length >= 3 ? parts[2] : agentName;
-
-            Map<String, String> body = new HashMap<>();
-            body.put("orgId", orgId);
-            body.put("unitId", unitId);
-            body.put("agentId", agentId);
-
-            HttpPost post = new HttpPost(gatewayUrl + "/a2a/heartbeat");
-            post.setHeader("Content-Type", "application/json");
-            post.setEntity(new StringEntity(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8));
-
-            executeWithAuth(post);
-            log.debug("Heartbeat sent for agent: {}", agentName);
-        } catch (Exception e) {
-            log.warn("Heartbeat failed: {}", e.getMessage());
+            postRegistryRequest("/a2a/agents/" + agentName + "/heartbeat", Map.of("ttlMs", agentTtlMs));
+        } catch (HttpResponseException rejected) {
+            if (rejected.getStatusCode() == 404) {
+                log.warn("Agent {} is unknown or expired; call registerAgentCard() to register again", agentName);
+            } else {
+                log.warn("Heartbeat rejected for {}: HTTP {}", agentName, rejected.getStatusCode());
+            }
+        } catch (Exception failure) {
+            log.warn("Heartbeat failed for {}: {}", agentName, failure.getMessage());
         }
     }
 
@@ -363,10 +376,15 @@ public class A2AClient implements AutoCloseable {
 
     public List<String> listAgents() throws Exception {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/agents");
-        HttpResponse response = executeWithAuth(get);
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "{}";
+        get.setConfig(registryConfig);
+        String respBody;
+        try (CloseableHttpResponse response = executeWithAuth(get)) {
+            int status = response.getStatusLine().getStatusCode();
+            if (status != 200) {
+                throw new HttpResponseException(status, "Agent listing failed: HTTP " + status);
+            }
+            respBody = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8);
+        }
         // #5482: the gateway returns an {"agents": [...]} envelope, not a bare array.
         java.util.Map<String, Object> envelope = objectMapper.readValue(respBody,
             new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {
@@ -511,6 +529,9 @@ public class A2AClient implements AutoCloseable {
         public A2AClient build() {
             if (agentName == null) {
                 throw new IllegalArgumentException("agentName is required");
+            }
+            if (heartbeatIntervalMs <= 0 || heartbeatIntervalMs > (Long.MAX_VALUE - System.currentTimeMillis()) / 3) {
+                throw new IllegalArgumentException("Invalid heartbeat interval: " + heartbeatIntervalMs);
             }
             if (agentCard == null) {
                 agentCard = AgentCard.builder().name(agentName).version("1.0.0").build();
