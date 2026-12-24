@@ -215,9 +215,15 @@ public class A2AGatewayService {
         // routing is now per task: submitTaskInternal subscribes to the exact response and
         // status topics of each in-flight task (see taskResponseSubIds / taskStatusSubIds).
 
-        started = true;
-        if (taskExpirer != null) {
-            taskExpirer.start();
+        try {
+            restoreLocalTasks();
+            if (taskExpirer != null) {
+                taskExpirer.start();
+            }
+            started = true;
+        } catch (Exception failure) {
+            stopTracking();
+            throw failure;
         }
         log.info("A2AGatewayService started: gatewayId={}, namespace={}", gatewayId, namespace);
     }
@@ -227,6 +233,11 @@ public class A2AGatewayService {
             return;
         }
         started = false;
+        stopTracking();
+        log.info("A2AGatewayService shutdown.");
+    }
+
+    private void stopTracking() {
         // #5482: per-task subscriptions were left behind on shutdown (or worse, removed via
         // the transport's old unsubscribeByClient semantics that also killed the wildcard
         // routes). Unsubscribe each exactly, then clear the maps.
@@ -259,7 +270,7 @@ public class A2AGatewayService {
             taskExpirer.shutdown();
             taskExpirer = null;
         }
-        log.info("A2AGatewayService shutdown.");
+        A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, 0);
     }
 
     // =========================================================================
@@ -355,12 +366,10 @@ public class A2AGatewayService {
             if (!started) {
                 throw new IllegalStateException("Gateway stopped");
             }
-            String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
-            taskResponseSubIds.put(respTopic, transport.subscribe(respTopic,
-                (topic, response) -> handleResponse(topic, response, submittedEpoch, future)));
-            String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
-            taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic, this::handleStatus));
-            future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId));
+            subscribeToTask(taskId, submittedEpoch, future);
+            if (!future.isDone()) {
+                scheduleTimeout(taskId, submittedEpoch, future, taskTimeoutMs);
+            }
             if (future.isDone()) {
                 return future;
             }
@@ -375,16 +384,6 @@ public class A2AGatewayService {
             }
             future.completeExceptionally(e);
             return future;
-        }
-
-        // Schedule timeout: if no response within taskTimeoutMs, auto-fail the task
-        if (taskTimeoutScheduler != null) {
-            taskTimeoutScheduler.schedule(() -> {
-                if (pendingTasks.get(taskId) == future && !future.isDone()) {
-                    String errMsg = "Task timed out after " + taskTimeoutMs + "ms with no response";
-                    tryFinish(taskId, submittedEpoch, future, Status.FAILED, errMsg);
-                }
-            }, taskTimeoutMs, TimeUnit.MILLISECONDS);
         }
 
         // Publish to agent request topic
@@ -441,6 +440,59 @@ public class A2AGatewayService {
         }
         String parentId = parentTaskIdCache.get(taskId);
         return new TaskSnapshot(rec, parentId);
+    }
+
+    private void restoreLocalTasks() throws Exception {
+        for (TaskRecord record : taskStore.recoverLocalTasks(gatewayId)) {
+            String taskId = record.taskId;
+            if (!gatewayId.equals(record.clientId) || (record.status != Status.PENDING && record.status != Status.RUNNING)) {
+                continue;
+            }
+            CompletableFuture<TaskResult> future = new CompletableFuture<>();
+            if (pendingTasks.putIfAbsent(taskId, future) != null) {
+                continue;
+            }
+            taskEpochCache.put(taskId, record.taskEpoch);
+            if (remainingTime(record) > 0) {
+                subscribeToTask(taskId, record.taskEpoch, future);
+            }
+            if (!future.isDone()) {
+                scheduleTimeout(taskId, record.taskEpoch, future, remainingTime(record));
+            }
+        }
+        A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
+    }
+
+    private long remainingTime(TaskRecord record) {
+        long elapsed = Math.max(0L, System.currentTimeMillis() - record.createdAtMs);
+        return elapsed >= taskTimeoutMs ? 0L : taskTimeoutMs - elapsed;
+    }
+
+    private void subscribeToTask(String taskId, long epoch, CompletableFuture<TaskResult> future) throws Exception {
+        String responseTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
+        taskResponseSubIds.put(responseTopic, transport.subscribe(responseTopic,
+            (topic, response) -> handleResponse(topic, response, epoch, future)));
+        if (!future.isDone()) {
+            String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
+            taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic,
+                (topic, status) -> handleStatus(topic, status, epoch, future)));
+        }
+        future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId));
+    }
+
+    private void scheduleTimeout(String taskId, long epoch, CompletableFuture<TaskResult> future, long delayMs) {
+        Runnable timeout = () -> {
+            if (pendingTasks.get(taskId) == future && !future.isDone()) {
+                String error = "Task timed out after " + taskTimeoutMs + "ms with no response";
+                tryFinish(taskId, epoch, future, Status.FAILED, error);
+            }
+        };
+        if (delayMs <= 0) {
+            timeout.run();
+        } else {
+            var scheduled = taskTimeoutScheduler.schedule(timeout, delayMs, TimeUnit.MILLISECONDS);
+            future.whenComplete((result, failure) -> scheduled.cancel(false));
+        }
     }
 
     /**
@@ -603,7 +655,7 @@ public class A2AGatewayService {
         }
     }
 
-    private void handleStatus(String topic, CloudEvent event) {
+    private void handleStatus(String topic, CloudEvent event, long epoch, CompletableFuture<TaskResult> future) {
         A2ATopicFactory.ParsedTopic parsed = A2ATopicFactory.parse(topic);
         if (parsed == null || !parsed.isStatus() || parsed.getTaskId() == null) {
             return;
@@ -616,8 +668,12 @@ public class A2AGatewayService {
         // or RUNNING, updateStatus with the same epoch is a no-op for status but updates
         // updatedAtMs &mdash; which we want for the timeout clock.
         TaskRecord rec = taskStore.getTask(taskId);
-        if (rec != null && rec.status == Status.PENDING) {
-            taskStore.updateStatus(taskId, rec.taskEpoch, Status.RUNNING, null);
+        if (pendingTasks.get(taskId) != future || rec == null || rec.taskEpoch != epoch
+                || (rec.status != Status.PENDING && rec.status != Status.RUNNING)) {
+            return;
+        }
+        if (rec.status == Status.PENDING && !taskStore.updateStatus(taskId, epoch, Status.RUNNING, null)) {
+            return;
         }
 
         // Notify SSE subscribers

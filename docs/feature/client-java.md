@@ -503,9 +503,9 @@ canceled`) on top of the same storage substrate. The client side is
 ```java
 A2AClient client = A2AClient.builder()
     .gatewayUrl("http://localhost:10108")    // Runtime A2A gateway (port 10108 by default)
-    .namespace("default")
+    .namespace("global")
     .agentName("order-agent")
-    .token(token)                             // optional; Bearer auth when the gateway has one
+    .bearerToken(token)
     .heartbeatInterval(30_000L)
     .build();
 ```
@@ -514,10 +514,10 @@ A2AClient client = A2AClient.builder()
 | --- | --- | --- |
 | `gatewayUrl` | yes | A2A gateway base URL (the gateway's own port, default 10108) |
 | `namespace` | recommended | A2A namespace for topic isolation |
-| `agentName` | recommended | Local agent identity; used in topic factory and `AgentCard` |
-| `token` | no | Bearer token attached to every call when the gateway enforces auth |
+| `agentName` | yes | Routing name used in the topic factory and the registered `AgentCard` |
+| `bearerToken` | no | Token or token supplier used for every call |
 | `heartbeatInterval` | no | Heartbeat to `POST /a2a/agents/{id}/heartbeat`; default 30s |
-| `socketTimeoutMs` | no | Underlying HTTP client socket timeout (default 30s) |
+| `socketTimeoutMs` | no | Socket timeout (default unbounded for task calls, 10s for registry calls) |
 
 ### 11.2 Core operations
 
@@ -529,8 +529,9 @@ A2AClient client = A2AClient.builder()
 | `getTaskStatus(taskId)` | `TaskResult` | Re-query the current state of a task |
 | `cancelTask(taskId)` | `boolean` | Request cancellation; the target agent stops work if it can |
 | `streamTaskStatus(taskId, SseEventConsumer)` | `void` | SSE push of state transitions until terminal or the consumer returns false |
-| `listAgents()` | `List<AgentCard>` | Browse the agent registry |
-| `registerAgentCard(AgentCard)` | `boolean` | Publish this agent's capability description |
+| `listAgents()` | `List<String>` | Browse registered agent IDs |
+| `registerAgentCard()` | `void` | Register or replace this client's card |
+| `start()` / `close()` | `void` | Register and start heartbeats / stop heartbeats and deregister by name |
 
 `TaskResult` exposes `taskId`, `state`, `data`, `error`, and `targetAgent`.
 

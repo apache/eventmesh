@@ -43,7 +43,9 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -615,7 +617,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     // #5482: agent registration endpoints
     // =========================================================================
 
-    /** Default liveness TTL for an agent card registered without one (2× the SDK's 30s heartbeat). */
+    /** Default liveness TTL for an agent card registered without one (3× the SDK's 30s heartbeat). */
     private static final long DEFAULT_AGENT_TTL_MS = 90_000L;
 
     /**
@@ -628,22 +630,13 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         org.apache.eventmesh.protocol.a2a.model.AgentCard card;
         long ttlMs = DEFAULT_AGENT_TTL_MS;
         try {
-            card = objectMapper.readValue(body,
-                org.apache.eventmesh.protocol.a2a.model.AgentCard.class);
-            // A wrapped "card" object is also accepted for convenience
-            // ({"card": {...}, "ttlMs": 60000}).
-            if (card.getName() == null) {
-                Map<String, Object> raw = objectMapper.readValue(body, Map.class);
-                Object wrapped = raw.get("card");
-                Object ttl = raw.get("ttlMs");
-                if (wrapped instanceof Map) {
-                    card = objectMapper.convertValue(wrapped,
-                        org.apache.eventmesh.protocol.a2a.model.AgentCard.class);
-                }
-                if (ttl instanceof Number) {
-                    ttlMs = ((Number) ttl).longValue();
-                }
+            ObjectNode registration = objectMapper.readValue(body, ObjectNode.class);
+            JsonNode ttl = registration.remove("ttlMs");
+            if (ttl != null && ttl.isIntegralNumber() && ttl.canConvertToLong()) {
+                ttlMs = ttl.longValue();
             }
+            JsonNode payload = registration.has("card") ? registration.get("card") : registration;
+            card = objectMapper.treeToValue(payload, org.apache.eventmesh.protocol.a2a.model.AgentCard.class);
         } catch (Exception e) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
                 errJson("bad_request", "malformed AgentCard body: " + e.getMessage()));

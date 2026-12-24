@@ -42,7 +42,11 @@ public interface TaskStore {
 
     /** Task lifecycle states. */
     enum Status {
-        PENDING, RUNNING, COMPLETED, FAILED, CANCELED
+        PENDING, RUNNING, COMPLETED, FAILED, CANCELED;
+
+        public boolean isTerminal() {
+            return this == COMPLETED || this == FAILED || this == CANCELED;
+        }
     }
 
     static boolean isValidTransition(Status current, Status next) {
@@ -114,6 +118,10 @@ public interface TaskStore {
      */
     TaskRecord getTask(String taskId);
 
+    default List<TaskRecord> recoverLocalTasks(String gatewayId) {
+        return List.of();
+    }
+
     /**
      * Transition a task to a new status. The write is rejected (returns {@code false}) if
      * the stored {@code taskEpoch} does not match {@code expectedTaskEpoch}; callers should
@@ -146,6 +154,10 @@ public interface TaskStore {
      * taskIds so the caller can release any associated resources.
      */
     List<String> expireStale(long olderThanMs);
+
+    default List<String> expireTerminal(long olderThanMs) {
+        return List.of();
+    }
 
     /**
      * Force any buffered writes to durable storage.
