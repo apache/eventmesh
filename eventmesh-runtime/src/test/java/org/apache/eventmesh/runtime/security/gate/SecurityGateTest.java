@@ -146,15 +146,17 @@ class SecurityGateTest {
     }
 
     @Test
-    void backlogReleaseRestoresHeadroom() {
-        TenantQuotaManager quota = new TenantQuotaManager(100, 100, 100, 2, 60_000);
+    void acknowledgementsConsumeThroughputWithoutChangingTaskBacklog() {
+        TenantQuotaManager quota = new TenantQuotaManager(100, 100, 2, 1, 60_000);
         SecurityGate gate = new SecurityGate(allowAll(), quota, AuditSink.disabled());
         RequestContext ack = ctx(Operation.ACK, "tenantA", "orders");
+        assertTrue(quota.tryAcquire("tenantA", Resource.BACKLOG, 1));
         assertTrue(gate.check(ack, null).isAllowed());
         assertTrue(gate.check(ack, null).isAllowed());
-        assertFalse(gate.check(ack, null).isAllowed()); // backlog full
+        assertEquals(Resource.THROUGHPUT, gate.check(ack, null).getQuotaResource());
         gate.release(ack, 2);
-        assertTrue(gate.check(ack, null).isAllowed());
+        assertEquals(1, quota.currentUsage("tenantA", Resource.BACKLOG));
+        assertEquals(2, quota.currentUsage("tenantA", Resource.THROUGHPUT));
     }
 
     // ============================ audit robustness ============================

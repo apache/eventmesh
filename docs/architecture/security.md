@@ -127,7 +127,9 @@ opt out of authorization by simply not calling `checkSecurity(..)`.
   published.
 - `POST /events/ack` requires the acknowledging `clientId` and refuses (403) a `deliveryId`
   that belongs to another client — completing a foreign delivery used to advance that
-  subscriber's offset and lose the message for its owner.
+  subscriber's offset and lose the message for its owner. Each authorized ACK attempt
+  consumes one unit of windowed `THROUGHPUT`, including retries. ACK requests do not
+  create or release `BACKLOG` reservations.
 - `POST /internal/forward` is **not** a data-plane endpoint: it requires
   `-Deventmesh.admin.token=<secret>` (constant-time compare) and answers **503** when none is
   configured. With `-Deventmesh.internal.port=<port>` it is served on its own listener (bound
