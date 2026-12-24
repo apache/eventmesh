@@ -596,7 +596,8 @@ public class NacosMetaStore implements MetaStore {
     // ---- NamingService routing for /em/instances/* ----
 
     private static boolean isCreationMarker(String key, String value) {
-        return (key.startsWith("/em/tasks/") || key.startsWith("/em/dlq/")) && CREATE_PENDING.equals(value);
+        return (key.startsWith("/em/tasks/") || key.startsWith("/em/dlq/")
+            || key.startsWith("/em/connector-generations/")) && CREATE_PENDING.equals(value);
     }
 
     private static boolean isConnectorOffset(String key) {

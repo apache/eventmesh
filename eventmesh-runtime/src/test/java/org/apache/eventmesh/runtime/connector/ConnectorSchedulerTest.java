@@ -97,6 +97,22 @@ class ConnectorSchedulerTest {
     }
 
     @Test
+    void replacementSchedulerDoesNotReuseGenerationsAcrossDeleteAndRecreate() throws Exception {
+        FakeWorker worker = newWorker("worker");
+        String address = "localhost:" + worker.port;
+        scheduler.heartbeat(worker.id, address);
+        ConnectorDef definition = def("source");
+        scheduler.createConnector(definition);
+        definition.setTopic("updated");
+        scheduler.createConnector(definition);
+        ConnectorScheduler replacement = new ConnectorScheduler(meta, 15_000L, 5_000L, clock::get);
+        replacement.heartbeat(worker.id, address);
+        replacement.deleteConnector("source");
+        new ConnectorScheduler(meta, 15_000L, 5_000L, clock::get).createConnector(definition);
+        assertEquals(List.of(1L, 2L, 3L, 4L), worker.starts.stream().map(ConnectorDef::getGeneration).toList());
+    }
+
+    @Test
     void deletePushesStopToOwner() throws Exception {
         FakeWorker w1 = newWorker("w1");
         scheduler.registerWorker("w1", "localhost:" + w1.port);
