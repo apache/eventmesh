@@ -756,6 +756,13 @@ accepted is always queryable.
 A sync submit never blocks a Netty event loop: the reply is written from
 the future's completion callback (#5483).
 
+When an embedding installs the optional `SecurityGate` on the HTTP handler,
+each in-flight submission holds one `BACKLOG` slot. An HTTP 202, a client
+disconnect or a synchronous HTTP 504 does not return it. The gateway returns
+the slot on rejection, completion, cancellation, task timeout or shutdown.
+The built-in quota manager tracks these slots locally, not across restarts
+or gateway instances.
+
 ### Failure surface (HTTP)
 
 | Condition | Status | Body |

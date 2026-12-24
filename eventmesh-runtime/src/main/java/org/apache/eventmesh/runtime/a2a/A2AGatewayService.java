@@ -226,6 +226,7 @@ public class A2AGatewayService {
         if (!started) {
             return;
         }
+        started = false;
         // #5482: per-task subscriptions were left behind on shutdown (or worse, removed via
         // the transport's old unsubscribeByClient semantics that also killed the wildcard
         // routes). Unsubscribe each exactly, then clear the maps.
@@ -249,6 +250,7 @@ public class A2AGatewayService {
             taskTimeoutScheduler.shutdownNow();
             taskTimeoutScheduler = null;
         }
+        pendingTasks.forEach((id, task) -> task.completeExceptionally(new IllegalStateException("Gateway stopped")));
         pendingTasks.clear();
         statusSubscribers.clear();
         parentTaskIdCache.clear();
@@ -257,7 +259,6 @@ public class A2AGatewayService {
             taskExpirer.shutdown();
             taskExpirer = null;
         }
-        started = false;
         log.info("A2AGatewayService shutdown.");
     }
 
@@ -349,12 +350,18 @@ public class A2AGatewayService {
         // .../{gw}/{taskId} publish on a real backend, so replies never reached the gateway.
         // Subscribing per task routes the reply deterministically; the subscriptions are
         // removed on terminal state (handleResponse / cancel / timeout / shutdown).
-        future.whenComplete((r, ex) -> cleanupTaskSubscriptions(taskId));
         try {
+            if (!started) {
+                throw new IllegalStateException("Gateway stopped");
+            }
             String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
             taskResponseSubIds.put(respTopic, transport.subscribe(respTopic, this::handleResponse));
             String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
             taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic, this::handleStatus));
+            future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId));
+            if (future.isDone()) {
+                return future;
+            }
         } catch (Exception e) {
             // Roll back the half-registered subscriptions + pending future; the task stays
             // FAILED in the store so the caller sees a real error, not a silent hang.

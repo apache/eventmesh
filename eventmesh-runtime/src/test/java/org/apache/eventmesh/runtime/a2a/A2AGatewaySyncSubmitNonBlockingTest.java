@@ -25,6 +25,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.apache.eventmesh.protocol.a2a.A2AMessageTransport;
 import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
+import org.apache.eventmesh.runtime.security.FilterChain;
+import org.apache.eventmesh.runtime.security.gate.QuotaManager.Resource;
+import org.apache.eventmesh.runtime.security.gate.SecurityGate;
+import org.apache.eventmesh.runtime.security.gate.TenantQuotaManager;
 import org.apache.eventmesh.runtime.state.TaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
@@ -156,11 +160,14 @@ class A2AGatewaySyncSubmitNonBlockingTest {
 
     @Test
     void lateResponseStillCompletesTaskAfterHttpDeadline() throws Exception {
+        final var quota = installGate(20);
         final String taskId = submitAndAwaitHttpTimeout();
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
         transport.deliverResponse(CloudEventBuilder.v1().withId(taskId)
             .withType("org.apache.eventmesh.a2a.task.response").withSource(java.net.URI.create("agent/agent-A"))
             .withData("late".getBytes(StandardCharsets.UTF_8)).build());
         assertEquals(Status.COMPLETED, gateway.getTaskStore().getTask(taskId).status);
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
         assertTrue(transport.subs.isEmpty());
         channel.runPendingTasks();
         assertNull(channel.readOutbound());
@@ -172,20 +179,21 @@ class A2AGatewaySyncSubmitNonBlockingTest {
         gateway = new A2AGatewayService("test-ns", "gateway-1", transport, gateway.getTaskStore(),
             gateway.getAgentCardRegistry(), 1000);
         gateway.start();
+        final var quota = installGate(20);
         final String taskId = submitAndAwaitHttpTimeout();
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!transport.subs.isEmpty() && System.nanoTime() < deadline) {
             Thread.sleep(10);
         }
         assertEquals(Status.FAILED, gateway.getTaskStore().getTask(taskId).status);
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
         assertTrue(transport.subs.isEmpty());
         channel.runPendingTasks();
         assertNull(channel.readOutbound());
     }
 
     private String submitAndAwaitHttpTimeout() throws Exception {
-        channel.finishAndReleaseAll();
-        channel = new EmbeddedChannel(new A2AGatewayHttpHandler(gateway, 20));
         channel.writeInbound(submitRequest("agent-A", true));
         final String taskId = transport.awaitTaskId(1, TimeUnit.SECONDS);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -228,6 +236,86 @@ class A2AGatewaySyncSubmitNonBlockingTest {
         assertEquals(HttpResponseStatus.ACCEPTED, resp.status());
         assertTrue(bodyOf(resp).contains("task-async-"),
             "async ack body must carry the taskId: " + bodyOf(resp));
+    }
+
+    @Test
+    void oneSlotGateTracksAsyncWorkRatherThanHttpRequests() throws Exception {
+        final var quota = installGate();
+        channel.writeInbound(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/a2a/tasks",
+            Unpooled.copiedBuffer("{}", StandardCharsets.UTF_8)));
+        expectStatus(HttpResponseStatus.BAD_REQUEST);
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+        channel.writeInbound(submitRequest("missing", false));
+        expectStatus(HttpResponseStatus.BAD_REQUEST);
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+
+        channel.writeInbound(submitRequest("agent-A", false));
+        expectStatus(HttpResponseStatus.ACCEPTED);
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
+        channel.writeInbound(submitRequest("agent-A", true));
+        expectStatus(HttpResponseStatus.TOO_MANY_REQUESTS);
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
+        assertTrue(gateway.cancelTask(transport.awaitTaskId(1, TimeUnit.SECONDS)));
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+
+        channel.writeInbound(submitRequest("agent-A", false));
+        expectStatus(HttpResponseStatus.ACCEPTED);
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
+        channel.finishAndReleaseAll();
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
+        gateway.shutdown();
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+    }
+
+    @Test
+    void serviceTimeoutReleasesAsyncCapacity() throws Exception {
+        gateway.shutdown();
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, gateway.getTaskStore(),
+            gateway.getAgentCardRegistry(), 300);
+        gateway.start();
+        final var quota = installGate();
+        channel.writeInbound(submitRequest("agent-A", false));
+        expectStatus(HttpResponseStatus.ACCEPTED);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (quota.currentUsage("anonymous", Resource.BACKLOG) > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+        assertEquals(Status.FAILED, gateway.getTaskStore().getTask(transport.awaitTaskId(1, TimeUnit.SECONDS)).status);
+    }
+
+    @Test
+    void synchronousTaskReturnsItsSlotWhenAgentReplies() throws Exception {
+        var quota = installGate();
+        channel.writeInbound(submitRequest("agent-A", true));
+        assertEquals(1, quota.currentUsage("anonymous", Resource.BACKLOG));
+        transport.deliverResponse(CloudEventBuilder.v1().withId(transport.awaitTaskId(1, TimeUnit.SECONDS))
+            .withType("org.apache.eventmesh.a2a.task.response").withSource(java.net.URI.create("agent/agent-A"))
+            .withData("done".getBytes(StandardCharsets.UTF_8)).build());
+        expectStatus(HttpResponseStatus.OK);
+        assertEquals(0, quota.currentUsage("anonymous", Resource.BACKLOG));
+    }
+
+    private TenantQuotaManager installGate() {
+        return installGate(10_000);
+    }
+
+    private TenantQuotaManager installGate(long waitMs) {
+        channel.finishAndReleaseAll();
+        var quota = new TenantQuotaManager(100, 100, 100, 1, 60_000);
+        channel = new EmbeddedChannel(new A2AGatewayHttpHandler(gateway, waitMs)
+            .withSecurityGate(new SecurityGate(new FilterChain(), quota, null)));
+        return quota;
+    }
+
+    private void expectStatus(HttpResponseStatus status) {
+        FullHttpResponse response = soleResponse();
+        assertNotNull(response);
+        try {
+            assertEquals(status, response.status());
+        } finally {
+            response.release();
+        }
     }
 
     @Test
