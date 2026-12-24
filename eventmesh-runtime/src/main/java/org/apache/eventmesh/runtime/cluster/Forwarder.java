@@ -43,6 +43,8 @@ public interface Forwarder {
 
     default void forwardWithAck(String targetInstance, String clientId, String topic,
         org.apache.eventmesh.common.wire.EventMeshFrame event, Runnable complete) {
-        forward(targetInstance, clientId, topic, event);
+        if (forward(targetInstance, clientId, topic, event)) {
+            complete.run();
+        }
     }
 }

@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +36,35 @@ import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
 
 class ClusterCoordinatorTest {
+
+    @Test
+    void defaultForwardWithAckCompletesOnlySuccessfulForward() {
+        AtomicInteger completed = new AtomicInteger();
+        Forwarder successful = (target, client, topic, frame) -> true;
+        successful.forwardWithAck("B", "c1", "orders", event("ok"), completed::incrementAndGet);
+        assertEquals(1, completed.get());
+
+        Forwarder unsuccessful = (target, client, topic, frame) -> false;
+        unsuccessful.forwardWithAck("B", "c1", "orders", event("failed"), completed::incrementAndGet);
+        assertEquals(1, completed.get(), "a failed forward must leave the broker ACK barrier open");
+    }
+
+    @Test
+    void popRequiresRemoteSuccessAndCountsEachCompletionOnce() {
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        subscriptions.put("orders", "local", "A", DistributionMode.BROADCAST, "");
+        subscriptions.put("orders", "remote", "B", DistributionMode.BROADCAST, "");
+        var brokerAcks = new AtomicInteger();
+        Forwarder forwarder = (target, client, topic, frame) -> "ok".equals(frame.attributes().get("id"));
+        var coordinator = new ClusterCoordinator("A", subscriptions, (topic, client, frame) -> true, forwarder);
+        for (String id : List.of("failed", "ok")) {
+            coordinator.dispatchPop("orders", event(id), (client, complete) -> {
+                complete.run();
+                complete.run();
+            }, brokerAcks::incrementAndGet);
+            assertEquals("ok".equals(id) ? 1 : 0, brokerAcks.get());
+        }
+    }
 
     @Test
     void clusteredMulticastPreservesFilterSpec() {
