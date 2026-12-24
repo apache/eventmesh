@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.protocol.a2a.A2AClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
@@ -85,6 +86,41 @@ class A2AEndToEndIntegrationTest {
 
         // The "agent": a second transport on the same ingress, subscribing to its request topic.
         agentTransport = new EventMeshA2ATransport(app.runtime().ingress(), "a2a-agent-e2e");
+    }
+
+    @Test
+    void sdkSyncSubmitShouldNotReturnAnAsyncReceipt() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"echo-sdk\"}", true));
+        try (A2AClient client = A2AClient.builder().gatewayUrl("http://127.0.0.1:" + a2aPort)
+            .agentName("echo-sdk").bearerToken(authToken).socketTimeoutMs(8000).build()) {
+            client.setRequestHandler((taskId, message) -> "reply-" + message);
+            client.setTransport(agentTransport);
+            A2AClient.TaskResult result = client.sendTaskSync("echo-sdk", "hey", null);
+            assertEquals("COMPLETED", result.getState());
+            assertNotNull(result.getTaskId());
+            assertEquals("reply-hey", result.getData());
+            assertEquals("reply-hey", client.getTaskStatus(result.getTaskId()).getData());
+            assertTrue(result.getTaskId().startsWith("task-"));
+            assertEquals("COMPLETED", client.sendTask("echo-sdk", "again").get(10, TimeUnit.SECONDS).getState());
+            assertEquals(false, client.cancelTask(result.getTaskId()));
+            java.io.IOException missing = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                () -> client.getTaskStatus("no-such-task"));
+            assertTrue(missing.getMessage().contains("404"));
+        }
+    }
+
+    @Test
+    void sdkAsyncSubmitReturnsBeforeAnAgentReplies() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"idle-sdk\"}", true));
+        try (A2AClient client = A2AClient.builder().gatewayUrl("http://127.0.0.1:" + a2aPort)
+            .agentName("idle-sdk").bearerToken(authToken).socketTimeoutMs(3000).build()) {
+            String taskId = client.sendTaskAsync("idle-sdk", "hi", "parent");
+            assertNotNull(taskId);
+            assertEquals("SUBMITTED", client.getTaskStatus(taskId).getState());
+            assertEquals("parent", client.getTaskStatus(taskId).getParentTaskId());
+            assertTrue(client.cancelTask(taskId));
+            assertEquals("CANCELLED", client.getTaskStatus(taskId).getState());
+        }
     }
 
     @AfterEach

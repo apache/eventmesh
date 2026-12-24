@@ -671,7 +671,7 @@ public class A2AGatewayService {
         return new String(event.getData().toBytes(), StandardCharsets.UTF_8);
     }
 
-    private String generateTaskId() {
+    static String generateTaskId() {
         return "task-" + UUID.randomUUID().toString().substring(0, 8);
     }
 

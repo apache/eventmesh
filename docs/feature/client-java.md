@@ -523,12 +523,12 @@ A2AClient client = A2AClient.builder()
 
 | Method | Returns | Notes |
 | --- | --- | --- |
-| `sendTask(task)` | `TaskResult` | Submit a task; returns immediately with `taskId` + initial state |
-| `sendTaskSync(task, timeoutMs)` | `TaskResult` | Submit and block until terminal state (or timeout) |
-| `sendTaskAsync(task, Consumer<TaskResult>)` | — | Submit and stream intermediate states via callback |
+| `sendTask(targetAgent, message)` | `CompletableFuture<TaskResult>` | Run the synchronous call on a virtual thread |
+| `sendTaskSync(targetAgent, message, parentTaskId)` | `TaskResult` | Wait for a terminal result within the gateway wait deadline |
+| `sendTaskAsync(targetAgent, message, parentTaskId)` | `String` | Return the accepted task ID without waiting for a reply |
 | `getTaskStatus(taskId)` | `TaskResult` | Re-query the current state of a task |
 | `cancelTask(taskId)` | `boolean` | Request cancellation; the target agent stops work if it can |
-| `streamTaskStatus(taskId, Consumer<TaskResult>)` | — | SSE push of state transitions until terminal |
+| `streamTaskStatus(taskId, SseEventConsumer)` | `void` | SSE push of state transitions until terminal or the consumer returns false |
 | `listAgents()` | `List<AgentCard>` | Browse the agent registry |
 | `registerAgentCard(AgentCard)` | `boolean` | Publish this agent's capability description |
 
