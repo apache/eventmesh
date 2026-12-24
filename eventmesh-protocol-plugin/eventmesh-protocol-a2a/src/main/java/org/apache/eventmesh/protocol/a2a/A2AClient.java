@@ -244,71 +244,51 @@ public class A2AClient implements AutoCloseable {
      * Use {@link #getTaskStatus(String)} to poll for result.
      */
     public String sendTaskAsync(String targetAgent, String message, String parentTaskId) throws Exception {
-        Map<String, Object> bodyMap = new HashMap<>();
-        bodyMap.put("targetAgent", targetAgent);
-        bodyMap.put("message", message);
-        if (parentTaskId != null) {
-            bodyMap.put("parentTaskId", parentTaskId);
-        }
-        String body = objectMapper.writeValueAsString(bodyMap);
-
-        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks?mode=async");
-        post.setHeader("Content-Type", "application/json");
-        post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
-
-        HttpResponse response = executeWithAuth(post);
-        int statusCode = response.getStatusLine().getStatusCode();
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
-
-        if (statusCode >= 400) {
-            throw new RuntimeException("Task submission failed: " + statusCode + " " + respBody);
-        }
-
-        TaskResult result = objectMapper.readValue(respBody, TaskResult.class);
-        return result.getTaskId();
+        return submitTask(targetAgent, message, parentTaskId, false).getTaskId();
     }
 
     public TaskResult sendTaskSync(String targetAgent, String message, String parentTaskId) throws Exception {
-        Map<String, Object> bodyMap = new HashMap<>();
-        bodyMap.put("targetAgent", targetAgent);
-        bodyMap.put("message", message);
+        return submitTask(targetAgent, message, parentTaskId, true);
+    }
+
+    private TaskResult submitTask(String targetAgent, String message, String parentTaskId, boolean sync) throws IOException {
+        Map<String, Object> body = new HashMap<>();
+        body.put("targetAgent", targetAgent);
+        body.put("message", message);
+        body.put("sync", sync);
         if (parentTaskId != null) {
-            bodyMap.put("parentTaskId", parentTaskId);
+            body.put("parentTaskId", parentTaskId);
         }
-        String body = objectMapper.writeValueAsString(bodyMap);
-
-        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks?mode=sync");
+        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks");
         post.setHeader("Content-Type", "application/json");
-        post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
-
-        HttpResponse response = executeWithAuth(post);
-        int statusCode = response.getStatusLine().getStatusCode();
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
-
-        if (statusCode >= 400) {
-            throw new RuntimeException("Task submission failed: " + statusCode + " " + respBody);
-        }
-
-        return objectMapper.readValue(respBody, TaskResult.class);
+        post.setEntity(new StringEntity(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8));
+        return readTask(executeWithAuth(post), sync ? 200 : 202);
     }
 
     public TaskResult getTaskStatus(String taskId) throws Exception {
-        HttpGet get = new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = executeWithAuth(get);
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
-        return objectMapper.readValue(respBody, TaskResult.class);
+        return readTask(executeWithAuth(new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId)), 200);
+    }
+
+    private TaskResult readTask(HttpResponse response, int expectedStatus) throws IOException {
+        int status = response.getStatusLine().getStatusCode();
+        String body = response.getEntity() == null ? "" : EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8);
+        if (status != expectedStatus) {
+            throw new IOException("Expected HTTP " + expectedStatus + " for task request, got " + status + " " + body);
+        }
+        return objectMapper.readValue(body, TaskResult.class);
     }
 
     public boolean cancelTask(String taskId) throws Exception {
-        HttpDelete delete = new HttpDelete(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = executeWithAuth(delete);
-        return response.getStatusLine().getStatusCode() == 200;
+        HttpResponse response = executeWithAuth(new HttpDelete(gatewayUrl + "/a2a/tasks/" + taskId));
+        int status = response.getStatusLine().getStatusCode();
+        EntityUtils.consume(response.getEntity());
+        if (status == 404) {
+            return false;
+        }
+        if (status != 200) {
+            throw new IOException("Task cancellation failed: HTTP " + status);
+        }
+        return true;
     }
 
     /**
@@ -544,8 +524,9 @@ public class A2AClient implements AutoCloseable {
 
         private String taskId;
         private String state;
-        @com.fasterxml.jackson.annotation.JsonAlias("result")
+        @com.fasterxml.jackson.annotation.JsonAlias({"result", "output"})
         private String data;
+        @com.fasterxml.jackson.annotation.JsonAlias("errorMessage")
         private String error;
         private String targetAgent;
         private String parentTaskId;

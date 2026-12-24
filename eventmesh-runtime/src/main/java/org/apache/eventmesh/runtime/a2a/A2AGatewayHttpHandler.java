@@ -302,21 +302,21 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             return;
         }
 
-        String taskId = Boolean.TRUE.equals(sync) ? null : "task-async-" + System.nanoTime();
+        boolean synchronous = Boolean.TRUE.equals(sync);
+        String taskId = synchronous ? A2AGatewayService.generateTaskId() : "task-async-" + System.nanoTime();
         QuotaHandle slot = null;
         try {
             if (gate != null) {
                 slot = gate.reserveTask(context);
             }
-            CompletableFuture<A2AGatewayService.TaskResult> submitFuture = taskId == null
-                ? gatewayService.submitTask(targetAgent, message, parentTaskId)
-                : gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
+            CompletableFuture<A2AGatewayService.TaskResult> submitFuture =
+                gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
             if (slot != null) {
                 QuotaHandle reservation = slot;
                 submitFuture.whenComplete((result, failure) -> reservation.close());
                 slot = null;
             }
-            if (taskId == null) {
+            if (synchronous) {
                 // #5483: a sync submit used to call .get(10s) right here — blocking the Netty
                 // event loop for up to 10 seconds per slow agent and stalling every other
                 // connection multiplexed on that same loop. Complete the response from the
@@ -335,7 +335,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                             }
                             return;
                         }
-                        writeJson(ctx, HttpResponseStatus.OK, toJson(result));
+                        writeJson(ctx, HttpResponseStatus.OK, toJson(taskId, result));
                     });
                 return;
             }
@@ -849,9 +849,10 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         return safeJson(m);
     }
 
-    private String toJson(A2AGatewayService.TaskResult r) {
+    private String toJson(String taskId, A2AGatewayService.TaskResult r) {
         // #5483: Jackson-built so data / errorMessage are JSON-escaped.
         Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("taskId", taskId);
         m.put("state", r.getState());
         if (r.getData() != null) {
             m.put("data", r.getData());
