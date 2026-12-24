@@ -46,7 +46,7 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>The pull loop ({@link org.apache.eventmesh.runtime.ingress.UniIngressService#pullAndDispatch})
  * reads {@link #ownedPartitions(String)} to decide which partitions to poll. When ownership is
- * unknown (partitionCount -1, e.g. RocketMQ) it returns {@code null} → poll-all fallback.</p>
+ * broker-managed it returns {@code null}; unavailable partition metadata suspends polling.</p>
  *
  * <p><b>Fencing</b>: ownership is recorded in Meta via atomic CAS ({@link MetaStore#tryAcquire})
  * with a monotonically increasing {@link FencingToken} (§13.2.8④). A partition held by a LIVE peer
@@ -161,8 +161,13 @@ public class PartitionOwnership {
             }
             for (String topic : topics) {
                 int count = safePartitionCount(topic);
+                if (count < 0 && storage.usesBrokerManagedPartitionAssignment()) {
+                    owned.remove(topic);
+                    continue;
+                }
                 if (count <= 0) {
-                    owned.remove(topic); // unknown → poll-all fallback
+                    owned.put(topic, Collections.emptyList());
+                    storage.assignPartitions(topic, Collections.emptyList());
                     continue;
                 }
                 Map<Integer, String> assignment = PartitionAssigner.assign(count, live);
@@ -354,7 +359,7 @@ public class PartitionOwnership {
     }
 
     /**
-     * @return partitions this instance owns for {@code topic}; {@code null} = unknown (poll all),
+     * @return partitions this instance owns for {@code topic}; {@code null} = broker-managed (poll all),
      *         empty list = owns none this cycle (also returned when the lease is invalid - Meta
      *         unreachable - so the pull-loop polls nothing and avoids split-brain duplicates).
      */
@@ -362,7 +367,9 @@ public class PartitionOwnership {
         if (!leaseValid) {
             return java.util.Collections.emptyList();
         }
-        return owned.get(topic);
+        List<Integer> partitions = owned.get(topic);
+        return partitions == null && !storage.usesBrokerManagedPartitionAssignment()
+            ? Collections.emptyList() : partitions;
     }
 
     public void stop() {
@@ -378,7 +385,8 @@ public class PartitionOwnership {
         try {
             return storage.partitionCount(topic);
         } catch (Exception e) {
-            return -1;
+            log.warn("Partition metadata unavailable for {}: {}", topic, e.toString());
+            return 0;
         }
     }
 }
