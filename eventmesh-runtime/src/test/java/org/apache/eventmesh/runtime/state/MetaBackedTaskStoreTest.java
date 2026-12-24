@@ -21,12 +21,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,6 +43,42 @@ import org.junit.jupiter.api.Test;
  * must survive encode/decode).
  */
 class MetaBackedTaskStoreTest {
+
+    @Test
+    void legacyRecordsCoexistWithContextAwareTasksAndCanBeUpdated() {
+        var meta = new InMemoryMetaStore();
+        var store = new MetaBackedTaskStore(meta);
+        meta.put(MetaBackedTaskStore.PREFIX + "old", wire("b2xk|YQ==|Yw==|PENDING|31|10|20|aW4=|"));
+        meta.put(MetaBackedTaskStore.PREFIX + "done", wire("ZG9uZQ==|YQ==|Yw==|COMPLETED|32|10|20|aW4=|b3V0"));
+        store.createTask("new", "a", "c", "input", "context");
+        assertEquals(3, store.listByClient("c", null).size());
+        assertEquals(3, store.listByAgent("a", null).size());
+        assertEquals("context", store.getTask("new").contextId);
+        assertEquals("out", store.getTask("done").output);
+        TaskRecord pending = store.getTask("old");
+        assertNull(pending.contextId);
+        assertNull(pending.output);
+        assertEquals("in", pending.input);
+        assertFalse(store.updateStatus("old", 30, Status.COMPLETED, "stale"));
+        assertTrue(store.updateStatus("old", 31, Status.COMPLETED, "result"));
+        assertEquals("result", store.getTask("old").output);
+        assertNull(store.getTask("old").contextId);
+    }
+
+    @Test
+    void malformedOrUnsupportedTaskRecordsAreStillRejected() {
+        var meta = new InMemoryMetaStore();
+        var store = new MetaBackedTaskStore(meta);
+        String eightFields = "b2xk|YQ==|Yw==|PENDING|31|10|20|aW4=";
+        for (String value : List.of(wire(eightFields), wire(eightFields + "|||"), "v2|unknown")) {
+            meta.put(MetaBackedTaskStore.PREFIX + "old", value);
+            assertThrows(IllegalStateException.class, () -> store.getTask("old"));
+        }
+    }
+
+    private static String wire(String payload) {
+        return "v1|" + Base64.getEncoder().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
+    }
 
     @Test
     void createThenGetRoundTrips() {
