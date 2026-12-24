@@ -262,7 +262,7 @@ public class MetaBackedTaskStore implements TaskStore {
         for (Map.Entry<String, String> e : all.entrySet()) {
             TaskRecord r = decode(e.getValue());
             if (r != null && r.updatedAtMs < deadline) {
-                if (meta.delete(e.getKey())) {
+                if (meta.deleteIfValue(e.getKey(), e.getValue())) {
                     expired.add(r.taskId);
                 }
             }

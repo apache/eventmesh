@@ -97,6 +97,17 @@ public class InMemoryMetaStore implements MetaStore {
     }
 
     @Override
+    public boolean deleteIfValue(String key, String expectedValue) {
+        synchronized (writeLock) {
+            if (expectedValue == null || !kv.remove(key, expectedValue)) {
+                return false;
+            }
+            notify(key, null, true);
+            return true;
+        }
+    }
+
+    @Override
     public boolean tryAcquire(String key, String expectedOldValue, String newValue) {
         synchronized (writeLock) {
             if (expectedOldValue == null) {

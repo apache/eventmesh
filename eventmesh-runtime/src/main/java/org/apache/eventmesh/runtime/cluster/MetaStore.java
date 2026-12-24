@@ -62,6 +62,10 @@ public interface MetaStore {
      */
     boolean delete(String key);
 
+    default boolean deleteIfValue(String key, String expectedValue) {
+        return false;
+    }
+
     /**
      * Atomic compare-and-set on a single key (§13.2.8④ fencing). Succeeds only when the current
      * value equals {@code expectedOldValue} (or {@code expectedOldValue} is null and the key is

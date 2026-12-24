@@ -409,6 +409,14 @@ public class NacosMetaStore implements MetaStore {
     }
 
     @Override
+    public boolean deleteIfValue(String key, String expectedValue) {
+        if (!key.startsWith("/em/tasks/") || expectedValue == null || CREATE_PENDING.equals(expectedValue)) {
+            return false;
+        }
+        return tryAcquire(key, expectedValue, CREATE_PENDING);
+    }
+
+    @Override
     public boolean tryAcquire(String key, String expectedOldValue, String newValue) {
         if (isInstanceKey(key) || isSubKey(key)) {
             // NamingService doesn't support CAS; fall back to plain put (last-writer-wins).
