@@ -31,6 +31,17 @@ import org.junit.jupiter.api.Test;
 class FencingTokenTest {
 
     @Test
+    void concurrentAllocationsCaptureTheirOwnIncrement() {
+        var generator = new FencingToken(1000L, new AtomicLong());
+        int total = 20_000;
+        long distinct = java.util.stream.IntStream.range(0, total).parallel()
+            .mapToObj(index -> generator.next().toString()).distinct().count();
+        assertEquals(total, distinct);
+        assertEquals("1000:0", generator.toString());
+        assertEquals("1000:20001", generator.next().toString());
+    }
+
+    @Test
     void nextIsStrictlyGreater() {
         FencingToken t = new FencingToken(1000L, new AtomicLong(0));
         FencingToken t1 = t.next();
