@@ -26,6 +26,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Map;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -43,6 +46,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class HttpForwarder implements Forwarder {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
     private final ClusterMembership membership;
     private final HttpClient client;
     private final String bearerToken;
@@ -115,9 +119,9 @@ public class HttpForwarder implements Forwarder {
             return false;
         }
         String url = forwardUrl(address);
-        String body = "{\"clientId\":\"" + clientId + "\",\"topic\":\"" + topic
-            + "\",\"frameB64\":\"" + Base64.getEncoder().encodeToString(event.encode()) + "\"}";
         try {
+            String body = MAPPER.writeValueAsString(Map.of("clientId", clientId, "topic", topic,
+                "frameB64", Base64.getEncoder().encodeToString(event.encode())));
             HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(awaitAck ? 35 : 5))
                 .header("Content-Type", "application/json")
