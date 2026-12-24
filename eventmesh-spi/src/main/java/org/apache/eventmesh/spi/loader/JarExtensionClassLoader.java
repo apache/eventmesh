@@ -25,6 +25,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -34,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
@@ -55,8 +58,19 @@ public class JarExtensionClassLoader implements ExtensionClassLoader {
 
     private final ConcurrentHashMap<Class<?>, Map<String, Class<?>>> extensionClassCache = new ConcurrentHashMap<>(16);
 
-    private JarExtensionClassLoader() {
+    private final ConcurrentHashMap<Path, URLClassLoader> pluginClassLoaders = new ConcurrentHashMap<>();
 
+    private final String pluginDir;
+
+    private final ClassLoader parent;
+
+    private JarExtensionClassLoader() {
+        this(EVENTMESH_EXTENSION_PLUGIN_DIR, EventMeshUrlClassLoader.getInstance());
+    }
+
+    JarExtensionClassLoader(String pluginDir, ClassLoader parent) {
+        this.pluginDir = pluginDir;
+        this.parent = parent;
     }
 
     public static JarExtensionClassLoader getInstance() {
@@ -72,48 +86,85 @@ public class JarExtensionClassLoader implements ExtensionClassLoader {
         Map<String, Class<?>> extensionMap = new HashMap<>(16);
         EventMeshSPI eventMeshSpiAnnotation = extensionType.getAnnotation(EventMeshSPI.class);
 
-        String pluginDir = Paths.get(EVENTMESH_EXTENSION_PLUGIN_DIR, eventMeshSpiAnnotation.eventMeshExtensionType().getExtensionTypeName())
-            .toString();
-
+        Path extensionPluginDir = Paths.get(pluginDir, eventMeshSpiAnnotation.eventMeshExtensionType().getExtensionTypeName())
+            .toAbsolutePath()
+            .normalize();
         String extensionFileName = EventMeshExtensionConstant.EVENTMESH_EXTENSION_META_DIR + extensionType.getName();
-        EventMeshUrlClassLoader urlClassLoader = EventMeshUrlClassLoader.getInstance();
-        urlClassLoader.addUrls(loadJarPathFromResource(pluginDir));
-        try {
-            Enumeration<URL> extensionUrls = urlClassLoader.getResources(extensionFileName);
-            if (extensionUrls != null) {
+        for (Path pluginSource : findPluginSources(extensionPluginDir)) {
+            URLClassLoader pluginClassLoader = pluginClassLoaders.computeIfAbsent(pluginSource,
+                source -> createPluginClassLoader(extensionPluginDir, source));
+            try {
+                Enumeration<URL> extensionUrls = pluginClassLoader.findResources(extensionFileName);
                 while (extensionUrls.hasMoreElements()) {
                     URL url = extensionUrls.nextElement();
-                    extensionMap.putAll(loadResources(urlClassLoader, url, extensionType));
+                    extensionMap.putAll(loadResources(pluginClassLoader, url, extensionType));
+                }
+            } catch (IOException e) {
+                throw new ExtensionException("load extension class error", e);
+            }
+        }
+        return extensionMap;
+    }
+
+    private List<Path> findPluginSources(Path extensionPluginDir) {
+        if (!Files.exists(extensionPluginDir)) {
+            log.warn("plugin dir:{} is not exist", extensionPluginDir);
+            return Lists.newArrayList();
+        }
+        if (Files.isRegularFile(extensionPluginDir)) {
+            return Lists.newArrayList(extensionPluginDir);
+        }
+
+        List<Path> sources = new ArrayList<>();
+        boolean containsRootJar = false;
+        try (Stream<Path> children = Files.list(extensionPluginDir)) {
+            for (Path child : children.sorted().toList()) {
+                if (Files.isDirectory(child)) {
+                    sources.add(child);
+                } else if (child.getFileName().toString().endsWith(".jar")) {
+                    containsRootJar = true;
                 }
             }
         } catch (IOException e) {
             throw new ExtensionException("load extension class error", e);
         }
-        return extensionMap;
+        if (containsRootJar) {
+            sources.add(extensionPluginDir);
+        }
+        return sources;
     }
 
-    private List<URL> loadJarPathFromResource(String pluginPath) {
-        File plugin = new File(pluginPath);
-        if (!plugin.exists()) {
-            log.warn("plugin dir:{} is not exist", pluginPath);
-            return Lists.newArrayList();
+    private URLClassLoader createPluginClassLoader(Path extensionPluginDir, Path pluginSource) {
+        List<URL> pluginUrls = loadJarPaths(pluginSource, !pluginSource.equals(extensionPluginDir));
+        if (pluginUrls.isEmpty()) {
+            log.warn("plugin dir:{} contains no jar files", pluginSource);
         }
-        if (plugin.isFile() && plugin.getName().endsWith(".jar")) {
+        return new URLClassLoader(pluginUrls.toArray(new URL[0]), parent);
+    }
+
+    private List<URL> loadJarPaths(Path pluginSource, boolean recurse) {
+        if (Files.isRegularFile(pluginSource)) {
             try {
-                return Lists.newArrayList(plugin.toURI().toURL());
+                return Lists.newArrayList(pluginSource.toUri().toURL());
             } catch (Exception e) {
                 throw new ExtensionException(e);
             }
         }
-        File[] files = plugin.listFiles();
+
         List<URL> pluginUrls = new ArrayList<>();
-        if (files != null) {
-            for (File file : files) {
-                pluginUrls.addAll(loadJarPathFromResource(file.getPath()));
-            }
+        try (Stream<Path> paths = recurse ? Files.walk(pluginSource) : Files.list(pluginSource)) {
+            paths.filter(Files::isRegularFile)
+                .filter(path -> path.getFileName().toString().endsWith(".jar"))
+                .forEach(path -> {
+                    try {
+                        pluginUrls.add(path.toUri().toURL());
+                    } catch (Exception e) {
+                        throw new ExtensionException(e);
+                    }
+                });
+        } catch (IOException e) {
+            throw new ExtensionException(e);
         }
-        // Sort the path here just to guarantee load the ConsumeMessageConcurrentlyService
-        // defined in EventMesh rather than defined in rocketmq
         pluginUrls.sort(Comparator.comparing(URL::getPath));
         return pluginUrls;
     }
