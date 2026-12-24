@@ -549,7 +549,11 @@ public class A2AGatewayService {
      * or a cancel).
      */
     public void registerStatusSubscriber(String taskId, StatusSubscriber subscriber) {
-        statusSubscribers.computeIfAbsent(taskId, k -> new CopyOnWriteArrayList<>()).add(subscriber);
+        statusSubscribers.compute(taskId, (key, existing) -> {
+            List<StatusSubscriber> subscribers = existing == null ? new CopyOnWriteArrayList<>() : existing;
+            subscribers.add(subscriber);
+            return subscribers;
+        });
     }
 
     /**
@@ -557,13 +561,10 @@ public class A2AGatewayService {
      * removed entirely so the map does not grow unbounded.
      */
     public void unregisterStatusSubscriber(String taskId, StatusSubscriber subscriber) {
-        List<StatusSubscriber> subs = statusSubscribers.get(taskId);
-        if (subs != null) {
-            subs.remove(subscriber);
-            if (subs.isEmpty()) {
-                statusSubscribers.remove(taskId);
-            }
-        }
+        statusSubscribers.computeIfPresent(taskId, (key, subscribers) -> {
+            subscribers.remove(subscriber);
+            return subscribers.isEmpty() ? null : subscribers;
+        });
     }
 
     private TaskExpirer taskExpirer;

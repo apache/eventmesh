@@ -335,40 +335,35 @@ public class A2AClient implements AutoCloseable {
             throw new RuntimeException("SSE stream failed: " + statusCode + " " + body);
         }
 
-        try (java.io.InputStream is = response.getEntity().getContent();
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(is, StandardCharsets.UTF_8))) {
-            String line;
-            StringBuilder eventBuffer = new StringBuilder();
-            while ((line = reader.readLine()) != null) {
-                if (line.isEmpty()) {
-                    // Empty line = event boundary
-                    if (eventBuffer.length() > 0) {
-                        String json = eventBuffer.toString();
-                        if (json.startsWith("data: ")) {
-                            json = json.substring(6);
-                        }
-                        try {
-                            @SuppressWarnings("unchecked")
-                            Map<String, Object> event = objectMapper.readValue(json, Map.class);
-                            String eventTaskId = event.get("taskId") != null ? event.get("taskId").toString() : taskId;
-                            String state = event.get("state") != null ? event.get("state").toString() : "";
-                            String data = event.get("data") != null ? event.get("data").toString() : null;
-                            if (!consumer.onEvent(eventTaskId, state, data)) {
-                                return; // Consumer requested stop
-                            }
-                        } catch (Exception e) {
-                            log.warn("Failed to parse SSE event: {}", json, e);
-                        }
-                        eventBuffer.setLength(0);
-                    }
-                } else if (line.startsWith(":")) {
-                    // SSE comment / heartbeat line, ignore.
-                } else {
-                    if (eventBuffer.length() > 0) {
-                        eventBuffer.append("\n");
-                    }
-                    eventBuffer.append(line);
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+            new java.io.InputStreamReader(response.getEntity().getContent(), StandardCharsets.UTF_8))) {
+            try {
+                readStatusEvents(taskId, consumer, reader);
+            } finally {
+                get.abort();
+            }
+        }
+    }
+
+    private void readStatusEvents(String taskId, SseEventConsumer consumer, java.io.BufferedReader reader) throws IOException {
+        StringBuilder payload = new StringBuilder();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (line.startsWith("data:")) {
+                if (!payload.isEmpty()) {
+                    payload.append('\n');
+                }
+                payload.append(line.substring(5).stripLeading());
+            } else if (line.equals("event: end")) {
+                return;
+            } else if (line.isEmpty() && !payload.isEmpty()) {
+                var event = objectMapper.readTree(payload.toString());
+                payload.setLength(0);
+                String id = event.path("taskId").asText(taskId);
+                String state = event.path("state").asText("").toUpperCase(java.util.Locale.ROOT);
+                String data = event.path("data").asText(event.path("output").asText(null));
+                if (!consumer.onEvent(id, state, data)) {
+                    return;
                 }
             }
         }

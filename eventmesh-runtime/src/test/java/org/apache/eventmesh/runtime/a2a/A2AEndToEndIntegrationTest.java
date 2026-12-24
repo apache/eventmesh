@@ -229,6 +229,44 @@ class A2AEndToEndIntegrationTest {
     // tiny HTTP helpers
     // ------------------------------------------------------------------
 
+    @Test
+    void sdkSeesCancellationAndCanReopenTheTerminalStream() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"stream-sdk\"}", true));
+        try (A2AClient client = streamingClient()) {
+            String task = client.sendTaskAsync("stream-sdk", "message", null);
+            java.util.List<String> states = new java.util.ArrayList<>();
+            client.streamTaskStatus(task, (id, state, data) -> {
+                assertEquals(task, id);
+                states.add(state);
+                if (states.size() == 1) {
+                    assertTrue(app.a2aGatewayService().cancelTask(task));
+                }
+                return true;
+            });
+            assertEquals(java.util.List.of("SUBMITTED", "CANCELLED"), states);
+            states.clear();
+            client.streamTaskStatus(task, (id, state, data) -> states.add(state));
+            assertEquals(java.util.List.of("CANCELLED"), states);
+        }
+    }
+
+    @Test
+    void sdkStopsWithoutDrainingAnOpenResponse() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"stream-sdk\"}", true));
+        try (A2AClient client = streamingClient()) {
+            String task = client.sendTaskAsync("stream-sdk", "pending", null);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                client.streamTaskStatus(task, (id, state, data) -> false);
+            }
+            assertTrue(client.cancelTask(task));
+        }
+    }
+
+    private A2AClient streamingClient() {
+        return A2AClient.builder().gatewayUrl("http://127.0.0.1:" + a2aPort)
+            .agentName("stream-sdk").bearerToken(authToken).socketTimeoutMs(4000).build();
+    }
+
     private String lastResponseBody;
 
     private int postJson(String path, String body, boolean withAuth) throws Exception {
