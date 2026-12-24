@@ -21,6 +21,8 @@ import org.apache.eventmesh.spi.example.TestAnotherSingletonExtension;
 import org.apache.eventmesh.spi.example.TestPrototypeExtension;
 import org.apache.eventmesh.spi.example.TestSingletonExtension;
 
+import java.util.concurrent.CompletableFuture;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -38,6 +40,19 @@ public class EventMeshExtensionFactoryTest {
         TestSingletonExtension singletonExtension1 = EventMeshExtensionFactory.getExtension(TestSingletonExtension.class, "singletonExtension");
         Assertions.assertNotNull(singletonExtension1);
 
+    }
+
+    @Test
+    public void sameAnnotationAndNameDoNotShareInstancesAcrossInterfaces() {
+        var other = EventMeshExtensionFactory.getExtension(TestAnotherSingletonExtension.class, "reverse");
+        var first = EventMeshExtensionFactory.getExtension(TestSingletonExtension.class, "reverse");
+        Assertions.assertNotNull(first);
+        Assertions.assertNotNull(other);
+        Assertions.assertNotSame(first, other);
+        var pending = CompletableFuture.supplyAsync(() -> EventMeshExtensionFactory.getExtension(TestSingletonExtension.class, "concurrent"));
+        var second = EventMeshExtensionFactory.getExtension(TestAnotherSingletonExtension.class, "concurrent");
+        Assertions.assertSame(pending.join(), EventMeshExtensionFactory.getExtension(TestSingletonExtension.class, "concurrent"));
+        Assertions.assertSame(second, EventMeshExtensionFactory.getExtension(TestAnotherSingletonExtension.class, "concurrent"));
     }
 
     @Test

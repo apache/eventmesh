@@ -15,3 +15,5 @@
 # limitations under the License.
 
 singletonExtension=org.apache.eventmesh.spi.example.AnotherSingletonExtension
+reverse=org.apache.eventmesh.spi.example.AnotherSingletonExtension
+concurrent=org.apache.eventmesh.spi.example.AnotherSingletonExtension

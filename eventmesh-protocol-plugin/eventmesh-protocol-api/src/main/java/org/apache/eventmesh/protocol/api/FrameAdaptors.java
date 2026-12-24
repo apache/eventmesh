@@ -58,25 +58,15 @@ public final class FrameAdaptors {
     }
 
     private static FrameAdaptor load(String name) {
-        try {
-            FrameAdaptor adaptor = EventMeshExtensionFactory.getExtension(FrameAdaptor.class, name);
-            if (adaptor != null) {
-                return adaptor;
-            }
-        } catch (Throwable t) {
-            log.warn("FrameAdaptor '{}' load failed ({}); trying default", name, t.toString());
+        FrameAdaptor adaptor = EventMeshExtensionFactory.getExtension(FrameAdaptor.class, name);
+        if (adaptor != null) {
+            return adaptor;
         }
-        // If the named adaptor isn't found, try the default (cloudevents) — it's registered in the
-        // separate eventmesh-protocol-cloudevents plugin on the classpath.
         if (!DEFAULT.equals(name)) {
-            try {
-                FrameAdaptor fallback = EventMeshExtensionFactory.getExtension(FrameAdaptor.class, DEFAULT);
-                if (fallback != null) {
-                    log.warn("FrameAdaptor '{}' not found; using default ({})", name, DEFAULT);
-                    return fallback;
-                }
-            } catch (Throwable ignored) {
-                // best-effort
+            FrameAdaptor fallback = EventMeshExtensionFactory.getExtension(FrameAdaptor.class, DEFAULT);
+            if (fallback != null) {
+                log.warn("FrameAdaptor '{}' not found; using default ({})", name, DEFAULT);
+                return fallback;
             }
         }
         throw new IllegalStateException("FrameAdaptor '" + name + "' not found (is the protocol plugin on the classpath?)");

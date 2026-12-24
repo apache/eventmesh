@@ -23,7 +23,7 @@ import org.apache.eventmesh.spi.EventMeshSPI;
 /**
  * TestAnotherSingletonExtension
  */
-@EventMeshSPI(eventMeshExtensionType = EventMeshExtensionType.SECURITY)
+@EventMeshSPI(eventMeshExtensionType = EventMeshExtensionType.UNKNOWN)
 public interface TestAnotherSingletonExtension {
 
     void hello();
