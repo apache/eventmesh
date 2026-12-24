@@ -49,11 +49,10 @@ public final class SecurityGate {
     private static QuotaManager.Resource resourceFor(RequestContext ctx) {
         switch (ctx.getOperation()) {
             case PUBLISH:
+            case ACK:
                 return QuotaManager.Resource.THROUGHPUT;
             case SUBSCRIBE:
                 return QuotaManager.Resource.SUBSCRIPTIONS;
-            case ACK:
-                return QuotaManager.Resource.BACKLOG;
             case A2A:
                 // #5362: A2A is not one flat rate. A submitted task occupies agent capacity
                 // until it completes/cancels (BACKLOG, released via the QuotaHandle from

@@ -32,6 +32,10 @@ import org.apache.eventmesh.runtime.cluster.FencingToken;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.cluster.PartitionOwnership;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
+import org.apache.eventmesh.runtime.security.FilterChain;
+import org.apache.eventmesh.runtime.security.gate.QuotaManager.Resource;
+import org.apache.eventmesh.runtime.security.gate.SecurityGate;
+import org.apache.eventmesh.runtime.security.gate.TenantQuotaManager;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -137,6 +141,26 @@ class UniHttpServerAckErrorTest {
             out.write("{\"deliveryId\":\"d-does-not-exist\",\"clientId\":\"c1\"}".getBytes(StandardCharsets.UTF_8));
         }
         assertEquals(404, conn.getResponseCode());
+    }
+
+    @Test
+    void sequentialAcknowledgementsDoNotFillBacklog() throws Exception {
+        var ingress = new org.apache.eventmesh.runtime.ingress.UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        var quota = new TenantQuotaManager(10, 100, 100, 1, 60_000);
+        server = new UniHttpServer(ingress, new UniAdminService(ingress))
+            .withSecurityGate(new SecurityGate(new FilterChain(), quota, null));
+        port = server.start(0);
+        subscribe("c1", "orders");
+        for (int index = 0; index < 2; index++) {
+            publish("orders", "order-" + index);
+            ingress.pullAndDispatch("orders", 1, 0);
+            String delivery = pollOne("c1");
+            assertEquals(200, acknowledge(delivery));
+            assertEquals(0, ingress.dispatcher().pendingCount());
+            assertEquals(404, acknowledge(delivery));
+            assertEquals(0, quota.currentUsage("c1", Resource.BACKLOG));
+        }
+        assertEquals(4, quota.currentUsage("c1", Resource.THROUGHPUT));
     }
 
     @Test
