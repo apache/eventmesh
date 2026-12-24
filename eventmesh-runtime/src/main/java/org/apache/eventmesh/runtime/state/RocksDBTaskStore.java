@@ -19,6 +19,7 @@ package org.apache.eventmesh.runtime.state;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -46,8 +47,7 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p><b>CAS semantics:</b> {@link #updateStatus} is guarded by the per-record
  * {@code taskEpoch} (same contract as the Meta backend): a stale writer whose epoch
- * does not match the stored record is rejected. The local RocksDB write is single
- * process, so the CAS only guards logical staleness, not concurrency.</p>
+ * does not match the stored record is rejected.</p>
  */
 @Slf4j
 public class RocksDBTaskStore implements TaskStore {
@@ -60,6 +60,7 @@ public class RocksDBTaskStore implements TaskStore {
     public static final String WIRE_VERSION = "v1";
 
     private final RocksDB db;
+    private final Object[] writers = java.util.stream.Stream.generate(Object::new).limit(64).toArray();
     private final AtomicLong localEpoch = new AtomicLong();
 
     public RocksDBTaskStore(String path) {
@@ -74,6 +75,10 @@ public class RocksDBTaskStore implements TaskStore {
 
     private static byte[] key(String taskId) {
         return taskId.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private Object writerFor(String taskId) {
+        return writers[Math.floorMod(taskId.hashCode(), writers.length)];
     }
 
     // ---- encode / decode: identical to MetaBackedTaskStore ----
@@ -153,8 +158,14 @@ public class RocksDBTaskStore implements TaskStore {
         if (taskId == null) {
             return null;
         }
+        synchronized (writerFor(taskId)) {
+            return createIfAbsent(taskId, agentId, clientId, input, contextId);
+        }
+    }
+
+    private TaskRecord createIfAbsent(String taskId, String agentId, String clientId, String input, String contextId) {
         long now = System.currentTimeMillis();
-        long epoch = (System.currentTimeMillis() << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
+        long epoch = (now << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
         TaskRecord rec = new TaskRecord(taskId, agentId, clientId, Status.PENDING,
             now, now, input, null, epoch, contextId);
         try {
@@ -187,6 +198,12 @@ public class RocksDBTaskStore implements TaskStore {
         if (taskId == null || newStatus == null) {
             return false;
         }
+        synchronized (writerFor(taskId)) {
+            return updateIfCurrent(taskId, expectedTaskEpoch, newStatus, output);
+        }
+    }
+
+    private boolean updateIfCurrent(String taskId, long expectedTaskEpoch, Status newStatus, String output) {
         try {
             byte[] k = key(taskId);
             byte[] curBytes = db.get(k);
@@ -270,26 +287,47 @@ public class RocksDBTaskStore implements TaskStore {
 
     @Override
     public List<String> expireStale(long olderThanMs) {
+        return expire(olderThanMs, false);
+    }
+
+    @Override
+    public List<String> expireTerminal(long olderThanMs) {
+        return expire(olderThanMs, true);
+    }
+
+    private List<String> expire(long olderThanMs, boolean terminalOnly) {
         long deadline = System.currentTimeMillis() - olderThanMs;
         List<String> expired = new ArrayList<>();
-        List<byte[]> toDelete = new ArrayList<>();
         try (RocksIterator it = db.newIterator()) {
             for (it.seekToFirst(); it.isValid(); it.next()) {
-                TaskRecord r = decode(new String(it.value(), StandardCharsets.UTF_8));
-                if (r != null && r.updatedAtMs < deadline) {
-                    expired.add(r.taskId);
-                    toDelete.add(key(r.taskId));
+                byte[] observed = it.value();
+                TaskRecord record = decode(new String(observed, StandardCharsets.UTF_8));
+                if (record.updatedAtMs < deadline && (!terminalOnly || record.status.isTerminal())
+                        && deleteIfUnchanged(record.taskId, observed)) {
+                    expired.add(record.taskId);
                 }
             }
-        }
-        try {
-            for (byte[] k : toDelete) {
-                db.delete(k);
-            }
-        } catch (RocksDBException e) {
-            log.warn("RocksDB expireStale delete failed: {}", e.getMessage());
+            it.status();
+        } catch (RocksDBException failure) {
+            throw new IllegalStateException("RocksDB task scan failed", failure);
         }
         return expired;
+    }
+
+    boolean deleteIfUnchanged(String taskId, byte[] observed) {
+        synchronized (writerFor(taskId)) {
+            byte[] taskKey = key(taskId);
+            try {
+                if (!Arrays.equals(observed, db.get(taskKey))) {
+                    return false;
+                }
+                db.delete(taskKey);
+                return true;
+            } catch (RocksDBException failure) {
+                log.warn("RocksDB expiry failed for {}: {}", taskId, failure.getMessage());
+                return false;
+            }
+        }
     }
 
     @Override

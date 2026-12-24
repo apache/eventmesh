@@ -26,7 +26,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.state.MetaBackedTaskStore;
+import org.apache.eventmesh.runtime.state.RocksDBTaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore;
+import org.apache.eventmesh.runtime.state.TaskStore.Status;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -36,6 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Issue #5340 D2a: TaskExpirer reaper unit tests. Covers the four acceptance
@@ -50,6 +53,36 @@ import org.junit.jupiter.api.Test;
  */
 class TaskExpirerTest {
 
+    private static void createTerminal(TaskStore store, String id, Status status) {
+        var task = store.createTask(id, "agent", "client", "{}");
+        assertTrue(store.updateStatus(id, task.taskEpoch, status, "result"));
+    }
+
+    @Test
+    void scheduledRetentionPreservesActiveTasksOnBothBackends(@TempDir java.nio.file.Path dir) throws Exception {
+        var rocks = new RocksDBTaskStore(dir.toString());
+        try {
+            for (TaskStore store : List.of(rocks, new MetaBackedTaskStore(new InMemoryMetaStore()))) {
+                store.createTask("pending", "agent", "client", "{}");
+                var running = store.createTask("running", "agent", "client", "{}");
+                assertTrue(store.updateStatus("running", running.taskEpoch, Status.RUNNING, null));
+                createTerminal(store, "done", Status.COMPLETED);
+                createTerminal(store, "cancelled", Status.CANCELED);
+                createTerminal(store, "failed", Status.FAILED);
+                assertTrue(store.expireTerminal(60_000).isEmpty());
+                advanceClock(25);
+                var reaper = new TaskExpirer(store, 10, 60_000, null);
+                assertEquals(List.of("cancelled", "done", "failed"), reaper.scan().stream().sorted().toList());
+                assertEquals(Status.PENDING, store.getTask("pending").status);
+                assertEquals(Status.RUNNING, store.getTask("running").status);
+                assertTrue(reaper.scan().isEmpty());
+                assertEquals(3, reaper.getTotalExpired());
+            }
+        } finally {
+            rocks.close();
+        }
+    }
+
     /** Wait long enough for {@link TaskStore.TaskRecord#updatedAtMs} to be older than the TTL. */
     private static void advanceClock(long ms) throws InterruptedException {
         Thread.sleep(ms);
@@ -59,9 +92,9 @@ class TaskExpirerTest {
     void evictsIdleTasksPastTtl() throws Exception {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         TaskStore store = new MetaBackedTaskStore(meta);
-        store.createTask("stale-1", "agent-A", "client-X", "{}");
-        store.createTask("stale-2", "agent-A", "client-X", "{}");
-        store.createTask("fresh-1", "agent-B", "client-Y", "{}");
+        createTerminal(store, "stale-1", Status.COMPLETED);
+        createTerminal(store, "stale-2", Status.FAILED);
+        createTerminal(store, "fresh-1", Status.CANCELED);
         // Use a 200ms TTL so the test does not need to sleep for 24h.
         TaskExpirer reaper = new TaskExpirer(store, 200L, 60_000L, null);
         // No task is past the TTL yet.
@@ -104,8 +137,8 @@ class TaskExpirerTest {
         TaskStore store = new MetaBackedTaskStore(meta);
         AtomicReference<List<String>> lastEvicted = new AtomicReference<>();
         AtomicInteger calls = new AtomicInteger();
-        store.createTask("a", "agent-A", "client-X", "{}");
-        store.createTask("b", "agent-A", "client-X", "{}");
+        createTerminal(store, "a", Status.COMPLETED);
+        createTerminal(store, "b", Status.FAILED);
         TaskExpirer reaper = new TaskExpirer(store, 100L, 60_000L, ids -> {
             lastEvicted.set(new ArrayList<>(ids));
             calls.incrementAndGet();
@@ -148,7 +181,7 @@ class TaskExpirerTest {
                 evictionLatch.countDown();
             }
         });
-        store.createTask("bg-1", "agent-A", "client-X", "{}");
+        createTerminal(store, "bg-1", Status.COMPLETED);
         reaper.start();
         try {
             // The reaper schedules the first scan after one interval (50ms), then

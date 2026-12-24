@@ -833,6 +833,12 @@ recovery: a matching gateway port is not proof of exclusive ownership.
 | Default | 120s, auto-FAILs the record | opt-in; scans every 60s, expires idle > 24h |
 | Scope | always on | must be explicitly started (deployment choice) |
 
+The application starts the reaper when it enables the gateway. Embedders can
+start it separately. Retention uses `TaskStore.expireTerminal`; custom stores
+must implement this method to participate. The default removes nothing rather
+than deleting live work. The explicit `expireStale` operation still covers all
+statuses and is not used for scheduled retention.
+
 ### Where the semantics are enforced (and tested)
 
 | Guarantee | Enforcement | Test |

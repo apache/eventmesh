@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,9 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,6 +74,46 @@ class RocksDBTaskStoreTest {
         assertEquals("client-X", loaded.clientId);
         assertEquals("café | pipe\nnewline", loaded.input);
         assertNull(loaded.output);
+    }
+
+    @Test
+    void concurrentCreatesAndConflictingTerminalWritesHaveOneWinner() throws Exception {
+        var barrier = new CyclicBarrier(2);
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            for (int index = 0; index < 40; index++) {
+                String id = "race-" + index;
+                var first = worker.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return store.createTask(id, "agent", "gateway", "one");
+                });
+                barrier.await(5, TimeUnit.SECONDS);
+                var second = store.createTask(id, "agent", "gateway", "two");
+                var created = first.get(5, TimeUnit.SECONDS);
+                assertTrue((created == null) != (second == null));
+                long epoch = (created == null ? second : created).taskEpoch;
+                var completed = worker.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return store.updateStatus(id, epoch, Status.COMPLETED, "reply");
+                });
+                barrier.await(5, TimeUnit.SECONDS);
+                boolean cancelled = store.updateStatus(id, epoch, Status.CANCELED, null);
+                assertEquals(!cancelled, completed.get(5, TimeUnit.SECONDS));
+                assertEquals(cancelled ? Status.CANCELED : Status.COMPLETED, store.getTask(id).status);
+            }
+        }
+    }
+
+    @Test
+    void staleDeletionCannotEraseAnUpdatedOrRecreatedTask() {
+        var original = store.createTask("race", "agent", "client", "original");
+        byte[] observed = RocksDBTaskStore.encode(original).getBytes(StandardCharsets.UTF_8);
+        assertTrue(store.updateStatus("race", original.taskEpoch, Status.RUNNING, "progress"));
+        assertFalse(store.deleteIfUnchanged("race", observed));
+        var fresh = RocksDBTaskStore.encode(store.getTask("race")).getBytes(StandardCharsets.UTF_8);
+        assertTrue(store.deleteIfUnchanged("race", fresh));
+        assertNotNull(store.createTask("race", "agent", "client", "replacement"));
+        assertFalse(store.deleteIfUnchanged("race", fresh));
+        assertEquals("replacement", store.getTask("race").input);
     }
 
     @Test
