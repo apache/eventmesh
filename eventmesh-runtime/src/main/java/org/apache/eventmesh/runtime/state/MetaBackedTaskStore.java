@@ -237,12 +237,21 @@ public class MetaBackedTaskStore implements TaskStore {
 
     @Override
     public List<String> expireStale(long olderThanMs) {
+        return expire(olderThanMs, false);
+    }
+
+    @Override
+    public List<String> expireTerminal(long olderThanMs) {
+        return expire(olderThanMs, true);
+    }
+
+    private List<String> expire(long olderThanMs, boolean terminalOnly) {
         long deadline = clock.getAsLong() - olderThanMs;
         List<String> expired = new ArrayList<>();
         Map<String, String> all = meta.getWithPrefix(PREFIX);
         for (Map.Entry<String, String> e : all.entrySet()) {
             TaskRecord r = decode(e.getValue());
-            if (r != null && r.updatedAtMs < deadline) {
+            if (r != null && r.updatedAtMs < deadline && (!terminalOnly || r.status.isTerminal())) {
                 if (meta.deleteIfValue(e.getKey(), e.getValue())) {
                     expired.add(r.taskId);
                 }

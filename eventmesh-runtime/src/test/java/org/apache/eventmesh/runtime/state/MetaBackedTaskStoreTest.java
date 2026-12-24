@@ -218,6 +218,24 @@ class MetaBackedTaskStoreTest {
     }
 
     @Test
+    void terminalSweepPreservesANewGenerationWithTheSameId() {
+        var shared = new InMemoryMetaStore() {
+            @Override
+            public boolean deleteIfValue(String key, String expected) {
+                assertTrue(delete(key));
+                var peer = new MetaBackedTaskStore(this);
+                assertNotNull(peer.createTask("race", "agent", "client", "replacement"));
+                return super.deleteIfValue(key, expected);
+            }
+        };
+        var store = new MetaBackedTaskStore(shared);
+        var task = store.createTask("race", "agent", "client", "original");
+        assertTrue(store.updateStatus("race", task.taskEpoch, Status.COMPLETED, "done"));
+        assertTrue(store.expireTerminal(-60_000).isEmpty());
+        assertEquals("replacement", store.getTask("race").input);
+    }
+
+    @Test
     void reaperDoesNotDeleteAnUpdateAfterTheScan() {
         class RacingMetaStore extends InMemoryMetaStore {
             private Runnable afterScan;

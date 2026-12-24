@@ -253,13 +253,22 @@ public class RocksDBTaskStore implements TaskStore {
 
     @Override
     public List<String> expireStale(long olderThanMs) {
+        return expire(olderThanMs, false);
+    }
+
+    @Override
+    public List<String> expireTerminal(long olderThanMs) {
+        return expire(olderThanMs, true);
+    }
+
+    private List<String> expire(long olderThanMs, boolean terminalOnly) {
         long deadline = System.currentTimeMillis() - olderThanMs;
         List<String> expired = new ArrayList<>();
         List<byte[]> toDelete = new ArrayList<>();
         try (RocksIterator it = db.newIterator()) {
             for (it.seekToFirst(); it.isValid(); it.next()) {
                 TaskRecord r = decode(new String(it.value(), StandardCharsets.UTF_8));
-                if (r != null && r.updatedAtMs < deadline) {
+                if (r != null && r.updatedAtMs < deadline && (!terminalOnly || r.status.isTerminal())) {
                     expired.add(r.taskId);
                     toDelete.add(key(r.taskId));
                 }

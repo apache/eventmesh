@@ -31,13 +31,6 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Reaper that periodically evicts expired A2A tasks from a {@link TaskStore}.
  *
- * <p>Issue #5302 Sub-PR D2: a task that is abandoned by the gateway (the agent
- * is gone, the client disconnected, the A2A call timed out without an explicit
- * cancel) lingers in the {@link TaskStore} until something deletes it. The
- * reaper calls {@link TaskStore#expireStale(long)} on a fixed cadence and
- * returns the expired taskIds so the caller can release any associated
- * resources (in-memory caches, pending futures, SSE subscribers).</p>
- *
  * <p>The reaper is opt-in: it starts when {@link #start()} is called and stops
  * when {@link #shutdown()} is called. The cadence and TTL are configurable; the
  * default is to scan every 60s and expire tasks idle for more than 24h.</p>
@@ -151,7 +144,7 @@ public final class TaskExpirer {
      */
     public List<String> scan() {
         try {
-            List<String> expired = taskStore.expireStale(idleTtlMs);
+            List<String> expired = taskStore.expireTerminal(idleTtlMs);
             if (!expired.isEmpty()) {
                 totalExpired.addAndGet(expired.size());
                 log.info("TaskExpirer evicted {} stale task(s); total={}", expired.size(), totalExpired.get());

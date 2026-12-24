@@ -42,7 +42,11 @@ public interface TaskStore {
 
     /** Task lifecycle states. */
     enum Status {
-        PENDING, RUNNING, COMPLETED, FAILED, CANCELED
+        PENDING, RUNNING, COMPLETED, FAILED, CANCELED;
+
+        public boolean isTerminal() {
+            return this == COMPLETED || this == FAILED || this == CANCELED;
+        }
     }
 
     static boolean isValidTransition(Status current, Status next) {
@@ -146,6 +150,10 @@ public interface TaskStore {
      * taskIds so the caller can release any associated resources.
      */
     List<String> expireStale(long olderThanMs);
+
+    default List<String> expireTerminal(long olderThanMs) {
+        return List.of();
+    }
 
     /**
      * Force any buffered writes to durable storage.
