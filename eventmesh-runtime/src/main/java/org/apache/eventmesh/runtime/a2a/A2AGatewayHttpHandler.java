@@ -30,11 +30,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.Unpooled;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
+import io.netty.handler.codec.http.DefaultHttpContent;
+import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -534,65 +536,75 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             return;
         }
 
-        // #5483: the SSE stream is one chunked HTTP response, not a bare full response followed
-        // by raw ByteBufs. Writing raw buffers after a DefaultFullHttpResponse leaves the
-        // HttpResponseEncoder in an undefined state (HttpObjectEncoder expects either a
-        // chunked stream with HttpContent parts or one complete full response). Use
-        // HttpChunkedInput over the response so every subsequent write is a valid HTTP chunk.
-        DefaultFullHttpResponse headers = new DefaultFullHttpResponse(
-            HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
-            Unpooled.wrappedBuffer(sseFrame(snapshotJson(snap))));
+        DefaultHttpResponse headers = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
         headers.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/event-stream");
         headers.headers().set(HttpHeaderNames.CACHE_CONTROL, "no-cache");
         headers.headers().set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
-        ctx.writeAndFlush(headers);
-
-        // #5483: subscriber registered BEFORE re-reading the snapshot is not enough — the
-        // opposite order races a terminal transition between snapshot and register. Register
-        // first, then re-read: if the task went terminal in the window, the registered
-        // subscriber may already have been notified; a second terminal push is idempotent for
-        // SSE clients (they stop at the first terminal event), and the re-read guarantees the
-        // terminal event is delivered at least once.
-        A2AGatewayService.StatusSubscriber subscriber = (id, state, data) -> {
-            Map<String, Object> m = new java.util.LinkedHashMap<>();
-            m.put("taskId", id);
-            m.put("state", state);
-            if (data != null) {
-                m.put("data", data);
-            }
-            String line = "data: " + safeJson(m) + "\n\n";
-            ChannelFuture f = ctx.writeAndFlush(Unpooled.wrappedBuffer(
-                line.getBytes(StandardCharsets.UTF_8)));
-            if ("completed".equals(state) || "failed".equals(state) || "cancelled".equals(state)) {
-                f.addListener(ChannelFutureListener.CLOSE);
-            }
-        };
-        gatewayService.registerStatusSubscriber(taskId, subscriber);
-        // #5483: the subscriber is pinned to this channel — release it when the channel goes
-        // away, otherwise every SSE request leaks a subscriber entry (and the ChannelHandlerContext
-        // it captures) forever.
-        ctx.channel().closeFuture().addListener(f ->
-            gatewayService.unregisterStatusSubscriber(taskId, subscriber));
-
-        // If terminal, close immediately (the snapshot frame above already carried the state)
-        if (snap.getRecord().status.ordinal() >= 2) {
-            ctx.writeAndFlush(Unpooled.wrappedBuffer(
-                "event: end\ndata: {}\n\n".getBytes(StandardCharsets.UTF_8)))
-                .addListener(ChannelFutureListener.CLOSE);
+        headers.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+        ctx.write(headers);
+        TaskStream stream = new TaskStream(ctx);
+        stream.snapshot(snap);
+        if (stream.finished) {
             return;
         }
-        // Re-read after registering: covers a terminal transition in the register window.
+        gatewayService.registerStatusSubscriber(taskId, stream);
+        ctx.channel().closeFuture().addListener(closed -> gatewayService.unregisterStatusSubscriber(taskId, stream));
         A2AGatewayService.TaskSnapshot after = gatewayService.getTaskStatus(taskId);
-        if (after != null && after.getRecord().status.ordinal() >= 2) {
-            ctx.writeAndFlush(Unpooled.wrappedBuffer(
-                ("data: " + snapshotJson(after) + "\n\nevent: end\ndata: {}\n\n")
-                    .getBytes(StandardCharsets.UTF_8)))
-                .addListener(ChannelFutureListener.CLOSE);
+        if (after == null) {
+            stream.end();
+        } else if (isTerminal(after)) {
+            stream.snapshot(after);
         }
     }
 
-    private static byte[] sseFrame(String json) {
-        return ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
+    private static boolean isTerminal(A2AGatewayService.TaskSnapshot snapshot) {
+        return switch (snapshot.getState()) {
+            case COMPLETED, CANCELLED, FAILED -> true;
+            default -> false;
+        };
+    }
+
+    private final class TaskStream implements A2AGatewayService.StatusSubscriber {
+        private final ChannelHandlerContext context;
+        private boolean finished;
+
+        private TaskStream(ChannelHandlerContext context) {
+            this.context = context;
+        }
+
+        private void snapshot(A2AGatewayService.TaskSnapshot snapshot) {
+            emit(snapshotJson(snapshot), isTerminal(snapshot));
+        }
+
+        @Override
+        public void onStatus(String id, String state, String data) {
+            context.executor().execute(() -> {
+                Map<String, Object> update = new java.util.LinkedHashMap<>();
+                update.put("taskId", id);
+                update.put("state", state);
+                if (data != null) {
+                    update.put("data", data);
+                }
+                emit(safeJson(update), "completed".equals(state) || "failed".equals(state) || "cancelled".equals(state));
+            });
+        }
+
+        private void emit(String json, boolean terminal) {
+            if (finished || !context.channel().isActive()) {
+                return;
+            }
+            context.writeAndFlush(new DefaultHttpContent(Unpooled.copiedBuffer(
+                "data: " + json + "\n\n", StandardCharsets.UTF_8))).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+            if (terminal) {
+                end();
+            }
+        }
+
+        private void end() {
+            finished = true;
+            context.writeAndFlush(new DefaultLastHttpContent(Unpooled.copiedBuffer(
+                "event: end\ndata: {}\n\n", StandardCharsets.UTF_8))).addListener(ChannelFutureListener.CLOSE);
+        }
     }
 
     /** #5483: serialize a map to JSON, never failing the stream. */
