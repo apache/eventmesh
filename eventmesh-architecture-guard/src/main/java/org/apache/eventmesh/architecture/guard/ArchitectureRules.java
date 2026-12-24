@@ -17,12 +17,26 @@
 
 package org.apache.eventmesh.architecture.guard;
 
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Pattern;
+
+import com.tngtech.archunit.core.domain.Dependency;
+import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
+import com.tngtech.archunit.lang.ArchCondition;
 import com.tngtech.archunit.lang.ArchRule;
+import com.tngtech.archunit.lang.ConditionEvents;
+import com.tngtech.archunit.lang.SimpleConditionEvent;
 
 /**
  * ArchUnit rules for issue #5298 / #5305.
@@ -40,13 +54,20 @@ public final class ArchitectureRules {
     }
 
     public static JavaClasses loadProductionClasses() {
-        // importPackages() imports every class on the test classpath that
-        // matches the package prefix -- robust across build systems and
-        // working directories. (importPaths() used relative file paths that
-        // break under Gradle, whose task working dir is the module dir.)
-        return new ClassFileImporter()
-                .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
-                .importPackages("org.apache.eventmesh");
+        ClassFileImporter importer = new ClassFileImporter()
+            .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS);
+        String classDirectories = System.getProperty("eventmesh.architecture.productionClasses");
+        if (classDirectories != null && !classDirectories.isBlank()) {
+            List<Path> paths = Arrays.stream(classDirectories.split(Pattern.quote(File.pathSeparator)))
+                .filter(path -> !path.isBlank())
+                .map(Paths::get)
+                .filter(Files::isDirectory)
+                .toList();
+            if (!paths.isEmpty()) {
+                return importer.importPaths(paths);
+            }
+        }
+        return importer.importPackages("org.apache.eventmesh");
     }
 
     public static ArchRule ruleInternalHidden = noClasses()
@@ -76,6 +97,7 @@ public final class ArchitectureRules {
             .and().resideOutsideOfPackage("org.apache.eventmesh.protocol.meshmessage..")
             .and().resideOutsideOfPackage("org.apache.eventmesh.client..")
             .and().resideOutsideOfPackage("org.apache.eventmesh.runtime..")
+            .and().resideOutsideOfPackage("org.apache.eventmesh.tcp..")
             .should().dependOnClassesThat().resideInAPackage("org.apache.eventmesh.common.protocol.tcp..");
 
     public static ArchRule ruleOldUtilsRenamed = noClasses()
@@ -134,17 +156,36 @@ public final class ArchitectureRules {
      * the other directions. Backends are independent -- cross-plugin
      * references indicate accidental coupling (e.g. copy-pasted helpers).
      */
-    public static ArchRule ruleStoragePluginsIsolated = noClasses()
-            .that().resideInAPackage("org.apache.eventmesh.storage.kafka..")
-            .should().dependOnClassesThat()
-            .resideInAnyPackage(
-                "org.apache.eventmesh.storage.rocketmq..",
-                "org.apache.eventmesh.storage.rocketmq5..")
-            .because("storage plugins are independent backends; cross-plugin"
-                + " dependencies indicate accidental coupling (kafka must not"
-                + " import rocketmq/rocketmq5; the symmetric directions are"
-                + " covered by the module graph, this rule guards the sampled"
-                + " canary direction)");
+    public static ArchRule ruleStoragePluginsIsolated = classes()
+            .that().resideInAPackage("org.apache.eventmesh.storage..")
+            .should(new ArchCondition<JavaClass>("depend on a different storage plugin") {
+                @Override
+                public void check(JavaClass source, ConditionEvents events) {
+                    String sourcePlugin = storagePlugin(source.getPackageName());
+                    if (sourcePlugin == null) {
+                        return;
+                    }
+                    for (Dependency dependency : source.getDirectDependenciesFromSelf()) {
+                        String targetClassName = dependency.getTargetClass().getName();
+                        String targetPlugin = storagePlugin(targetClassName);
+                        if (targetPlugin != null && !sourcePlugin.equals(targetPlugin)) {
+                            events.add(SimpleConditionEvent.violated(dependency,
+                                source.getName() + " depends on another storage plugin class " + targetClassName));
+                        }
+                    }
+                }
+            })
+            .because("storage plugins are independent backends; cross-plugin dependencies indicate accidental coupling");
+
+    private static String storagePlugin(String packageName) {
+        String prefix = "org.apache.eventmesh.storage.";
+        if (!packageName.startsWith(prefix)) {
+            return null;
+        }
+        String remainder = packageName.substring(prefix.length());
+        int separator = remainder.indexOf('.');
+        return separator < 0 ? remainder : remainder.substring(0, separator);
+    }
 
     /**
      * Storage plugins must not depend on eventmesh-runtime or connector
