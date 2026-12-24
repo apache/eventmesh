@@ -94,6 +94,48 @@ class MetaBackedTaskStoreTest {
     }
 
     @Test
+    void storesWithIdenticalClocksCannotWriteToRecreatedTasks() {
+        var meta = new InMemoryMetaStore();
+        var first = new MetaBackedTaskStore(meta, () -> 100L);
+        var peer = new MetaBackedTaskStore(meta, () -> 100L);
+        var original = first.createTask("reuse", "agent", "one", "input");
+        assertTrue(meta.delete(MetaBackedTaskStore.PREFIX + "reuse"));
+        var replacement = peer.createTask("reuse", "agent", "two", "other");
+        assertFalse(first.updateStatus("reuse", original.taskEpoch, Status.COMPLETED, "old"));
+        assertTrue(peer.updateStatus("reuse", replacement.taskEpoch, Status.COMPLETED, "new"));
+    }
+
+    @Test
+    void expiredLeaseCanOnlyBeClaimedOnceAndFencesEarlierWriter() throws Exception {
+        var meta = new InMemoryMetaStore();
+        var now = new java.util.concurrent.atomic.AtomicLong(100L);
+        var first = new MetaBackedTaskStore(meta, now::get, 300L);
+        var peer = new MetaBackedTaskStore(meta, now::get, 300L);
+        var other = new MetaBackedTaskStore(meta, now::get, 300L);
+        final var original = first.createTask("shared", "agent", "route", "input", "context", 1200L);
+        assertTrue(peer.refreshLeases().isEmpty());
+        now.set(300L);
+        assertEquals(1, first.refreshLeases().size());
+        now.set(500L);
+        assertTrue(peer.refreshLeases().isEmpty());
+        now.set(600L);
+        assertFalse(first.updateStatus("shared", original.taskEpoch, Status.COMPLETED, "late"));
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var left = pool.submit(peer::refreshLeases);
+            var right = pool.submit(other::refreshLeases);
+            var leases = new java.util.ArrayList<>(left.get());
+            leases.addAll(right.get());
+            assertEquals(1, leases.size());
+            assertEquals(1300L, leases.getFirst().deadline());
+        }
+        assertFalse(first.updateStatus("shared", original.taskEpoch, Status.FAILED, "old"));
+        assertTrue(peer.updateStatus("shared", original.taskEpoch, Status.COMPLETED, "reply")
+            ^ other.updateStatus("shared", original.taskEpoch, Status.COMPLETED, "reply"));
+        assertEquals("context", first.getTask("shared").contextId);
+        assertTrue(first.refreshLeases().isEmpty());
+    }
+
+    @Test
     void duplicateCreateReturnsNull() {
         TaskStore store = new MetaBackedTaskStore(new InMemoryMetaStore());
         assertNotNull(store.createTask("task-1", "a", "c", "{}"));

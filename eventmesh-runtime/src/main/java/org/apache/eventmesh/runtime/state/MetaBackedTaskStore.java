@@ -24,7 +24,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 
 import lombok.extern.slf4j.Slf4j;
@@ -41,7 +42,7 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>Each variable-width field is base64-encoded before joining so opaque caller input (JSON
  * payloads that may contain {@code '|'} or newlines) cannot corrupt the wire format. The
- * {@code taskEpoch} is the monotonic per-task epoch set at creation; status updates use
+ * {@code taskEpoch} is an opaque incarnation identifier set at creation; status updates use
  * {@link MetaStore#tryAcquire} as a CAS to reject stale writers (issue #5291 idempotency-style
  * — an instance that restarted with a fresh boot epoch cannot accidentally overwrite a still-live
  * task's status from the previous instance).</p>
@@ -61,9 +62,8 @@ public class MetaBackedTaskStore implements TaskStore {
     public static final String WIRE_VERSION = "v1";
 
     private final MetaStore meta;
-    /** Monotonic per-process epoch source — combined with the existing boot epoch of the JVM
-     *  to make per-task epochs unique across restarts and instances. */
-    private final AtomicLong localEpoch = new AtomicLong();
+    private final String owner = UUID.randomUUID().toString();
+    private final long leaseMs;
     /** Time source for createdAtMs/updatedAtMs and the expiry cutoff. Injectable so expiry
      *  tests can advance time deterministically instead of sleeping against the wall clock. */
     private final LongSupplier clock;
@@ -76,8 +76,59 @@ public class MetaBackedTaskStore implements TaskStore {
      * @param clock time source; tests inject a controllable one to avoid real sleeps
      */
     public MetaBackedTaskStore(MetaStore meta, LongSupplier clock) {
+        this(meta, clock, 0);
+    }
+
+    public MetaBackedTaskStore(MetaStore meta, LongSupplier clock, long leaseMs) {
+        if (leaseMs < 0) {
+            throw new IllegalArgumentException("leaseMs cannot be negative");
+        }
         this.meta = meta;
         this.clock = clock;
+        this.leaseMs = leaseMs;
+    }
+
+    public long leaseDurationMs() {
+        return leaseMs;
+    }
+
+    public record Lease(String owner, long expiresAt, long deadline, TaskRecord task) {
+        private String serialize(TaskRecord record) {
+            return "lease1|" + owner + "|" + expiresAt + "|" + deadline + "|" + encode(record);
+        }
+    }
+
+    private static Lease lease(String value) {
+        if (value == null || !value.startsWith("lease1|")) {
+            return null;
+        }
+        String[] fields = value.split("[|]", 5);
+        if (fields.length != 5 || !fields[4].startsWith(WIRE_VERSION + "|")) {
+            throw new IllegalStateException("Malformed leased task");
+        }
+        return new Lease(fields[1], Long.parseLong(fields[2]), Long.parseLong(fields[3]), decode(fields[4]));
+    }
+
+    public List<Lease> refreshLeases() {
+        List<Lease> held = new ArrayList<>();
+        if (leaseMs == 0) {
+            return held;
+        }
+        for (var entry : meta.getWithPrefix(PREFIX).entrySet()) {
+            Lease current = lease(entry.getValue());
+            if (current == null || current.task.status.isTerminal()) {
+                continue;
+            }
+            long now = clock.getAsLong();
+            if (!owner.equals(current.owner) && current.expiresAt > now) {
+                continue;
+            }
+            Lease next = new Lease(owner, now + leaseMs, current.deadline, current.task);
+            if (meta.tryAcquire(entry.getKey(), entry.getValue(), next.serialize(next.task))) {
+                held.add(next);
+            }
+        }
+        return held;
     }
 
     private static String key(String taskId) {
@@ -121,6 +172,10 @@ public class MetaBackedTaskStore implements TaskStore {
         if (value == null) {
             return null;
         }
+        Lease leased = lease(value);
+        if (leased != null) {
+            return leased.task;
+        }
         int sep = value.indexOf('|');
         if (sep <= 0) {
             throw new IllegalStateException("malformed task wire value (no version): " + value);
@@ -156,16 +211,20 @@ public class MetaBackedTaskStore implements TaskStore {
     @Override
     public TaskRecord createTask(String taskId, String agentId, String clientId, String input,
                                  String contextId) {
+        return createTask(taskId, agentId, clientId, input, contextId, 120_000L);
+    }
+
+    public TaskRecord createTask(String taskId, String agentId, String clientId, String input,
+                                 String contextId, long timeoutMs) {
         if (taskId == null) {
             return null;
         }
         long now = clock.getAsLong();
-        // Combine JVM boot epoch (per-process, never decreases) with a local counter so the
-        // resulting taskEpoch is unique across restarts of the same JVM and across instances.
-        long epoch = (now << 20) | (localEpoch.incrementAndGet() & 0xFFFFF);
+        long epoch = ThreadLocalRandom.current().nextLong(1L, Long.MAX_VALUE);
         TaskRecord rec = new TaskRecord(taskId, agentId, clientId, Status.PENDING,
             now, now, input, null, epoch, contextId);
-        MetaStore.CreateResult result = meta.createIfAbsent(key(taskId), encode(rec));
+        String value = leaseMs == 0 ? encode(rec) : new Lease(owner, now + leaseMs, now + timeoutMs, rec).serialize(rec);
+        MetaStore.CreateResult result = meta.createIfAbsent(key(taskId), value);
         if (result == MetaStore.CreateResult.FAILED) {
             throw new IllegalStateException("Unable to persist task " + taskId);
         }
@@ -189,14 +248,18 @@ public class MetaBackedTaskStore implements TaskStore {
             return false;
         }
         String currentEncoded = meta.get(key(taskId));
-        TaskRecord cur = decode(currentEncoded);
+        Lease current = lease(currentEncoded);
+        if (current != null && (current.expiresAt <= clock.getAsLong() || !owner.equals(current.owner))) {
+            return false;
+        }
+        TaskRecord cur = current == null ? decode(currentEncoded) : current.task;
         if (cur == null || cur.taskEpoch != expectedTaskEpoch || !TaskStore.isValidTransition(cur.status, newStatus)) {
             return false;
         }
         // Build the candidate new value with bumped updatedAtMs
         TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
             cur.createdAtMs, clock.getAsLong(), cur.input, output, cur.taskEpoch, cur.contextId);
-        return meta.tryAcquire(key(taskId), currentEncoded, encode(next));
+        return meta.tryAcquire(key(taskId), currentEncoded, current == null ? encode(next) : current.serialize(next));
     }
 
     @Override

@@ -183,6 +183,12 @@ SUBMITTED → WORKING → COMPLETED
 > unsubscribes on terminal state. The `+/` wildcard-style routes `/a2a/cards/*` and
 > `/a2a/heartbeat` listed in older drafts never existed in the shipped handler.
 
+#### Shared task recovery (opt-in)
+
+With `eventmesh.a2a.taskstore=meta`, set `eventmesh.a2a.taskLeaseMs=30000` on all gateways sharing the same Meta and namespace. Default 0 keeps v1 creation and does not adopt work. Upgrade every reader before enabling: leased records wrap v1 in a new envelope. Drain leased tasks before disabling or rolling back. Use a distinct store instance and transport client ID per gateway. Keep clocks synchronized.
+
+Every third of the lease interval a gateway scans the task prefix, renewing its active records or claiming expired ones by whole-record CAS. Size the interval for the full scan and write cost, not just one Meta operation. The original task ID, epoch, reply address and absolute deadline survive handoff. Epochs are opaque, not ordered. Recovery subscribes for outstanding replies; it does not republish an agent request, replay lost responses or guarantee exactly-once execution. A task without a reply fails at its deadline or on the next successful recovery scan.
+
 #### SSE Streaming
 
 The `GET /a2a/tasks/{taskId}/stream` endpoint provides real-time task status updates via Server-Sent Events:

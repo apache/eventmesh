@@ -925,7 +925,9 @@ public class EventMeshApplication {
             org.apache.eventmesh.runtime.state.TaskStore a2aTasks;
             if ("meta".equalsIgnoreCase(System.getProperty("eventmesh.a2a.taskstore", ""))
                     && metaStore != null && clustered) {
-                a2aTasks = new org.apache.eventmesh.runtime.state.MetaBackedTaskStore(metaStore);
+                long leaseMs = Long.getLong("eventmesh.a2a.taskLeaseMs", 0L);
+                a2aTasks = new org.apache.eventmesh.runtime.state.MetaBackedTaskStore(metaStore,
+                    System::currentTimeMillis, leaseMs);
             } else {
                 String a2aDataDir = new java.io.File(offsetPath).getParentFile().getAbsolutePath()
                     + java.io.File.separator + "a2a-tasks";

@@ -68,7 +68,7 @@ public interface TaskStore {
         public final String input;
         /** Opaque output; null until {@link #updateStatus} transitions to {@code COMPLETED} or {@code FAILED}. */
         public volatile String output;
-        /** Monotonic per-task epoch; set at creation, never reset, used to reject stale writes. */
+        /** Opaque per-task incarnation; set at creation, never reset, used to reject stale writes. */
         public final long taskEpoch;
         /**
          * Optional conversation linkage (A2A {@code contextId}, issue #5405): groups tasks that
