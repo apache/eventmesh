@@ -18,7 +18,10 @@
 package org.apache.eventmesh.runtime.cluster;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -58,6 +61,27 @@ public class NacosMetaStoreDeregisterTest {
 
     private static final String INSTANCE_KEY = "/em/instances/lb-A-r123";
     private static final String HEARTBEAT_VALUE = "1792000000000|localhost:20105|0|0|0|0.01";
+
+    @Test
+    void subscriptionPublicationFailureDoesNotCommitTheNextNamingSnapshot() throws Exception {
+        final Fixture fixture = Fixture.create();
+        var store = new ClusterSubscriptionStore(fixture.store);
+        fixture.naming.rejectSubscriptions = true;
+        assertThrows(IllegalStateException.class,
+            () -> store.put("ghost", "client", "node", DistributionMode.BROADCAST, null));
+        assertTrue(store.topics().isEmpty());
+        fixture.naming.rejectSubscriptions = false;
+        store.put("orders", "client", "node", DistributionMode.BROADCAST, null);
+        assertEquals(1, fixture.naming.registered.getLast().getMetadata().size());
+        assertEquals("node", store.instanceOf("orders", "client"));
+        fixture.naming.rejectSubscriptions = true;
+        assertThrows(IllegalStateException.class, () -> store.remove("orders", "client"));
+        assertEquals("node", store.instanceOf("orders", "client"));
+        fixture.naming.rejectSubscriptions = false;
+        assertTrue(store.remove("orders", "client"));
+        assertTrue(store.topics().isEmpty());
+        assertEquals(1, fixture.naming.deregistered.size());
+    }
 
     @Test
     @DisplayName("delete() deregisters the exact Instance this client registered (no listing lookup)")
@@ -404,6 +428,8 @@ public class NacosMetaStoreDeregisterTest {
      */
     private static final class RecordingNamingService implements InvocationHandler {
 
+        private boolean rejectSubscriptions;
+
         private final List<Instance> registered = new CopyOnWriteArrayList<>();
         private final List<Instance> deregistered = new CopyOnWriteArrayList<>();
         private final List<String> deregisteredServices = new CopyOnWriteArrayList<>();
@@ -411,6 +437,10 @@ public class NacosMetaStoreDeregisterTest {
 
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (rejectSubscriptions && ("registerInstance".equals(method.getName()) || "deregisterInstance".equals(method.getName()))
+                    && NacosMetaStore.SUB_SERVICE.equals(args[0])) {
+                throw new com.alibaba.nacos.api.exception.NacosException(500, "subscription write failed");
+            }
             switch (method.getName()) {
                 case "registerInstance":
                     if (args != null && args.length == 2 && args[1] instanceof Instance) {
