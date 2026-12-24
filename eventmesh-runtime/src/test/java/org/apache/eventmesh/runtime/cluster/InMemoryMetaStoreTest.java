@@ -33,6 +33,22 @@ import org.junit.jupiter.api.Test;
 class InMemoryMetaStoreTest {
 
     @Test
+    void cancellationLeavesOtherSharedStoreWatchesActive() {
+        var meta = new InMemoryMetaStore();
+        var calls = new AtomicInteger();
+        MetaListener listener = (key, value, deleted) -> calls.incrementAndGet();
+        var first = meta.subscribe("topic", listener);
+        final var second = meta.subscribe("topic", listener);
+        meta.put("topic", "one");
+        first.close();
+        first.close();
+        meta.put("topic", "two");
+        second.close();
+        meta.delete("topic");
+        assertEquals(3, calls.get());
+    }
+
+    @Test
     void tryAcquireOnAbsentKeySucceeds() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         assertTrue(meta.tryAcquire("k1", null, "v1"));

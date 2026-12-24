@@ -33,6 +33,7 @@ import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.config.listener.Listener;
 import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.naming.NamingService;
+import com.alibaba.nacos.api.naming.listener.EventListener;
 import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.client.config.NacosConfigService;
@@ -98,6 +99,10 @@ public class NacosMetaStore implements MetaStore {
     private final java.util.List<MetaListener> subListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.List<MetaListener> agentCardListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private Map<String, String> agentCardSnapshot = Map.of();
+    private Listener cardWatch;
+    private final EventListener namingWatch = event -> refreshSubSnapshot(event instanceof NamingEvent change
+        && change.getInstances() != null && change.getInstances().isEmpty());
+    private final Map<MetaListener, Registration> configWatches = new java.util.concurrent.ConcurrentHashMap<>();
     /** Subscriptions this runtime owns (MetaStore key → encoded ClusterSub) — the naming payload. */
     private final java.util.Map<String, String> localSubs = new java.util.concurrent.ConcurrentHashMap<>();
     /** Identifies the one naming instance carrying {@link #localSubs} (stable for this JVM). */
@@ -140,12 +145,16 @@ public class NacosMetaStore implements MetaStore {
             // Subscriptions → NamingService.subscribe gives a REAL watch (ConfigService is per-dataId,
             // no prefix-watch). One naming listener re-lists + diffs against subSnapshot, firing the
             // per-key onChange contract every registered subListener expects.
-            subListeners.add(listener);
-            try {
-                naming.subscribe(SUB_SERVICE, event -> refreshSubSnapshot(event instanceof NamingEvent change
-                    && change.getInstances() != null && change.getInstances().isEmpty()));
-            } catch (NacosException e) {
-                log.warn("naming subscribe failed for {}: {}", SUB_SERVICE, e.toString());
+            synchronized (subListeners) {
+                if (subListeners.isEmpty()) {
+                    try {
+                        naming.subscribe(SUB_SERVICE, namingWatch);
+                    } catch (NacosException failure) {
+                        log.warn("naming subscribe failed for {}: {}", SUB_SERVICE, failure.toString());
+                        return;
+                    }
+                }
+                subListeners.add(listener);
             }
             return;
         }
@@ -155,22 +164,56 @@ public class NacosMetaStore implements MetaStore {
         }
         // Other prefixes use ConfigService per-key listeners.
         try {
-            config.addListener(findDataId(prefix), GROUP, new Listener() {
+            String id = findDataId(prefix);
+            Listener configWatch = new Listener() {
 
                 @Override
                 public void receiveConfigInfo(String configInfo) {
-                    knownKeys.add(prefix);
-                    listener.onChange(prefix, configInfo, false);
+                    if (configInfo == null) {
+                        knownKeys.remove(prefix);
+                    } else {
+                        knownKeys.add(prefix);
+                    }
+                    listener.onChange(prefix, configInfo, configInfo == null);
                 }
 
                 @Override
                 public java.util.concurrent.Executor getExecutor() {
                     return null; // notify on nacos's callback thread
                 }
-            });
+            };
+            config.addListener(id, GROUP, configWatch);
+            configWatches.put(listener, () -> config.removeListener(id, GROUP, configWatch));
             knownKeys.add(prefix);
         } catch (NacosException e) {
             log.warn("nacos addListener failed for {}: {}", prefix, e.toString());
+        }
+    }
+
+    @Override
+    public void unwatch(String prefix, MetaListener listener) {
+        try {
+            if (prefix.startsWith(SUB_PREFIX)) {
+                synchronized (subListeners) {
+                    if (subListeners.remove(listener) && subListeners.isEmpty()) {
+                        naming.unsubscribe(SUB_SERVICE, namingWatch);
+                    }
+                }
+            } else if (org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
+                synchronized (agentCardListeners) {
+                    if (agentCardListeners.remove(listener) && agentCardListeners.isEmpty()) {
+                        config.removeListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, cardWatch);
+                        cardWatch = null;
+                    }
+                }
+            } else {
+                Registration registration = configWatches.remove(listener);
+                if (registration != null) {
+                    registration.close();
+                }
+            }
+        } catch (NacosException | RuntimeException failure) {
+            log.warn("Cannot detach Nacos watch for {}: {}", prefix, failure.toString());
         }
     }
 
@@ -461,7 +504,7 @@ public class NacosMetaStore implements MetaStore {
 
     private void watchAgentCardChanges() {
         try {
-            config.addListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, new Listener() {
+            cardWatch = new Listener() {
                 @Override
                 public void receiveConfigInfo(String configInfo) {
                     refreshAgentCardSnapshot();
@@ -471,7 +514,8 @@ public class NacosMetaStore implements MetaStore {
                 public java.util.concurrent.Executor getExecutor() {
                     return null;
                 }
-            });
+            };
+            config.addListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, cardWatch);
         } catch (NacosException e) {
             throw new IllegalStateException("Cannot watch AgentCard registrations in Nacos", e);
         }

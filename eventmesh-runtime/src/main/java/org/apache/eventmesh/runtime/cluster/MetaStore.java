@@ -35,6 +35,31 @@ public interface MetaStore {
      */
     void watch(String prefix, MetaListener listener);
 
+    /** An idempotent cancellation handle for one watch, independent of the shared store. */
+    interface Registration extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    default Registration subscribe(String prefix, MetaListener listener) {
+        var target = new java.util.concurrent.atomic.AtomicReference<>(listener);
+        MetaListener forwarding = (key, value, deleted) -> {
+            MetaListener current = target.get();
+            if (current != null) {
+                current.onChange(key, value, deleted);
+            }
+        };
+        watch(prefix, forwarding);
+        return () -> {
+            if (target.getAndSet(null) != null) {
+                unwatch(prefix, forwarding);
+            }
+        };
+    }
+
+    default void unwatch(String prefix, MetaListener listener) {
+    }
+
     void put(String key, String value);
 
     /**

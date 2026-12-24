@@ -65,6 +65,28 @@ public class NacosMetaStoreDeregisterTest {
     private static final String HEARTBEAT_VALUE = "1792000000000|localhost:20105|0|0|0|0.01";
 
     @Test
+    void removesConfigAndNamingWatchesOnlyWhenNoLongerNeeded() throws Exception {
+        Map<String, com.alibaba.nacos.api.config.listener.Listener> listeners = new HashMap<>();
+        var store = watchableCardStore("127.0.0.1:8848", new HashMap<>(), listeners);
+        List<Boolean> deletions = new ArrayList<>();
+        var handle = store.subscribe("/em/ratelimit/rules", (key, value, deleted) -> deletions.add(deleted));
+        var callback = listeners.values().iterator().next();
+        callback.receiveConfigInfo(null);
+        handle.close();
+        handle.close();
+        callback.receiveConfigInfo("[]");
+        assertTrue(listeners.isEmpty());
+        assertEquals(List.of(true), deletions);
+        Fixture fixture = Fixture.create();
+        var first = new ClusterSubscriptionStore(fixture.store);
+        var second = new ClusterSubscriptionStore(fixture.store);
+        first.close();
+        assertTrue(fixture.naming.subscriptionListener != null);
+        second.close();
+        assertTrue(fixture.naming.subscriptionListener == null);
+    }
+
+    @Test
     void emptyNamingSnapshotRemovesTheFinalRemoteSubscription() throws Exception {
         Fixture writer = Fixture.create();
         Fixture observer = Fixture.create();
@@ -292,6 +314,10 @@ public class NacosMetaStoreDeregisterTest {
                         String dataId = (String) args[0];
                         return switch (method.getName()) {
                             case "getConfig" -> configs.get(dataId);
+                            case "removeListener" -> {
+                                listeners.remove(dataId, args[2]);
+                                yield null;
+                            }
                             case "addListener" -> {
                                 listeners.put(dataId, (com.alibaba.nacos.api.config.listener.Listener) args[2]);
                                 yield null;
@@ -476,6 +502,10 @@ public class NacosMetaStoreDeregisterTest {
                 throw new com.alibaba.nacos.api.exception.NacosException(500, "subscription write failed");
             }
             switch (method.getName()) {
+                case "unsubscribe":
+                    assertEquals(subscriptionListener, args[1]);
+                    subscriptionListener = null;
+                    return null;
                 case "subscribe":
                     subscriptionListener = (EventListener) args[1];
                     return null;

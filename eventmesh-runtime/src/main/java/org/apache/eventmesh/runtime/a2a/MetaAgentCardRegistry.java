@@ -52,7 +52,9 @@ import lombok.extern.slf4j.Slf4j;
  * polymorphic types so the default configuration is sufficient.</p>
  */
 @Slf4j
-public class MetaAgentCardRegistry implements AgentCardRegistry {
+public class MetaAgentCardRegistry implements AgentCardRegistry, AutoCloseable {
+
+    private final MetaStore.Registration registration;
 
     /** Meta key prefix for agent cards. Cluster-shared, namespace-stable. */
     public static final String PREFIX = "/em/agent-cards/";
@@ -78,7 +80,12 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
         this.clock = clock;
         this.refreshExecutor = refreshExecutor;
         reconcile();
-        meta.watch(PREFIX, this::applyChange);
+        registration = meta.subscribe(PREFIX, this::applyChange);
+    }
+
+    @Override
+    public void close() {
+        registration.close();
     }
 
     private void reconcile() {

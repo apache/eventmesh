@@ -50,6 +50,9 @@ public class EventMeshApplication {
     private int adminBoundPort = -1;
 
     private org.apache.eventmesh.runtime.cluster.ClusterCoordinator clusterCoordinator;
+    private org.apache.eventmesh.runtime.cluster.DynamicConfigWatcher configWatcher;
+    private org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore clusterSubs;
+    private org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry ownedCardRegistry;
     private org.apache.eventmesh.runtime.cluster.ClusterMembership clusterMembership;
     private org.apache.eventmesh.runtime.cluster.PartitionOwnership partitionOwnership;
 
@@ -204,7 +207,8 @@ public class EventMeshApplication {
                     "eventmesh.a2a.registry=meta requires a shared MetaStore: enableCluster()"
                         + " must be wired before the A2A gateway (eventmesh.meta.type/addr).");
             }
-            registry = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(meta);
+            ownedCardRegistry = new org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry(meta);
+            registry = ownedCardRegistry;
         } else if ("memory".equalsIgnoreCase(registryType)) {
             registry = new org.apache.eventmesh.runtime.a2a.InMemoryAgentCardRegistry();
         } else {
@@ -266,6 +270,27 @@ public class EventMeshApplication {
 
     /** Enable multi-instance coordination via a Meta-backed ClusterCoordinator (§13.2). */
     public void enableCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
+        if (clusterMembership != null) {
+            throw new IllegalStateException("Cluster already enabled");
+        }
+        try {
+            configureCluster(metaStore, selfInstanceId);
+        } catch (RuntimeException | Error failure) {
+            stopClusterWatches();
+            if (heartbeatScheduler != null) {
+                heartbeatScheduler.shutdownNow();
+            }
+            if (partitionOwnership != null) {
+                partitionOwnership.stop();
+            }
+            if (clusterMembership != null) {
+                clusterMembership.leave();
+            }
+            throw failure;
+        }
+    }
+
+    private void configureCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
         this.selfInstanceId = selfInstanceId;
 
         // §13.2 cluster model: sticky delivery + partition fencing.
@@ -318,7 +343,8 @@ public class EventMeshApplication {
         runtime.ingress().withPartitionOwnership(partitionOwnership);
 
         // 4. Dynamic config hot-reload.
-        new org.apache.eventmesh.runtime.cluster.DynamicConfigWatcher(metaStore, runtime.ingress()).start();
+        configWatcher = new org.apache.eventmesh.runtime.cluster.DynamicConfigWatcher(metaStore, runtime.ingress());
+        configWatcher.start();
 
         // 6. #5376: cluster-wide subscription routing. The partition owner's poll loop must see
         // subscribers that connected to OTHER instances: the ClusterSubscriptionStore mirrors
@@ -326,8 +352,7 @@ public class EventMeshApplication {
         // polled event to local targets (deliverLocal) or remote ones (HttpForwarder ->
         // POST /internal/forward on the subscriber's instance). Without this wiring the owner
         // dispatched through its LOCAL SubscriptionManager only and remote subscribers starved.
-        org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore clusterSubs =
-            new org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore(metaStore);
+        clusterSubs = new org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore(metaStore);
         String internalToken = System.getProperty("eventmesh.admin.token");
         if (internalToken == null || internalToken.isEmpty()) {
             // #5453: /internal/forward is fail-closed without a token, so cross-instance
@@ -562,6 +587,18 @@ public class EventMeshApplication {
             trafficBoundPort, adminBoundPort, wsBoundPort, a2aGateway != null, grpcBridge != null);
     }
 
+    private void stopClusterWatches() {
+        if (configWatcher != null) {
+            configWatcher.close();
+        }
+        if (clusterSubs != null) {
+            clusterSubs.close();
+        }
+        if (ownedCardRegistry != null) {
+            ownedCardRegistry.close();
+        }
+    }
+
     /** Graceful shutdown: admin → traffic → runtime (flush offsets, release storage). */
     public void shutdown() {
         if (adminServer != null) {
@@ -605,7 +642,11 @@ public class EventMeshApplication {
         // prefix and would keep forwarding to this (dead) URL and pulling partitions for topics
         // whose only subscriber lived here. Must run while this instance's own Meta client is
         // still alive: with nacos-client 2.1.1 a foreign client's deregister is silently ignored.
-        runtime.ingress().dropAllClusterSubscriptions();
+        try {
+            runtime.ingress().dropAllClusterSubscriptions();
+        } finally {
+            stopClusterWatches();
+        }
         // §13.6.4 step 5 / G12: release the partition lease so peers re-assume ownership without
         // waiting for the TTL (15s) to expire — minimises the handover gap on graceful shutdown.
         if (heartbeatScheduler != null) {

@@ -46,7 +46,16 @@ import lombok.extern.slf4j.Slf4j;
  * itself is generic.</p>
  */
 @Slf4j
-public class DynamicConfigWatcher {
+public class DynamicConfigWatcher implements AutoCloseable {
+
+    private MetaStore.Registration registration;
+
+    @Override
+    public void close() {
+        if (registration != null) {
+            registration.close();
+        }
+    }
 
     private static final String RATELIMIT_KEY = "/em/ratelimit/rules";
 
@@ -61,7 +70,7 @@ public class DynamicConfigWatcher {
 
     /** Read the current rules once, then watch for changes. */
     public void start() {
-        meta.watch(RATELIMIT_KEY, (key, value, deleted) -> {
+        registration = meta.subscribe(RATELIMIT_KEY, (key, value, deleted) -> {
             if (RATELIMIT_KEY.equals(key)) {
                 onUpdate(value, deleted);
             }

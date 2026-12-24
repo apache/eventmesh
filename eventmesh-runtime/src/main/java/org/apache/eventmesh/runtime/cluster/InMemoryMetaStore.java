@@ -51,6 +51,11 @@ public class InMemoryMetaStore implements MetaStore {
     }
 
     @Override
+    public void unwatch(String prefix, MetaListener listener) {
+        watches.removeIf(watch -> watch.prefix.equals(prefix) && watch.listener == listener);
+    }
+
+    @Override
     public void put(String key, String value) {
         synchronized (writeLock) {
             kv.put(key, value);
