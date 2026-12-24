@@ -1043,6 +1043,12 @@ List<String> agents = client.listAgents();
 client.shutdown();
 ```
 
+### 异步重试
+
+调用 `client.sendTaskAsyncWithId("order-42", "weather-agent", "Shanghai")` 或在异步 POST 请求体中传 `taskId`。调用方在共享存储范围内分配全局唯一 ID（1–64 位，首位为字母或数字，其余可含点、下划线和连字符，保留 `task-` 前缀给服务端）。此模式不支持父任务或上下文。先升级网关，再启用客户端重试。
+
+任务记录存在期间，重试相同目标和消息返回 202 和同一任务 ID，内容冲突返回 409。通过 GET 确认最终状态；202 不表示代理已成功执行。清理记录后不再去重。消息重投及业务副作用仍需代理按任务 ID 幂等处理。
+
 ## 扩展开发
 
 ### 自定义 MCP 方法

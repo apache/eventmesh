@@ -309,6 +309,12 @@ public class A2AGatewayService {
         return submitTaskInternal(taskId, targetAgent, message, parentTaskId, null);
     }
 
+    static final class DuplicateTaskException extends IllegalStateException {
+        DuplicateTaskException(String taskId) {
+            super("Duplicate taskId: " + taskId);
+        }
+    }
+
     private CompletableFuture<TaskResult> submitTaskInternal(String taskId, String targetAgent,
                                                      String message, String parentTaskId, String contextId) {
         if (!started) {
@@ -343,7 +349,7 @@ public class A2AGatewayService {
         }
         if (rec == null) {
             CompletableFuture<TaskResult> future = new CompletableFuture<>();
-            future.completeExceptionally(new IllegalStateException("Duplicate taskId: " + taskId));
+            future.completeExceptionally(new DuplicateTaskException(taskId));
             return future;
         }
         if (parentTaskId != null) {
