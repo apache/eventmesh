@@ -151,6 +151,29 @@ class ClusterCoordinatorTest {
         assertEquals(4, w1 + w2, "no fan-out under LOAD_BALANCE");
     }
 
+    @Test
+    void mixedModesSelectOneWorkerAlongsideLocalAndRemoteFanout() {
+        for (boolean reverse : List.of(false, true)) {
+            var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+            List<String> deliveries = new ArrayList<>();
+            var coordinator = new ClusterCoordinator("A", subscriptions,
+                (topic, client, frame) -> deliveries.add(client),
+                (target, client, topic, frame) -> deliveries.add(client));
+            List<String> clients = List.of("worker-b", "worker-a");
+            for (String client : reverse ? clients.reversed() : clients) {
+                subscriptions.put("orders", client, "B", DistributionMode.LOAD_BALANCE, "");
+            }
+            coordinator.subscribe("orders", "audit", DistributionMode.BROADCAST, "");
+            subscriptions.put("orders", "alerts", "B", DistributionMode.MULTICAST, "type:t");
+            var created = event("one").withAttribute("partitionkey", "b");
+            assertEquals(3, coordinator.dispatch("orders", created));
+            assertEquals(List.of("alerts", "audit", "worker-a"), deliveries.stream().sorted().toList());
+            deliveries.clear();
+            assertEquals(2, coordinator.dispatch("orders", created.withAttribute("type", "other")));
+            assertEquals(List.of("audit", "worker-a"), deliveries.stream().sorted().toList());
+        }
+    }
+
     private static boolean record(Map<String, List<EventMeshFrame>> sink, String clientId, EventMeshFrame event) {
         sink.computeIfAbsent(clientId, k -> new ArrayList<>()).add(event);
         return true;

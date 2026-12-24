@@ -17,6 +17,12 @@
 
 package org.apache.eventmesh.runtime.subscription;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+
 /**
  * Distribution modes for EventMesh's self-managed subscription model.
  *
@@ -38,5 +44,30 @@ public enum DistributionMode {
     /**
      * Each message is delivered to the subscribers whose {@link CloudEventFilter} matches it.
      */
-    MULTICAST
+    MULTICAST;
+
+    public static <Subscriber> List<Subscriber> selectMatched(List<Subscriber> matched,
+        Function<Subscriber, DistributionMode> mode, Function<Subscriber, String> clientId,
+        String partitionKey, AtomicInteger roundRobin) {
+        List<Subscriber> workers = new ArrayList<>();
+        for (Subscriber subscriber : matched) {
+            if (mode.apply(subscriber) == LOAD_BALANCE) {
+                workers.add(subscriber);
+            }
+        }
+        if (workers.isEmpty()) {
+            return matched;
+        }
+        workers.sort(Comparator.comparing(clientId));
+        int index = partitionKey == null ? (roundRobin.getAndIncrement() & Integer.MAX_VALUE) % workers.size()
+            : Math.floorMod(partitionKey.hashCode(), workers.size());
+        List<Subscriber> selected = new ArrayList<>(matched.size() - workers.size() + 1);
+        for (Subscriber subscriber : matched) {
+            if (mode.apply(subscriber) != LOAD_BALANCE) {
+                selected.add(subscriber);
+            }
+        }
+        selected.add(workers.get(index));
+        return selected;
+    }
 }
