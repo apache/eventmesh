@@ -167,6 +167,30 @@ test {
     (BROKER_IT_5X_CLASSES + BROKER_IT_4_CLASSES + BROKER_FEATURE_IT_CLASSES).each { cls -> filter { excludeTestsMatching cls } }
 }
 
+sourceSets {
+    a2aHa {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations.a2aHaImplementation.extendsFrom(configurations.testImplementation)
+configurations.a2aHaRuntimeOnly.extendsFrom(configurations.testRuntimeOnly)
+
+dependencies {
+    a2aHaImplementation 'org.testcontainers:kafka:1.21.4'
+}
+
+tasks.register('a2aHaTest', Test) {
+    group = 'verification'
+    description = 'Runs the three-runtime A2A suite against isolated Nacos and Kafka containers.'
+    testClassesDirs = sourceSets.a2aHa.output.classesDirs
+    classpath = sourceSets.a2aHa.runtimeClasspath
+    useJUnitPlatform()
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
+}
+
 // --- isolated classpath for the 4.9 broker ITs (excludes storage-rocketmq5 so 4.9.5 wins) ---
 configurations {
     rocketmq4TestRuntimeClasspath {

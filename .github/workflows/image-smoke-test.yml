@@ -15,21 +15,57 @@
 # limitations under the License.
 #
 
-# TEMPORARY smoke test: pull the freshly published snapshot image and run the
-# quick-start flow against it (memory storage, no broker). Remove after the
-# 2.0.0 release pipeline stabilizes.
-name: Image Smoke Test
+name: Container integration tests
 on:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Suite to run
+        type: choice
+        options: [image, a2a]
+        default: image
+  pull_request:
+    paths:
+      - '.github/workflows/image-smoke-test.yml'
+      - 'eventmesh-runtime/build.gradle'
+      - 'eventmesh-runtime/src/a2aHa/**'
+      - 'eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/a2a/**'
+      - 'eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/boot/**'
+      - 'eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/cluster/**'
+      - 'eventmesh-runtime/src/main/java/org/apache/eventmesh/runtime/state/**'
+      - 'eventmesh-protocol-plugin/eventmesh-protocol-a2a/**'
+      - 'eventmesh-storage-plugin/eventmesh-storage-kafka/**'
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
 
 jobs:
-  smoke:
+  integration:
+    name: ${{ inputs.suite == 'image' && 'Image smoke test' || 'A2A Nacos and Kafka HA' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: inputs.suite != 'image'
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        if: inputs.suite != 'image'
+        with:
+          distribution: zulu
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        if: inputs.suite != 'image'
+      - name: Verify A2A with Nacos and Kafka
+        if: inputs.suite != 'image'
+        run: ./gradlew :eventmesh-runtime:checkstyleA2aHa :eventmesh-runtime:a2aHaTest --no-daemon
+
       - name: Pull the snapshot image
+        if: inputs.suite == 'image'
         run: docker pull apache/eventmesh:2.0.0-snapshot
 
       - name: Run the runtime (memory storage default, no broker)
+        if: inputs.suite == 'image'
         run: |
           docker run -d --name em-smoke -p 10105:10105 -p 10106:10106 apache/eventmesh:2.0.0-snapshot
           for i in $(seq 1 60); do
@@ -43,6 +79,7 @@ jobs:
           docker logs em-smoke 2>&1 | tail -20
 
       - name: Subscribe / publish / poll round trip (BROADCAST)
+        if: inputs.suite == 'image'
         run: |
           # subscribe BEFORE publish (same order as the runtime ITs; the pull-loop
           # covers offset 0 for pre-existing subscribers)
@@ -62,6 +99,7 @@ jobs:
           grep -q "smoke-1" poll.json && echo "POLL: event delivered"
 
       - name: Load-balanced round trip (LOAD_BALANCE, two subscribers)
+        if: inputs.suite == 'image'
         run: |
           # two clients subscribe the SAME topic in LOAD_BALANCE mode: each event
           # must be delivered to exactly ONE of them (not broadcast), none lost.
@@ -110,5 +148,5 @@ jobs:
           echo "LB: 4 events split $a_n/$b_n across two subscribers, none lost, none duplicated"
 
       - name: Dump logs on failure
-        if: failure()
+        if: failure() && inputs.suite == 'image'
         run: docker logs em-smoke | tail -80
