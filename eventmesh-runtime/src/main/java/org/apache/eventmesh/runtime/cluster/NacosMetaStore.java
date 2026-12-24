@@ -72,6 +72,7 @@ public class NacosMetaStore implements MetaStore {
     private static final String INSTANCE_PREFIX = "/em/instances/";
     /** Prefix routed to NamingService (cluster-wide subscription discovery). Must match ClusterSubscriptionStore.SUB_PREFIX. */
     private static final String SUB_PREFIX = "/em/subs/";
+    private static final String AGENT_CARD_CHANGE_KEY = "/em/watch/agent-cards";
 
     /**
      * Pseudo endpoint of the single NamingService instance this runtime publishes for its
@@ -94,6 +95,8 @@ public class NacosMetaStore implements MetaStore {
      *  the per-key diff fired to {@link #subListeners}. */
     private final java.util.concurrent.ConcurrentHashMap<String, String> subSnapshot = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.List<MetaListener> subListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final java.util.List<MetaListener> agentCardListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private Map<String, String> agentCardSnapshot = Map.of();
     /** Subscriptions this runtime owns (MetaStore key → encoded ClusterSub) — the naming payload. */
     private final java.util.Map<String, String> localSubs = new java.util.concurrent.ConcurrentHashMap<>();
     /** Identifies the one naming instance carrying {@link #localSubs} (stable for this JVM). */
@@ -144,6 +147,10 @@ public class NacosMetaStore implements MetaStore {
             }
             return;
         }
+        if (org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
+            registerAgentCardListener(listener);
+            return;
+        }
         // Other prefixes use ConfigService per-key listeners.
         try {
             config.addListener(findDataId(prefix), GROUP, new Listener() {
@@ -178,11 +185,18 @@ public class NacosMetaStore implements MetaStore {
             return;
         }
         try {
-            if (!config.publishConfig(findDataId(key), GROUP, value, "text") && isConnectorOffset(key)) {
-                throw new IllegalStateException("Nacos rejected checkpoint " + key);
+            boolean published = config.publishConfig(findDataId(key), GROUP, value, "text");
+            if (!published && (isConnectorOffset(key) || isAgentCardKey(key))) {
+                throw new IllegalStateException("Nacos rejected write for " + key);
             }
             knownKeys.add(key);
+            if (published && isAgentCardKey(key)) {
+                publishAgentCardChange();
+            }
         } catch (NacosException e) {
+            if (isAgentCardKey(key)) {
+                throw new IllegalStateException("Nacos AgentCard write failed for " + key, e);
+            }
             if (isConnectorOffset(key)) {
                 throw new IllegalStateException("Nacos checkpoint write failed", e);
             }
@@ -401,10 +415,93 @@ public class NacosMetaStore implements MetaStore {
         try {
             boolean ok = config.removeConfig(findDataId(key), GROUP);
             knownKeys.remove(key);
+            if (ok && isAgentCardKey(key)) {
+                publishAgentCardChange();
+            }
             return ok;
         } catch (NacosException e) {
+            if (isAgentCardKey(key)) {
+                throw new IllegalStateException("Nacos AgentCard delete failed for " + key, e);
+            }
             log.warn("nacos delete failed for {}: {}", key, e.toString());
             return false;
+        }
+    }
+
+    private static boolean isAgentCardKey(String key) {
+        return key.startsWith(org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX);
+    }
+
+    private void publishAgentCardChange() {
+        try {
+            boolean published = config.publishConfig(dataId(AGENT_CARD_CHANGE_KEY), GROUP,
+                java.util.UUID.randomUUID().toString(), "text");
+            if (!published) {
+                log.warn("Nacos rejected AgentCard change notification; waiting for reconciliation");
+            }
+        } catch (NacosException e) {
+            log.warn("Cannot publish AgentCard change notification; waiting for reconciliation", e);
+        }
+    }
+
+    private void registerAgentCardListener(MetaListener listener) {
+        synchronized (agentCardListeners) {
+            if (agentCardListeners.isEmpty()) {
+                watchAgentCardChanges();
+            }
+            agentCardListeners.add(listener);
+            refreshAgentCardSnapshot();
+        }
+    }
+
+    private void watchAgentCardChanges() {
+        try {
+            config.addListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, new Listener() {
+                @Override
+                public void receiveConfigInfo(String configInfo) {
+                    refreshAgentCardSnapshot();
+                }
+
+                @Override
+                public java.util.concurrent.Executor getExecutor() {
+                    return null;
+                }
+            });
+        } catch (NacosException e) {
+            throw new IllegalStateException("Cannot watch AgentCard registrations in Nacos", e);
+        }
+    }
+
+    private void refreshAgentCardSnapshot() {
+        synchronized (agentCardListeners) {
+            Map<String, String> current;
+            try {
+                current = listConfigs(org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX);
+            } catch (RuntimeException failure) {
+                log.warn("Cannot refresh AgentCard registrations after a Nacos update", failure);
+                return;
+            }
+            for (Map.Entry<String, String> entry : current.entrySet()) {
+                if (!entry.getValue().equals(agentCardSnapshot.get(entry.getKey()))) {
+                    notifyAgentCardListeners(entry.getKey(), entry.getValue(), false);
+                }
+            }
+            for (String key : agentCardSnapshot.keySet()) {
+                if (!current.containsKey(key)) {
+                    notifyAgentCardListeners(key, null, true);
+                }
+            }
+            agentCardSnapshot = current;
+        }
+    }
+
+    private void notifyAgentCardListeners(String key, String value, boolean deleted) {
+        for (MetaListener listener : agentCardListeners) {
+            try {
+                listener.onChange(key, value, deleted);
+            } catch (RuntimeException failure) {
+                log.warn("AgentCard listener failed for {}", key, failure);
+            }
         }
     }
 

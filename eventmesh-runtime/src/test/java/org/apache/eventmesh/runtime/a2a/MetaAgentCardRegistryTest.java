@@ -27,6 +27,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.cluster.MetaListener;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 
@@ -98,6 +104,73 @@ class MetaAgentCardRegistryTest {
         // a removes; b observes.
         assertTrue(a.removeCard(new AgentIdentity("org-1", "unit-1", "agent-A")));
         assertFalse(b.isAgentRegistered("agent-A"));
+    }
+
+    @Test
+    void listAgentIdsTracksAddsUpdatesAndRemovals() {
+        InMemoryMetaStore meta = new InMemoryMetaStore();
+        MetaAgentCardRegistry registry = new MetaAgentCardRegistry(meta);
+        AgentIdentity identity = new AgentIdentity("org-1", "unit-1", "agent-A");
+
+        assertTrue(registry.listAgentIds().isEmpty());
+        registry.registerCard(identity, sampleCard("agent-A"));
+        assertTrue(registry.isAgentRegistered("agent-A"));
+        assertEquals(List.of("agent-A"), registry.listAgentIds());
+
+        registry.registerCard(identity, AgentCard.builder().name("agent-A").version("2").build());
+        assertEquals("2", registry.getCard("agent-A").getVersion());
+
+        assertTrue(registry.removeCard(identity));
+        assertFalse(registry.isAgentRegistered("agent-A"));
+        assertNull(registry.getCard("agent-A"));
+        assertTrue(registry.listAgentIds().isEmpty());
+    }
+
+    @Test
+    void missedNotificationsAndReadFailuresRecoverWithoutRestart() {
+        var now = new AtomicLong();
+        var meta = new InMemoryMetaStore() {
+            boolean offline;
+            int scans;
+
+            @Override
+            public void watch(String prefix, MetaListener listener) {
+            }
+
+            @Override
+            public Map<String, String> getWithPrefix(String prefix) {
+                scans++;
+                if (offline) {
+                    throw new IllegalStateException("Meta unavailable");
+                }
+                return super.getWithPrefix(prefix);
+            }
+        };
+        var peer = new MetaAgentCardRegistry(meta, now::get, Runnable::run);
+        var writer = new MetaAgentCardRegistry(meta);
+        var identity = new AgentIdentity("org", "unit", "agent-A");
+        writer.registerCard(identity, sampleCard("agent-A"));
+        assertFalse(peer.isAgentRegistered("agent-A"));
+        now.set(TimeUnit.SECONDS.toNanos(30));
+        assertEquals(List.of("agent-A"), peer.listAgentIds());
+        assertNotNull(peer.getCard("agent-A"));
+        assertEquals(3, meta.scans);
+
+        meta.offline = true;
+        now.set(TimeUnit.SECONDS.toNanos(60));
+        assertTrue(peer.isAgentRegistered("agent-A"));
+        now.set(TimeUnit.SECONDS.toNanos(150));
+        assertFalse(peer.isAgentRegistered("agent-A"));
+        assertNull(peer.getCard("agent-A"));
+        assertTrue(peer.listAgentIds().isEmpty());
+        assertEquals(5, meta.scans);
+
+        meta.offline = false;
+        now.set(TimeUnit.SECONDS.toNanos(180));
+        assertTrue(peer.isAgentRegistered("agent-A"));
+        writer.removeCard(identity);
+        now.set(TimeUnit.SECONDS.toNanos(210));
+        assertNull(peer.getCard("agent-A"));
     }
 
     @Test
