@@ -23,6 +23,7 @@ import org.apache.eventmesh.runtime.delivery.WebHookChannel;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -70,6 +71,14 @@ public class LegacyHttpBridge {
      * target (a {@link WebHookChannel}) and subscribe it to each requested topic.
      */
     public void subscribe(byte[] legacyBody) {
+        subscribe(legacyBody, request -> {
+            for (String topic : request.getTopics()) {
+                ingress.subscribe(topic, request.getClientId(), request.getMode(), null);
+            }
+        });
+    }
+
+    public void subscribe(byte[] legacyBody, Consumer<LegacyHttpCodec.LegacySubscribeRequest> registerTopics) {
         LegacyHttpCodec.LegacySubscribeRequest req = codec.parseSubscribe(legacyBody);
         if (req.getTopics() == null || req.getTopics().isEmpty()) {
             // #5205: never acknowledge a subscription that subscribes to nothing.
@@ -77,10 +86,8 @@ public class LegacyHttpBridge {
         }
         String secret = req.getSecret() != null ? req.getSecret() : defaultWebhookSecret;
         WebHookChannel channel = new WebHookChannel(req.getUrl(), secret, httpCaller, serializer);
+        registerTopics.accept(req);
         ingress.registerChannel(req.getClientId(), channel);
-        for (String topic : req.getTopics()) {
-            ingress.subscribe(topic, req.getClientId(), req.getMode(), null);
-        }
         log.info("legacy HTTP subscriber registered: clientId={} url={} topics={}",
             req.getClientId(), req.getUrl(), req.getTopics());
     }
@@ -90,6 +97,6 @@ public class LegacyHttpBridge {
      */
     public int unsubscribe(byte[] legacyBody) {
         LegacyHttpCodec.LegacySubscribeRequest req = codec.parseSubscribe(legacyBody);
-        return ingress.getSubscriptionManager().unsubscribeByClient(req.getClientId());
+        return ingress.unsubscribeByClient(req.getClientId());
     }
 }

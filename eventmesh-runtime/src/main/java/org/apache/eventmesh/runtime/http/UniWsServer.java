@@ -20,6 +20,7 @@ package org.apache.eventmesh.runtime.http;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.push.ConnectionPushPump;
 import org.apache.eventmesh.runtime.push.WsConnection;
+import org.apache.eventmesh.runtime.security.gate.QuotaExceededException;
 
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -177,23 +178,30 @@ public class UniWsServer {
             if (msg instanceof io.netty.handler.codec.http.FullHttpRequest) {
                 io.netty.handler.codec.http.FullHttpRequest req =
                     (io.netty.handler.codec.http.FullHttpRequest) msg;
-                org.apache.eventmesh.runtime.security.gate.GateDecision decision = check(req, ctx);
+                var context = subscriptionContext(req, ctx);
+                var decision = gate.authorizeSubscription(context);
                 if (!decision.isAllowed()) {
                     reject(ctx, req, decision.getRejectStatus(), decision.getReason());
+                    return;
+                }
+                try {
+                    var connection = gate.reserveConnection(context);
+                    ctx.channel().closeFuture().addListener(closed -> connection.close());
+                } catch (QuotaExceededException exhausted) {
+                    reject(ctx, req, 429, exhausted.getMessage());
                     return;
                 }
             }
             ctx.fireChannelRead(msg);
         }
 
-        private org.apache.eventmesh.runtime.security.gate.GateDecision check(
+        private org.apache.eventmesh.runtime.security.gate.RequestContext subscriptionContext(
             io.netty.handler.codec.http.FullHttpRequest req, ChannelHandlerContext ctx) {
             String clientId = parseClientId(req.uri());
             String credential = req.headers().get("Authorization");
             String remote = ctx.channel().remoteAddress() instanceof InetSocketAddress
                 ? ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress().getHostAddress() : null;
-            org.apache.eventmesh.runtime.security.gate.RequestContext rc =
-                org.apache.eventmesh.runtime.security.gate.RequestContext
+            return org.apache.eventmesh.runtime.security.gate.RequestContext
                     .builder(org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE)
                     .clientId(clientId)
                     .credential(credential)
@@ -201,7 +209,6 @@ public class UniWsServer {
                     .source("ws")
                     .traceContext(java.util.Collections.emptyMap())
                     .build();
-            return gate.check(rc, null);
         }
 
         private void reject(ChannelHandlerContext ctx,
@@ -217,6 +224,7 @@ public class UniWsServer {
             response.headers().setInt(io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH, body.length);
             ctx.writeAndFlush(response).addListener(io.netty.channel.ChannelFutureListener.CLOSE);
             log.warn("ws handshake denied for {}: {} ({})", req.uri(), reason, status);
+            req.release();
         }
     }
 

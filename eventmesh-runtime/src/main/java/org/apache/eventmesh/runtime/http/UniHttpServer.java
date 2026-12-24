@@ -25,6 +25,9 @@ import org.apache.eventmesh.runtime.delivery.StaleOwnerException;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.ratelimit.RateLimitedException;
+import org.apache.eventmesh.runtime.security.gate.QuotaExceededException;
+import org.apache.eventmesh.runtime.security.gate.QuotaHandle;
+import org.apache.eventmesh.runtime.security.gate.RequestContext;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.io.IOException;
@@ -36,8 +39,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -123,6 +128,9 @@ public class UniHttpServer {
     private javax.net.ssl.SSLContext sslContext;
     private org.apache.eventmesh.runtime.security.FilterChain filterChain;
     private org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
+    private final ConcurrentHashMap<SubscriptionKey, Registration> registrations = new ConcurrentHashMap<>();
+    private final ReentrantLock[] registrationLocks = java.util.stream.Stream.generate(ReentrantLock::new)
+        .limit(64).toArray(ReentrantLock[]::new);
     private org.apache.eventmesh.runtime.transport.http.LegacyHttpBridge legacyBridge;
     private String selfInstanceId;
     private org.apache.eventmesh.runtime.session.AgentRegistrar agentRegistrar;
@@ -390,6 +398,7 @@ public class UniHttpServer {
      */
     private static final class GateTarget {
 
+        private RequestContext subscriptionContext;
         private final String topic;
         private final String clientId;
         private final byte[] body;
@@ -457,6 +466,8 @@ public class UniHttpServer {
                 handleGated(exchange, resolver, handler);
             } catch (BoundedBodyReader.RequestBodyException e) {
                 writeBestEffort(exchange, e.status(), error(e.getMessage()));
+            } catch (QuotaExceededException exhausted) {
+                writeBestEffort(exchange, 429, error(exhausted.getMessage()));
             } catch (IllegalArgumentException e) {
                 // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
                 // answer 400 JSON, not bubble to the JDK server which drops the connection.
@@ -899,10 +910,16 @@ public class UniHttpServer {
                     .roles(identity.roles())
                     .scopes(identity.scopes());
             }
-            org.apache.eventmesh.runtime.security.gate.GateDecision decision = securityGate.check(rc.build(), frame);
+            RequestContext context = rc.build();
+            boolean subscription = context.getOperation() == RequestContext.Operation.SUBSCRIBE;
+            org.apache.eventmesh.runtime.security.gate.GateDecision decision = subscription
+                ? securityGate.authorizeSubscription(context) : securityGate.check(context, frame);
             if (!decision.isAllowed()) {
                 writeJson(exchange, decision.getRejectStatus(), error(decision.getReason()));
                 return false;
+            }
+            if (subscription) {
+                target.subscriptionContext = context;
             }
             return true;
         }
@@ -1079,6 +1096,105 @@ public class UniHttpServer {
         return n;
     }
 
+    private record SubscriptionKey(String quotaKey, String topic, String clientId) {
+    }
+
+    private static final class Registration {
+        private final QuotaHandle slot;
+        private final DistributionMode mode;
+        private String id;
+
+        Registration(QuotaHandle slot, DistributionMode mode) {
+            this.slot = slot;
+            this.mode = mode;
+        }
+    }
+
+    private String subscribeWithCapacity(GateTarget target, List<String> topics, String clientId, DistributionMode mode) {
+        if (clientId == null || clientId.isBlank()) {
+            throw new IllegalArgumentException("missing clientId");
+        }
+        RequestContext context = target.subscriptionContext;
+        if (context == null) {
+            String id = null;
+            for (String topic : topics) {
+                id = ingress.subscribe(topic, clientId, mode, null);
+            }
+            return id;
+        }
+        var manager = ingress.getSubscriptionManager();
+        ReentrantLock registrationLock = registrationLock(clientId);
+        registrationLock.lock();
+        try {
+            Map<SubscriptionKey, Registration> pending = new LinkedHashMap<>();
+            String id = null;
+            try {
+                for (String topic : topics) {
+                    SubscriptionKey key = new SubscriptionKey(context.getQuotaKey(), topic, clientId);
+                    Registration previous = registrations.get(key);
+                    if (previous != null && previous.mode == mode && manager.heartbeat(previous.id)) {
+                        id = previous.id;
+                    } else if (!pending.containsKey(key)) {
+                        QuotaHandle slot = previous == null ? securityGate.reserveSubscription(context) : previous.slot;
+                        pending.put(key, new Registration(slot, mode));
+                    }
+                }
+                for (var entry : pending.entrySet()) {
+                    SubscriptionKey key = entry.getKey();
+                    Registration next = entry.getValue();
+                    next.id = ingress.subscribe(key.topic(), clientId, mode, null, () -> releaseRegistration(key, next));
+                    id = next.id;
+                }
+            } catch (RuntimeException failure) {
+                pending.forEach((key, next) -> rollbackRegistration(key, next, failure));
+                throw failure;
+            }
+            pending.forEach((key, next) -> {
+                Registration previous = registrations.put(key, next);
+                if (previous != null) {
+                    manager.unsubscribe(previous.id);
+                }
+            });
+            return id;
+        } finally {
+            registrationLock.unlock();
+        }
+    }
+
+    private void releaseRegistration(SubscriptionKey key, Registration next) {
+        ReentrantLock lock = registrationLock(key.clientId());
+        lock.lock();
+        try {
+            if (registrations.remove(key, next)) {
+                next.slot.close();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void rollbackRegistration(SubscriptionKey key, Registration next, RuntimeException failure) {
+        Registration previous = registrations.get(key);
+        if (previous == null) {
+            next.slot.close();
+        }
+        if (next.id != null) {
+            try {
+                if (previous == null) {
+                    ingress.unsubscribe(next.id);
+                } else {
+                    ingress.getSubscriptionManager().unsubscribe(next.id);
+                }
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    private ReentrantLock registrationLock(String clientId) {
+        return registrationLocks[Math.floorMod(clientId.hashCode(), registrationLocks.length)];
+    }
+
     private void subscribe(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"POST".equals(exchange.getRequestMethod())) {
             writeJson(exchange, 405, error("method not allowed"));
@@ -1112,7 +1228,7 @@ public class UniHttpServer {
                 + "': expected BROADCAST or LOAD_BALANCE"));
             return;
         }
-        String subId = ingress.subscribe(topic, clientId, mode, null);
+        String subId = subscribeWithCapacity(target, List.of(topic), clientId, mode);
         Map<String, String> out = new HashMap<>();
         out.put("subscriptionId", subId);
         // Return the instance the subscriber should pin its subsequent polls to (load balancing, §3.4).
@@ -1142,10 +1258,16 @@ public class UniHttpServer {
             return;
         }
         Map<String, Object> out = new HashMap<>();
-        if (topic != null) {
-            out.put("removed", ingress.unsubscribe(topic, clientId));
-        } else {
-            out.put("removed", ingress.unsubscribeByClient(clientId) > 0);
+        ReentrantLock lock = registrationLock(clientId);
+        lock.lock();
+        try {
+            if (topic != null) {
+                out.put("removed", ingress.unsubscribe(topic, clientId));
+            } else {
+                out.put("removed", ingress.unsubscribeByClient(clientId) > 0);
+            }
+        } finally {
+            lock.unlock();
         }
         writeJson(exchange, 200, out);
     }
@@ -1375,6 +1497,13 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing clientId"));
             return;
         }
+        try (QuotaHandle connection = target.subscriptionContext == null ? null
+                : securityGate.reserveConnection(target.subscriptionContext)) {
+            pumpStream(exchange, clientId);
+        }
+    }
+
+    private void pumpStream(HttpExchange exchange, String clientId) throws IOException {
         exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
         exchange.getResponseHeaders().add("Cache-Control", "no-cache");
         exchange.sendResponseHeaders(200, 0);
@@ -1382,11 +1511,20 @@ public class UniHttpServer {
         org.apache.eventmesh.runtime.push.SseConnection conn = new org.apache.eventmesh.runtime.push.SseConnection(out);
         org.apache.eventmesh.runtime.push.ConnectionPushPump pump =
             new org.apache.eventmesh.runtime.push.ConnectionPushPump(ingress.getPushService(), clientId, conn);
+        long lastWrite = System.nanoTime();
         try {
             while (conn.isOpen()) {
-                pump.pumpOnce(100);
+                if (pump.pumpOnce(100) > 0) {
+                    lastWrite = System.nanoTime();
+                } else if (System.nanoTime() - lastWrite >= TimeUnit.SECONDS.toNanos(10)) {
+                    out.write(": keepalive\n\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    lastWrite = System.nanoTime();
+                }
                 Thread.sleep(20);
             }
+        } catch (IOException disconnected) {
+            log.debug("SSE stream closed for {}: {}", clientId, disconnected.toString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
@@ -2046,8 +2184,11 @@ public class UniHttpServer {
             return;
         }
         try {
-            legacyBridge.subscribe(target.body());
+            legacyBridge.subscribe(target.body(), request -> subscribeWithCapacity(target,
+                request.getTopics(), request.getClientId(), request.getMode()));
             writeJson(exchange, 200, ack("ok"));
+        } catch (QuotaExceededException exhausted) {
+            throw exhausted;
         } catch (IllegalArgumentException e) {
             writeJson(exchange, 400, error("legacy subscribe failed: " + e.getMessage()));
         } catch (Exception e) {

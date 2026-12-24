@@ -30,7 +30,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -57,6 +56,7 @@ public class SubscriptionManager {
 
     private final ConcurrentHashMap<String, Set<Subscription>> topicSubscriptions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Subscription> subscriptionsById = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Runnable> removalHooks = new ConcurrentHashMap<>();
     private final AtomicInteger roundRobinCounter = new AtomicInteger(0);
 
     private final long maxIdleMs;
@@ -82,10 +82,18 @@ public class SubscriptionManager {
      */
     public String subscribe(String topic, String clientId, DistributionMode mode,
         CloudEventFilter filter, Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler) {
+        return subscribe(topic, clientId, mode, filter, handler, null);
+    }
+
+    public String subscribe(String topic, String clientId, DistributionMode mode,
+        CloudEventFilter filter, Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler, Runnable onRemove) {
         String subId = UUID.randomUUID().toString();
         Subscription sub = new Subscription(subId, clientId, topic, mode, filter, handler, clock.getAsLong());
-        topicSubscriptions.computeIfAbsent(topic, k -> ConcurrentHashMap.newKeySet()).add(sub);
+        if (onRemove != null) {
+            removalHooks.put(subId, onRemove);
+        }
         subscriptionsById.put(subId, sub);
+        topicSubscriptions.computeIfAbsent(topic, k -> ConcurrentHashMap.newKeySet()).add(sub);
         return subId;
     }
 
@@ -102,6 +110,10 @@ public class SubscriptionManager {
         Set<Subscription> subs = topicSubscriptions.get(sub.getTopic());
         if (subs != null) {
             subs.remove(sub);
+        }
+        Runnable onRemove = removalHooks.remove(subscriptionId);
+        if (onRemove != null) {
+            onRemove.run();
         }
         return true;
     }
@@ -127,9 +139,7 @@ public class SubscriptionManager {
         if (toRemove == null) {
             return false;
         }
-        subs.remove(toRemove);
-        subscriptionsById.remove(toRemove.getSubscriptionId());
-        return true;
+        return unsubscribe(toRemove.getSubscriptionId());
     }
 
     /**
@@ -225,8 +235,7 @@ public class SubscriptionManager {
         int removed = 0;
         for (Set<Subscription> subs : topicSubscriptions.values()) {
             for (Subscription s : subs) {
-                if (s.getClientId().equals(clientId)) {
-                    removeInternal(s);
+                if (s.getClientId().equals(clientId) && unsubscribe(s.getSubscriptionId())) {
                     removed++;
                 }
             }
@@ -294,7 +303,7 @@ public class SubscriptionManager {
         }
         if (expired != null) {
             for (Subscription s : expired) {
-                removeInternal(s);
+                unsubscribe(s.getSubscriptionId());
                 log.debug("pruned expired subscription {} on topic {}", s.getSubscriptionId(), topic);
             }
         }
@@ -314,14 +323,6 @@ public class SubscriptionManager {
         } catch (RuntimeException e) {
             // A single broken delivery must not abort the batch or starve other subscribers.
             log.warn("delivery to subscription {} failed: {}", target.getSubscriptionId(), e.toString());
-        }
-    }
-
-    private void removeInternal(Subscription sub) {
-        subscriptionsById.remove(sub.getSubscriptionId());
-        Set<Subscription> subs = topicSubscriptions.get(sub.getTopic());
-        if (subs != null) {
-            subs.remove(sub);
         }
     }
 }

@@ -42,6 +42,14 @@ storage SPI. Rejections map to HTTP **401** (unauthenticated), **403**
 - **Quota is keyed by `RequestContext.quotaKey()`** (defaults to `tenantId`)
   against a `Resource` enum — `TenantQuotaManager` is the in-memory
   implementation, `QuotaManager.unlimited()` disables enforcement.
+- **HTTP subscriptions are leases.** Each distinct (quota key, client, topic)
+  registration consumes one `SUBSCRIPTIONS` unit. Retrying the registration,
+  changing its mode, polling and unsubscribing require authorization but no
+  additional slot. Legacy webhook registrations reserve one slot per topic.
+  Removal, stale-client cleanup and idle pruning return the capacity. An SSE
+  stream or WebSocket reads an existing buffer and holds a `CONNECTIONS` unit
+  until disconnect, not a second subscription. A disconnect alone does not
+  cancel a subscription: a client can reconnect and resume polling.
 - **Audit is best-effort by design**: an `AuditSink` failure is logged and
   must not take down the data path.
 - **Fail-safe on malformed ACL entries**: logged at WARN, request denied,
