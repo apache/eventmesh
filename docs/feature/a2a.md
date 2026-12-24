@@ -797,6 +797,20 @@ This is what makes the gateway safe to run as several instances against
 one Meta store: failover never resurrects a completed task or clobbers a
 fresh writer.
 
+### Local restart recovery
+
+On startup, the exclusive RocksDB store returns pending and running tasks
+owned by the same gateway ID. Reopen the same data directory with the same
+gateway ID, namespace and timeout. The gateway restores response and status
+subscriptions and cancellation, without sending the request to the agent again.
+The remaining timeout is the configured budget minus time since creation,
+including downtime. Overdue tasks fail at startup. A subscription error aborts
+startup and removes partial subscriptions so recovery can be retried.
+
+This does not replay a lost reply, resume an HTTP connection, or reconstruct
+in-memory quota reservations. Shared Meta stores do not opt into local
+recovery: a matching gateway port is not proof of exclusive ownership.
+
 ### Agent discovery and liveness
 
 - Cards live in the Meta-backed registry at `/em/agent-cards/<agentId>`,
