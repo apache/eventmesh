@@ -126,6 +126,14 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         if (!tokenCheck(ctx, req)) {
             return;
         }
+        if (uri.startsWith("/a2a/agents") && req.headers().contains(REGISTRATION_HEADER)) {
+            try {
+                AgentCardRegistry.replica(req.headers().get(REGISTRATION_HEADER));
+            } catch (IllegalArgumentException invalid) {
+                writeJson(ctx, HttpResponseStatus.BAD_REQUEST, errJson("bad_request", "invalid registration UUID"));
+                return;
+            }
+        }
         org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation a2aOp =
             classify(req.method().name(), uri);
         // #5304: every A2A task operation goes through the unified gate first.
@@ -702,6 +710,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     /** Default liveness TTL for an agent card registered without one (3× the SDK's 30s heartbeat). */
     private static final long DEFAULT_AGENT_TTL_MS = 90_000L;
+    private static final String REGISTRATION_HEADER = "X-EventMesh-Registration-Id";
 
     /**
      * #5482: POST /a2a/agents — register an AgentCard. Body is the AgentCard JSON; the agent
@@ -725,7 +734,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 errJson("bad_request", "malformed AgentCard body: " + e.getMessage()));
             return;
         }
-        if (card == null || card.getName() == null || card.getName().isEmpty()) {
+        if (card == null || card.getName() == null || card.getName().isEmpty() || card.getName().contains("/")) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
                 errJson("bad_request", "AgentCard.name is required"));
             return;
@@ -734,7 +743,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             gatewayService.getAgentCardRegistry().registerCard(
                 org.apache.eventmesh.protocol.a2a.AgentIdentity.builder()
                     .orgId("default").unitId("default").agentId(card.getName()).build(),
-                card, ttlMs);
+                card, ttlMs, req.headers().get(REGISTRATION_HEADER));
         } catch (RuntimeException e) {
             writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
                 errJson("internal", "registration failed: " + e.getMessage()));
@@ -752,14 +761,15 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
      */
     private void handleDeregisterAgent(ChannelHandlerContext ctx, FullHttpRequest req) {
         String agentId = agentIdFromUri(req.uri());
-        if (agentId == null) {
+        String registrationId = req.headers().get(REGISTRATION_HEADER);
+        if (agentId == null || agentId.contains("/")) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
                 errJson("bad_request", "agentId is required"));
             return;
         }
         boolean removed = gatewayService.getAgentCardRegistry().removeCard(
             org.apache.eventmesh.protocol.a2a.AgentIdentity.builder()
-                .orgId("default").unitId("default").agentId(agentId).build());
+                .orgId("default").unitId("default").agentId(agentId).build(), registrationId);
         if (!removed) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
                 errJson("not_found", "unknown agent: " + agentId));
@@ -822,6 +832,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
      */
     private void handleAgentHeartbeat(ChannelHandlerContext ctx, FullHttpRequest req) {
         String agentId = agentIdFromHeartbeatUri(req.uri());
+        String registrationId = req.headers().get(REGISTRATION_HEADER);
         if (agentId == null) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
                 errJson("bad_request", "agentId is required"));
@@ -841,7 +852,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 // body is optional — a malformed one keeps the default TTL
             }
         }
-        boolean ok = gatewayService.getAgentCardRegistry().heartbeat(agentId, ttlMs);
+        boolean ok = gatewayService.getAgentCardRegistry().heartbeat(agentId, ttlMs, registrationId);
         if (!ok) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
                 errJson("not_found", "unknown or expired agent: " + agentId));

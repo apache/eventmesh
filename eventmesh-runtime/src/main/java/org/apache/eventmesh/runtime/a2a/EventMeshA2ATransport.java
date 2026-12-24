@@ -18,8 +18,10 @@
 package org.apache.eventmesh.runtime.a2a;
 
 import org.apache.eventmesh.protocol.a2a.A2AMessageTransport;
+import org.apache.eventmesh.protocol.a2a.A2ATopicFactory;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
+import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -110,8 +112,10 @@ public class EventMeshA2ATransport implements A2AMessageTransport {
                     + topicPattern + "'. Subscribe per concrete topic instead"
                     + " (e.g. .../response/{gatewayId}/{taskId}).");
         }
+        var parsed = A2ATopicFactory.parse(topicPattern);
+        boolean agentRequest = parsed != null && parsed.getEntityType() == A2ATopicFactory.EntityType.AGENT_REQUEST;
         String ingressSubId = ingress.subscribe(topicPattern, clientId,
-            org.apache.eventmesh.runtime.subscription.DistributionMode.BROADCAST, null);
+            agentRequest ? DistributionMode.LOAD_BALANCE : DistributionMode.BROADCAST, null);
         callbacks.put(topicPattern, callback);
         ingressSubIds.put(topicPattern, ingressSubId);
         startPollLoop();

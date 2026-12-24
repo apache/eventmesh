@@ -107,6 +107,30 @@ class MetaAgentCardRegistryTest {
     }
 
     @Test
+    void replicasSurvivePeerCloseAndLegacyDeletionInEitherOrder() {
+        var identity = new AgentIdentity("org", "unit", "echo");
+        for (boolean reverse : List.of(false, true)) {
+            var meta = new InMemoryMetaStore();
+            var first = new MetaAgentCardRegistry(meta);
+            var second = new MetaAgentCardRegistry(meta);
+            String oldId = java.util.UUID.randomUUID().toString();
+            String newId = java.util.UUID.randomUUID().toString();
+            first.registerCard(identity, sampleCard("echo"));
+            first.registerCard(identity, sampleCard("old"), 3000, oldId);
+            second.registerCard(identity, sampleCard("new"), 3000, newId);
+            assertTrue(first.removeCard(identity));
+            assertTrue(second.removeCard(identity, reverse ? newId : oldId));
+            assertFalse(first.heartbeat("echo", 1000, reverse ? newId : oldId));
+            assertTrue(first.heartbeat("echo", 1000, reverse ? oldId : newId));
+            var restarted = new MetaAgentCardRegistry(meta);
+            assertEquals(List.of("echo"), restarted.listAgentIds());
+            assertEquals(reverse ? "old" : "new", restarted.getCard("echo").getName());
+            assertTrue(restarted.removeCard(identity, reverse ? oldId : newId));
+            assertFalse(second.isAgentRegistered("echo"));
+        }
+    }
+
+    @Test
     void listAgentIdsTracksAddsUpdatesAndRemovals() {
         InMemoryMetaStore meta = new InMemoryMetaStore();
         MetaAgentCardRegistry registry = new MetaAgentCardRegistry(meta);

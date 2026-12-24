@@ -37,7 +37,7 @@ import lombok.extern.slf4j.Slf4j;
  * Cluster-shared {@link AgentCardRegistry} backed by {@link MetaStore} (issue #5302
  * Sub-PR D2). Survives runtime restarts and is shared across all Runtime instances.
  *
- * <p>One record per {@code agentId} at key {@code /em/agent-cards/<agentId>} with value
+ * <p>Legacy cards use {@code /em/agent-cards/<agentId>}; replica cards append their UUID, with value
  * the JSON-serialized {@link AgentCard} (the model is already Jackson-friendly via
  * {@code @Data @Builder}). Reads are served from a per-process cache that is kept
  * fresh by a Meta watch on the {@code /em/agent-cards/} prefix; this is the same
@@ -67,8 +67,7 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
     private volatile boolean refreshFailed;
     private long revision;
 
-    /** agentId -> AgentCard (rebuilt from Meta on watch). */
-    private volatile Map<String, AgentCard> cache = new ConcurrentHashMap<>();
+    private volatile Map<String, java.util.concurrent.ConcurrentSkipListMap<String, AgentCard>> cache = new ConcurrentHashMap<>();
 
     public MetaAgentCardRegistry(MetaStore meta) {
         this(meta, System::nanoTime, Thread::startVirtualThread);
@@ -87,7 +86,7 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
         synchronized (this) {
             before = revision;
         }
-        Map<String, AgentCard> snapshot = new ConcurrentHashMap<>();
+        Map<String, java.util.concurrent.ConcurrentSkipListMap<String, AgentCard>> snapshot = new ConcurrentHashMap<>();
         meta.getWithPrefix(PREFIX).forEach((key, value) -> decode(snapshot, key, value));
         synchronized (this) {
             if (revision == before) {
@@ -99,7 +98,7 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
         }
     }
 
-    private Map<String, AgentCard> currentCards() {
+    private Map<String, java.util.concurrent.ConcurrentSkipListMap<String, AgentCard>> currentCards() {
         long now = clock.getAsLong();
         if (now - lastAttempt >= TimeUnit.SECONDS.toNanos(30) && refreshing.compareAndSet(false, true)) {
             lastAttempt = now;
@@ -119,6 +118,11 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
 
     @Override
     public void registerCard(AgentIdentity id, AgentCard card) {
+        registerCard(id, card, -1L, null);
+    }
+
+    @Override
+    public void registerCard(AgentIdentity id, AgentCard card, long ttlMs, String registrationId) {
         if (id == null || id.getAgentId() == null || card == null) {
             throw new IllegalArgumentException("agentId and card must be non-null");
         }
@@ -128,7 +132,7 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new IllegalStateException("failed to serialize AgentCard for agentId=" + id.getAgentId(), e);
         }
-        String key = key(id.getAgentId());
+        String key = key(id.getAgentId(), registrationId);
         meta.put(key, value);
         // Update the local cache immediately &mdash; the MetaStore watch is for
         // cross-instance propagation and may not fire (Nacos ConfigService is
@@ -143,23 +147,41 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
 
     @Override
     public boolean removeCard(AgentIdentity id) {
+        return removeCard(id, null);
+    }
+
+    @Override
+    public boolean removeCard(AgentIdentity id, String registrationId) {
         if (id == null || id.getAgentId() == null) {
             return false;
         }
-        String key = key(id.getAgentId());
+        String key = key(id.getAgentId(), registrationId);
         boolean removed = meta.delete(key);
         applyChange(key, null, true);
         return removed;
     }
 
     @Override
+    public boolean heartbeat(String agentId, long ttlMs) {
+        return heartbeat(agentId, ttlMs, null);
+    }
+
+    @Override
+    public boolean heartbeat(String agentId, long ttlMs, String registrationId) {
+        var replicas = currentCards().get(agentId);
+        return replicas != null && replicas.containsKey(AgentCardRegistry.replica(registrationId));
+    }
+
+    @Override
     public boolean isAgentRegistered(String agentName) {
-        return agentName != null && currentCards().containsKey(agentName);
+        return getCard(agentName) != null;
     }
 
     @Override
     public AgentCard getCard(String agentName) {
-        return agentName == null ? null : currentCards().get(agentName);
+        var replicas = agentName == null ? null : currentCards().get(agentName);
+        var selected = replicas == null ? null : replicas.lastEntry();
+        return selected == null ? null : selected.getValue();
     }
 
     @Override
@@ -170,22 +192,32 @@ public class MetaAgentCardRegistry implements AgentCardRegistry {
     private synchronized void applyChange(String key, String value, boolean deleted) {
         revision++;
         if (deleted) {
-            cache.remove(key.substring(PREFIX.length()));
+            String[] parts = key.substring(PREFIX.length()).split("/", 2);
+            cache.computeIfPresent(parts[0], (name, replicas) -> {
+                replicas.remove(parts.length == 1 ? "" : parts[1]);
+                return replicas.isEmpty() ? null : replicas;
+            });
         } else {
             decode(cache, key, value);
         }
     }
 
-    private void decode(Map<String, AgentCard> target, String key, String value) {
+    private void decode(Map<String, java.util.concurrent.ConcurrentSkipListMap<String, AgentCard>> target,
+                        String key, String value) {
         try {
             AgentCard card = json.readValue(value, AgentCard.class);
-            target.put(key.substring(PREFIX.length()), card);
+            String[] parts = key.substring(PREFIX.length()).split("/", 2);
+            target.computeIfAbsent(parts[0], name -> new java.util.concurrent.ConcurrentSkipListMap<>())
+                .put(parts.length == 1 ? "" : parts[1], card);
         } catch (Exception e) {
             log.warn("ignoring malformed agent card {}: {}", key, e.getMessage());
         }
     }
 
-    private static String key(String agentId) {
-        return PREFIX + agentId;
+    private static String key(String agentId, String registrationId) {
+        if (agentId.contains("/")) {
+            throw new IllegalArgumentException("agentId must be a single segment");
+        }
+        return PREFIX + agentId + (registrationId == null ? "" : "/" + AgentCardRegistry.replica(registrationId));
     }
 }

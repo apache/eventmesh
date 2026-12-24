@@ -20,10 +20,6 @@ package org.apache.eventmesh.runtime.a2a;
 import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
 
-import java.util.concurrent.ConcurrentHashMap;
-
-import lombok.extern.slf4j.Slf4j;
-
 /**
  * In-memory {@link AgentCardRegistry}. Suitable for tests and single-process demos; not
  * cluster-safe (a fresh JVM starts with an empty registry).
@@ -35,13 +31,15 @@ import lombok.extern.slf4j.Slf4j;
  * {@code isAgentRegistered} then returns false until the agent heartbeats again. This is the
  * server side of the {@code POST /a2a/agents} + heartbeat registration contract.</p>
  */
-@Slf4j
 public class InMemoryAgentCardRegistry implements AgentCardRegistry {
 
-    private final ConcurrentHashMap<String, AgentCard> cardsByAgentId = new ConcurrentHashMap<>();
+    private record Registration(AgentCard card, long deadline) {
+        private boolean live(long now) {
+            return deadline == 0 || now < deadline;
+        }
+    }
 
-    /** #5482: liveness deadline per agentId (epoch ms); absent = always live. */
-    private final ConcurrentHashMap<String, Long> liveUntil = new ConcurrentHashMap<>();
+    private final java.util.Map<String, java.util.TreeMap<String, Registration>> cards = new java.util.HashMap<>();
 
     @Override
     public void registerCard(AgentIdentity id, AgentCard card) {
@@ -50,65 +48,72 @@ public class InMemoryAgentCardRegistry implements AgentCardRegistry {
 
     @Override
     public void registerCard(AgentIdentity id, AgentCard card, long ttlMs) {
-        cardsByAgentId.put(id.getAgentId(), card);
-        if (ttlMs > 0) {
-            liveUntil.put(id.getAgentId(), System.currentTimeMillis() + ttlMs);
-        } else {
-            liveUntil.remove(id.getAgentId());
-        }
-        log.info("Registered agent card: agentId={} ttl={}ms", id.getAgentId(), ttlMs);
+        registerCard(id, card, ttlMs, null);
+    }
+
+    @Override
+    public synchronized void registerCard(AgentIdentity id, AgentCard card, long ttlMs, String registrationId) {
+        long deadline = ttlMs > 0 ? System.currentTimeMillis() + ttlMs : 0;
+        cards.computeIfAbsent(id.getAgentId(), name -> new java.util.TreeMap<>())
+            .put(AgentCardRegistry.replica(registrationId), new Registration(card, deadline));
     }
 
     @Override
     public boolean heartbeat(String agentId, long ttlMs) {
-        if (!cardsByAgentId.containsKey(agentId)) {
-            return false;
-        }
-        // A heart that arrives after the deadline does not resurrect a stale agent: the
-        // card is still held but the agent must re-register (POST /a2a/agents).
-        Long deadline = liveUntil.get(agentId);
-        if (deadline != null && System.currentTimeMillis() >= deadline) {
+        return heartbeat(agentId, ttlMs, null);
+    }
+
+    @Override
+    public synchronized boolean heartbeat(String agentId, long ttlMs, String registrationId) {
+        var replicas = cards.get(agentId);
+        String key = AgentCardRegistry.replica(registrationId);
+        Registration current = replicas == null ? null : replicas.get(key);
+        long now = System.currentTimeMillis();
+        if (current == null || !current.live(now)) {
             return false;
         }
         if (ttlMs > 0) {
-            liveUntil.put(agentId, System.currentTimeMillis() + ttlMs);
+            replicas.put(key, new Registration(current.card(), now + ttlMs));
         }
         return true;
     }
 
     @Override
     public boolean removeCard(AgentIdentity id) {
-        liveUntil.remove(id.getAgentId());
-        return cardsByAgentId.remove(id.getAgentId()) != null;
+        return removeCard(id, null);
+    }
+
+    @Override
+    public synchronized boolean removeCard(AgentIdentity id, String registrationId) {
+        var replicas = cards.get(id.getAgentId());
+        if (replicas == null || replicas.remove(AgentCardRegistry.replica(registrationId)) == null) {
+            return false;
+        }
+        if (replicas.isEmpty()) {
+            cards.remove(id.getAgentId());
+        }
+        return true;
     }
 
     @Override
     public boolean isAgentRegistered(String agentName) {
-        if (!cardsByAgentId.containsKey(agentName)) {
-            return false;
-        }
-        Long deadline = liveUntil.get(agentName);
-        return deadline == null || System.currentTimeMillis() < deadline;
+        return getCard(agentName) != null;
     }
 
     @Override
-    public AgentCard getCard(String agentName) {
-        if (!isAgentRegistered(agentName)) {
+    public synchronized AgentCard getCard(String agentName) {
+        var replicas = cards.get(agentName);
+        if (replicas == null) {
             return null;
         }
-        return cardsByAgentId.get(agentName);
+        long now = System.currentTimeMillis();
+        replicas.values().removeIf(entry -> !entry.live(now));
+        return replicas.isEmpty() ? null : replicas.lastEntry().getValue().card();
     }
 
     @Override
-    public java.util.List<String> listAgentIds() {
-        java.util.List<String> out = new java.util.ArrayList<>();
-        long now = System.currentTimeMillis();
-        for (String agentId : cardsByAgentId.keySet()) {
-            Long deadline = liveUntil.get(agentId);
-            if (deadline == null || now < deadline) {
-                out.add(agentId);
-            }
-        }
-        return out;
+    public synchronized java.util.List<String> listAgentIds() {
+        cards.keySet().removeIf(name -> getCard(name) == null);
+        return java.util.List.copyOf(cards.keySet());
     }
 }

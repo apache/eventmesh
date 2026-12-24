@@ -141,6 +141,21 @@ class A2AEndToEndIntegrationTest {
     }
 
     @Test
+    void rollingReplicaCloseLeavesTheOtherSdkDiscoverable() throws Exception {
+        String url = "http://127.0.0.1:" + a2aPort;
+        try (var survivor = A2AClient.builder().agentName("rolling").gatewayUrl(url).bearerToken(authToken).build()) {
+            try (var old = A2AClient.builder().agentName("rolling").gatewayUrl(url).bearerToken(authToken).build()) {
+                old.start();
+                survivor.start();
+                assertEquals(1, survivor.listAgents().stream().filter("rolling"::equals).count());
+            }
+            assertTrue(survivor.listAgents().contains("rolling"));
+            assertEquals(404, postJson("/a2a/agents/rolling/heartbeat", "{}", true));
+        }
+        assertFalse(app.a2aGatewayService().getAgentCardRegistry().isAgentRegistered("rolling"));
+    }
+
+    @Test
     void sdkRenewsTheRoutingNameAndDeregistersOnClose() throws Exception {
         var card = org.apache.eventmesh.protocol.a2a.model.AgentCard.builder().name("display-name").description("sample").build();
         String agent = "sdk-echo";
