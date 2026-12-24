@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.protocol.a2a.A2AClient;
 import org.apache.eventmesh.runtime.boot.EventMeshApplication;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.cluster.MetaStore;
@@ -39,7 +40,11 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -154,6 +159,97 @@ class A2aMultiInstanceHaIntegrationTest {
                 // best effort
             }
         }
+    }
+
+    @Test
+    void peerStreamSeesCancellationOnTheSubmittingGateway() throws Exception {
+        assertEquals(200, postJson("/a2a/agents", "{\"name\":\"remote-agent\"}"));
+        var peer = new A2AGatewayServer(0, agentTransport, new MetaBackedTaskStore(metaOfB),
+            new MetaAgentCardRegistry(metaOfB)).withToken(authToken);
+        peer.start();
+        try (A2AClient observer = observer(peer)) {
+            var owner = appA.a2aGatewayService();
+            final var pending = owner.submitTask("remote-cancel", "remote-agent", "pending", null);
+            var states = new ArrayList<String>();
+            observer.streamTaskStatus("remote-cancel", (id, state, data) -> {
+                states.add(state);
+                if (states.size() == 1) {
+                    assertTrue(owner.cancelTask(id));
+                }
+                return true;
+            });
+            assertEquals(List.of("SUBMITTED", "CANCELLED"), states);
+            assertEquals("CANCELLED", observer.getTaskStatus("remote-cancel").getState());
+            assertTrue(pending.isDone());
+        } finally {
+            peer.shutdown();
+        }
+    }
+
+    @Test
+    void peerRecoversFromReadFailureAndStopsPollingOnDisconnect() throws Exception {
+        var reads = new AtomicInteger();
+        var unexpectedRead = new CountDownLatch(1);
+        var store = new MetaBackedTaskStore(metaOfB) {
+            @Override
+            public TaskRecord getTask(String taskId) {
+                assertTrue(Thread.currentThread().isVirtual());
+                int count = reads.incrementAndGet();
+                if (count == 2) {
+                    throw new IllegalStateException("transient read failure");
+                }
+                if (count > 3) {
+                    unexpectedRead.countDown();
+                }
+                return super.getTask(taskId);
+            }
+        };
+        var writer = new MetaBackedTaskStore(realMeta);
+        final var record = writer.createTask("progress", "remote-agent", "owner", "pending");
+        var peer = new A2AGatewayServer(0, agentTransport, store, new MetaAgentCardRegistry(metaOfB)).withToken(authToken);
+        peer.start();
+        try (A2AClient observer = observer(peer)) {
+            var states = new ArrayList<String>();
+            observer.streamTaskStatus("progress", (id, state, data) -> {
+                states.add(state);
+                if (states.size() == 1) {
+                    assertTrue(writer.updateStatus(id, record.taskEpoch, Status.RUNNING, null));
+                    return true;
+                }
+                return false;
+            });
+            assertEquals(List.of("SUBMITTED", "WORKING"), states);
+            assertFalse(unexpectedRead.await(1500, TimeUnit.MILLISECONDS));
+        } finally {
+            peer.shutdown();
+        }
+    }
+
+    @Test
+    void peerStreamDoesNotFollowAReusedTaskId() throws Exception {
+        var store = new MetaBackedTaskStore(metaOfB);
+        store.createTask("reused", "remote-agent", "owner", "pending");
+        var peer = new A2AGatewayServer(0, agentTransport, store, new MetaAgentCardRegistry(metaOfB)).withToken(authToken);
+        peer.start();
+        try (A2AClient observer = observer(peer)) {
+            var states = new ArrayList<String>();
+            observer.streamTaskStatus("reused", (id, state, data) -> {
+                states.add(state);
+                assertTrue(metaOfB.delete(MetaBackedTaskStore.PREFIX + id));
+                var replacement = store.createTask(id, "remote-agent", "owner", "replacement");
+                assertTrue(store.updateStatus(id, replacement.taskEpoch, Status.COMPLETED, "unrelated"));
+                return true;
+            });
+            assertEquals(List.of("SUBMITTED"), states);
+            assertEquals(Status.COMPLETED, store.getTask("reused").status);
+        } finally {
+            peer.shutdown();
+        }
+    }
+
+    private A2AClient observer(A2AGatewayServer peer) {
+        return A2AClient.builder().agentName("observer").bearerToken(authToken).socketTimeoutMs(6000)
+            .gatewayUrl("http://127.0.0.1:" + peer.getPort()).build();
     }
 
     /**
