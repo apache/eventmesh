@@ -195,7 +195,7 @@ public class NacosMetaStoreDeregisterTest {
                             values.putIfAbsent(key, value);
                             return true;
                         }
-                        return !key.endsWith(".rejected") && values.replace(key, marker, value);
+                        return !key.equals(NacosMetaStore.dataId("/em/tasks/rejected")) && values.replace(key, marker, value);
                     });
             }
 
@@ -355,6 +355,101 @@ public class NacosMetaStoreDeregisterTest {
     }
 
     @Test
+    void dataIdEncodingIsInjectiveReversibleAndPrefixSearchable() {
+        List<String> keys = List.of("/em/assignments/orders#1", "/em/assignments/orders/1",
+            "/em/tasks/a%2Fb", "/em/tasks/café", "/em/agent-cards/a.b");
+        List<String> ids = keys.stream().map(NacosMetaStore::dataId).toList();
+        assertEquals(keys.size(), new java.util.HashSet<>(ids).size());
+        for (int index = 0; index < keys.size(); index++) {
+            assertEquals(keys.get(index), NacosMetaStore.decodeDataId(ids.get(index)));
+        }
+        String prefix = NacosMetaStore.dataId("/em/agent-cards/");
+        assertTrue(NacosMetaStore.dataId("/em/agent-cards/agent").startsWith(prefix));
+        assertTrue(!NacosMetaStore.dataId("/em/agent-card/agent").startsWith(prefix));
+    }
+
+    @Test
+    void legacyDataIdReadsAndMutationsKeepUsingTheLegacyRecord() throws Exception {
+        var values = new java.util.concurrent.ConcurrentHashMap<String, String>();
+        var store = new NacosMetaStore("unused:8848") {
+            @Override
+            protected ConfigService createConfigService(Properties props) {
+                return (ConfigService) Proxy.newProxyInstance(ConfigService.class.getClassLoader(),
+                    new Class<?>[] {ConfigService.class}, (proxy, method, args) -> switch (method.getName()) {
+                        case "getConfig" -> values.get((String) args[0]);
+                        case "removeConfig" -> values.remove((String) args[0]) != null;
+                        case "publishConfigCas" -> {
+                            String key = (String) args[0];
+                            if (!values.containsKey(key) && args[3].equals("d41d8cd98f00b204e9800998ecf8427e")) {
+                                values.put(key, (String) args[2]);
+                                yield true;
+                            }
+                            yield values.replace(key, "before", (String) args[2]);
+                        }
+                        default -> throw new AssertionError(method);
+                    });
+            }
+
+            @Override
+            protected NamingService createNamingService(Properties props) {
+                return null;
+            }
+        };
+        values.put(".em.assignments.orders.1", "before");
+        assertEquals("before", store.get("/em/assignments/orders#1"));
+        org.junit.jupiter.api.Assertions.assertNull(store.get("/em/assignments/orders/1"));
+        assertTrue(store.tryAcquire("/em/assignments/orders/1", null, "distinct"));
+        assertTrue(store.tryAcquire("/em/assignments/orders#1", "before", "after"));
+        assertEquals("after", values.get(".em.assignments.orders.1"));
+        assertTrue(store.delete("/em/assignments/orders#1"));
+        assertEquals("distinct", store.get("/em/assignments/orders/1"));
+        values.put(".em.assignments.orders.1", "legacy");
+        assertEquals("legacy", store.get("/em/assignments/orders#1"));
+        assertEquals(org.apache.eventmesh.runtime.cluster.MetaStore.CreateResult.EXISTS,
+            store.createIfAbsent("/em/assignments/orders#1", "ignored"));
+    }
+
+    @Test
+    void encodedPrefixSearchDecodesNestedKeysAndKeepsLegacySearch() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        server.createContext("/nacos/v1/cs/configs", exchange -> {
+            String query = exchange.getRequestURI().getQuery();
+            var page = mapper.createObjectNode().put("pagesAvailable", 1);
+            var items = page.putArray("pageItems");
+            if (query.contains("dataId=.em.tasks.*")) {
+                items.addObject().put("group", NacosMetaStore.GROUP).put("dataId", ".em.tasks.legacy")
+                    .put("content", "old");
+            } else {
+                items.addObject().put("group", NacosMetaStore.GROUP)
+                    .put("dataId", NacosMetaStore.dataId("/em/tasks/a/b#c%")).put("content", "new");
+            }
+            byte[] body = mapper.writeValueAsBytes(page);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            var store = new NacosMetaStore("127.0.0.1:" + server.getAddress().getPort()) {
+                @Override
+                protected ConfigService createConfigService(Properties props) {
+                    return fakeConfigService();
+                }
+
+                @Override
+                protected NamingService createNamingService(Properties props) {
+                    return null;
+                }
+            };
+            assertEquals(Map.of("/em/tasks/legacy", "old", "/em/tasks/a/b#c%", "new"),
+                store.getWithPrefix("/em/tasks/"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void coldSchedulerFindsExistingDefinitionsAndWorkersAcrossPages() throws Exception {
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -368,6 +463,11 @@ public class NacosMetaStoreDeregisterTest {
             page.put("pagesAvailable", workers || deleted.get() ? 1 : 2);
             var items = page.putArray("pageItems");
             if (!deleted.get()) {
+                if (query.contains("dataId=" + NacosMetaStore.dataId("/em/tasks/") + "*")) {
+                    items.addObject().put("group", NacosMetaStore.GROUP)
+                        .put("dataId", NacosMetaStore.dataId("/em/tasks/level/" + id + "#%"))
+                        .put("content", id);
+                }
                 if (tasks) {
                     items.addObject().put("group", NacosMetaStore.GROUP).put("dataId", ".em.tasks." + id).put("content", id);
                 }
@@ -396,7 +496,8 @@ public class NacosMetaStoreDeregisterTest {
             var scheduler = new org.apache.eventmesh.runtime.connector.ConnectorScheduler(store, 15000, 5000, () -> 1001L);
             assertEquals(List.of("one", "two"), scheduler.listConnectors().stream().map(def -> def.getId()).sorted().toList());
             assertEquals("worker.1", scheduler.liveWorkers().getFirst().id);
-            assertEquals(Map.of("/em/tasks/one", "one", "/em/tasks/two", "two"), store.getWithPrefix("/em/tasks/"));
+            assertEquals(Map.of("/em/tasks/one", "one", "/em/tasks/two", "two",
+                "/em/tasks/level/one#%", "one", "/em/tasks/level/two#%", "two"), store.getWithPrefix("/em/tasks/"));
             deleted.set(true);
             assertTrue(scheduler.listConnectors().isEmpty());
             assertTrue(scheduler.liveWorkers().isEmpty());
