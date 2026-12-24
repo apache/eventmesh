@@ -115,6 +115,98 @@ class PartitionOwnershipConvergenceTest {
     private final InMemoryMetaStore meta = new InMemoryMetaStore();
     private final AtomicLong clock = new AtomicLong(1_000_000L);
 
+    @Test
+    void failedMembershipReadSuspendsPreviouslyOwnedPartitions() {
+        class FailingMembershipMetaStore extends InMemoryMetaStore {
+            private volatile boolean failReads;
+
+            @Override
+            public java.util.Map<String, String> getWithPrefix(String prefix) {
+                if (failReads && prefix.equals(ClusterMembership.INSTANCE_PREFIX)) {
+                    throw new IllegalStateException("membership read unavailable");
+                }
+                return super.getWithPrefix(prefix);
+            }
+
+            void failReads() {
+                failReads = true;
+            }
+
+            void recoverReads() {
+                failReads = false;
+            }
+        }
+
+        FailingMembershipMetaStore shared = new FailingMembershipMetaStore();
+        var member = new ClusterMembership(shared, "A", "localhost:1", TTL_MS, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        var owner = new PartitionOwnership(member, shared, new RecordingStorage(), "A", 5_000L, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(0, 1, 2, 3), owner.ownedPartitions(TOPIC));
+
+        shared.failReads();
+        owner.refreshOnce(Set.of(TOPIC));
+
+        assertEquals(List.of(), owner.ownedPartitions(TOPIC), "stale ownership must not authorize polling");
+        shared.recoverReads();
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(0, 1, 2, 3), owner.ownedPartitions(TOPIC));
+    }
+
+    @Test
+    void assignmentReadFailureSuspendsPreviouslyOwnedPartitions() {
+        class FailingAssignmentMetaStore extends InMemoryMetaStore {
+            private boolean failAssignmentReads;
+            private boolean failCas;
+
+            @Override
+            public boolean tryAcquire(String key, String expected, String value) {
+                if (failCas) {
+                    throw new IllegalStateException("CAS unavailable");
+                }
+                return super.tryAcquire(key, expected, value);
+            }
+
+            @Override
+            public String get(String key) {
+                if (failAssignmentReads && key.startsWith("/em/assignments/")) {
+                    throw new IllegalStateException("assignment read unavailable");
+                }
+                return super.get(key);
+            }
+        }
+
+        var shared = new FailingAssignmentMetaStore();
+        var member = new ClusterMembership(shared, "A", "localhost:1", TTL_MS, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        var owner = new PartitionOwnership(member, shared, new RecordingStorage(), "A", 5_000L, clock::get,
+            new FencingToken(1_000L, new AtomicLong(0)));
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(0, 1, 2, 3), owner.ownedPartitions(TOPIC));
+        var ingress = new org.apache.eventmesh.runtime.ingress.UniIngressService(new RecordingStorage(),
+            new org.apache.eventmesh.runtime.offset.InMemoryOffsetStore());
+        ingress.withPartitionOwnership(owner);
+        var brokerAcks = new AtomicLong();
+        final String delivery = ingress.dispatcher().deliver(TOPIC, 0, 1L,
+            EventMeshFrame.event(java.util.Map.of("id", "one"), new byte[0]), "client",
+            (id, event, callback) -> { }, brokerAcks::incrementAndGet);
+        shared.failAssignmentReads = true;
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(), owner.ownedPartitions(TOPIC));
+        org.junit.jupiter.api.Assertions.assertThrows(org.apache.eventmesh.runtime.delivery.StaleOwnerException.class,
+            () -> ingress.dispatcher().ack(delivery));
+        assertEquals(0L, brokerAcks.get());
+        shared.failAssignmentReads = false;
+        shared.delete("/em/assignments/" + TOPIC + "#1");
+        shared.failCas = true;
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(), owner.ownedPartitions(TOPIC));
+        shared.failCas = false;
+        owner.refreshOnce(Set.of(TOPIC));
+        assertEquals(List.of(0, 1, 2, 3), owner.ownedPartitions(TOPIC));
+    }
+
     /**
      * Divergent startup views must not freeze ownership: B (booted first) grabs all four
      * partitions while it still sees itself alone; A (booted later, HIGHER tokens) must NOT

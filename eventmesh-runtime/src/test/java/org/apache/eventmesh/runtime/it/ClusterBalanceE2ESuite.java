@@ -605,6 +605,7 @@ abstract class ClusterBalanceE2ESuite extends ClusterE2EHarness {
 
         log("restarting the Nacos container (%s)...", nacosContainer());
         dockerRestart(nacosContainer());
+        long restartedAt = System.currentTimeMillis();
 
         // Publishing does NOT touch the MetaStore: these 5 are accepted and land in the broker while
         // the instances' heartbeats fail (PartitionOwnership's lease gate stops polling rather
@@ -626,7 +627,8 @@ abstract class ClusterBalanceE2ESuite extends ClusterE2EHarness {
                     if (sep < 0) {
                         return false;
                     }
-                    if (now - Long.parseLong(v.substring(0, sep)) > 20_000L) {
+                    long heartbeat = Long.parseLong(v.substring(0, sep));
+                    if (heartbeat <= restartedAt || now - heartbeat > 20_000L) {
                         return false;
                     }
                 }
