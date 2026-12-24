@@ -74,13 +74,24 @@ public final class InMemorySubscriptionStore implements SubscriptionStore {
 
     @Override
     public String instanceOf(String clientId) {
+        String owner = null;
         for (ConcurrentHashMap<String, ClusterSub> bucket : table.values()) {
             ClusterSub sub = bucket.get(clientId);
             if (sub != null) {
-                return sub.getInstanceId();
+                if (owner != null && !owner.equals(sub.getInstanceId())) {
+                    return null;
+                }
+                owner = sub.getInstanceId();
             }
         }
-        return null;
+        return owner;
+    }
+
+    @Override
+    public String instanceOf(String topic, String clientId) {
+        var bucket = table.get(topic);
+        ClusterSub sub = bucket == null ? null : bucket.get(clientId);
+        return sub == null ? null : sub.getInstanceId();
     }
 
     @Override

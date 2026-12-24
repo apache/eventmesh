@@ -115,20 +115,23 @@ public class ClusterSubscriptionStore implements SubscriptionStore {
         return new Match(matched, matched.isEmpty() && rejected && !unknown);
     }
 
-    /**
-     * Which instance a clientId currently lives on (for forward-vs-local routing).
-     */
+    @Override
     public String instanceOf(String clientId) {
+        String owner = null;
         for (ConcurrentHashMap<String, ClusterSub> subs : cache.values()) {
-            ClusterSub s = subs.get(clientId);
-            if (s != null) {
-                return s.getInstanceId();
+            ClusterSub sub = subs.get(clientId);
+            if (sub != null) {
+                if (owner != null && !owner.equals(sub.getInstanceId())) {
+                    return null;
+                }
+                owner = sub.getInstanceId();
             }
         }
-        return null;
+        return owner;
     }
 
-    String instanceOf(String topic, String clientId) {
+    @Override
+    public String instanceOf(String topic, String clientId) {
         var bucket = cache.get(topic);
         ClusterSub target = bucket == null ? null : bucket.get(clientId);
         return target == null ? null : target.getInstanceId();

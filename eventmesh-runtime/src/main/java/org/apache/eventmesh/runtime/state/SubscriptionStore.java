@@ -68,10 +68,14 @@ public interface SubscriptionStore {
     List<org.apache.eventmesh.runtime.cluster.ClusterSub> targetsFor(String topic, EventMeshFrame event);
 
     /**
-     * Which instance a clientId currently lives on (for routing decisions on the partition-owner
-     * instance). Returns {@code null} if the client is not subscribed cluster-wide.
+     * The unique instance across all registrations for this client, or {@code null} if the
+     * client is unknown or has multiple owners. Use the topic-specific lookup for routing.
      */
     String instanceOf(String clientId);
+
+    default String instanceOf(String topic, String clientId) {
+        throw new UnsupportedOperationException("Topic-specific owner lookup is not supported");
+    }
 
     /**
      * All topics with at least one registered subscription.

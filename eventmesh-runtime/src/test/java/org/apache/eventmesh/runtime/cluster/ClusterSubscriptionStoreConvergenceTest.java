@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.state.SubscriptionStore;
+import org.apache.eventmesh.runtime.state.fault.InMemorySubscriptionStore;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.concurrent.CountDownLatch;
@@ -56,6 +58,29 @@ import org.junit.jupiter.api.Test;
  * atomic version must preserve.</p>
  */
 class ClusterSubscriptionStoreConvergenceTest {
+
+    @Test
+    void ownershipIsTopicScopedAndClientOnlyLookupRequiresAgreement() {
+        for (SubscriptionStore store : java.util.List.of(new ClusterSubscriptionStore(new InMemoryMetaStore()),
+            new InMemorySubscriptionStore())) {
+            store.put("orders", "client", "node-a", DistributionMode.BROADCAST, null);
+            store.put("alerts", "client", "node-a", DistributionMode.MULTICAST, "v1:type:alert");
+            assertEquals("node-a", store.instanceOf("client"));
+            assertNull(store.instanceOf("unknown", "client"));
+
+            store.put("alerts", "client", "node-b", DistributionMode.MULTICAST, "v1:type:alert");
+            assertNull(store.instanceOf("client"));
+            assertEquals("node-a", store.instanceOf("orders", "client"));
+            assertEquals("node-b", store.instanceOf("alerts", "client"));
+            assertNull(store.instanceOf("orders", "other"));
+
+            assertTrue(store.remove("orders", "client"));
+            assertEquals("node-b", store.instanceOf("client"));
+            assertNull(store.instanceOf("orders", "client"));
+            assertTrue(store.remove("alerts", "client"));
+            assertNull(store.instanceOf("client"));
+        }
+    }
 
     @Test
     void slashInDifferentSegmentsDoesNotAliasOrChangeFlatKeys() {
