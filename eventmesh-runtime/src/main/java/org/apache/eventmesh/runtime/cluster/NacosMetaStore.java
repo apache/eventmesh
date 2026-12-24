@@ -280,7 +280,8 @@ public class NacosMetaStore implements MetaStore {
     @Override
     public Map<String, String> getWithPrefix(String prefix) {
         if ("/em/connectors/".equals(prefix) || "/em/connector-workers/".equals(prefix)
-            || "/em/tasks/".equals(prefix) || "/em/dlq/".equals(prefix)) {
+            || "/em/tasks/".equals(prefix) || "/em/dlq/".equals(prefix)
+            || org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
             return listConfigs(prefix);
         }
         if (INSTANCE_PREFIX.equals(prefix)) {
