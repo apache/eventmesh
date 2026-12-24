@@ -55,6 +55,8 @@ public class UniMetrics {
     private final LongCounter redeliveries;
     private final LongCounter dlqCount;
     private final LongCounter requestReplyCount;
+    private final LongCounter popWithoutTargets;
+    private final LongCounter popDeferred;
     private final LongHistogram dispatchLatency;
 
     // Internal mirrors for synchronous reads (tests + admin snapshot). OTel is the export path.
@@ -66,6 +68,8 @@ public class UniMetrics {
     private final AtomicLong redeliveriesMirror = new AtomicLong();
     private final AtomicLong dlqMirror = new AtomicLong();
     private final AtomicLong requestReplyMirror = new AtomicLong();
+    private final AtomicLong popWithoutTargetsMirror = new AtomicLong();
+    private final AtomicLong popDeferredMirror = new AtomicLong();
     private final AtomicLong dispatchLatencyNanosMirror = new AtomicLong();
 
     public UniMetrics() {
@@ -83,6 +87,10 @@ public class UniMetrics {
         this.redeliveries = counter(meter, "eventmesh_redeliveries_count", "Redeliveries after ACK timeout / nack");
         this.dlqCount = counter(meter, "eventmesh_dlq_count", "Events dead-lettered after exhausting retries");
         this.requestReplyCount = counter(meter, "eventmesh_request_reply_count", "request-reply synchronous calls (ok or timeout)");
+        this.popWithoutTargets = counter(meter, "eventmesh_pop_without_targets_count",
+            "Cluster POP messages filtered out by known subscriptions");
+        this.popDeferred = counter(meter, "eventmesh_pop_deferred_count",
+            "Cluster POP messages deferred due to missing subscriptions or unknown filters");
         this.dispatchLatency = meter.histogramBuilder("eventmesh_dispatch_latency_nanos")
             .setDescription("Per-batch dispatch latency")
             .setUnit("ns")
@@ -135,6 +143,16 @@ public class UniMetrics {
         requestReplyMirror.incrementAndGet();
     }
 
+    public void incPopWithoutTargets() {
+        popWithoutTargets.add(1);
+        popWithoutTargetsMirror.incrementAndGet();
+    }
+
+    public void incPopDeferred() {
+        popDeferred.add(1);
+        popDeferredMirror.incrementAndGet();
+    }
+
     // ---- synchronous read accessors (mirrors) ----
 
     public long getPublishCount() {
@@ -167,6 +185,14 @@ public class UniMetrics {
 
     public long getRequestReplyCount() {
         return requestReplyMirror.get();
+    }
+
+    public long getPopWithoutTargetsCount() {
+        return popWithoutTargetsMirror.get();
+    }
+
+    public long getPopDeferredCount() {
+        return popDeferredMirror.get();
     }
 
     public long getDispatchLatencyNanos() {

@@ -119,13 +119,26 @@ public class ClusterCoordinator {
         };
     }
 
+    public enum PopResult {
+        DISPATCHED, FILTERED, DEFERRED
+    }
+
     public void dispatchPop(String topic, org.apache.eventmesh.common.wire.EventMeshFrame event,
         java.util.function.BiConsumer<String, Runnable> deliverLocal, Runnable brokerAck) {
-        List<ClusterSub> targets = subscriptions.targetsFor(topic, event);
-        if (targets.isEmpty()) {
-            return;
+        dispatchPopWithResult(topic, event, deliverLocal, brokerAck);
+    }
+
+    public PopResult dispatchPopWithResult(String topic, EventMeshFrame event,
+        java.util.function.BiConsumer<String, Runnable> deliverLocal, Runnable brokerAck) {
+        var match = subscriptions.match(topic, event);
+        if (match.filteredOut()) {
+            brokerAck.run();
+            return PopResult.FILTERED;
         }
-        List<ClusterSub> selected = selectByMode(targets, event);
+        if (match.targets().isEmpty()) {
+            return PopResult.DEFERRED;
+        }
+        List<ClusterSub> selected = selectByMode(match.targets(), event);
         AtomicInteger remaining = new AtomicInteger(selected.size());
         for (ClusterSub target : selected) {
             var acknowledged = new java.util.concurrent.atomic.AtomicBoolean();
@@ -140,6 +153,7 @@ public class ClusterCoordinator {
                 forwarder.forwardWithAck(target.getInstanceId(), target.getClientId(), topic, event, complete);
             }
         }
+        return PopResult.DISPATCHED;
     }
 
     private List<ClusterSub> selectByMode(List<ClusterSub> targets, org.apache.eventmesh.common.wire.EventMeshFrame event) {

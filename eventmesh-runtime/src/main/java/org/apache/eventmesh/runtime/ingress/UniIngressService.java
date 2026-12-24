@@ -505,8 +505,15 @@ public class UniIngressService {
                         return true;
                     });
                 } else {
-                    cluster.dispatchPop(topic, f, (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
+                    var outcome = cluster.dispatchPopWithResult(topic, f,
+                        (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
                         () -> storage.acknowledgeBroker(topic, popKey));
+                    if (outcome == org.apache.eventmesh.runtime.cluster.ClusterCoordinator.PopResult.FILTERED) {
+                        metrics.incPopWithoutTargets();
+                    } else if (outcome == org.apache.eventmesh.runtime.cluster.ClusterCoordinator.PopResult.DEFERRED) {
+                        metrics.incPopDeferred();
+                        storage.releaseBrokerToken(topic, popKey);
+                    }
                 }
             } else {
                 DispatchCursor offset = new DispatchCursor(nextOffset(topic));

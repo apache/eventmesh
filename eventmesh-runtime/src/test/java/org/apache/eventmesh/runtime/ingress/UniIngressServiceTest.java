@@ -67,6 +67,31 @@ import io.cloudevents.core.builder.CloudEventBuilder;
 class UniIngressServiceTest {
 
     @Test
+    void clusteredPopDistinguishesFilterMissesFromMissingState() throws Exception {
+        var storage = new InMemoryStorage();
+        var ingress = new UniIngressService(storage, new InMemoryOffsetStore());
+        var subscriptions = new ClusterSubscriptionStore(new InMemoryMetaStore());
+        subscriptions.put("orders", "filtered", "origin", DistributionMode.MULTICAST, "type:other");
+        ingress.withCluster(new ClusterCoordinator("origin", subscriptions,
+            ingress::deliverLocal, (target, client, topic, frame) -> true));
+        ingress.publish("orders", EventMeshFrame.fromCloudEvent(event("unmatched"))
+            .withAttribute("empopck", "unmatched-token")).get();
+
+        ingress.pullAndDispatch("orders", 1, 0);
+
+        assertEquals("unmatched-token", storage.receipts.poll());
+        assertEquals(1, ingress.getMetrics().getPopWithoutTargetsCount());
+        assertTrue(storage.released.isEmpty());
+        subscriptions.remove("orders", "filtered");
+        ingress.publish("orders", EventMeshFrame.fromCloudEvent(event("deferred"))
+            .withAttribute("empopck", "retry-token")).get();
+        ingress.pullAndDispatch("orders", 1, 0);
+        assertEquals(1, ingress.getMetrics().getPopDeferredCount());
+        assertEquals(List.of("retry-token"), storage.released);
+        assertTrue(storage.receipts.isEmpty());
+    }
+
+    @Test
     void emptyPollAndConnectionPumpRenewOnlyTheirClients() {
         AtomicLong clock = new AtomicLong();
         var subscriptions = new SubscriptionManager(90_000L, clock::get);
@@ -544,6 +569,12 @@ class UniIngressServiceTest {
 
         private final ConcurrentHashMap<String, Queue<CloudEvent>> queues = new ConcurrentHashMap<>();
         private final java.util.concurrent.LinkedBlockingQueue<String> receipts = new java.util.concurrent.LinkedBlockingQueue<>();
+        private final List<String> released = new ArrayList<>();
+
+        @Override
+        public void releaseBrokerToken(String topic, org.apache.eventmesh.api.storage.BrokerAckToken token) {
+            released.add(token.value());
+        }
 
         @Override
         public boolean ackPulledMessage(String topic, String ackKey) {

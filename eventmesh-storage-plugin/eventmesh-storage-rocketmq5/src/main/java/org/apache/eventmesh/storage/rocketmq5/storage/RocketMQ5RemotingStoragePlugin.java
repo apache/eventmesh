@@ -21,6 +21,7 @@ import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.exception.OnExceptionContext;
 import org.apache.eventmesh.api.exception.StorageRuntimeException;
+import org.apache.eventmesh.api.storage.BrokerAckToken;
 import org.apache.eventmesh.api.storage.LiteTopicCapable;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.api.storage.StorageCapabilities;
@@ -316,6 +317,11 @@ public class RocketMQ5RemotingStoragePlugin
     @Override
     public void commitOffset(String topic, int partition, long offset) {
         // No-op: POP mode uses per-message ACK, not offset commit.
+    }
+
+    @Override
+    public void releaseBrokerToken(String topic, BrokerAckToken ackToken) {
+        pendingPopAcks.remove(ackToken.value());
     }
 
     @Override
