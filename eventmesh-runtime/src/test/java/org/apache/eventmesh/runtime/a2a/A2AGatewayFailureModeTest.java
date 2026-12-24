@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.a2a;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -123,6 +124,19 @@ class A2AGatewayFailureModeTest {
         assertEquals(A2AGatewayService.TaskState.COMPLETED, result.getState());
         assertEquals("winner", result.getData());
         assertEquals(Status.COMPLETED, taskStore.getTask("race").status);
+    }
+
+    @Test
+    void cancellationCannotAdoptAnotherSubmissionEpoch() throws Exception {
+        final var original = gateway.submitTask("reused", "agent-A", "pending", null);
+        realMeta.delete(MetaBackedTaskStore.PREFIX + "reused");
+        taskStore.createTask("reused", "agent-A", "gateway-1", "replacement");
+        assertFalse(gateway.cancelTask("reused"));
+        assertFalse(original.isDone());
+        assertEquals(Status.PENDING, taskStore.getTask("reused").status);
+        taskStore.createTask("remote", "agent-A", "gateway-2", "remote");
+        assertFalse(gateway.cancelTask("remote"));
+        assertEquals(Status.PENDING, taskStore.getTask("remote").status);
     }
 
     @Test

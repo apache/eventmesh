@@ -54,9 +54,8 @@ import lombok.extern.slf4j.Slf4j;
  * <p><b>Design (issue #5302):</b> the in-memory {@code TaskRegistry} that
  * <a href="https://github.com/apache/eventmesh/pull/5260">PR #5260</a> introduced has been
  * replaced by {@link TaskStore} &mdash; the gateway no longer owns a private task table. A
- * small runtime cache ({@code parentTaskIdCache}, {@code taskEpochCache}) holds fields the
- * persistent store does not model (parent links, the per-task epoch used for stale-write
- * rejection). Both caches are rebuildable from the store on a fresh JVM.</p>
+ * bounded cache holds parent links. Each active submission retains its own epoch until
+ * the pending future is removed.</p>
  *
  * <p><b>Status mapping (PR #5260 -&gt; Sub-PR A/C):</b>
  * {@code SUBMITTED -&gt; PENDING}, {@code WORKING -&gt; RUNNING},
@@ -74,10 +73,17 @@ public class A2AGatewayService {
     private final AgentCardRegistry agentCardRegistry;
 
     // Pending tasks waiting for response (runtime-only; not persisted)
-    private final ConcurrentHashMap<String, CompletableFuture<TaskResult>> pendingTasks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingTask> pendingTasks = new ConcurrentHashMap<>();
     // SSE subscribers for status updates (runtime-only; rebuilt on stream start)
     private final ConcurrentHashMap<String, List<StatusSubscriber>> statusSubscribers = new ConcurrentHashMap<>();
-    // Parent/epoch caches moved to the #5483 BoundedTaskCache declarations below (bounded).
+
+    private static final class PendingTask extends CompletableFuture<TaskResult> {
+        private final long epoch;
+
+        private PendingTask(long epoch) {
+            this.epoch = epoch;
+        }
+    }
 
     private volatile boolean started = false;
 
@@ -98,7 +104,7 @@ public class A2AGatewayService {
     private ScheduledExecutorService taskTimeoutScheduler;
 
     /**
-     * #5483: cap for the two runtime caches ({@code parentTaskIdCache}, {@code taskEpochCache}).
+     * #5483: cap for the runtime parent link cache.
      * The persistent store is the source of truth; an evicted entry only costs a snapshot's
      * parentTaskId field (null) — so a hard cap replaces unbounded growth for long-lived
      * gateways. 100k tasks × ~16 bytes/entry stays under ~5 MB.
@@ -152,11 +158,7 @@ public class A2AGatewayService {
         }
     }
 
-    // Parent task id cache (TaskStore does not model parent links; rebuilt on recovery)
-    private final BoundedTaskCache<String> parentTaskIdCache = new BoundedTaskCache<>(RUNTIME_TASK_CACHE_MAX);
-    // Per-task epoch cache (TaskStore.updateStatus requires the epoch set at createTask; we
-    // remember it so transition methods don't have to re-read the record)
-    private final BoundedTaskCache<Long> taskEpochCache = new BoundedTaskCache<>(RUNTIME_TASK_CACHE_MAX);
+    private final BoundedTaskCache<String> parentTaskIdCache;
 
     public A2AGatewayService(String namespace, String gatewayId,
                              A2AMessageTransport transport,
@@ -170,6 +172,12 @@ public class A2AGatewayService {
                              TaskStore taskStore,
                              AgentCardRegistry agentCardRegistry,
                              long taskTimeoutMs) {
+        this(namespace, gatewayId, transport, taskStore, agentCardRegistry, taskTimeoutMs, RUNTIME_TASK_CACHE_MAX);
+    }
+
+    A2AGatewayService(String namespace, String gatewayId, A2AMessageTransport transport, TaskStore taskStore,
+                      AgentCardRegistry agentCardRegistry, long taskTimeoutMs, int historyCapacity) {
+        this.parentTaskIdCache = new BoundedTaskCache<>(historyCapacity);
         this.namespace = namespace;
         this.gatewayId = gatewayId;
         this.transport = transport;
@@ -265,7 +273,6 @@ public class A2AGatewayService {
         pendingTasks.clear();
         statusSubscribers.clear();
         parentTaskIdCache.clear();
-        taskEpochCache.clear();
         if (taskExpirer != null) {
             taskExpirer.shutdown();
             taskExpirer = null;
@@ -342,9 +349,7 @@ public class A2AGatewayService {
         if (parentTaskId != null) {
             parentTaskIdCache.put(taskId, parentTaskId);
         }
-        taskEpochCache.put(taskId, rec.taskEpoch);
         A2AMetrics.inc(A2AMetrics.TASKS_SUBMITTED);
-        A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
 
         // Build A2A CloudEvent
         CloudEvent event = buildTaskRequestEvent(taskId, targetAgent, message, parentTaskId, contextId);
@@ -352,9 +357,10 @@ public class A2AGatewayService {
         // Register pending future BEFORE publishing: a synchronous transport callback (e.g. a
         // local in-memory test) could deliver the response before submitTask returns, and we
         // would lose the future if put() ran after handleResponse().
-        CompletableFuture<TaskResult> future = new CompletableFuture<>();
+        PendingTask future = new PendingTask(rec.taskEpoch);
         long submittedEpoch = rec.taskEpoch;
         pendingTasks.put(taskId, future);
+        A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
 
         // #5482: subscribe to the EXACT response + status topics of this task BEFORE publishing
         // the request. The ingress routes by literal topic key — the wildcard
@@ -377,12 +383,7 @@ public class A2AGatewayService {
             // Roll back the half-registered subscriptions + pending future; the task stays
             // FAILED in the store so the caller sees a real error, not a silent hang.
             cleanupTaskSubscriptions(taskId);
-            pendingTasks.remove(taskId);
-            Long epoch = taskEpochCache.remove(taskId);
-            if (epoch != null) {
-                taskStore.updateStatus(taskId, epoch, Status.FAILED, "subscribe failed: " + e.getMessage());
-            }
-            future.completeExceptionally(e);
+            failSubmission(taskId, future, "subscribe failed: ", e);
             return future;
         }
 
@@ -393,38 +394,40 @@ public class A2AGatewayService {
             log.info("Task submitted: taskId={}, targetAgent={}, topic={}", taskId, targetAgent, requestTopic);
         } catch (Exception e) {
             log.error("Failed to publish task: taskId={}", taskId, e);
-            Long epoch = taskEpochCache.remove(taskId);
-            if (epoch != null) {
-                taskStore.updateStatus(taskId, epoch, Status.FAILED, "Publish failed: " + e.getMessage());
-            }
-            pendingTasks.remove(taskId);
-            future.completeExceptionally(e);
+            failSubmission(taskId, future, "Publish failed: ", e);
         }
 
         return future;
+    }
+
+    private void failSubmission(String taskId, PendingTask future, String reason, Exception failure) {
+        if (pendingTasks.remove(taskId, future)) {
+            try {
+                taskStore.updateStatus(taskId, future.epoch, Status.FAILED, reason + failure.getMessage());
+            } catch (RuntimeException storeFailure) {
+                failure.addSuppressed(storeFailure);
+            } finally {
+                future.completeExceptionally(failure);
+                A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
+            }
+        }
     }
 
     /**
      * Cancels a task. Idempotent: cancelling a non-PENDING/RUNNING task is a no-op.
      */
     public boolean cancelTask(String taskId) {
-        Long epoch = taskEpochCache.get(taskId);
-        if (epoch == null) {
+        PendingTask future = pendingTasks.get(taskId);
+        if (future == null) {
             return false;
         }
         TaskRecord rec = taskStore.getTask(taskId);
-        if (rec == null) {
+        if (rec == null || rec.taskEpoch != future.epoch || rec.status.isTerminal()) {
             return false;
         }
-        if (rec.status == Status.COMPLETED || rec.status == Status.FAILED || rec.status == Status.CANCELED) {
-            return false;
-        }
-        CompletableFuture<TaskResult> future = pendingTasks.get(taskId);
-        boolean ok = taskStore.updateStatus(taskId, epoch, Status.CANCELED, null);
+        boolean ok = taskStore.updateStatus(taskId, future.epoch, Status.CANCELED, null);
         if (ok) {
-            if (future != null) {
-                finish(taskId, future, Status.CANCELED, null, false);
-            }
+            finish(taskId, future, Status.CANCELED, null, false);
             log.info("Task cancelled: taskId={}", taskId);
         }
         return ok;
@@ -448,11 +451,10 @@ public class A2AGatewayService {
             if (!gatewayId.equals(record.clientId) || (record.status != Status.PENDING && record.status != Status.RUNNING)) {
                 continue;
             }
-            CompletableFuture<TaskResult> future = new CompletableFuture<>();
+            PendingTask future = new PendingTask(record.taskEpoch);
             if (pendingTasks.putIfAbsent(taskId, future) != null) {
                 continue;
             }
-            taskEpochCache.put(taskId, record.taskEpoch);
             if (remainingTime(record) > 0) {
                 subscribeToTask(taskId, record.taskEpoch, future);
             }

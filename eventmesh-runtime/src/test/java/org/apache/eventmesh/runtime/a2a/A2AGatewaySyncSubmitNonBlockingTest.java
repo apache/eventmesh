@@ -421,10 +421,6 @@ class A2AGatewaySyncSubmitNonBlockingTest {
 
     @Test
     void boundedTaskCacheEvictsWhenCapReached() {
-        // #5483: parentTaskIdCache/taskEpochCache used to be unbounded ConcurrentHashMaps —
-        // a long-lived gateway leaked one entry per submitted task forever. The bounded
-        // replacement caps memory; eviction of one entry is harmless (the store is the
-        // source of truth).
         A2AGatewayService.BoundedTaskCache<String> cache =
             new A2AGatewayService.BoundedTaskCache<>(3);
         cache.put("t1", "p1");
@@ -441,6 +437,23 @@ class A2AGatewaySyncSubmitNonBlockingTest {
         }
         assertEquals(3, surviving, "cache must hold at most 3 entries after eviction");
         assertEquals("p4", cache.get("t4"), "the newly inserted entry must survive");
+    }
+
+    @Test
+    void cancellationRetainsTheOriginalEpochWhenHistoryIsEvicted() throws Exception {
+        gateway.shutdown();
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, gateway.getTaskStore(),
+            gateway.getAgentCardRegistry(), 10_000, 1);
+        gateway.start();
+        final var result = gateway.submitTask("active", "agent-A", "pending", "parent");
+        assertEquals("parent", gateway.getTaskStatus("active").getParentTaskId());
+        gateway.submitTask("other", "agent-A", "pending", "another-parent");
+        assertNull(gateway.getTaskStatus("active").getParentTaskId());
+        assertTrue(gateway.cancelTask("active"));
+        assertEquals(Status.CANCELED, gateway.getTaskStore().getTask("active").status);
+        assertEquals(A2AGatewayService.TaskState.CANCELLED, result.get(1, TimeUnit.SECONDS).getState());
+        assertTrue(gateway.cancelTask("other"));
+        assertTrue(transport.subs.isEmpty());
     }
 
     /**
