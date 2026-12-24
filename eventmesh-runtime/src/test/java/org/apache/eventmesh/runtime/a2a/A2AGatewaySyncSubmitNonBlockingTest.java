@@ -315,6 +315,27 @@ class A2AGatewaySyncSubmitNonBlockingTest {
     }
 
     @Test
+    void unconfirmedMetaCreatesAreNotBadRequests() throws Exception {
+        var unavailable = new org.apache.eventmesh.runtime.cluster.InMemoryMetaStore() {
+            @Override
+            public CreateResult createIfAbsent(String key, String value) {
+                return CreateResult.FAILED;
+            }
+        };
+        channel.finishAndReleaseAll();
+        gateway.shutdown();
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport,
+            new org.apache.eventmesh.runtime.state.MetaBackedTaskStore(unavailable), gateway.getAgentCardRegistry());
+        gateway.start();
+        channel = new EmbeddedChannel(new A2AGatewayHttpHandler(gateway));
+        for (boolean sync : new boolean[] {true, false}) {
+            channel.writeInbound(submitRequest("agent-A", sync));
+            expectStatus(HttpResponseStatus.SERVICE_UNAVAILABLE);
+        }
+        assertTrue(transport.subs.isEmpty());
+    }
+
+    @Test
     void syncSubmitFailureAnswersWithoutBlocking() {
         // A rejected submit (unknown agent) completes the future exceptionally.
         // The old path called .get() on the event loop, the raw ExecutionException

@@ -167,7 +167,7 @@ public class MetaBackedTaskStore implements TaskStore {
             now, now, input, null, epoch, contextId);
         MetaStore.CreateResult result = meta.createIfAbsent(key(taskId), encode(rec));
         if (result == MetaStore.CreateResult.FAILED) {
-            throw new IllegalStateException("Unable to persist task " + taskId);
+            throw new PersistenceException("Unable to persist task " + taskId);
         }
         if (result == MetaStore.CreateResult.EXISTS) {
             return null;

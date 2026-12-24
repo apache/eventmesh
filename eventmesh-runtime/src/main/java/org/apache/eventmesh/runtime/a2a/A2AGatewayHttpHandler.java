@@ -383,6 +383,11 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     /** #5483: map a submit failure to the right status instead of a blanket 400/500. */
     private void writeSubmitFailure(ChannelHandlerContext ctx, Throwable e) {
+        if (e instanceof org.apache.eventmesh.runtime.state.TaskStore.PersistenceException) {
+            writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                errJson("unavailable", "cannot confirm task persistence"));
+            return;
+        }
         if (e instanceof IllegalArgumentException || e instanceof IllegalStateException) {
             writeJson(ctx, HttpResponseStatus.BAD_REQUEST,
                 errJson("bad_request", String.valueOf(e.getMessage())));

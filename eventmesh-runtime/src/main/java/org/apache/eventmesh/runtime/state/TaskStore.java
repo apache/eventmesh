@@ -40,6 +40,12 @@ import java.util.List;
  */
 public interface TaskStore {
 
+    final class PersistenceException extends IllegalStateException {
+        public PersistenceException(String message) {
+            super(message);
+        }
+    }
+
     /** Task lifecycle states. */
     enum Status {
         PENDING, RUNNING, COMPLETED, FAILED, CANCELED;
