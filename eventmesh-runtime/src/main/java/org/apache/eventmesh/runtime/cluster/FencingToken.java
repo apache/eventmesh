@@ -48,9 +48,13 @@ public final class FencingToken implements Comparable<FencingToken> {
     }
 
     FencingToken(long bootEpoch, AtomicLong counter) {
+        this(bootEpoch, counter, counter.get());
+    }
+
+    private FencingToken(long bootEpoch, AtomicLong counter, long value) {
         this.bootEpoch = bootEpoch;
         this.counter = counter;
-        this.value = counter.get();
+        this.value = value;
     }
 
     /**
@@ -62,8 +66,7 @@ public final class FencingToken implements Comparable<FencingToken> {
      * construction-time snapshot.</p>
      */
     public FencingToken next() {
-        counter.incrementAndGet();
-        return new FencingToken(bootEpoch, counter);
+        return new FencingToken(bootEpoch, counter, counter.incrementAndGet());
     }
 
     @Override
