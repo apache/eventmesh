@@ -39,7 +39,9 @@ import org.apache.eventmesh.runtime.subscription.DistributionMode;
 import org.apache.eventmesh.runtime.subscription.Subscription;
 import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -98,6 +100,7 @@ public class UniIngressService {
     private final ConcurrentHashMap<String, CompletableFuture<CloudEvent>> pendingRequests = new ConcurrentHashMap<>();
     private final AtomicLong requestSeq = new AtomicLong();
     private final ConcurrentHashMap<String, TokenBucketRateLimiter> topicLimiters = new ConcurrentHashMap<>();
+    private volatile Map<String, MetaBucket> metaLimiters = Map.of();
 
     /**
      * CloudEvents extension carrying the request's correlation id (§17).
@@ -195,7 +198,7 @@ public class UniIngressService {
             loadMeter.recordInflow(event.getData().toBytes().length);
         }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        TokenBucketRateLimiter limiter = topicLimiters.get(topic);
+        TokenBucketRateLimiter limiter = topicLimiter(topic);
         if (limiter != null && !limiter.tryAcquire()) {
             metrics.incRateLimited();
             future.completeExceptionally(new RateLimitedException(topic));
@@ -244,7 +247,7 @@ public class UniIngressService {
             loadMeter.recordInflow(frame.data().length);
         }
         CompletableFuture<Void> future = new CompletableFuture<>();
-        TokenBucketRateLimiter limiter = topicLimiters.get(topic);
+        TokenBucketRateLimiter limiter = topicLimiter(topic);
         if (limiter != null && !limiter.tryAcquire()) {
             metrics.incRateLimited();
             future.completeExceptionally(new RateLimitedException(topic));
@@ -336,6 +339,27 @@ public class UniIngressService {
     public void registerChannel(String clientId, PushChannel channel) {
         pushService.register(clientId);
         channels.put(clientId, channel);
+    }
+
+    public record RateLimit(long capacity, double rate) {
+    }
+
+    private record MetaBucket(RateLimit rule, TokenBucketRateLimiter limiter) {
+    }
+
+    public synchronized void replaceMetaRateLimits(Map<String, RateLimit> snapshot) {
+        Map<String, MetaBucket> next = new HashMap<>();
+        snapshot.forEach((topic, rule) -> {
+            MetaBucket current = metaLimiters.get(topic);
+            next.put(topic, current != null && current.rule().equals(rule) ? current
+                : new MetaBucket(rule, new TokenBucketRateLimiter(rule.capacity(), rule.rate())));
+        });
+        metaLimiters = Map.copyOf(next);
+    }
+
+    private TokenBucketRateLimiter topicLimiter(String topic) {
+        MetaBucket bucket = metaLimiters.get(topic);
+        return bucket == null ? topicLimiters.get(topic) : bucket.limiter();
     }
 
     /**
