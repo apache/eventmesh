@@ -155,6 +155,14 @@ The contract for each interface is the same:
   store, so split-brain does not corrupt state,
 * a TCK (`MeshStoragePluginTCK`) that every backend must pass.
 
+The storage TCK is published as the **test fixtures** of `eventmesh-storage-api`,
+not as part of the production JAR. Existing test subclasses keep the same package
+and superclass. Gradle consumers should use
+`testImplementation(testFixtures("org.apache.eventmesh:eventmesh-storage-api:<version>"))`.
+For Maven use the same coordinates with classifier `test-fixtures` and test scope,
+plus a test-scoped JUnit Jupiter dependency. Keep the unclassified storage API
+on the plugin compile classpath. No JUnit engine is required to run a plugin.
+
 State changes propagate through a **prefix-watch** pattern on the meta store
 (see `eventmesh-runtime/.../cluster/DynamicConfigWatcher.java`). A
 `SubscriptionStore.subscribe(...)` call writes to the meta store; every runtime
