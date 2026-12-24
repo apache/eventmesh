@@ -39,8 +39,11 @@ public final class ProjectDependencyGraph {
     private static final String JAVA_SDK = ":eventmesh-sdks:eventmesh-sdk-java";
     private static final String AGENT_RUNTIME = ":eventmesh-agent-runtime";
     private static final String RUNTIME = ":eventmesh-runtime";
+    private static final String ARCHITECTURE_GUARD = ":eventmesh-architecture-guard";
+    private static final String EXAMPLES = ":eventmesh-examples";
 
     private static final Map<String, Set<String>> MODULE_ALLOWLISTS = Map.ofEntries(
+        Map.entry(ARCHITECTURE_GUARD, Set.of()),
         Map.entry(COMMON, Set.of()),
         Map.entry(SPI, Set.of(COMMON)),
         Map.entry(CONNECTOR_API, Set.of()),
@@ -49,6 +52,7 @@ public final class ProjectDependencyGraph {
         Map.entry(JAVA_SDK, Set.of(COMMON)),
         Map.entry(CONNECTOR_RUNTIME, Set.of(CONNECTOR_API)),
         Map.entry(AGENT_RUNTIME, Set.of(JAVA_SDK, CONNECTOR_API, SPI)),
+        Map.entry(EXAMPLES, Set.of(COMMON, JAVA_SDK, ":eventmesh-protocol-plugin:eventmesh-protocol-a2a")),
         Map.entry(RUNTIME, Set.of(
             COMMON,
             SPI,
@@ -70,6 +74,9 @@ public final class ProjectDependencyGraph {
     static List<String> validate(Collection<Module> modules) {
         List<String> violations = new ArrayList<>();
         for (Module module : modules) {
+            if (!MODULE_ALLOWLISTS.containsKey(module.getPath()) && module.getPluginType().isEmpty()) {
+                violations.add(module.getPath() + " must declare a plugin type or an architecture allowlist");
+            }
             validateModuleAllowlist(module, violations);
             validatePluginType(module, violations);
         }

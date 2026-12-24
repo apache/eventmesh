@@ -365,7 +365,8 @@ The check combines two views:
   sources and all direct project dependencies outside test configurations.
   Core modules have explicit allowed dependencies, while plugin types
   restrict what connector, storage, protocol and agent-tool modules may use.
-  A new dependency is rejected until this allowlist is deliberately changed.
+  Every discovered project must have a classification. A new module or
+  dependency is rejected until this policy is deliberately changed.
 * ArchUnit imports the compiled production classes of every module rather
   than sampling a few implementations on the guard's classpath. Its package
   rules cover common internals and wire types, protocol boundaries, Runtime

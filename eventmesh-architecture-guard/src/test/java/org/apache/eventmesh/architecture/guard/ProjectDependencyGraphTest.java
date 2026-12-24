@@ -62,6 +62,9 @@ class ProjectDependencyGraphTest {
             + ":eventmesh-storage-plugin:eventmesh-storage-rocketmq5"));
         assertTrue(violations.contains(CONNECTOR_PLUGIN + " must not depend on :eventmesh-runtime"));
         assertTrue(violations.contains(AGENT_RUNTIME + " must not depend on " + STORAGE_PLUGIN));
+        assertTrue(ProjectDependencyGraph.validate(List.of(
+            new ProjectDependencyGraph.Module(":eventmesh-new-module", "", List.of())))
+            .contains(":eventmesh-new-module must declare a plugin type or an architecture allowlist"));
     }
 
     private List<ProjectDependencyGraph.Module> readGraph() throws IOException {
