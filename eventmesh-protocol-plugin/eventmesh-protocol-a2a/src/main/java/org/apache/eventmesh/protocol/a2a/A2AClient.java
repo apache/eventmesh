@@ -249,12 +249,27 @@ public class A2AClient implements AutoCloseable {
         return submitTask(targetAgent, message, parentTaskId, false).getTaskId();
     }
 
+    public String sendTaskAsyncWithId(String taskId, String targetAgent, String message) throws IOException {
+        if (taskId == null || taskId.isBlank()) {
+            throw new IllegalArgumentException("taskId is required");
+        }
+        return submitTask(targetAgent, message, null, false, taskId).getTaskId();
+    }
+
     public TaskResult sendTaskSync(String targetAgent, String message, String parentTaskId) throws Exception {
         return submitTask(targetAgent, message, parentTaskId, true);
     }
 
     private TaskResult submitTask(String targetAgent, String message, String parentTaskId, boolean sync) throws IOException {
+        return submitTask(targetAgent, message, parentTaskId, sync, null);
+    }
+
+    private TaskResult submitTask(String targetAgent, String message, String parentTaskId, boolean sync,
+                                  String taskId) throws IOException {
         Map<String, Object> body = new HashMap<>();
+        if (taskId != null) {
+            body.put("taskId", taskId);
+        }
         body.put("targetAgent", targetAgent);
         body.put("message", message);
         body.put("sync", sync);

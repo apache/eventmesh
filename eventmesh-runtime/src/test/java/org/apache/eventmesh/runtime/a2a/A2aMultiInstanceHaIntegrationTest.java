@@ -271,6 +271,34 @@ class A2aMultiInstanceHaIntegrationTest {
     }
 
     @Test
+    void concurrentSdkRetriesOnSeparateGatewaysPublishOnce() throws Exception {
+        var bus = new A2AGatewayFailureModeTest.RecordingTransport();
+        var cards = new MetaAgentCardRegistry(realMeta);
+        var first = new A2AGatewayServer(0, bus, new MetaBackedTaskStore(realMeta), cards).withToken(authToken);
+        var second = new A2AGatewayServer(0, bus, new MetaBackedTaskStore(metaOfB), cards).withToken(authToken);
+        first.start();
+        second.start();
+        try (var caller = observer(first); var peer = observer(second);
+             var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            caller.start();
+            var left = workers.submit(() -> caller.sendTaskAsyncWithId("order-42", "observer", "pay"));
+            var right = workers.submit(() -> peer.sendTaskAsyncWithId("order-42", "observer", "pay"));
+            assertEquals("order-42", left.get(5, TimeUnit.SECONDS));
+            assertEquals("order-42", right.get(5, TimeUnit.SECONDS));
+            var conflict = org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                () -> peer.sendTaskAsyncWithId("order-42", "observer", "different"));
+            assertTrue(conflict.getMessage().contains("409"));
+            assertTrue(caller.cancelTask("order-42") || peer.cancelTask("order-42"));
+            assertEquals("order-42", peer.sendTaskAsyncWithId("order-42", "observer", "pay"));
+            assertEquals("CANCELLED", peer.getTaskStatus("order-42").getState());
+            assertEquals(1, bus.publishedCount());
+        } finally {
+            second.shutdown();
+            first.shutdown();
+        }
+    }
+
+    @Test
     void peerStreamDoesNotFollowAReusedTaskId() throws Exception {
         var store = new MetaBackedTaskStore(metaOfB);
         store.createTask("reused", "remote-agent", "owner", "pending");

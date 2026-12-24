@@ -311,9 +311,19 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         }
 
         boolean synchronous = Boolean.TRUE.equals(sync);
-        String taskId = synchronous ? A2AGatewayService.generateTaskId() : "task-async-" + System.nanoTime();
+        String requested = stringField(payload, "taskId");
+        if (payload.containsKey("taskId") && (requested == null || !requested.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+            || requested.startsWith("task-") || synchronous || parentTaskId != null || contextId != null)) {
+            writeJson(ctx, HttpResponseStatus.BAD_REQUEST, errJson("bad_request", "invalid async taskId or options"));
+            return;
+        }
+        String taskId = requested != null ? requested
+            : synchronous ? A2AGatewayService.generateTaskId() : "task-async-" + java.util.UUID.randomUUID();
         QuotaHandle slot = null;
         try {
+            if (requested != null && replyIfRecorded(ctx, taskId, targetAgent, message)) {
+                return;
+            }
             if (gate != null) {
                 slot = gate.reserveTask(context);
             }
@@ -362,6 +372,12 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 try {
                     submitFuture.getNow(null);
                 } catch (java.util.concurrent.CompletionException e) {
+                    if (requested != null && e.getCause() instanceof A2AGatewayService.DuplicateTaskException) {
+                        if (!replyIfRecorded(ctx, taskId, targetAgent, message)) {
+                            writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, errJson("unavailable", "retry task lookup"));
+                        }
+                        return;
+                    }
                     writeSubmitFailure(ctx, e.getCause() != null ? e.getCause() : e);
                     return;
                 }
@@ -379,6 +395,21 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 slot.close();
             }
         }
+    }
+
+    private boolean replyIfRecorded(ChannelHandlerContext ctx, String taskId, String targetAgent, String message) {
+        var snapshot = gatewayService.getTaskStatus(taskId);
+        if (snapshot == null) {
+            return false;
+        }
+        var record = snapshot.getRecord();
+        if (!targetAgent.equals(record.agentId) || !message.equals(record.input == null ? "" : record.input)
+            || record.contextId != null || snapshot.getParentTaskId() != null) {
+            writeJson(ctx, HttpResponseStatus.CONFLICT, errJson("conflict", "taskId already used for another request"));
+        } else {
+            writeJson(ctx, HttpResponseStatus.ACCEPTED, snapshotJson(snapshot));
+        }
+        return true;
     }
 
     /** #5483: map a submit failure to the right status instead of a blanket 400/500. */
