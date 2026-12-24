@@ -207,19 +207,14 @@ public class MetaBackedTaskStore implements TaskStore {
         if (taskId == null || newStatus == null) {
             return false;
         }
-        TaskRecord cur = getTask(taskId);
-        if (cur == null || cur.taskEpoch != expectedTaskEpoch) {
+        String currentEncoded = meta.get(key(taskId));
+        TaskRecord cur = decode(currentEncoded);
+        if (cur == null || cur.taskEpoch != expectedTaskEpoch || !TaskStore.isValidTransition(cur.status, newStatus)) {
             return false;
         }
         // Build the candidate new value with bumped updatedAtMs
         TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
             cur.createdAtMs, clock.getAsLong(), cur.input, output, cur.taskEpoch, cur.contextId);
-        // CAS the encoded value. expectedOldValue must match the current Meta value verbatim,
-        // so re-read just before the CAS to minimise the lost-update window.
-        String currentEncoded = meta.get(key(taskId));
-        if (currentEncoded == null) {
-            return false;
-        }
         return meta.tryAcquire(key(taskId), currentEncoded, encode(next));
     }
 

@@ -94,6 +94,11 @@ class RocksDBTaskStoreTest {
     }
 
     @Test
+    void terminalStatusesCannotBeRegressedOrResurrected() {
+        MetaBackedTaskStoreTest.assertTerminalTransitions(store);
+    }
+
+    @Test
     void contextIdPersistedAndSurvivesStatusUpdate() {
         TaskRecord rec = store.createTask("t-ctx", "a", "c", "{}", "conv-42");
         assertNotNull(rec);

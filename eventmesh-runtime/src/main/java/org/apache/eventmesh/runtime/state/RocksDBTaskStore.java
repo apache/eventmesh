@@ -200,8 +200,7 @@ public class RocksDBTaskStore implements TaskStore {
             // #5483: terminal states are final — a late response (duplicate delivery, race with
             // FAILED/CANCELED) must never overwrite a terminal record. An explicit CANCELED is
             // also refused here so a concurrent cancel wins over a completing response.
-            if (cur.status == Status.COMPLETED || cur.status == Status.FAILED
-                    || (cur.status == Status.CANCELED && newStatus != Status.CANCELED)) {
+            if (!TaskStore.isValidTransition(cur.status, newStatus)) {
                 return false;
             }
             TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
