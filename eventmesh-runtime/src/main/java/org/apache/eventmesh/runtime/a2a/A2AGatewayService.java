@@ -20,6 +20,7 @@ package org.apache.eventmesh.runtime.a2a;
 import org.apache.eventmesh.protocol.a2a.A2AMessageTransport;
 import org.apache.eventmesh.protocol.a2a.A2AProtocolConstants;
 import org.apache.eventmesh.protocol.a2a.A2ATopicFactory;
+import org.apache.eventmesh.runtime.state.MetaBackedTaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
@@ -102,6 +103,8 @@ public class A2AGatewayService {
     private static final long DEFAULT_TASK_TIMEOUT_MS = 120_000L; // 2 minutes
     private final long taskTimeoutMs;
     private ScheduledExecutorService taskTimeoutScheduler;
+    private ScheduledExecutorService leaseScheduler;
+    private final java.util.Set<String> submitting = ConcurrentHashMap.newKeySet();
 
     /**
      * #5483: cap for the runtime parent link cache.
@@ -229,6 +232,11 @@ public class A2AGatewayService {
                 taskExpirer.start();
             }
             started = true;
+            if (taskStore instanceof MetaBackedTaskStore shared && shared.leaseDurationMs() > 0) {
+                leaseScheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
+                long interval = Math.max(1L, shared.leaseDurationMs() / 3);
+                leaseScheduler.scheduleWithFixedDelay(() -> refreshOwnership(shared), interval, interval, TimeUnit.MILLISECONDS);
+            }
         } catch (Exception failure) {
             stopTracking();
             throw failure;
@@ -249,6 +257,10 @@ public class A2AGatewayService {
         // #5482: per-task subscriptions were left behind on shutdown (or worse, removed via
         // the transport's old unsubscribeByClient semantics that also killed the wildcard
         // routes). Unsubscribe each exactly, then clear the maps.
+        if (leaseScheduler != null) {
+            leaseScheduler.shutdownNow();
+            leaseScheduler = null;
+        }
         for (String subId : taskResponseSubIds.values()) {
             try {
                 transport.unsubscribe(subId);
@@ -331,6 +343,21 @@ public class A2AGatewayService {
             return future;
         }
 
+        if (taskStore instanceof MetaBackedTaskStore shared && shared.leaseDurationMs() > 0) {
+            if (!submitting.add(taskId)) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Submission in progress: " + taskId));
+            }
+            try {
+                return createAndPublish(taskId, targetAgent, message, parentTaskId, contextId);
+            } finally {
+                submitting.remove(taskId);
+            }
+        }
+        return createAndPublish(taskId, targetAgent, message, parentTaskId, contextId);
+    }
+
+    private CompletableFuture<TaskResult> createAndPublish(String taskId, String targetAgent, String message,
+                                                          String parentTaskId, String contextId) {
         // Create task in the persistent store. createTask returns null on a
         // duplicate taskId; it can also throw on a backend failure (e.g.
         // MetaPartitionException for a Meta-backed TaskStore; see
@@ -340,7 +367,9 @@ public class A2AGatewayService {
         // throw from submitTask).
         TaskRecord rec;
         try {
-            rec = taskStore.createTask(taskId, targetAgent, gatewayId, message, contextId);
+            rec = taskStore instanceof MetaBackedTaskStore shared && shared.leaseDurationMs() > 0
+                ? shared.createTask(taskId, targetAgent, gatewayId, message, contextId, taskTimeoutMs)
+                : taskStore.createTask(taskId, targetAgent, gatewayId, message, contextId);
         } catch (RuntimeException e) {
             log.warn("Failed to create task in store: taskId={}: {}", taskId, e.getMessage());
             CompletableFuture<TaskResult> failed = new CompletableFuture<>();
@@ -388,7 +417,7 @@ public class A2AGatewayService {
         } catch (Exception e) {
             // Roll back the half-registered subscriptions + pending future; the task stays
             // FAILED in the store so the caller sees a real error, not a silent hang.
-            cleanupTaskSubscriptions(taskId);
+            cleanupTaskSubscriptions(taskId, gatewayId);
             failSubmission(taskId, future, "subscribe failed: ", e);
             return future;
         }
@@ -451,6 +480,46 @@ public class A2AGatewayService {
         return new TaskSnapshot(rec, parentId);
     }
 
+    private void refreshOwnership(MetaBackedTaskStore shared) {
+        try {
+            for (var lease : shared.refreshLeases()) {
+                resumeTask(lease);
+            }
+        } catch (RuntimeException failure) {
+            log.warn("Could not refresh task ownership", failure);
+        }
+    }
+
+    private synchronized void resumeTask(MetaBackedTaskStore.Lease lease) {
+        TaskRecord record = lease.task();
+        String taskId = record.taskId;
+        if (!started || pendingTasks.containsKey(taskId) || submitting.contains(taskId)) {
+            return;
+        }
+        TaskRecord current = taskStore.getTask(taskId);
+        if (current == null || current.taskEpoch != record.taskEpoch || current.status.isTerminal()) {
+            return;
+        }
+        PendingTask future = new PendingTask(record.taskEpoch);
+        if (pendingTasks.putIfAbsent(taskId, future) != null) {
+            return;
+        }
+        try {
+            if (lease.deadline() > System.currentTimeMillis()) {
+                subscribeToTask(taskId, record.taskEpoch, future, record.clientId);
+            }
+            if (!future.isDone()) {
+                scheduleTimeout(taskId, record.taskEpoch, future, lease.deadline() - System.currentTimeMillis());
+            }
+        } catch (Exception failure) {
+            pendingTasks.remove(taskId, future);
+            cleanupTaskSubscriptions(taskId, record.clientId);
+            future.completeExceptionally(failure);
+            log.warn("Could not resume task {}", taskId, failure);
+        }
+        A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
+    }
+
     private void restoreLocalTasks() throws Exception {
         for (TaskRecord record : taskStore.recoverLocalTasks(gatewayId)) {
             String taskId = record.taskId;
@@ -477,15 +546,20 @@ public class A2AGatewayService {
     }
 
     private void subscribeToTask(String taskId, long epoch, CompletableFuture<TaskResult> future) throws Exception {
-        String responseTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
+        subscribeToTask(taskId, epoch, future, gatewayId);
+    }
+
+    private void subscribeToTask(String taskId, long epoch, CompletableFuture<TaskResult> future,
+                                 String replyGateway) throws Exception {
+        String responseTopic = A2ATopicFactory.gatewayResponseTopic(namespace, replyGateway, taskId);
         taskResponseSubIds.put(responseTopic, transport.subscribe(responseTopic,
             (topic, response) -> handleResponse(topic, response, epoch, future)));
         if (!future.isDone()) {
-            String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
+            String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, replyGateway, taskId);
             taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic,
                 (topic, status) -> handleStatus(topic, status, epoch, future)));
         }
-        future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId));
+        future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId, replyGateway));
     }
 
     private void scheduleTimeout(String taskId, long epoch, CompletableFuture<TaskResult> future, long delayMs) {
@@ -526,8 +600,8 @@ public class A2AGatewayService {
      * a per-task subscription never outlives its task (otherwise the subscription table grows
      * with every completed task).
      */
-    private void cleanupTaskSubscriptions(String taskId) {
-        String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
+    private void cleanupTaskSubscriptions(String taskId, String replyGateway) {
+        String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, replyGateway, taskId);
         String respSub = taskResponseSubIds.remove(respTopic);
         if (respSub != null) {
             try {
@@ -536,7 +610,7 @@ public class A2AGatewayService {
                 log.warn("failed to unsubscribe response topic for {}: {}", taskId, e.toString());
             }
         }
-        String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
+        String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, replyGateway, taskId);
         String statusSub = taskStatusSubIds.remove(statusTopic);
         if (statusSub != null) {
             try {

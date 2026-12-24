@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.a2a;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -208,6 +209,78 @@ class A2AGatewaySyncSubmitNonBlockingTest {
             gateway.shutdown();
             store.close();
         }
+    }
+
+    @Test
+    void leaseScanDoesNotSubscribeWhileInitialCreateIsInFlight() throws Exception {
+        gateway.shutdown();
+        final var renewed = new java.util.concurrent.CountDownLatch(2);
+        final var release = new java.util.concurrent.CountDownLatch(1);
+        var meta = new InMemoryMetaStore() {
+            @Override
+            public CreateResult createIfAbsent(String key, String value) {
+                var result = super.createIfAbsent(key, value);
+                try {
+                    assertTrue(release.await(8, TimeUnit.SECONDS));
+                } catch (InterruptedException error) {
+                    throw new IllegalStateException(error);
+                }
+                return result;
+            }
+
+            @Override
+            public boolean tryAcquire(String key, String expected, String next) {
+                boolean applied = super.tryAcquire(key, expected, next);
+                if (applied) {
+                    renewed.countDown();
+                }
+                return applied;
+            }
+        };
+        var shared = new MetaBackedTaskStore(meta, System::currentTimeMillis, 600L);
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, shared, gateway.getAgentCardRegistry());
+        gateway.start();
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var submitted = workers.submit(() -> gateway.submitTask("initial", "agent-A", "request", null));
+            try {
+                assertTrue(renewed.await(5, TimeUnit.SECONDS));
+                assertTrue(transport.subs.isEmpty());
+            } finally {
+                release.countDown();
+            }
+            var future = submitted.get(3, TimeUnit.SECONDS);
+            assertEquals("initial", transport.lastPublishedTaskId);
+            assertTrue(gateway.cancelTask("initial"));
+            assertEquals(A2AGatewayService.TaskState.CANCELLED, future.get().getState());
+        }
+    }
+
+    @Test
+    void takeoverRestoresOriginalReplyRouteWithoutPublishingAndExpiresOverdueTasks() throws Exception {
+        gateway.shutdown();
+        var meta = new InMemoryMetaStore();
+        var clock = new AtomicLong(System.currentTimeMillis());
+        var lost = new MetaBackedTaskStore(meta, clock::get, 300L);
+        final var active = lost.createTask("active", "agent-A", "original", "ping", null, 20_000L);
+        lost.createTask("overdue", "agent-A", "original", "ping", null, 0L);
+        clock.addAndGet(400L);
+        var survivor = new MetaBackedTaskStore(meta, clock::get, 300L);
+        gateway = new A2AGatewayService("test-ns", "different", transport, survivor, gateway.getAgentCardRegistry());
+        gateway.start();
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while ((transport.subs.size() != 2 || survivor.getTask("overdue").status != Status.FAILED)
+                && System.nanoTime() < limit) {
+            Thread.sleep(20);
+        }
+        assertEquals(Status.FAILED, survivor.getTask("overdue").status);
+        assertEquals(2, transport.subs.size());
+        assertTrue(transport.subs.keySet().stream().allMatch(topic -> topic.endsWith("/original/active")));
+        assertFalse(lost.updateStatus("active", active.taskEpoch, Status.CANCELED, null));
+        transport.deliverResponse(CloudEventBuilder.v1().withId("active").withType("reply")
+            .withSource(java.net.URI.create("agent/agent-A")).build());
+        assertEquals(Status.COMPLETED, lost.getTask("active").status);
+        assertTrue(transport.subs.isEmpty());
+        assertNull(transport.lastPublishedTaskId);
     }
 
     @Test
