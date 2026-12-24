@@ -310,8 +310,14 @@ tasks.register('dist-agent') {
             from core.jar.archivePath
             into rootProject.file('dist-agent/apps')
         }
+        def coreClasspath = core.configurations.runtimeClasspath
         copy {
-            from core.configurations.runtimeClasspath
+            from coreClasspath
+            into rootProject.file('dist-agent/apps')
+            include 'eventmesh-*'
+        }
+        copy {
+            from coreClasspath
             into rootProject.file('dist-agent/lib')
             exclude 'eventmesh-*'
         }
@@ -327,7 +333,7 @@ tasks.register('dist-agent') {
             exclude 'META-INF'
         }
         // Agent tool plugins (pluginType == agentTool) into dist-agent/plugin/agent/<name>/
-        String[] agentLibJars = java.util.Optional.ofNullable(file('dist-agent/lib').list()).orElse(new String[0])
+        def sharedJars = (coreClasspath.files + core.jar.archivePath).collect { it.name } as Set
         def agentPlugins = subprojects.findAll {
             it.file('gradle.properties').exists()
                     && it.properties.containsKey('pluginType')
@@ -343,9 +349,15 @@ tasks.register('dist-agent') {
             copy {
                 from subProject.configurations.runtimeClasspath
                 into rootProject.file("dist-agent/plugin/agent/${pluginName}")
-                exclude(agentLibJars)
+                exclude { entry -> sharedJars.contains(entry.name) }
             }
         })
+        def packagedCore = fileTree('dist-agent/apps').files + fileTree('dist-agent/lib').files
+        def missing = sharedJars - packagedCore.collect { it.name }
+        def duplicates = fileTree('dist-agent/plugin/agent').files.findAll { sharedJars.contains(it.name) }
+        if (missing || duplicates) {
+            throw new GradleException("Invalid agent distribution: missing core jars ${missing}, duplicated in tools ${duplicates}")
+        }
         copy {
             from 'tools/dist-license'
             into rootProject.file('dist-agent')
