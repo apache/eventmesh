@@ -17,6 +17,7 @@
 
 package org.apache.eventmesh.runtime.delivery;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
@@ -56,6 +57,101 @@ class ReliableDispatcherDlqLedgerTest {
 
     private static final long ACK_TIMEOUT = 10_000L;
     private static final int MAX_ATTEMPTS = 3;
+
+    @Test
+    void retriesLedgerAfterConfirmedSinkWithoutPublishingDlqAgain() {
+        AtomicLong clock = new AtomicLong();
+        AtomicLong sinkWrites = new AtomicLong();
+        AtomicLong ledgerWrites = new AtomicLong();
+        DeadLetterStore ledger = new DeadLetterStore() {
+            @Override
+            public boolean recordDeadLetter(String deliveryId, String dlqTopic, long dlqOffset) {
+                return ledgerWrites.incrementAndGet() > 1;
+            }
+
+            @Override
+            public boolean isDeadLettered(String deliveryId) {
+                return ledgerWrites.get() > 1;
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        ReliableDispatcher dispatcher = new ReliableDispatcher(ACK_TIMEOUT, 1, clock::get,
+            new InMemoryOffsetStore(), (topic, event, reason, attempts) -> {
+                sinkWrites.incrementAndGet();
+                return CompletableFuture.completedFuture(true);
+            }, new UniMetrics(), 0.0d, new InMemoryDeliveryStateStore(), ledger);
+        dispatcher.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("e-1")), "client-1", new FakeChannel());
+
+        clock.addAndGet(ACK_TIMEOUT);
+        dispatcher.tick();
+
+        assertEquals(1, sinkWrites.get());
+        assertEquals(1, dispatcher.pendingCount(), "confirmed sink write remains pending until ledger succeeds");
+        clock.addAndGet(ReliableDispatcher.BACKOFF_BASE_MS);
+        dispatcher.tick();
+
+        assertEquals(1, sinkWrites.get(), "ledger retry must not republish the DLQ payload");
+        assertEquals(2, ledgerWrites.get());
+        assertEquals(0, dispatcher.pendingCount());
+    }
+
+    @Test
+    void retriesThrownLedgerWriteAfterRestartWithoutRepublishingDlq() {
+        AtomicLong clock = new AtomicLong();
+        AtomicLong sinkWrites = new AtomicLong();
+        AtomicLong ledgerWrites = new AtomicLong();
+        DeadLetterStore ledger = new DeadLetterStore() {
+            @Override
+            public boolean recordDeadLetter(String deliveryId, String dlqTopic, long dlqOffset) {
+                if (ledgerWrites.incrementAndGet() == 1) {
+                    throw new IllegalStateException("Meta unavailable");
+                }
+                return true;
+            }
+
+            @Override
+            public boolean isDeadLettered(String deliveryId) {
+                return ledgerWrites.get() > 1;
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        var state = new InMemoryDeliveryStateStore();
+        ReliableDispatcher first = new ReliableDispatcher(ACK_TIMEOUT, 1, clock::get,
+            new InMemoryOffsetStore(), (topic, event, reason, attempts) -> {
+                sinkWrites.incrementAndGet();
+                return CompletableFuture.completedFuture(true);
+            }, new UniMetrics(), 0.0d, state, ledger);
+        first.deliver("orders", 0, 1L, EventMeshFrame.fromCloudEvent(event("e-2")), "client-1", new FakeChannel());
+        clock.addAndGet(ACK_TIMEOUT);
+        first.tick();
+
+        ReliableDispatcher restarted = new ReliableDispatcher(ACK_TIMEOUT, 1, clock::get,
+            new InMemoryOffsetStore(), (topic, event, reason, attempts) -> {
+                sinkWrites.incrementAndGet();
+                return CompletableFuture.completedFuture(true);
+            }, new UniMetrics(), 0.0d, state, ledger);
+        assertEquals(0, restarted.recover(), "a confirmed dead-letter marker is not redelivered to a client");
+        clock.addAndGet(ReliableDispatcher.BACKOFF_BASE_MS);
+        restarted.tick();
+
+        assertEquals(1, sinkWrites.get());
+        assertEquals(2, ledgerWrites.get());
+        assertEquals(0, restarted.pendingCount());
+    }
 
     @Test
     void dlqTransitionIsRecordedOnTheLedger() throws Exception {
