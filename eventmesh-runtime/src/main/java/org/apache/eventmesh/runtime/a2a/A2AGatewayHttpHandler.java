@@ -17,9 +17,16 @@
 
 package org.apache.eventmesh.runtime.a2a;
 
+import org.apache.eventmesh.runtime.security.gate.GateDecision;
+import org.apache.eventmesh.runtime.security.gate.QuotaExceededException;
+import org.apache.eventmesh.runtime.security.gate.QuotaHandle;
+import org.apache.eventmesh.runtime.security.gate.RequestContext;
+import org.apache.eventmesh.runtime.security.gate.SecurityGate;
+
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.Unpooled;
@@ -79,7 +86,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     // final or volatile and no per-connection state lives on the handler.
 
     /** #5304: optional unified security/quota/audit gate; null = allow all (current behavior). */
-    private volatile org.apache.eventmesh.runtime.security.gate.SecurityGate securityGate;
+    private volatile SecurityGate securityGate;
 
     /** #5405: optional bearer token; null = open gateway (dev mode, logged at boot). */
     private volatile String a2aToken;
@@ -118,7 +125,9 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation a2aOp =
             classify(req.method().name(), uri);
         // #5304: every A2A task operation goes through the unified gate first.
-        if (!gateCheck(ctx, req, uri, a2aOp)) {
+        SecurityGate gate = securityGate;
+        RequestContext context = gate == null ? null : requestContext(ctx, req, uri, a2aOp);
+        if (gate != null && !gateCheck(ctx, gate, context)) {
             return;
         }
         try {
@@ -135,7 +144,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 }
             } else if (uri.equals("/a2a/tasks") || uri.startsWith("/a2a/tasks?")) {
                 if ("POST".equalsIgnoreCase(req.method().name())) {
-                    handleSubmit(ctx, req);
+                    handleSubmit(ctx, req, gate, context);
                 } else {
                     handleList(ctx, req);
                 }
@@ -235,31 +244,9 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         return ok;
     }
 
-    /**
-     * #5362: the gate check classifies the A2A sub-operation. GET / CANCEL / STREAM are
-     * throughput requests (one-shot check); SUBMIT charges BACKLOG — the handler wraps the
-     * task lifetime in a {@link org.apache.eventmesh.runtime.security.gate.QuotaHandle} from
-     * {@code gate.acquire()} so the slot is returned when the task completes or cancels.
-     */
-    private boolean gateCheck(ChannelHandlerContext ctx, FullHttpRequest req, String uri,
-                              org.apache.eventmesh.runtime.security.gate.RequestContext.A2aOperation a2aOp) {
-        org.apache.eventmesh.runtime.security.gate.SecurityGate gate = securityGate;
-        if (gate == null) {
-            return true;
-        }
-        String authorization = req.headers().get("Authorization");
-        org.apache.eventmesh.runtime.security.gate.RequestContext rc =
-            org.apache.eventmesh.runtime.security.gate.RequestContext.builder(
-                    org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.A2A)
-                .a2aOperation(a2aOp)
-                .topic(uri)
-                .principal(authorization)
-                .credential(authorization)
-                .remoteAddress(ctx.channel().remoteAddress() != null
-                        ? ctx.channel().remoteAddress().toString() : null)
-                .source("a2a")
-                .build();
-        org.apache.eventmesh.runtime.security.gate.GateDecision decision = gate.check(rc, null);
+    private boolean gateCheck(ChannelHandlerContext ctx, SecurityGate gate, RequestContext rc) {
+        GateDecision decision = rc.getA2aOperation() == RequestContext.A2aOperation.SUBMIT
+            ? gate.authorizeTaskSubmission(rc) : gate.check(rc, null);
         if (decision.isAllowed()) {
             return true;
         }
@@ -271,15 +258,20 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         return false;
     }
 
-    private boolean gateCheck(ChannelHandlerContext ctx, FullHttpRequest req, String uri) {
-        return gateCheck(ctx, req, uri, null);
+    private RequestContext requestContext(ChannelHandlerContext ctx, FullHttpRequest req, String uri,
+        RequestContext.A2aOperation a2aOp) {
+        String authorization = req.headers().get("Authorization");
+        return RequestContext.builder(RequestContext.Operation.A2A).a2aOperation(a2aOp).topic(uri)
+            .principal(authorization).credential(authorization)
+            .remoteAddress(ctx.channel().remoteAddress() != null ? ctx.channel().remoteAddress().toString() : null)
+            .source("a2a").build();
     }
 
     // =========================================================================
     // Endpoint handlers
     // =========================================================================
 
-    private void handleSubmit(ChannelHandlerContext ctx, FullHttpRequest req) throws Exception {
+    private void handleSubmit(ChannelHandlerContext ctx, FullHttpRequest req, SecurityGate gate, RequestContext context) {
         String body = req.content().toString(StandardCharsets.UTF_8);
         Map<String, Object> payload;
         try {
@@ -306,15 +298,27 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             return;
         }
 
+        String taskId = Boolean.TRUE.equals(sync) ? null : "task-async-" + System.nanoTime();
+        QuotaHandle slot = null;
         try {
-            if (Boolean.TRUE.equals(sync)) {
+            if (gate != null) {
+                slot = gate.reserveTask(context);
+            }
+            CompletableFuture<A2AGatewayService.TaskResult> submitFuture = taskId == null
+                ? gatewayService.submitTask(targetAgent, message, parentTaskId)
+                : gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
+            if (slot != null) {
+                QuotaHandle reservation = slot;
+                submitFuture.whenComplete((result, failure) -> reservation.close());
+                slot = null;
+            }
+            if (taskId == null) {
                 // #5483: a sync submit used to call .get(10s) right here — blocking the Netty
                 // event loop for up to 10 seconds per slow agent and stalling every other
                 // connection multiplexed on that same loop. Complete the response from the
                 // future instead: Netty schedules writes from foreign threads back onto the
                 // event loop, so the reply semantics are unchanged while the loop stays free.
-                gatewayService.submitTask(targetAgent, message, parentTaskId)
-                    .copy().orTimeout(syncWaitMs, TimeUnit.MILLISECONDS)
+                submitFuture.copy().orTimeout(syncWaitMs, TimeUnit.MILLISECONDS)
                     .whenComplete((result, ex) -> {
                         if (ex != null) {
                             Throwable cause = ex instanceof java.util.concurrent.CompletionException
@@ -332,12 +336,9 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 return;
             }
             // Async: return 202 with taskId
-            String taskId = "task-async-" + System.nanoTime();
             // #5483: the future carries the failure (agent not registered, duplicate id,
             // store error); swallowing it returned 202 SUBMITTED for a task that was never
             // created and 404 on the subsequent GET. Complete the listener before answering.
-            java.util.concurrent.CompletableFuture<A2AGatewayService.TaskResult> submitFuture =
-                gatewayService.submitTask(taskId, targetAgent, message, parentTaskId, contextId);
             submitFuture.whenComplete((r, ex) -> {
                 if (ex != null) {
                     log.warn("async submit failed for {}: {}", taskId, ex.toString());
@@ -355,10 +356,16 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             }
             writeJson(ctx, HttpResponseStatus.ACCEPTED,
                 "{\"taskId\":\"" + escapeJson(taskId) + "\",\"state\":\"SUBMITTED\"}");
+        } catch (QuotaExceededException exhausted) {
+            writeJson(ctx, HttpResponseStatus.TOO_MANY_REQUESTS, errJson("forbidden", exhausted.getMessage()));
         } catch (Exception e) {
             // submitTask can still throw synchronously on its non-future paths (event build,
             // id generation) — map those to the same failure envelope as a failed future.
             writeSubmitFailure(ctx, e);
+        } finally {
+            if (slot != null) {
+                slot.close();
+            }
         }
     }
 

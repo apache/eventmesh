@@ -103,10 +103,31 @@ public final class SecurityGate {
         return reserve(context, QuotaManager.Resource.CONNECTIONS);
     }
 
+    public GateDecision authorizeTaskSubmission(RequestContext context) {
+        requireSubmission(context);
+        return evaluate(context, null, false);
+    }
+
+    public QuotaHandle reserveTask(RequestContext context) {
+        requireSubmission(context);
+        return reserveGauge(context, QuotaManager.Resource.BACKLOG);
+    }
+
+    private static void requireSubmission(RequestContext context) {
+        if (context.getOperation() != RequestContext.Operation.A2A
+                || context.getA2aOperation() != RequestContext.A2aOperation.SUBMIT) {
+            throw new IllegalArgumentException("Expected A2A task submission");
+        }
+    }
+
     private QuotaHandle reserve(RequestContext context, QuotaManager.Resource resource) {
         if (context.getOperation() != RequestContext.Operation.SUBSCRIBE) {
             throw new IllegalArgumentException("Expected subscription operation");
         }
+        return reserveGauge(context, resource);
+    }
+
+    private QuotaHandle reserveGauge(RequestContext context, QuotaManager.Resource resource) {
         if (!quotaManager.tryAcquire(context.getQuotaKey(), resource, 1)) {
             audit(context, AuditSink.Outcome.QUOTA_EXCEEDED, resource.name());
             throw new QuotaExceededException(GateDecision.quotaExceeded(resource).getReason());
