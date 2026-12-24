@@ -72,9 +72,7 @@ public class ConnectorScheduler {
 
     /** connectorId → last-pushed (ownerWorkerId, defJson). Drives reconcile diffs. */
     private final ConcurrentHashMap<String, Cached> assignmentCache = new ConcurrentHashMap<>();
-    /** #5382: per-connector monotonic generation; bumped on every (re)assignment so a stale
-     *  worker's delayed /control/start is rejected by the generation check. */
-    private final ConcurrentHashMap<String, Long> generations = new ConcurrentHashMap<>();
+    private static final String GENERATION_PREFIX = "/em/connector-generations/";
     /** #5446: shared bearer token for the workers' fail-closed control plane. */
     private volatile String workerAdminToken = System.getProperty("connector.admin.token", "");
     private volatile boolean warnedMissingToken;
@@ -270,7 +268,10 @@ public class ConnectorScheduler {
             }
             if (cached == null || !defJson.equals(cached.defJson)
                     || !java.util.Objects.equals(owner.address, cached.address)) {
-                long generation = generations.merge(id, 1L, Long::sum);
+                long generation = nextGeneration(id);
+                if (generation == 0) {
+                    continue;
+                }
                 cached = new Cached(owner.id, owner.address, defJson, generation, false);
                 assignmentCache.put(id, cached);
             }
@@ -289,6 +290,16 @@ public class ConnectorScheduler {
                 }
             }
         }
+    }
+
+    private long nextGeneration(String id) {
+        String key = GENERATION_PREFIX + id;
+        String previous = meta.get(key);
+        if (previous == null) {
+            return meta.createIfAbsent(key, "1") == MetaStore.CreateResult.CREATED ? 1L : 0L;
+        }
+        long next = Math.incrementExact(Long.parseLong(previous));
+        return meta.tryAcquire(key, previous, Long.toString(next)) ? next : 0L;
     }
 
     private boolean pushStart(String workerAddress, String defJson) {
