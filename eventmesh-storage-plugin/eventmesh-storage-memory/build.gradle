@@ -21,6 +21,7 @@ dependencies {
 
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testImplementation project(":eventmesh-storage-plugin:eventmesh-storage-api")
+    testImplementation project(":eventmesh-common")
 
     compileOnly 'org.projectlombok:lombok'
     compileOnly 'com.google.code.findbugs:jsr305:3.0.2'
