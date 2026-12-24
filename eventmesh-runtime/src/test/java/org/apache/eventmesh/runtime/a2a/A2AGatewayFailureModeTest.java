@@ -28,9 +28,13 @@ import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.state.MetaBackedTaskStore;
+import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.fault.MetaPartitionSwitch;
 import org.apache.eventmesh.runtime.state.fault.MetaPartitionSwitch.MetaPartitionException;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.cloudevents.CloudEvent;
+import io.cloudevents.core.builder.CloudEventBuilder;
 
 /**
  * Issue #5340 D2a acceptance item 4: failure-mode test. The Meta backing the
@@ -87,6 +92,77 @@ class A2AGatewayFailureModeTest {
         if (gateway != null) {
             gateway.shutdown();
         }
+    }
+
+    @Test
+    void cancellationWinningTheResponseCasIsReportedInsteadOfSuccess() throws Exception {
+        var replies = raceWith(Status.CANCELED, 10_000);
+        var updates = new ArrayList<String>();
+        var result = gateway.submitTask("race", "agent-A", "hello", null);
+        gateway.registerStatusSubscriber("race", (id, state, data) -> updates.add(state));
+        replies.deliverResponse(reply());
+        assertEquals(A2AGatewayService.TaskState.CANCELLED, result.get(2, TimeUnit.SECONDS).getState());
+        assertEquals(Status.CANCELED, taskStore.getTask("race").status);
+        assertEquals(List.of("cancelled"), updates);
+    }
+
+    @Test
+    void progressWinningTheFirstCasDoesNotDropTheReply() throws Exception {
+        var replies = raceWith(Status.RUNNING, 10_000);
+        var result = gateway.submitTask("race", "agent-A", "hello", null);
+        replies.deliverResponse(reply());
+        assertEquals("reply", result.get(2, TimeUnit.SECONDS).getData());
+        assertEquals(Status.COMPLETED, taskStore.getTask("race").status);
+        assertEquals("reply", taskStore.getTask("race").output);
+    }
+
+    @Test
+    void timeoutThatLosesToCompletionReportsThePersistedOutput() throws Exception {
+        raceWith(Status.COMPLETED, 150);
+        var result = gateway.submitTask("race", "agent-A", "hello", null).get(3, TimeUnit.SECONDS);
+        assertEquals(A2AGatewayService.TaskState.COMPLETED, result.getState());
+        assertEquals("winner", result.getData());
+        assertEquals(Status.COMPLETED, taskStore.getTask("race").status);
+    }
+
+    @Test
+    void replyCannotCompleteAReplacementWithTheSameId() throws Exception {
+        var replies = raceWith(null, 10_000);
+        final var result = gateway.submitTask("race", "agent-A", "hello", null);
+        realMeta.delete(MetaBackedTaskStore.PREFIX + "race");
+        taskStore.createTask("race", "agent-A", "other", "replacement");
+        replies.deliverResponse(reply());
+        assertThrows(ExecutionException.class, () -> result.get(2, TimeUnit.SECONDS));
+        assertEquals(Status.PENDING, taskStore.getTask("race").status);
+    }
+
+    private CloudEvent reply() {
+        return CloudEventBuilder.v1().withId("race").withType("org.apache.eventmesh.a2a.task.response")
+            .withSource(java.net.URI.create("agent/agent-A"))
+            .withData("reply".getBytes(StandardCharsets.UTF_8)).build();
+    }
+
+    private A2AGatewaySyncSubmitNonBlockingTest.ManualReplyTransport raceWith(Status competing, long timeoutMs) throws Exception {
+        gateway.shutdown();
+        var replies = new A2AGatewaySyncSubmitNonBlockingTest.ManualReplyTransport();
+        var meta = new InMemoryMetaStore() {
+            private boolean raced;
+
+            @Override
+            public boolean tryAcquire(String key, String expected, String candidate) {
+                if (competing != null && !raced && expected != null) {
+                    raced = true;
+                    var peer = new MetaBackedTaskStore(this);
+                    assertTrue(peer.updateStatus("race", peer.getTask("race").taskEpoch, competing, "winner"));
+                }
+                return super.tryAcquire(key, expected, candidate);
+            }
+        };
+        realMeta = meta;
+        taskStore = new MetaBackedTaskStore(meta);
+        gateway = new A2AGatewayService("test-ns", "gateway-1", replies, taskStore, cardRegistry, timeoutMs);
+        gateway.start();
+        return replies;
     }
 
     @Test
