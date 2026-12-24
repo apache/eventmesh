@@ -31,6 +31,10 @@ import org.apache.eventmesh.protocol.a2a.model.AgentCard;
  */
 public interface AgentCardRegistry {
 
+    static String replica(String registrationId) {
+        return registrationId == null ? "" : java.util.UUID.fromString(registrationId).toString();
+    }
+
     /**
      * Registers a card under the given identity. If a card is already registered for the
      * same identity, the existing entry is replaced.
@@ -51,6 +55,10 @@ public interface AgentCardRegistry {
         registerCard(id, card);
     }
 
+    default void registerCard(AgentIdentity id, AgentCard card, long ttlMs, String registrationId) {
+        registerCard(id, card, ttlMs);
+    }
+
     /**
      * #5482: refresh the liveness window of a registered agent (heartbeat). No-op for
      * implementations without liveness semantics.
@@ -61,10 +69,18 @@ public interface AgentCardRegistry {
         return isAgentRegistered(agentId);
     }
 
+    default boolean heartbeat(String agentId, long ttlMs, String registrationId) {
+        return heartbeat(agentId, ttlMs);
+    }
+
     /**
      * Removes a card by identity. Returns {@code true} if a card was removed.
      */
     boolean removeCard(AgentIdentity id);
+
+    default boolean removeCard(AgentIdentity id, String registrationId) {
+        return removeCard(id);
+    }
 
     /**
      * @return {@code true} if a card is registered for the given agent name (any identity

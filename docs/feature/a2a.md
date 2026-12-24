@@ -1011,6 +1011,8 @@ curl -X POST 'http://localhost:10108/a2a/agents/my-agent/heartbeat'
 > 旧草稿中的 `POST /a2a/tasks?mode=sync|async`（query 方式）、`POST /a2a/heartbeat`、
 > `GET /a2a/cards/list`、`POST /a2a/cards/card/{org}/{unit}/{agent}` 路由在交付的 handler 中并不存在。
 
+新版 Java SDK 为每个实例生成独立 UUID，在注册、心跳、注销请求中携带 `X-EventMesh-Registration-Id`。无该头的旧客户端共用一个独立的旧版注册槽。请先升级网关，再滚动升级 SDK。发现列表按名称去重；同名实例应提供兼容的能力，详情展示按 UUID 字典序最大的存活副本。内存模式按副本续期，Meta 模式仍需显式注销，不支持自动过期。每个实例应使用独立的传输 clientId；请求在同名订阅间负载均衡，重投仍需业务幂等。
+
 ### 4. 使用 A2AClient Java SDK
 
 ```java

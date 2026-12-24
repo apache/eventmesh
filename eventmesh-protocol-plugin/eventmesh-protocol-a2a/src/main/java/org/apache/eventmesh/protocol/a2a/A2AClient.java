@@ -73,6 +73,7 @@ public class A2AClient implements AutoCloseable {
     private final String gatewayUrl;
     private final String namespace;
     private final String agentName;
+    private final String registrationId = UUID.randomUUID().toString();
     private final AgentCard agentCard;
     private final long heartbeatIntervalMs;
     private final long agentTtlMs;
@@ -188,6 +189,7 @@ public class A2AClient implements AutoCloseable {
 
     private void executeRegistryRequest(HttpRequestBase request) throws IOException {
         request.setConfig(registryConfig);
+        request.setHeader("X-EventMesh-Registration-Id", registrationId);
         try (CloseableHttpResponse response = executeWithAuth(request)) {
             int status = response.getStatusLine().getStatusCode();
             EntityUtils.consume(response.getEntity());
