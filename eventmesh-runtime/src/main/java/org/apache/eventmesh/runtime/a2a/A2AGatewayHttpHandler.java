@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.Unpooled;
@@ -85,9 +86,8 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     private final A2AGatewayService gatewayService;
     private final long syncWaitMs;
 
-    // NOTE (@Sharable): one handler instance is shared across every connection channel (the
-    // server adds it to each pipeline in initChannel). Safe because all fields are either
-    // final or volatile and no per-connection state lives on the handler.
+    private final ConcurrentHashMap<StreamKey, PeerRefresh> peerRefreshes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<A2AGatewayService.TaskSnapshot>> opening = new ConcurrentHashMap<>();
 
     /** #5304: optional unified security/quota/audit gate; null = allow all (current behavior). */
     private volatile SecurityGate securityGate;
@@ -537,19 +537,30 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     private void readSnapshot(ChannelHandlerContext context, String taskId,
                               java.util.function.Consumer<A2AGatewayService.TaskSnapshot> success, Runnable onError) {
-        Thread.startVirtualThread(() -> {
-            try {
-                var snapshot = gatewayService.getTaskStatus(taskId);
-                context.executor().execute(() -> {
-                    if (context.channel().isActive()) {
-                        success.accept(snapshot);
-                    }
-                });
-            } catch (RuntimeException failure) {
-                log.warn("Cannot read streamed task {}", taskId, failure);
-                context.executor().execute(onError);
+        var candidate = new CompletableFuture<A2AGatewayService.TaskSnapshot>();
+        var existing = opening.putIfAbsent(taskId, candidate);
+        var read = existing == null ? candidate : existing;
+        read.whenCompleteAsync((snapshot, error) -> {
+            if (context.channel().isActive()) {
+                if (error == null) {
+                    success.accept(snapshot);
+                } else {
+                    onError.run();
+                }
             }
-        });
+        }, context.executor());
+        if (existing == null) {
+            Thread.startVirtualThread(() -> {
+                try {
+                    var snapshot = gatewayService.getTaskStatus(taskId);
+                    opening.remove(taskId, candidate);
+                    candidate.complete(snapshot);
+                } catch (RuntimeException failure) {
+                    opening.remove(taskId, candidate);
+                    candidate.completeExceptionally(failure);
+                }
+            });
+        }
     }
 
     private void openStream(ChannelHandlerContext ctx, String taskId, A2AGatewayService.TaskSnapshot snap) {
@@ -575,7 +586,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             gatewayService.registerStatusSubscriber(taskId, stream);
             stream.refresh();
         } else {
-            stream.scheduleRefresh();
+            stream.observePeer();
         }
     }
 
@@ -586,12 +597,50 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         };
     }
 
+    private record StreamKey(String taskId, long epoch) {
+    }
+
+    private final class PeerRefresh {
+        private final java.util.Set<TaskStream> streams = new java.util.HashSet<>();
+        private java.util.concurrent.ScheduledFuture<?> timer;
+
+        private void schedule(StreamKey key) {
+            timer = streams.iterator().next().context.executor().schedule(() -> {
+                peerRefreshes.computeIfPresent(key, (ignored, current) -> {
+                    if (current == this) {
+                        var observers = List.copyOf(streams);
+                        Thread.startVirtualThread(() -> refresh(key, observers));
+                    }
+                    return current;
+                });
+            }, 1, TimeUnit.SECONDS);
+        }
+
+        private void refresh(StreamKey key, List<TaskStream> observers) {
+            try {
+                var snapshot = gatewayService.getTaskStatus(key.taskId());
+                for (TaskStream stream : observers) {
+                    stream.context.executor().execute(() -> stream.acceptRefresh(snapshot));
+                }
+            } catch (RuntimeException failure) {
+                log.warn("Cannot refresh peer task {}", key.taskId(), failure);
+            } finally {
+                peerRefreshes.computeIfPresent(key, (ignored, current) -> {
+                    if (current == this) {
+                        schedule(key);
+                    }
+                    return current;
+                });
+            }
+        }
+    }
+
     private final class TaskStream implements A2AGatewayService.StatusSubscriber {
         private final ChannelHandlerContext context;
         private final String taskId;
         private final long taskEpoch;
         private final boolean local;
-        private java.util.concurrent.ScheduledFuture<?> refreshTimer;
+        private final StreamKey key;
         private A2AGatewayService.TaskState lastState;
         private boolean finished;
 
@@ -599,6 +648,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             this.context = context;
             this.taskId = initial.getRecord().taskId;
             this.taskEpoch = initial.getRecord().taskEpoch;
+            this.key = new StreamKey(taskId, taskEpoch);
             this.local = gatewayService.tracksTask(taskId);
         }
 
@@ -607,33 +657,37 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             emit(snapshotJson(snapshot), isTerminal(snapshot));
         }
 
-        private void scheduleRefresh() {
+        private void observePeer() {
             if (!finished && context.channel().isActive()) {
-                refreshTimer = context.executor().schedule(this::refresh, 1, TimeUnit.SECONDS);
+                peerRefreshes.compute(key, (ignored, existing) -> {
+                    PeerRefresh group = existing == null ? new PeerRefresh() : existing;
+                    group.streams.add(this);
+                    if (existing == null) {
+                        group.schedule(key);
+                    }
+                    return group;
+                });
             }
         }
 
         private void refresh() {
+            readSnapshot(context, taskId, current -> {
+                acceptRefresh(current);
+                if (!gatewayService.tracksTask(taskId)) {
+                    observePeer();
+                }
+            }, this::observePeer);
+        }
+
+        private void acceptRefresh(A2AGatewayService.TaskSnapshot current) {
             if (finished || !context.channel().isActive()) {
                 return;
             }
-            readSnapshot(context, taskId, current -> {
-                if (finished) {
-                    return;
-                }
-                if (current == null || current.getRecord().taskEpoch != taskEpoch) {
-                    end();
-                    return;
-                }
-                if (isTerminal(current)) {
-                    snapshot(current);
-                } else if (!local || !gatewayService.tracksTask(taskId)) {
-                    if (lastState != current.getState()) {
-                        snapshot(current);
-                    }
-                    scheduleRefresh();
-                }
-            }, this::scheduleRefresh);
+            if (current == null || current.getRecord().taskEpoch != taskEpoch) {
+                end();
+            } else if (isTerminal(current) || lastState != current.getState()) {
+                snapshot(current);
+            }
         }
 
         @Override
@@ -665,9 +719,14 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 return;
             }
             finished = true;
-            if (refreshTimer != null) {
-                refreshTimer.cancel(false);
-            }
+            peerRefreshes.computeIfPresent(key, (ignored, group) -> {
+                group.streams.remove(this);
+                if (!group.streams.isEmpty()) {
+                    return group;
+                }
+                group.timer.cancel(false);
+                return null;
+            });
             if (local) {
                 gatewayService.unregisterStatusSubscriber(taskId, this);
             }

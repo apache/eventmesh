@@ -187,6 +187,51 @@ class A2aMultiInstanceHaIntegrationTest {
     }
 
     @Test
+    void peerSharesRefreshesAcrossConcurrentStreams() throws Exception {
+        var reads = new AtomicInteger();
+        var store = new MetaBackedTaskStore(metaOfB) {
+            @Override
+            public TaskRecord getTask(String taskId) {
+                reads.incrementAndGet();
+                return super.getTask(taskId);
+            }
+        };
+        var writer = new MetaBackedTaskStore(realMeta);
+        var task = writer.createTask("shared-stream", "agent", "owner", "pending");
+        var peer = new A2AGatewayServer(0, agentTransport, store, new MetaAgentCardRegistry(metaOfB)).withToken(authToken);
+        peer.start();
+        int count = 16;
+        var ready = new CountDownLatch(count);
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var clients = new ArrayList<java.util.concurrent.Future<List<String>>>();
+            for (int index = 0; index < count; index++) {
+                clients.add(pool.submit(() -> {
+                    try (var client = observer(peer)) {
+                        List<String> states = new ArrayList<>();
+                        client.streamTaskStatus(task.taskId, (id, state, data) -> {
+                            states.add(state);
+                            if (states.size() == 1) {
+                                ready.countDown();
+                            }
+                            return true;
+                        });
+                        return states;
+                    }
+                }));
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            int initial = reads.get();
+            assertTrue(writer.updateStatus(task.taskId, task.taskEpoch, Status.COMPLETED, "done"));
+            for (var client : clients) {
+                assertEquals(List.of("SUBMITTED", "COMPLETED"), client.get(5, TimeUnit.SECONDS));
+            }
+            assertTrue(reads.get() - initial <= 2, "refreshes: " + (reads.get() - initial));
+        } finally {
+            peer.shutdown();
+        }
+    }
+
+    @Test
     void peerRecoversFromReadFailureAndStopsPollingOnDisconnect() throws Exception {
         var reads = new AtomicInteger();
         var unexpectedRead = new CountDownLatch(1);
