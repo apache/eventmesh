@@ -19,9 +19,12 @@ package org.apache.eventmesh.runtime.cluster;
 
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 
+import java.util.HashMap;
+import java.util.Map;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -29,11 +32,11 @@ import lombok.extern.slf4j.Slf4j;
  * Dynamic configuration hot-reload (§13.6.3). Watches Meta for rule changes and pushes them into
  * the runtime without a restart:
  * <ul>
- *   <li>{@code /em/ratelimit/rules} → {@link UniIngressService#setTopicRateLimit} (per-topic
+ *   <li>{@code /em/ratelimit/rules} → {@link UniIngressService#replaceMetaRateLimits} (per-topic
  *       rate-limit rules, §13.6.1).</li>
  * </ul>
  *
- * <p>On start it reads the current value once (catch-up), then registers a watch for subsequent
+ * <p>On start it registers the watch before reading the current value, so it cannot miss concurrent
  * changes. Rule format: {@code [{"topic":"orders","capacity":100,"rate":10.0}, ...]}. When Meta is
  * unavailable the watch simply stops firing; the last-applied rules stay in force (§13.2.9
  * degraded mode).</p>
@@ -49,7 +52,7 @@ public class DynamicConfigWatcher {
 
     private final MetaStore meta;
     private final UniIngressService ingress;
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     public DynamicConfigWatcher(MetaStore meta, UniIngressService ingress) {
         this.meta = meta;
@@ -58,17 +61,29 @@ public class DynamicConfigWatcher {
 
     /** Read the current rules once, then watch for changes. */
     public void start() {
-        String initial = meta.get(RATELIMIT_KEY);
-        if (initial != null) {
-            applyRateLimitRules(initial);
-        }
         meta.watch(RATELIMIT_KEY, (key, value, deleted) -> {
-            if (deleted || value == null) {
-                return;
+            if (RATELIMIT_KEY.equals(key)) {
+                onUpdate(value, deleted);
             }
-            applyRateLimitRules(value);
         });
+        String initial = meta.get(RATELIMIT_KEY);
+        synchronized (this) {
+            if (!receivedUpdate && initial != null) {
+                applyRateLimitRules(initial);
+            }
+        }
         log.info("dynamic config watcher started (rate-limit rules from Meta {})", RATELIMIT_KEY);
+    }
+
+    private boolean receivedUpdate;
+
+    private synchronized void onUpdate(String value, boolean deleted) {
+        receivedUpdate = true;
+        if (deleted) {
+            ingress.replaceMetaRateLimits(Map.of());
+        } else if (value != null) {
+            applyRateLimitRules(value);
+        }
     }
 
     private void applyRateLimitRules(String json) {
@@ -78,17 +93,20 @@ public class DynamicConfigWatcher {
                 log.warn("rate-limit rules payload is not an array: {}", json);
                 return;
             }
-            ArrayNode arr = (ArrayNode) node;
-            for (JsonNode rule : arr) {
-                String topic = rule.has("topic") ? rule.get("topic").asText() : null;
-                if (topic == null) {
-                    continue;
+            Map<String, UniIngressService.RateLimit> snapshot = new HashMap<>();
+            for (JsonNode rule : node) {
+                JsonNode topic = rule.path("topic");
+                JsonNode capacity = rule.path("capacity");
+                JsonNode rate = rule.path("rate");
+                if (!topic.isTextual() || topic.textValue().isBlank() || !capacity.isIntegralNumber()
+                    || !capacity.canConvertToLong() || capacity.longValue() < 0 || !rate.isNumber()
+                    || !Double.isFinite(rate.doubleValue()) || rate.doubleValue() < 0 || snapshot.containsKey(topic.textValue())) {
+                    throw new IllegalArgumentException("Invalid or duplicate rate-limit rule");
                 }
-                long capacity = rule.has("capacity") ? rule.get("capacity").asLong() : 0L;
-                double rate = rule.has("rate") ? rule.get("rate").asDouble() : 0.0;
-                ingress.setTopicRateLimit(topic, capacity, rate);
+                snapshot.put(topic.textValue(), new UniIngressService.RateLimit(capacity.longValue(), rate.doubleValue()));
             }
-            log.info("applied {} rate-limit rule(s) from Meta", arr.size());
+            ingress.replaceMetaRateLimits(snapshot);
+            log.info("applied {} rate-limit rule(s) from Meta", snapshot.size());
         } catch (Exception e) {
             log.warn("failed to apply rate-limit rules from Meta: {}", e.toString());
         }

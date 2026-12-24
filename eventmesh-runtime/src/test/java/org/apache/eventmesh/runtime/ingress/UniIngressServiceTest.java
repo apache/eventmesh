@@ -31,6 +31,7 @@ import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.cluster.ClusterCoordinator;
 import org.apache.eventmesh.runtime.cluster.ClusterMembership;
 import org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore;
+import org.apache.eventmesh.runtime.cluster.DynamicConfigWatcher;
 import org.apache.eventmesh.runtime.cluster.FencingToken;
 import org.apache.eventmesh.runtime.cluster.Forwarder;
 import org.apache.eventmesh.runtime.cluster.HttpForwarder;
@@ -207,6 +208,33 @@ class UniIngressServiceTest {
 
         List<BufferedEvent> redelivered = svc.poll("client-1", 100, 0);
         assertEquals(1, redelivered.size(), "unacked event should be redelivered");
+    }
+
+    @Test
+    void metaSnapshotsRemoveRulesWithoutResettingUnchangedOrLocalBuckets() throws Exception {
+        InMemoryMetaStore meta = new InMemoryMetaStore();
+        UniIngressService svc = new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore());
+        String key = "/em/ratelimit/rules";
+        String orders = "{\"topic\":\"orders\",\"capacity\":1,\"rate\":0}";
+        String audit = orders.replace("orders", "audit");
+        svc.setTopicRateLimit("orders", 1, 0);
+        svc.publish("orders", event("local")).get();
+        meta.put(key, "[" + orders + "," + audit + "]");
+        new DynamicConfigWatcher(meta, svc).start();
+        svc.publish("orders", event("burst")).get();
+        svc.publish("audit", event("burst")).get();
+        meta.put(key, "[" + orders + "]");
+        svc.publish("audit", event("free")).get();
+        assertTrue(svc.publish("orders", event("same")).isCompletedExceptionally());
+        meta.put(key, "[" + audit + ",{}]");
+        assertTrue(svc.publish("orders", event("unchanged")).isCompletedExceptionally());
+        meta.put(key, "[]");
+        assertTrue(svc.publish("orders", event("local-again")).isCompletedExceptionally());
+        meta.put(key, "[" + audit + "]");
+        svc.publish("audit", event("burst2")).get();
+        assertTrue(svc.publish("audit", event("limited")).isCompletedExceptionally());
+        meta.delete(key);
+        svc.publish("audit", event("deleted")).get();
     }
 
     @Test
