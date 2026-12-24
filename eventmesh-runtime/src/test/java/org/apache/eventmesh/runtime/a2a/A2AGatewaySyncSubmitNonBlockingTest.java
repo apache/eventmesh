@@ -20,20 +20,25 @@ package org.apache.eventmesh.runtime.a2a;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.protocol.a2a.A2AMessageTransport;
 import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
+import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
 import org.apache.eventmesh.runtime.security.FilterChain;
 import org.apache.eventmesh.runtime.security.gate.QuotaManager.Resource;
 import org.apache.eventmesh.runtime.security.gate.SecurityGate;
 import org.apache.eventmesh.runtime.security.gate.TenantQuotaManager;
+import org.apache.eventmesh.runtime.state.MetaBackedTaskStore;
+import org.apache.eventmesh.runtime.state.RocksDBTaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +48,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
@@ -118,6 +124,101 @@ class A2AGatewaySyncSubmitNonBlockingTest {
         byte[] bytes = new byte[resp.content().readableBytes()];
         resp.content().readBytes(bytes);
         return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void restartRestoresRepliesAndCancellationWithoutRepublishing(@TempDir Path dir) throws Exception {
+        gateway.shutdown();
+        var cards = gateway.getAgentCardRegistry();
+        var original = new RocksDBTaskStore(dir.toString());
+        try {
+            gateway = new A2AGatewayService("test-ns", "gateway-1", transport, original, cards);
+            gateway.start();
+            gateway.submitTask("waiting", "agent-A", "ping", null);
+            gateway.submitTask("running", "agent-A", "ping", null);
+            var task = original.getTask("running");
+            assertTrue(original.updateStatus(task.taskId, task.taskEpoch, Status.RUNNING, null));
+            original.createTask("foreign", "agent-A", "gateway-2", "other");
+            var done = original.createTask("done", "agent-A", "gateway-1", "hello");
+            assertTrue(original.updateStatus(done.taskId, done.taskEpoch, Status.COMPLETED, "original"));
+            original.flush();
+        } finally {
+            gateway.shutdown();
+            original.close();
+        }
+        var reopened = new RocksDBTaskStore(dir.toString());
+        try {
+            var resumed = new ManualReplyTransport();
+            gateway = new A2AGatewayService("test-ns", "gateway-1", resumed, reopened, cards);
+            gateway.start();
+            gateway.start();
+            assertEquals(4, resumed.subs.size());
+            assertNull(resumed.lastPublishedTaskId);
+            assertTrue(gateway.cancelTask("waiting"));
+            assertEquals(Status.CANCELED, reopened.getTask("waiting").status);
+            assertEquals(2, resumed.subs.size());
+            resumed.deliverResponse(CloudEventBuilder.v1().withId("running")
+                .withType("org.apache.eventmesh.a2a.task.response").withSource(java.net.URI.create("agent/agent-A"))
+                .withData("reply".getBytes(StandardCharsets.UTF_8)).build());
+            assertEquals(Status.COMPLETED, reopened.getTask("running").status);
+            assertEquals("reply", reopened.getTask("running").output);
+            assertEquals("original", reopened.getTask("done").output);
+            assertEquals(Status.PENDING, reopened.getTask("foreign").status);
+            assertTrue(resumed.subs.isEmpty());
+        } finally {
+            gateway.shutdown();
+            reopened.close();
+        }
+    }
+
+    @Test
+    void startupFailsOverdueWorkWithoutSubscribingOrPublishing(@TempDir Path dir) throws Exception {
+        gateway.shutdown();
+        var store = new RocksDBTaskStore(dir.toString());
+        try {
+            store.createTask("overdue", "agent-A", "gateway-1", "ping");
+            Thread.sleep(60);
+            gateway = new A2AGatewayService("test-ns", "gateway-1", transport, store, gateway.getAgentCardRegistry(), 25);
+            gateway.start();
+            assertEquals(Status.FAILED, store.getTask("overdue").status);
+            assertTrue(transport.subs.isEmpty());
+            assertNull(transport.lastPublishedTaskId);
+        } finally {
+            gateway.shutdown();
+            store.close();
+        }
+    }
+
+    @Test
+    void incompleteRecoveryRollsBackAndCanBeRetried(@TempDir Path dir) throws Exception {
+        gateway.shutdown();
+        var store = new RocksDBTaskStore(dir.toString());
+        try {
+            store.createTask("resume", "agent-A", "gateway-1", "ping");
+            transport.rejectStatus = true;
+            gateway = new A2AGatewayService("test-ns", "gateway-1", transport, store, gateway.getAgentCardRegistry());
+            assertThrows(IllegalStateException.class, gateway::start);
+            assertTrue(transport.subs.isEmpty());
+            assertEquals(Status.PENDING, store.getTask("resume").status);
+            transport.rejectStatus = false;
+            gateway.start();
+            assertEquals(2, transport.subs.size());
+            assertTrue(gateway.cancelTask("resume"));
+        } finally {
+            gateway.shutdown();
+            store.close();
+        }
+    }
+
+    @Test
+    void sharedMetaTasksAreNotAdoptedByGatewayIdAlone() throws Exception {
+        gateway.shutdown();
+        var shared = new MetaBackedTaskStore(new InMemoryMetaStore());
+        shared.createTask("shared", "agent-A", "gateway-1", "ping");
+        gateway = new A2AGatewayService("test-ns", "gateway-1", transport, shared, gateway.getAgentCardRegistry());
+        gateway.start();
+        assertTrue(transport.subs.isEmpty());
+        assertEquals(Status.PENDING, shared.getTask("shared").status);
     }
 
     @Test
@@ -353,6 +454,7 @@ class A2AGatewaySyncSubmitNonBlockingTest {
     static final class ManualReplyTransport implements A2AMessageTransport {
         private final ConcurrentHashMap<String, MessageCallback> subs = new ConcurrentHashMap<>();
         private volatile String lastPublishedTaskId;
+        private boolean rejectStatus;
 
         @Override
         public void publish(String topic, CloudEvent event) {
@@ -361,6 +463,9 @@ class A2AGatewaySyncSubmitNonBlockingTest {
 
         @Override
         public String subscribe(String topicPattern, MessageCallback callback) {
+            if (rejectStatus && topicPattern.contains("/status/")) {
+                throw new IllegalStateException("status subscription unavailable");
+            }
             subs.put(topicPattern, callback);
             return "sub-" + topicPattern;
         }

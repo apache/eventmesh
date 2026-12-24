@@ -114,6 +114,10 @@ public interface TaskStore {
      */
     TaskRecord getTask(String taskId);
 
+    default List<TaskRecord> recoverLocalTasks(String gatewayId) {
+        return List.of();
+    }
+
     /**
      * Transition a task to a new status. The write is rejected (returns {@code false}) if
      * the stored {@code taskEpoch} does not match {@code expectedTaskEpoch}; callers should

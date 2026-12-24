@@ -232,6 +232,23 @@ public class RocksDBTaskStore implements TaskStore {
     }
 
     @Override
+    public List<TaskRecord> recoverLocalTasks(String gatewayId) {
+        List<TaskRecord> active = new ArrayList<>();
+        try (RocksIterator records = db.newIterator()) {
+            for (records.seekToFirst(); records.isValid(); records.next()) {
+                TaskRecord task = decode(new String(records.value(), StandardCharsets.UTF_8));
+                if (gatewayId.equals(task.clientId) && (task.status == Status.PENDING || task.status == Status.RUNNING)) {
+                    active.add(task);
+                }
+            }
+            records.status();
+        } catch (RocksDBException failure) {
+            throw new IllegalStateException("Cannot recover gateway tasks", failure);
+        }
+        return active;
+    }
+
+    @Override
     public List<TaskRecord> listByClient(String clientId, Status statusFilter) {
         // #5483: the gateway lists the tasks IT submitted — the record's clientId is the
         // submitter (gatewayId), so filter on that (not agentId, which is the target).
