@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+apply plugin: 'java-test-fixtures'
+
 dependencies {
     api project(":eventmesh-spi")
     api project(":eventmesh-common")
@@ -24,9 +26,8 @@ dependencies {
     api "io.dropwizard.metrics:metrics-annotation"
     api "io.dropwizard.metrics:metrics-json"
 
-    // TCK is in src/main so plugins that extend it (in their own src/test) need
-    // JUnit on their compile classpath. We use `api` to make it transitive.
-    api 'org.junit.jupiter:junit-jupiter'
+    testFixturesApi 'org.junit.jupiter:junit-jupiter'
+    testFixturesImplementation project(":eventmesh-common")
 
     compileOnly 'org.projectlombok:lombok'
     annotationProcessor 'org.projectlombok:lombok'
