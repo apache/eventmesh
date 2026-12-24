@@ -111,8 +111,6 @@ public class MetaBackedTaskStore implements TaskStore {
              .append(r.updatedAtMs).append('|')
              .append(b64(r.input)).append('|')
              .append(b64(r.output))
-             // issue #5405: optional 10th field (contextId). The v1 decoder reads exactly 9
-             // fields, so older readers ignore the suffix; this reader takes 10 when present.
              .append('|').append(b64(r.contextId));
         String payload = Base64.getEncoder().encodeToString(
             inner.toString().getBytes(StandardCharsets.UTF_8));
@@ -133,10 +131,10 @@ public class MetaBackedTaskStore implements TaskStore {
         }
         String payload = new String(Base64.getDecoder().decode(value.substring(sep + 1)),
             StandardCharsets.UTF_8);
-        // The inner payload contains 9 base64'd fields joined by '|' (output may be empty = null).
-        // Split on '|' with a fixed cap of 8 separators so the trailing field can contain '|'
-        // (it is base64, so it cannot, but defensive splitting is cheap).
-        List<String> parts = splitFixed(payload, 10);
+        List<String> parts = List.of(payload.split("[|]", 11));
+        if (parts.size() != 9 && parts.size() != 10) {
+            throw new IllegalStateException("Malformed v1 task record: expected 9 or 10 fields");
+        }
         String taskId  = b64Decode(parts.get(0));
         String agentId = b64Decode(parts.get(1));
         String clientId = b64Decode(parts.get(2));
@@ -146,25 +144,8 @@ public class MetaBackedTaskStore implements TaskStore {
         long updated   = Long.parseLong(parts.get(6));
         String input   = b64Decode(parts.get(7));
         String output  = b64Decode(parts.get(8));
-        String contextId = b64Decode(parts.get(9));
+        String contextId = parts.size() == 10 ? b64Decode(parts.get(9)) : null;
         return new TaskRecord(taskId, agentId, clientId, status, created, updated, input, output, epoch, contextId);
-    }
-
-    private static List<String> splitFixed(String s, int expectedFields) {
-        // Walk the string collecting at most expectedFields-1 split positions; the remainder
-        // is the last field. base64 output never contains '|' so this is unambiguous.
-        List<String> out = new ArrayList<>(expectedFields);
-        int start = 0;
-        for (int i = 0; i < expectedFields - 1; i++) {
-            int sep = s.indexOf('|', start);
-            if (sep < 0) {
-                throw new IllegalStateException("malformed task wire payload: " + s);
-            }
-            out.add(s.substring(start, sep));
-            start = sep + 1;
-        }
-        out.add(s.substring(start));
-        return out;
     }
 
     @Override
