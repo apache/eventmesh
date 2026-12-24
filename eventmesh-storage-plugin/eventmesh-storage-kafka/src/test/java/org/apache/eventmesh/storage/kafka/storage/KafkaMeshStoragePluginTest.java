@@ -18,6 +18,9 @@
 package org.apache.eventmesh.storage.kafka.storage;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Properties;
@@ -31,6 +34,19 @@ import org.junit.jupiter.api.Test;
  * bootstrap address.
  */
 class KafkaMeshStoragePluginTest {
+
+    @Test
+    void mapsPathsWithoutAliasingLiteralKafkaTopics() {
+        String path = "a2a/v1/agent/request/echo";
+        String physical = KafkaMeshStoragePlugin.brokerTopic(path);
+        assertTrue(physical.matches("[A-Za-z0-9._-]{1,249}"));
+        assertEquals(path, KafkaMeshStoragePlugin.logicalTopic(physical));
+        String escaped = KafkaMeshStoragePlugin.brokerTopic(physical);
+        assertNotEquals(physical, escaped);
+        assertEquals(physical, KafkaMeshStoragePlugin.logicalTopic(escaped));
+        assertEquals("orders_us.v2", KafkaMeshStoragePlugin.brokerTopic("orders_us.v2"));
+        assertThrows(IllegalArgumentException.class, () -> KafkaMeshStoragePlugin.brokerTopic("/" + "a".repeat(200)));
+    }
 
     @Test
     void createTopicBeforeInitIsNoop() {

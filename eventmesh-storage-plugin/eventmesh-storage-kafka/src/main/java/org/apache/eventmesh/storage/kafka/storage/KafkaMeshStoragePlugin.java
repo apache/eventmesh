@@ -124,6 +124,28 @@ public class KafkaMeshStoragePlugin
         log.info("Kafka storage plugin initialized: {}", bootstrapServers);
     }
 
+    private static final String PATH_PREFIX = "em-path-v1-";
+
+    static String brokerTopic(String topic) {
+        if (topic.indexOf('/') < 0 && !topic.startsWith(PATH_PREFIX)) {
+            return topic;
+        }
+        String physical = PATH_PREFIX + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(topic.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (physical.length() > 249) {
+            throw new IllegalArgumentException("Encoded Kafka topic exceeds 249 characters");
+        }
+        return physical;
+    }
+
+    static String logicalTopic(String topic) {
+        if (!topic.startsWith(PATH_PREFIX)) {
+            return topic;
+        }
+        byte[] decoded = java.util.Base64.getUrlDecoder().decode(topic.substring(PATH_PREFIX.length()));
+        return new String(decoded, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     @Override
     public void send(String topic, EventMeshFrame frame, SendCallback callback) throws Exception {
         // SPI carries EventMeshFrame (EventMesh's internal wire unit). Encode it to bytes and store —
@@ -132,7 +154,7 @@ public class KafkaMeshStoragePlugin
         byte[] key = id != null ? id.getBytes() : null;
         byte[] value = frame.encode();
         org.apache.kafka.clients.producer.ProducerRecord<byte[], byte[]> record =
-            new org.apache.kafka.clients.producer.ProducerRecord<>(topic, null, key, value);
+            new org.apache.kafka.clients.producer.ProducerRecord<>(brokerTopic(topic), null, key, value);
         producer.send(record, (metadata, exception) -> {
             if (exception != null) {
                 callback.onException(buildErrorContext(topic, exception));
@@ -156,13 +178,14 @@ public class KafkaMeshStoragePlugin
             // Lazy: assign all partitions (metadata auto-discovery). partitionsFor itself triggers the
             // metadata fetch — do NOT poll before assigning (poll with no assignment throws in
             // kafka-clients 3.x). Phase 2.5 replaces with explicit assignPartitions.
-            java.util.List<org.apache.kafka.common.PartitionInfo> partInfos = consumer.partitionsFor(topic);
+            String physical = brokerTopic(topic);
+            java.util.List<org.apache.kafka.common.PartitionInfo> partInfos = consumer.partitionsFor(physical);
             if (partInfos == null) {
                 return Collections.emptyList(); // metadata not available yet
             }
             tps = new java.util.HashSet<>();
             for (org.apache.kafka.common.PartitionInfo pi : partInfos) {
-                tps.add(new org.apache.kafka.common.TopicPartition(topic, pi.partition()));
+                tps.add(new org.apache.kafka.common.TopicPartition(physical, pi.partition()));
             }
             // One shared consumer serves EVERY topic this instance polls, and consumer.assign()
             // REPLACES the whole assignment: assigning only this topic's partitions would drop the
@@ -217,7 +240,7 @@ public class KafkaMeshStoragePlugin
         org.apache.kafka.clients.consumer.ConsumerRecords<byte[], byte[]> records =
             consumer.poll(java.time.Duration.ofMillis(timeoutMs));
         for (var record : records) {
-            bufferFrame(record.topic(), record.partition(), decodeFrame(record));
+            bufferFrame(logicalTopic(record.topic()), record.partition(), decodeFrame(record));
         }
         // First drain (above) is the latency fix (#5486): the buffered frames of THIS pair are
         // returned without ever blocking. After a blocking poll the pair may ALSO have frames
@@ -395,8 +418,9 @@ public class KafkaMeshStoragePlugin
     public synchronized void assignPartitions(String topic, List<Integer> partitions) {
         // §13.2.3: EventMesh partition assignment → consumer.assign
         java.util.Set<org.apache.kafka.common.TopicPartition> tps = new java.util.HashSet<>();
+        String physical = brokerTopic(topic);
         for (int p : partitions) {
-            tps.add(new org.apache.kafka.common.TopicPartition(topic, p));
+            tps.add(new org.apache.kafka.common.TopicPartition(physical, p));
         }
         // Partitions NEW to this instance's assignment (ownership churn / first claim): the Kafka
         // client starts them with a null position, and the first poll would then apply
@@ -441,7 +465,7 @@ public class KafkaMeshStoragePlugin
             return -1;
         }
         try {
-            return consumer.partitionsFor(topic).size();
+            return consumer.partitionsFor(brokerTopic(topic)).size();
         } catch (Exception e) {
             log.warn("partitionCount failed for {}: {}", topic, e.toString());
             return -1;
@@ -455,7 +479,7 @@ public class KafkaMeshStoragePlugin
         }
         try {
             if (partition >= 0) {
-                org.apache.kafka.common.TopicPartition tp = new org.apache.kafka.common.TopicPartition(topic, partition);
+                org.apache.kafka.common.TopicPartition tp = new org.apache.kafka.common.TopicPartition(brokerTopic(topic), partition);
                 return consumer.endOffsets(Collections.singleton(tp)).get(tp);
             }
             // partition -1: max end offset across all partitions.
@@ -522,12 +546,14 @@ public class KafkaMeshStoragePlugin
         }
         try (org.apache.kafka.clients.admin.AdminClient admin = org.apache.kafka.clients.admin.AdminClient.create(clientBaseProps)) {
             org.apache.kafka.clients.admin.NewTopic nt =
-                new org.apache.kafka.clients.admin.NewTopic(topic, partitions, (short) 1);
+                new org.apache.kafka.clients.admin.NewTopic(brokerTopic(topic), partitions, (short) 1);
             try {
                 admin.createTopics(Collections.singleton(nt)).all().get(30, java.util.concurrent.TimeUnit.SECONDS);
                 log.info("created kafka topic {} ({} partitions)", topic, partitions);
             } catch (java.util.concurrent.ExecutionException e) {
-                // already exists — fine
+                if (!(e.getCause() instanceof org.apache.kafka.common.errors.TopicExistsException)) {
+                    throw e;
+                }
             }
         }
     }
@@ -542,10 +568,10 @@ public class KafkaMeshStoragePlugin
                 props.load(r);
             }
             for (String key : props.stringPropertyNames()) {
-                String[] parts = key.split("#", 2);
-                if (parts.length == 2) {
-                    pullOffsets.computeIfAbsent(parts[0], k -> new ConcurrentHashMap<>())
-                        .put(Integer.parseInt(parts[1]), Long.parseLong(props.getProperty(key)));
+                int separator = key.lastIndexOf('#');
+                if (separator > 0) {
+                    pullOffsets.computeIfAbsent(key.substring(0, separator), name -> new ConcurrentHashMap<>())
+                        .put(Integer.parseInt(key.substring(separator + 1)), Long.parseLong(props.getProperty(key)));
                 }
             }
             log.info("loaded pull offsets: {} topics from {}", pullOffsets.size(), pullOffsetFile);
