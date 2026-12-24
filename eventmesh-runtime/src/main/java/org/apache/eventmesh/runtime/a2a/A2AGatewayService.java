@@ -342,6 +342,7 @@ public class A2AGatewayService {
         // local in-memory test) could deliver the response before submitTask returns, and we
         // would lose the future if put() ran after handleResponse().
         CompletableFuture<TaskResult> future = new CompletableFuture<>();
+        long submittedEpoch = rec.taskEpoch;
         pendingTasks.put(taskId, future);
 
         // #5482: subscribe to the EXACT response + status topics of this task BEFORE publishing
@@ -355,7 +356,8 @@ public class A2AGatewayService {
                 throw new IllegalStateException("Gateway stopped");
             }
             String respTopic = A2ATopicFactory.gatewayResponseTopic(namespace, gatewayId, taskId);
-            taskResponseSubIds.put(respTopic, transport.subscribe(respTopic, this::handleResponse));
+            taskResponseSubIds.put(respTopic, transport.subscribe(respTopic,
+                (topic, response) -> handleResponse(topic, response, submittedEpoch, future)));
             String statusTopic = A2ATopicFactory.gatewayStatusTopic(namespace, gatewayId, taskId);
             taskStatusSubIds.put(statusTopic, transport.subscribe(statusTopic, this::handleStatus));
             future.whenComplete((result, failure) -> cleanupTaskSubscriptions(taskId));
@@ -378,18 +380,9 @@ public class A2AGatewayService {
         // Schedule timeout: if no response within taskTimeoutMs, auto-fail the task
         if (taskTimeoutScheduler != null) {
             taskTimeoutScheduler.schedule(() -> {
-                CompletableFuture<TaskResult> pending = pendingTasks.get(taskId);
-                if (pending != null && !pending.isDone()) {
+                if (pendingTasks.get(taskId) == future && !future.isDone()) {
                     String errMsg = "Task timed out after " + taskTimeoutMs + "ms with no response";
-                    Long epoch = taskEpochCache.get(taskId);
-                    if (epoch != null) {
-                        taskStore.updateStatus(taskId, epoch, Status.FAILED, errMsg);
-                    }
-                    pendingTasks.remove(taskId);
-                    A2AMetrics.inc(A2AMetrics.TASKS_FAILED);
-                    pending.completeExceptionally(new java.util.concurrent.TimeoutException(errMsg));
-                    notifyStatusSubscribers(taskId, "failed", errMsg);
-                    log.warn("Task timed out: taskId={}, targetAgent={}", taskId, targetAgent);
+                    tryFinish(taskId, submittedEpoch, future, Status.FAILED, errMsg);
                 }
             }, taskTimeoutMs, TimeUnit.MILLISECONDS);
         }
@@ -427,14 +420,12 @@ public class A2AGatewayService {
         if (rec.status == Status.COMPLETED || rec.status == Status.FAILED || rec.status == Status.CANCELED) {
             return false;
         }
+        CompletableFuture<TaskResult> future = pendingTasks.get(taskId);
         boolean ok = taskStore.updateStatus(taskId, epoch, Status.CANCELED, null);
         if (ok) {
-            A2AMetrics.inc(A2AMetrics.TASKS_CANCELED);
-            CompletableFuture<TaskResult> future = pendingTasks.remove(taskId);
             if (future != null) {
-                future.complete(new TaskResult(TaskState.CANCELLED, null, "Task cancelled"));
+                finish(taskId, future, Status.CANCELED, null, false);
             }
-            notifyStatusSubscribers(taskId, "cancelled", "Task cancelled");
             log.info("Task cancelled: taskId={}", taskId);
         }
         return ok;
@@ -549,7 +540,7 @@ public class A2AGatewayService {
     // Response / Status Handling
     // =========================================================================
 
-    private void handleResponse(String topic, CloudEvent event) {
+    private void handleResponse(String topic, CloudEvent event, long epoch, CompletableFuture<TaskResult> future) {
         A2ATopicFactory.ParsedTopic parsed = A2ATopicFactory.parse(topic);
         if (parsed == null || !parsed.isResponse() || parsed.getTaskId() == null) {
             return;
@@ -557,31 +548,59 @@ public class A2AGatewayService {
         String taskId = parsed.getTaskId();
         log.info("Received response for task: {}", taskId);
 
-        TaskRecord rec = taskStore.getTask(taskId);
-        if (rec == null) {
-            log.warn("Response received for unknown task: {}", taskId);
-            return;
-        }
-        // #5483: never let a late response overwrite a terminal state. A duplicate response or a
-        // reply that races a FAILED/CANCELED transition must not flip the record back to
-        // COMPLETED — the store's terminal-state guard is the source of truth here.
-        if (rec.status == Status.COMPLETED || rec.status == Status.FAILED || rec.status == Status.CANCELED) {
-            log.debug("response for terminal task {} ignored (status={})", taskId, rec.status);
-            return;
-        }
+        tryFinish(taskId, epoch, future, Status.COMPLETED, extractEventData(event));
+    }
 
-        String resultData = extractEventData(event);
-        taskStore.updateStatus(taskId, rec.taskEpoch, Status.COMPLETED, resultData);
-        A2AMetrics.inc(A2AMetrics.TASKS_COMPLETED);
+    private void tryFinish(String taskId, long epoch, CompletableFuture<TaskResult> future, Status desired, String output) {
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (pendingTasks.get(taskId) != future) {
+                    return;
+                }
+                if (taskStore.updateStatus(taskId, epoch, desired, output)) {
+                    finish(taskId, future, desired, output, desired == Status.FAILED);
+                    return;
+                }
+                TaskRecord current = taskStore.getTask(taskId);
+                if (current == null || current.taskEpoch != epoch) {
+                    throw new IllegalStateException("Task no longer belongs to this submission: " + taskId);
+                }
+                if (current.status != Status.PENDING && current.status != Status.RUNNING) {
+                    finish(taskId, future, current.status, current.output, false);
+                    return;
+                }
+            }
+            throw new IllegalStateException("Could not persist terminal state for task: " + taskId);
+        } catch (RuntimeException failure) {
+            if (pendingTasks.remove(taskId, future)) {
+                future.completeExceptionally(failure);
+                A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
+            }
+        }
+    }
 
-        CompletableFuture<TaskResult> future = pendingTasks.remove(taskId);
-        if (future != null) {
-            future.complete(new TaskResult(TaskState.COMPLETED, resultData, null));
+    private void finish(String taskId, CompletableFuture<TaskResult> future, Status status, String output, boolean timedOut) {
+        if (!pendingTasks.remove(taskId, future)) {
+            return;
         }
         A2AMetrics.setGauge(A2AMetrics.TASKS_ACTIVE, pendingTasks.size());
-
-        // Notify SSE subscribers
-        notifyStatusSubscribers(taskId, "completed", resultData);
+        if (status == Status.CANCELED) {
+            A2AMetrics.inc(A2AMetrics.TASKS_CANCELED);
+            future.complete(new TaskResult(TaskState.CANCELLED, null, "Task cancelled"));
+            notifyStatusSubscribers(taskId, "cancelled", "Task cancelled");
+        } else if (status == Status.COMPLETED) {
+            A2AMetrics.inc(A2AMetrics.TASKS_COMPLETED);
+            future.complete(new TaskResult(TaskState.COMPLETED, output, null));
+            notifyStatusSubscribers(taskId, "completed", output);
+        } else {
+            A2AMetrics.inc(A2AMetrics.TASKS_FAILED);
+            if (timedOut) {
+                future.completeExceptionally(new java.util.concurrent.TimeoutException(output));
+            } else {
+                future.complete(new TaskResult(TaskState.FAILED, null, output));
+            }
+            notifyStatusSubscribers(taskId, "failed", output);
+        }
     }
 
     private void handleStatus(String topic, CloudEvent event) {
