@@ -39,6 +39,8 @@ import org.junit.jupiter.api.Test;
 
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.naming.NamingService;
+import com.alibaba.nacos.api.naming.listener.EventListener;
+import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 
 /**
@@ -61,6 +63,35 @@ public class NacosMetaStoreDeregisterTest {
 
     private static final String INSTANCE_KEY = "/em/instances/lb-A-r123";
     private static final String HEARTBEAT_VALUE = "1792000000000|localhost:20105|0|0|0|0.01";
+
+    @Test
+    void emptyNamingSnapshotRemovesTheFinalRemoteSubscription() throws Exception {
+        Fixture writer = Fixture.create();
+        Fixture observer = Fixture.create();
+        var local = new ClusterSubscriptionStore(writer.store);
+        local.put("orders", "client", "node", DistributionMode.BROADCAST, null);
+        Instance published = writer.naming.registered.getLast();
+        observer.naming.listable.add(published);
+        var remote = new ClusterSubscriptionStore(observer.store);
+        assertEquals("node", remote.instanceOf("orders", "client"));
+
+        var empty = new NamingEvent(NacosMetaStore.SUB_SERVICE, List.of());
+        observer.naming.listable.clear();
+        observer.naming.serverInstances = List.of(published);
+        observer.naming.subscriptionListener.onEvent(empty);
+        assertEquals("node", remote.instanceOf("orders", "client"));
+        observer.naming.rejectLookup = true;
+        observer.naming.subscriptionListener.onEvent(empty);
+        assertEquals("node", remote.instanceOf("orders", "client"));
+
+        assertTrue(local.remove("orders", "client"));
+        observer.naming.rejectLookup = false;
+        observer.naming.serverInstances = List.of();
+        observer.naming.subscriptionListener.onEvent(new NamingEvent(NacosMetaStore.SUB_SERVICE, List.of(published)));
+        assertEquals("node", remote.instanceOf("orders", "client"));
+        observer.naming.subscriptionListener.onEvent(empty);
+        assertTrue(remote.topics().isEmpty());
+    }
 
     @Test
     void subscriptionPublicationFailureDoesNotCommitTheNextNamingSnapshot() throws Exception {
@@ -429,6 +460,9 @@ public class NacosMetaStoreDeregisterTest {
     private static final class RecordingNamingService implements InvocationHandler {
 
         private boolean rejectSubscriptions;
+        private EventListener subscriptionListener;
+        private List<Instance> serverInstances;
+        private boolean rejectLookup;
 
         private final List<Instance> registered = new CopyOnWriteArrayList<>();
         private final List<Instance> deregistered = new CopyOnWriteArrayList<>();
@@ -442,6 +476,9 @@ public class NacosMetaStoreDeregisterTest {
                 throw new com.alibaba.nacos.api.exception.NacosException(500, "subscription write failed");
             }
             switch (method.getName()) {
+                case "subscribe":
+                    subscriptionListener = (EventListener) args[1];
+                    return null;
                 case "registerInstance":
                     if (args != null && args.length == 2 && args[1] instanceof Instance) {
                         registered.add((Instance) args[1]);
@@ -452,8 +489,12 @@ public class NacosMetaStoreDeregisterTest {
                     deregistered.add((Instance) args[1]);
                     return null;
                 case "selectInstances":
-                case "getAllInstances":
                     return new ArrayList<>(listable);
+                case "getAllInstances":
+                    if (rejectLookup) {
+                        throw new com.alibaba.nacos.api.exception.NacosException(500, "unavailable");
+                    }
+                    return serverInstances != null && Boolean.FALSE.equals(args[1]) ? serverInstances : new ArrayList<>(listable);
                 case "toString":
                     return "RecordingNamingService";
                 case "hashCode":

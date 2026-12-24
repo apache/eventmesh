@@ -33,6 +33,7 @@ import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.config.listener.Listener;
 import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.naming.NamingService;
+import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.client.config.NacosConfigService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -141,7 +142,8 @@ public class NacosMetaStore implements MetaStore {
             // per-key onChange contract every registered subListener expects.
             subListeners.add(listener);
             try {
-                naming.subscribe(SUB_SERVICE, event -> refreshSubSnapshot());
+                naming.subscribe(SUB_SERVICE, event -> refreshSubSnapshot(event instanceof NamingEvent change
+                    && change.getInstances() != null && change.getInstances().isEmpty()));
             } catch (NacosException e) {
                 log.warn("naming subscribe failed for {}: {}", SUB_SERVICE, e.toString());
             }
@@ -325,6 +327,9 @@ public class NacosMetaStore implements MetaStore {
         if (SUB_PREFIX.equals(prefix)) {
             // Real cluster-wide subscription list via NamingService.
             Map<String, String> subs = namingSubList();
+            if (subListeners.isEmpty()) {
+                subSnapshot.putAll(subs);
+            }
             knownKeys.addAll(subs.keySet());
             return subs;
         }
@@ -681,31 +686,35 @@ public class NacosMetaStore implements MetaStore {
 
     /** List all subscriptions and reassemble {@code key -> value} from every runtime's metadata. */
     private Map<String, String> namingSubList() {
-        Map<String, String> out = new HashMap<>();
         try {
-            for (Instance inst : naming.selectInstances(SUB_SERVICE, true)) {
-                Map<String, String> meta = inst.getMetadata();
-                if (meta == null) {
-                    continue;
-                }
-                for (Map.Entry<String, String> e : meta.entrySet()) {
-                    if (e.getKey().startsWith("sub:")) {
-                        String key = unb64(e.getKey().substring(4));
-                        String value = unb64(e.getValue());
-                        if (key != null && value != null) {
-                            out.put(key, value);
-                        }
-                    }
-                }
-                // Tolerate instances published by an older runtime (one registration per sub).
-                String key = meta.get("key");
-                String value = meta.get("value");
-                if (key != null && value != null) {
-                    out.put(key, value);
-                }
-            }
+            return readNamingSubscriptions();
         } catch (NacosException e) {
             log.warn("naming sub selectInstances failed: {}", e.toString());
+            return Map.of();
+        }
+    }
+
+    private Map<String, String> readNamingSubscriptions() throws NacosException {
+        Map<String, String> out = new HashMap<>();
+        for (Instance inst : naming.selectInstances(SUB_SERVICE, true)) {
+            Map<String, String> meta = inst.getMetadata();
+            if (meta == null) {
+                continue;
+            }
+            for (Map.Entry<String, String> e : meta.entrySet()) {
+                if (e.getKey().startsWith("sub:")) {
+                    String key = unb64(e.getKey().substring(4));
+                    String value = unb64(e.getValue());
+                    if (key != null && value != null) {
+                        out.put(key, value);
+                    }
+                }
+            }
+            String key = meta.get("key");
+            String value = meta.get("value");
+            if (key != null && value != null) {
+                out.put(key, value);
+            }
         }
         return out;
     }
@@ -729,23 +738,24 @@ public class NacosMetaStore implements MetaStore {
      * {@link MetaListener#onChange} to every registered subListener. This is the bridge between
      * NamingService's "the instance set changed" event and the MetaStore per-key watch contract.
      */
-    private void refreshSubSnapshot() {
-        Map<String, String> latest = namingSubList();
+    private synchronized void refreshSubSnapshot(boolean emptyEvent) {
+        Map<String, String> latest;
+        try {
+            latest = readNamingSubscriptions();
+            if (latest.isEmpty() && !subSnapshot.isEmpty()
+                    && (!emptyEvent || !localSubs.isEmpty() || !naming.getAllInstances(SUB_SERVICE, false).isEmpty())) {
+                return;
+            }
+        } catch (NacosException failure) {
+            log.warn("Cannot confirm Nacos subscription snapshot: {}", failure.toString());
+            return;
+        }
         // Added / changed.
         for (Map.Entry<String, String> e : latest.entrySet()) {
             String prev = subSnapshot.put(e.getKey(), e.getValue());
             if (prev == null || !prev.equals(e.getValue())) {
                 fireSubChange(e.getKey(), e.getValue(), false);
             }
-        }
-        // Removed — but only on a listing that can be trusted. A naming client that is
-        // reconnecting returns an EMPTY/PARTIAL listing; treating that as "every subscriber left"
-        // wipes the mirror, and since a refresh only runs on a naming event, nothing would put the
-        // entries back — the instance would then silently drop events for live subscribers.
-        boolean trustworthy = !latest.isEmpty() || subSnapshot.isEmpty();
-        if (!trustworthy) {
-            log.warn("ignoring empty subscription listing — keeping {} mirrored subscription(s)", subSnapshot.size());
-            return;
         }
         for (String k : subSnapshot.keySet()) {
             if (!latest.containsKey(k)) {
