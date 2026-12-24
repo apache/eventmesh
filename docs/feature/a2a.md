@@ -192,7 +192,7 @@ The `GET /a2a/tasks/{taskId}/stream` endpoint provides real-time task status upd
 3.  As task transitions (WORKING → COMPLETED/FAILED/CANCELLED), server pushes `data:` events.
 4.  On terminal state, server sends final event and closes the connection.
 
-The handler writes directly to the Netty channel (returns `null` to skip the default `writeAndFlush` path), using `DefaultHttpContent` chunks with `text/event-stream` content type.
+The submitting gateway pushes local callbacks. A peer with access to the same task store reads the persisted state off the Netty event loop, waiting one second between reads per open stream. Peer streams can miss intermediate progress; they are not event logs. They stop on termination, deletion, a changed task epoch or disconnect. A transient read exception after opening the stream schedules a retry.
 
 #### A2AClient SDK
 

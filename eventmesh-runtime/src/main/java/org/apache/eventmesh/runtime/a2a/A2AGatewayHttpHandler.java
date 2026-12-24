@@ -531,7 +531,28 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     private void handleSse(ChannelHandlerContext ctx, FullHttpRequest req) {
         String uri = req.uri();
         String taskId = uri.substring("/a2a/tasks/".length(), uri.length() - "/stream".length());
-        A2AGatewayService.TaskSnapshot snap = gatewayService.getTaskStatus(taskId);
+        readSnapshot(ctx, taskId, snap -> openStream(ctx, taskId, snap), () ->
+            writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, errJson("internal", "cannot read task")));
+    }
+
+    private void readSnapshot(ChannelHandlerContext context, String taskId,
+                              java.util.function.Consumer<A2AGatewayService.TaskSnapshot> success, Runnable onError) {
+        Thread.startVirtualThread(() -> {
+            try {
+                var snapshot = gatewayService.getTaskStatus(taskId);
+                context.executor().execute(() -> {
+                    if (context.channel().isActive()) {
+                        success.accept(snapshot);
+                    }
+                });
+            } catch (RuntimeException failure) {
+                log.warn("Cannot read streamed task {}", taskId, failure);
+                context.executor().execute(onError);
+            }
+        });
+    }
+
+    private void openStream(ChannelHandlerContext ctx, String taskId, A2AGatewayService.TaskSnapshot snap) {
         if (snap == null) {
             writeJson(ctx, HttpResponseStatus.NOT_FOUND,
                 errJson("not_found", "unknown task: " + taskId));
@@ -544,18 +565,17 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         headers.headers().set(HttpHeaderNames.TRANSFER_ENCODING, HttpHeaderValues.CHUNKED);
         headers.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         ctx.write(headers);
-        TaskStream stream = new TaskStream(ctx);
+        TaskStream stream = new TaskStream(ctx, snap);
         stream.snapshot(snap);
         if (stream.finished) {
             return;
         }
-        gatewayService.registerStatusSubscriber(taskId, stream);
-        ctx.channel().closeFuture().addListener(closed -> gatewayService.unregisterStatusSubscriber(taskId, stream));
-        A2AGatewayService.TaskSnapshot after = gatewayService.getTaskStatus(taskId);
-        if (after == null) {
-            stream.end();
-        } else if (isTerminal(after)) {
-            stream.snapshot(after);
+        ctx.channel().closeFuture().addListener(closed -> stream.stop());
+        if (stream.local) {
+            gatewayService.registerStatusSubscriber(taskId, stream);
+            stream.refresh();
+        } else {
+            stream.scheduleRefresh();
         }
     }
 
@@ -568,14 +588,52 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     private final class TaskStream implements A2AGatewayService.StatusSubscriber {
         private final ChannelHandlerContext context;
+        private final String taskId;
+        private final long taskEpoch;
+        private final boolean local;
+        private java.util.concurrent.ScheduledFuture<?> refreshTimer;
+        private A2AGatewayService.TaskState lastState;
         private boolean finished;
 
-        private TaskStream(ChannelHandlerContext context) {
+        private TaskStream(ChannelHandlerContext context, A2AGatewayService.TaskSnapshot initial) {
             this.context = context;
+            this.taskId = initial.getRecord().taskId;
+            this.taskEpoch = initial.getRecord().taskEpoch;
+            this.local = gatewayService.tracksTask(taskId);
         }
 
         private void snapshot(A2AGatewayService.TaskSnapshot snapshot) {
+            lastState = snapshot.getState();
             emit(snapshotJson(snapshot), isTerminal(snapshot));
+        }
+
+        private void scheduleRefresh() {
+            if (!finished && context.channel().isActive()) {
+                refreshTimer = context.executor().schedule(this::refresh, 1, TimeUnit.SECONDS);
+            }
+        }
+
+        private void refresh() {
+            if (finished || !context.channel().isActive()) {
+                return;
+            }
+            readSnapshot(context, taskId, current -> {
+                if (finished) {
+                    return;
+                }
+                if (current == null || current.getRecord().taskEpoch != taskEpoch) {
+                    end();
+                    return;
+                }
+                if (isTerminal(current)) {
+                    snapshot(current);
+                } else if (!local || !gatewayService.tracksTask(taskId)) {
+                    if (lastState != current.getState()) {
+                        snapshot(current);
+                    }
+                    scheduleRefresh();
+                }
+            }, this::scheduleRefresh);
         }
 
         @Override
@@ -602,8 +660,21 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             }
         }
 
-        private void end() {
+        private void stop() {
+            if (finished) {
+                return;
+            }
             finished = true;
+            if (refreshTimer != null) {
+                refreshTimer.cancel(false);
+            }
+            if (local) {
+                gatewayService.unregisterStatusSubscriber(taskId, this);
+            }
+        }
+
+        private void end() {
+            stop();
             context.writeAndFlush(new DefaultLastHttpContent(Unpooled.copiedBuffer(
                 "event: end\ndata: {}\n\n", StandardCharsets.UTF_8))).addListener(ChannelFutureListener.CLOSE);
         }

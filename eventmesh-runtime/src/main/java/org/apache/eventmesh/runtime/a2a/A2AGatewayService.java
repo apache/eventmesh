@@ -543,6 +543,10 @@ public class A2AGatewayService {
     // SSE Status Subscription
     // =========================================================================
 
+    boolean tracksTask(String taskId) {
+        return pendingTasks.containsKey(taskId);
+    }
+
     /**
      * Registers a subscriber for status updates on a specific task. The subscriber is invoked
      * on whichever thread completes the task transition (transport callback, timeout scheduler,
