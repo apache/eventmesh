@@ -86,6 +86,36 @@ public final class SecurityGate {
      *         accounted unit ends (connection closed, subscription removed, backlog drained)
      */
     public GateDecision check(RequestContext context, EventMeshFrame frame) {
+        return evaluate(context, frame, true);
+    }
+
+    public GateDecision authorizeSubscription(RequestContext context) {
+        if (context.getOperation() != RequestContext.Operation.SUBSCRIBE) {
+            throw new IllegalArgumentException("Expected subscription operation");
+        }
+        return evaluate(context, null, false);
+    }
+
+    public QuotaHandle reserveSubscription(RequestContext context) {
+        return reserve(context, QuotaManager.Resource.SUBSCRIPTIONS);
+    }
+
+    public QuotaHandle reserveConnection(RequestContext context) {
+        return reserve(context, QuotaManager.Resource.CONNECTIONS);
+    }
+
+    private QuotaHandle reserve(RequestContext context, QuotaManager.Resource resource) {
+        if (context.getOperation() != RequestContext.Operation.SUBSCRIBE) {
+            throw new IllegalArgumentException("Expected subscription operation");
+        }
+        if (!quotaManager.tryAcquire(context.getQuotaKey(), resource, 1)) {
+            audit(context, AuditSink.Outcome.QUOTA_EXCEEDED, resource.name());
+            throw new QuotaExceededException(GateDecision.quotaExceeded(resource).getReason());
+        }
+        return new QuotaHandle(quotaManager, context.getQuotaKey(), resource, 1, true);
+    }
+
+    private GateDecision evaluate(RequestContext context, EventMeshFrame frame, boolean charge) {
         Objects.requireNonNull(context, "context");
 
         // 1) Authentication + authorization via the existing filter chain.
@@ -99,7 +129,7 @@ public final class SecurityGate {
 
         // 2) Quota. Charge one unit of the resource this operation consumes.
         QuotaManager.Resource resource = resourceFor(context);
-        if (!quotaManager.tryAcquire(context.getQuotaKey(), resource, 1)) {
+        if (charge && !quotaManager.tryAcquire(context.getQuotaKey(), resource, 1)) {
             audit(context, AuditSink.Outcome.QUOTA_EXCEEDED, resource.name());
             return GateDecision.quotaExceeded(resource);
         }

@@ -352,6 +352,11 @@ public class UniIngressService {
      * @return the subscription id
      */
     public String subscribe(String topic, String clientId, DistributionMode mode, CloudEventFilter filter) {
+        return subscribe(topic, clientId, mode, filter, null);
+    }
+
+    public String subscribe(String topic, String clientId, DistributionMode mode, CloudEventFilter filter,
+        Runnable onRemove) {
         // #5481: the state stores key on topic/clientId — reject characters that the legacy
         // encodings could not represent safely (the V2 encodings are lossless, but admission
         // keeps the id space sane and catches accidental separators early).
@@ -366,13 +371,18 @@ public class UniIngressService {
         String subId = subscriptionManager.subscribe(topic, clientId, mode, filter, event -> {
             // No-op: the reliability layer (ReliableDispatcher) owns delivery, not this fire-and-
             // forget callback. Kept to satisfy the SubscriptionManager handler contract.
-        });
+        }, onRemove);
         // §13.2: when clustered, also register cluster-wide so other instances can route events
         // for this subscriber here (via ClusterCoordinator → HttpForwarder /internal/forward).
         // Without this the HTTP /events/subscribe path is local-only and a publish on a peer
         // never reaches this subscriber.
         if (cluster != null) {
-            cluster.subscribe(topic, clientId, mode, filterSpec);
+            try {
+                cluster.subscribe(topic, clientId, mode, filterSpec);
+            } catch (RuntimeException failure) {
+                subscriptionManager.unsubscribe(subId);
+                throw failure;
+            }
         }
         return subId;
     }
