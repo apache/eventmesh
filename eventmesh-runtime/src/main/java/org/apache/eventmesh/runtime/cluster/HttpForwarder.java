@@ -111,6 +111,22 @@ public class HttpForwarder implements Forwarder {
         });
     }
 
+    /**
+     * #5701: a failed send (target unreachable, non-200, or ACK timeout) reports through
+     * {@code release} so the caller can settle the broker POP token instead of leaving it pending.
+     */
+    @Override
+    public void forwardWithAck(String targetInstance, String clientId, String topic, EventMeshFrame event,
+        Runnable complete, Runnable release) {
+        Thread.startVirtualThread(() -> {
+            if (send(targetInstance, clientId, topic, event, true, null)) {
+                complete.run();
+            } else {
+                release.run();
+            }
+        });
+    }
+
     private boolean send(String targetInstance, String clientId, String topic, EventMeshFrame event,
         boolean awaitAck, String deliveryId) {
         String address = membership.addressOf(targetInstance);

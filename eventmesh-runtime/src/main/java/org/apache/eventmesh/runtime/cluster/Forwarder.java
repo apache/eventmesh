@@ -47,4 +47,18 @@ public interface Forwarder {
             complete.run();
         }
     }
+
+    /**
+     * #5701: like {@link #forwardWithAck(String, String, String, org.apache.eventmesh.common.wire.EventMeshFrame, Runnable)}
+     * but also reports a failed forward through {@code release}, so the caller can settle a broker
+     * POP token instead of holding it until its invisible time expires.
+     */
+    default void forwardWithAck(String targetInstance, String clientId, String topic,
+        org.apache.eventmesh.common.wire.EventMeshFrame event, Runnable complete, Runnable release) {
+        if (forward(targetInstance, clientId, topic, event)) {
+            complete.run();
+        } else {
+            release.run();
+        }
+    }
 }

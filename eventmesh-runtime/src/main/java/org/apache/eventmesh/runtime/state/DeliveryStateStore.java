@@ -99,7 +99,7 @@ public interface DeliveryStateStore {
                 ? EventMeshFrame.event(java.util.Collections.emptyMap(), null)
                 : EventMeshFrame.decode(encodedEvent);
             return new Delivery(deliveryId, topic, partition, offset, event, clientId, null,
-                attempt, nextAttemptAtMs, null);
+                attempt, nextAttemptAtMs);
         }
     }
 
