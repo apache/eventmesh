@@ -21,7 +21,10 @@ import org.apache.eventmesh.runtime.cluster.MetaStore;
 import org.apache.eventmesh.runtime.state.SessionStore;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -48,6 +51,16 @@ import lombok.extern.slf4j.Slf4j;
  * <p>It is consulted only at lifecycle points (register / open / heartbeat / close) — never on the
  * per-message data path. {@link MetaStore} has no native TTL, so agent liveness is enforced by the
  * {@code heartbeatTtlMs} window: {@link #readyAgents()} drops agents whose {@code hb} is stale.</p>
+ *
+ * <p><b>Coherence (issue #5686):</b> Meta is the source of truth. Reads consult Meta first and
+ * never serve a record another instance deleted. A small per-JVM write buffer only bridges the
+ * window in which a store's writes are not yet visible to reads (Nacos {@code publishConfig}):
+ * after a local write the registry reads the key back; if Meta does not return the written value
+ * yet, the value is buffered for at most {@link #PENDING_WRITE_TTL_MS} and dropped as soon as Meta
+ * shows it. Stores that are read-after-write consistent (e.g. {@code InMemoryMetaStore}) never
+ * buffer anything. Updates ({@code markAgentReady} / {@code heartbeat} / {@code touchSession}) use
+ * {@link MetaStore#tryAcquire} compare-and-set when the record is visible in Meta, so a record
+ * deleted (or changed) by another instance is never resurrected or blindly overwritten.</p>
  */
 @Slf4j
 public class SessionRegistry implements SessionStore {
@@ -55,6 +68,15 @@ public class SessionRegistry implements SessionStore {
     public static final String AGENT_PREFIX = "/em/agents/";
     public static final String BINDING_PREFIX = "/em/bindings/";
     public static final String SESSION_PREFIX = "/em/sessions/";
+
+    /**
+     * How long a local write that Meta has not yet made visible is served from the local write
+     * buffer (bounded so a buffered value can never shadow a peer's delete indefinitely).
+     */
+    static final long PENDING_WRITE_TTL_MS = 5_000L;
+
+    /** Compare-and-set retries when a concurrent peer update invalidated the value we read. */
+    private static final int CAS_ATTEMPTS = 4;
 
     private final MetaStore meta;
     private final long heartbeatTtlMs;
@@ -73,13 +95,13 @@ public class SessionRegistry implements SessionStore {
     }
 
     /**
-     * Per-JVM caches for read-after-write consistency (NacosMetaStore's publishConfig is async — an
-     * immediate get after put may return null). Agents registered/sessions opened on this instance
-     * are cached locally so markReady/session() see them instantly. Cross-instance reads (matchmaking
-     * on a peer) fall through to MetaStore, which catches up within ~1s.
+     * Local write buffer for Meta stores whose writes are not immediately visible to reads (Nacos
+     * {@code publishConfig}). An entry exists only while Meta does not return the written value; it
+     * is dropped on the first read that sees the value in Meta and never overrides a value Meta
+     * does return.
      */
-    private final java.util.concurrent.ConcurrentHashMap<String, AgentRecord> agentCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private final java.util.concurrent.ConcurrentHashMap<String, SessionMeta> sessionCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingWrite<AgentRecord>> pendingAgents = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingWrite<SessionMeta>> pendingSessions = new ConcurrentHashMap<>();
 
     // -------------------- agents --------------------
 
@@ -88,44 +110,54 @@ public class SessionRegistry implements SessionStore {
         AgentRecord r = AgentRecord.builder()
             .agentId(agentId).parent(parent).capabilities(capabilities).capacity(capacity)
             .load(0).status(AgentStatus.PENDING.name()).hb(clock.getAsLong()).build();
-        agentCache.put(agentId, r);
-        meta.put(AGENT_PREFIX + agentId, write(r, AgentRecord.class));
+        String key = AGENT_PREFIX + agentId;
+        String value = write(r, AgentRecord.class);
+        meta.put(key, value);
+        bufferIfNotVisible(pendingAgents, agentId, key, value, r);
     }
 
     /** Flip a PENDING agent to READY (after it has subscribed to its channel). {@code false} if unknown. */
     public boolean markAgentReady(String agentId) {
-        AgentRecord r = agent(agentId);
-        if (r == null) {
-            return false;
+        for (int attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+            Lookup<AgentRecord> current = lookupAgent(agentId);
+            if (current == null) {
+                return false;
+            }
+            AgentRecord r = current.record;
+            // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
+            AgentRecord updated = AgentRecord.builder()
+                .agentId(r.getAgentId()).parent(r.getParent()).capabilities(r.getCapabilities())
+                .capacity(r.getCapacity()).load(r.getLoad())
+                .status(AgentStatus.READY.name()).hb(clock.getAsLong()).build();
+            if (commitAgent(agentId, current, updated)) {
+                return true;
+            }
         }
-        // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
-        AgentRecord updated = AgentRecord.builder()
-            .agentId(r.getAgentId()).parent(r.getParent()).capabilities(r.getCapabilities())
-            .capacity(r.getCapacity()).load(r.getLoad())
-            .status(AgentStatus.READY.name()).hb(clock.getAsLong()).build();
-        agentCache.put(agentId, updated);
-        meta.put(AGENT_PREFIX + agentId, write(updated, AgentRecord.class));
-        return true;
+        return false;
     }
 
     /** Refresh heartbeat + reported load. {@code false} if the agent isn't registered. */
     public boolean heartbeat(String agentId, int activeSessions) {
-        AgentRecord r = agent(agentId);
-        if (r == null) {
-            return false;
+        for (int attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+            Lookup<AgentRecord> current = lookupAgent(agentId);
+            if (current == null) {
+                return false;
+            }
+            AgentRecord r = current.record;
+            // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
+            AgentRecord updated = AgentRecord.builder()
+                .agentId(r.getAgentId()).parent(r.getParent()).capabilities(r.getCapabilities())
+                .capacity(r.getCapacity()).load(activeSessions)
+                .status(r.getStatus()).hb(clock.getAsLong()).build();
+            if (commitAgent(agentId, current, updated)) {
+                return true;
+            }
         }
-        // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
-        AgentRecord updated = AgentRecord.builder()
-            .agentId(r.getAgentId()).parent(r.getParent()).capabilities(r.getCapabilities())
-            .capacity(r.getCapacity()).load(activeSessions)
-            .status(r.getStatus()).hb(clock.getAsLong()).build();
-        agentCache.put(agentId, updated);
-        meta.put(AGENT_PREFIX + agentId, write(updated, AgentRecord.class));
-        return true;
+        return false;
     }
 
     public void unregisterAgent(String agentId) {
-        agentCache.remove(agentId);
+        pendingAgents.remove(agentId);
         meta.delete(AGENT_PREFIX + agentId);
         removeBindingsForAgent(agentId);
     }
@@ -136,7 +168,7 @@ public class SessionRegistry implements SessionStore {
      * reconnects and the lazy cleanup in {@code Matchmaker.resolveAgent} drops them).
      */
     public void removeBindingsForAgent(String agentId) {
-        for (java.util.Map.Entry<String, String> e : meta.getWithPrefix(BINDING_PREFIX).entrySet()) {
+        for (Map.Entry<String, String> e : meta.getWithPrefix(BINDING_PREFIX).entrySet()) {
             AgentBinding b = read(e.getValue(), AgentBinding.class);
             if (b != null && agentId.equals(b.getAgentId())) {
                 meta.delete(e.getKey());
@@ -145,12 +177,8 @@ public class SessionRegistry implements SessionStore {
     }
 
     public AgentRecord agent(String agentId) {
-        AgentRecord cached = agentCache.get(agentId);
-        if (cached != null) {
-            return cached;
-        }
-        String v = meta.get(AGENT_PREFIX + agentId);
-        return v == null ? null : read(v, AgentRecord.class);
+        Lookup<AgentRecord> current = lookupAgent(agentId);
+        return current == null ? null : current.record;
     }
 
     /**
@@ -170,15 +198,23 @@ public class SessionRegistry implements SessionStore {
         return out;
     }
 
-    /** All registered agents regardless of status/freshness (local cache + MetaStore merged). */
+    /** All registered agents regardless of status/freshness (MetaStore + not-yet-visible local writes). */
     public List<AgentRecord> listAgents() {
-        java.util.Map<String, AgentRecord> byId = new java.util.HashMap<>();
-        byId.putAll(agentCache);
-        for (String v : meta.getWithPrefix(AGENT_PREFIX).values()) {
-            AgentRecord r = read(v, AgentRecord.class);
+        Map<String, AgentRecord> byId = new HashMap<>();
+        for (Map.Entry<String, String> e : meta.getWithPrefix(AGENT_PREFIX).entrySet()) {
+            AgentRecord r = read(e.getValue(), AgentRecord.class);
             if (r != null) {
                 byId.put(r.getAgentId(), r);
+                pendingAgents.remove(r.getAgentId());
             }
+        }
+        for (Map.Entry<String, PendingWrite<AgentRecord>> e : pendingAgents.entrySet()) {
+            PendingWrite<AgentRecord> p = e.getValue();
+            if (isExpired(p)) {
+                pendingAgents.remove(e.getKey(), p);
+                continue;
+            }
+            byId.putIfAbsent(e.getKey(), p.record);
         }
         return new ArrayList<>(byId.values());
     }
@@ -204,17 +240,15 @@ public class SessionRegistry implements SessionStore {
     public void putSession(String sessionId, String clientId, String agentId) {
         SessionMeta m = SessionMeta.builder().clientId(clientId).agentId(agentId)
             .lastActiveAt(clock.getAsLong()).build();
-        sessionCache.put(sessionId, m);
-        meta.put(SESSION_PREFIX + sessionId, write(m, SessionMeta.class));
+        String key = SESSION_PREFIX + sessionId;
+        String value = write(m, SessionMeta.class);
+        meta.put(key, value);
+        bufferIfNotVisible(pendingSessions, sessionId, key, value, m);
     }
 
     public SessionMeta session(String sessionId) {
-        SessionMeta cached = sessionCache.get(sessionId);
-        if (cached != null) {
-            return cached;
-        }
-        String v = meta.get(SESSION_PREFIX + sessionId);
-        return v == null ? null : read(v, SessionMeta.class);
+        Lookup<SessionMeta> current = lookupSession(sessionId);
+        return current == null ? null : current.record;
     }
 
     /**
@@ -222,16 +256,20 @@ public class SessionRegistry implements SessionStore {
      * no-op if the session is gone (already expired/closed).
      */
     public void touchSession(String sessionId) {
-        SessionMeta m = session(sessionId);
-        if (m == null) {
-            return;
+        for (int attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+            Lookup<SessionMeta> current = lookupSession(sessionId);
+            if (current == null) {
+                return;
+            }
+            SessionMeta m = current.record;
+            // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
+            SessionMeta updated = SessionMeta.builder()
+                .clientId(m.getClientId()).agentId(m.getAgentId())
+                .lastActiveAt(clock.getAsLong()).build();
+            if (commitSession(sessionId, current, updated)) {
+                return;
+            }
         }
-        // P1-2 fix: build a new immutable copy instead of mutating the shared bean in place.
-        SessionMeta updated = SessionMeta.builder()
-            .clientId(m.getClientId()).agentId(m.getAgentId())
-            .lastActiveAt(clock.getAsLong()).build();
-        sessionCache.put(sessionId, updated);
-        meta.put(SESSION_PREFIX + sessionId, write(updated, SessionMeta.class));
     }
 
     /**
@@ -239,6 +277,9 @@ public class SessionRegistry implements SessionStore {
      * deadline). Returns the expired sessionIds so the caller ({@code SessionRouter}) can tear down
      * their data-path state (sinks / consumers / mode-2 channels). Callers that never want reaping
      * pass {@code sessionTtlMs <= 0}.
+     *
+     * <p>The idle check compares Meta's current {@code lastActiveAt} (not a locally cached copy), so
+     * a session touched on another instance is not reaped.</p>
      */
     public List<String> expireStaleSessions(long sessionTtlMs) {
         if (sessionTtlMs <= 0) {
@@ -246,11 +287,10 @@ public class SessionRegistry implements SessionStore {
         }
         long deadline = clock.getAsLong() - sessionTtlMs;
         List<String> expired = new ArrayList<>();
-        for (String key : meta.getWithPrefix(SESSION_PREFIX).keySet()) {
-            String sessionId = key.substring(SESSION_PREFIX.length());
-            SessionMeta m = session(sessionId);
+        for (Map.Entry<String, String> e : meta.getWithPrefix(SESSION_PREFIX).entrySet()) {
+            SessionMeta m = read(e.getValue(), SessionMeta.class);
             if (m != null && m.getLastActiveAt() < deadline) {
-                expired.add(sessionId);
+                expired.add(e.getKey().substring(SESSION_PREFIX.length()));
             }
         }
         for (String sessionId : expired) {
@@ -260,8 +300,132 @@ public class SessionRegistry implements SessionStore {
     }
 
     public boolean removeSession(String sessionId) {
-        sessionCache.remove(sessionId);
-        return meta.delete(SESSION_PREFIX + sessionId);
+        PendingWrite<SessionMeta> buffered = pendingSessions.remove(sessionId);
+        boolean removed = meta.delete(SESSION_PREFIX + sessionId);
+        return removed || buffered != null;
+    }
+
+    // -------------------- coherence helpers --------------------
+
+    private Lookup<AgentRecord> lookupAgent(String agentId) {
+        String key = AGENT_PREFIX + agentId;
+        String v = meta.get(key);
+        if (v != null) {
+            pendingAgents.remove(agentId);
+            AgentRecord r = read(v, AgentRecord.class);
+            return r == null ? null : new Lookup<>(r, v, false);
+        }
+        PendingWrite<AgentRecord> p = pendingAgents.get(agentId);
+        if (p == null) {
+            return null;
+        }
+        if (isExpired(p)) {
+            pendingAgents.remove(agentId, p);
+            return null;
+        }
+        return new Lookup<>(p.record, p.raw, true);
+    }
+
+    private Lookup<SessionMeta> lookupSession(String sessionId) {
+        String key = SESSION_PREFIX + sessionId;
+        String v = meta.get(key);
+        if (v != null) {
+            pendingSessions.remove(sessionId);
+            SessionMeta m = read(v, SessionMeta.class);
+            return m == null ? null : new Lookup<>(m, v, false);
+        }
+        PendingWrite<SessionMeta> p = pendingSessions.get(sessionId);
+        if (p == null) {
+            return null;
+        }
+        if (isExpired(p)) {
+            pendingSessions.remove(sessionId, p);
+            return null;
+        }
+        return new Lookup<>(p.record, p.raw, true);
+    }
+
+    /**
+     * Persist an update. When the record came from Meta, the write is a compare-and-set against the
+     * exact value we read, so a peer's delete is never undone and a peer's update is retried on the
+     * fresh value. When the record is still only in the local write buffer (Meta has not shown it
+     * yet), it is written through and stays buffered until Meta returns it.
+     */
+    private boolean commitAgent(String agentId, Lookup<AgentRecord> current, AgentRecord updated) {
+        String key = AGENT_PREFIX + agentId;
+        String newValue = write(updated, AgentRecord.class);
+        if (current.pending) {
+            meta.put(key, newValue);
+            pendingAgents.put(agentId, new PendingWrite<>(updated, newValue, clock.getAsLong() + PENDING_WRITE_TTL_MS));
+            return true;
+        }
+        if (!meta.tryAcquire(key, current.raw, newValue)) {
+            return false;
+        }
+        bufferIfNotVisible(pendingAgents, agentId, key, newValue, updated);
+        return true;
+    }
+
+    private boolean commitSession(String sessionId, Lookup<SessionMeta> current, SessionMeta updated) {
+        String key = SESSION_PREFIX + sessionId;
+        String newValue = write(updated, SessionMeta.class);
+        if (current.pending) {
+            meta.put(key, newValue);
+            pendingSessions.put(sessionId, new PendingWrite<>(updated, newValue, clock.getAsLong() + PENDING_WRITE_TTL_MS));
+            return true;
+        }
+        if (!meta.tryAcquire(key, current.raw, newValue)) {
+            return false;
+        }
+        bufferIfNotVisible(pendingSessions, sessionId, key, newValue, updated);
+        return true;
+    }
+
+    /**
+     * After a local write, read the key back: if Meta already returns the written value the store is
+     * read-after-write consistent for this key and nothing needs to be buffered (so a later peer
+     * delete is visible immediately). Otherwise remember the value for a bounded grace window.
+     */
+    private <T> void bufferIfNotVisible(ConcurrentHashMap<String, PendingWrite<T>> pending, String id,
+                                        String key, String value, T record) {
+        String seen = meta.get(key);
+        if (value.equals(seen)) {
+            pending.remove(id);
+            return;
+        }
+        pending.put(id, new PendingWrite<>(record, value, clock.getAsLong() + PENDING_WRITE_TTL_MS));
+    }
+
+    private boolean isExpired(PendingWrite<?> p) {
+        return clock.getAsLong() > p.expiresAt;
+    }
+
+    private static final class PendingWrite<T> {
+
+        final T record;
+        final String raw;
+        final long expiresAt;
+
+        PendingWrite(T record, String raw, long expiresAt) {
+            this.record = record;
+            this.raw = raw;
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private static final class Lookup<T> {
+
+        final T record;
+        /** The exact serialized value read (used as the compare-and-set expectation). */
+        final String raw;
+        /** True when the record is only in the local write buffer (not yet visible in Meta). */
+        final boolean pending;
+
+        Lookup(T record, String raw, boolean pending) {
+            this.record = record;
+            this.raw = raw;
+            this.pending = pending;
+        }
     }
 
     // -------------------- helpers --------------------
