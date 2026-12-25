@@ -17,9 +17,6 @@
 
 package org.apache.eventmesh.api.storage;
 
-import org.apache.eventmesh.api.SendCallback;
-import org.apache.eventmesh.common.wire.EventMeshFrame;
-
 import java.util.List;
 
 /**
@@ -158,15 +155,10 @@ public interface StorageCapabilities {
      * Backend supports RocketMQ 5.x Lite Topic (RIP-83) — secondary message container under a
      * parent topic, addressed by {@code (parentTopic, liteTopic)}. This is the unified
      * capability marker for the same set of ops as the historical {@link LiteTopicCapable};
-     * see that interface for the operation contract. <b>RocketMQ 5.x only</b>.
+     * see that interface for the operation contract. It extends {@link LiteTopicCapable} so a
+     * plugin declaring only this sub-interface is still recognized by callers that gate on the
+     * historical marker (the runtime's lite/session paths). <b>RocketMQ 5.x only</b>.
      */
-    interface LiteTopic extends StorageCapabilities {
-        void createLiteTopic(String parentTopic, String liteTopic) throws Exception;
-
-        void createLiteTopic(String parentTopic, String liteTopic, int queueCount) throws Exception;
-
-        void sendLite(String parentTopic, String liteTopic, EventMeshFrame frame, SendCallback callback) throws Exception;
-
-        List<EventMeshFrame> pullLite(String parentTopic, String liteTopic, int maxEvents, long timeoutMs);
+    interface LiteTopic extends LiteTopicCapable, StorageCapabilities {
     }
 }
