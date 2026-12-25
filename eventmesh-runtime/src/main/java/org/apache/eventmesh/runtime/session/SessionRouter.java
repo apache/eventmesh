@@ -293,10 +293,18 @@ public class SessionRouter {
     public void cancel(String sessionId) {
         StreamSink s = sinks.remove(sessionId);
         if (s != null) {
-            Set<String> sids = clientSessions.get(s.clientKey);
-            if (sids != null) {
-                sids.remove(sessionId);
-            }
+            removeReplySession(s, sessionId);
+        }
+    }
+
+    /**
+     * Drop the stream only if {@code sink} is still the turn registered for this session. A turn's
+     * SSE handler uses this on disconnect: a newer turn may already have replaced the sink, and the
+     * old turn's cleanup must not remove it. Idempotent.
+     */
+    public void cancel(String sessionId, StreamSink sink) {
+        if (sink != null && sinks.remove(sessionId, sink)) {
+            removeReplySession(sink, sessionId);
         }
     }
 
@@ -310,6 +318,20 @@ public class SessionRouter {
         if (s == null) {
             return;
         }
+        removeReplySession(s, sessionId);
+    }
+
+    /**
+     * Natural end of the specific turn that owns {@code sink}; a no-op when a newer turn has already
+     * replaced it. See {@link #cancel(String, StreamSink)}.
+     */
+    public void endTurn(String sessionId, StreamSink sink) {
+        if (sink != null && sinks.remove(sessionId, sink)) {
+            removeReplySession(sink, sessionId);
+        }
+    }
+
+    private void removeReplySession(StreamSink s, String sessionId) {
         Set<String> sids = clientSessions.get(s.clientKey);
         if (sids != null) {
             sids.remove(sessionId);
