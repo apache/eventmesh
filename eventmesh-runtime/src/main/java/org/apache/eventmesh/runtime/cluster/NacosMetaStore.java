@@ -59,8 +59,9 @@ import lombok.extern.slf4j.Slf4j;
  * carries instanceId/timestamp/address); {@code getWithPrefix("/em/instances/")} lists all registered
  * instances and reassembles the {@code timestamp|address} value; {@code delete} deregisters.</p>
  *
- * <p>Config records use publishConfigCas for atomic creation. Connector, task and DLQ
- * discovery uses paginated configuration search, independently of keys observed locally.</p>
+ * <p>Config records use publishConfigCas for atomic creation. Every ConfigService key space is
+ * enumerated with paginated configuration search, independently of keys observed locally: a peer
+ * or a restarted instance sees the same keys as the instance that wrote them.</p>
  */
 @Slf4j
 public class NacosMetaStore implements MetaStore {
@@ -92,7 +93,6 @@ public class NacosMetaStore implements MetaStore {
     private final ObjectMapper mapper = new ObjectMapper();
     private final ConfigService config;
     private final NamingService naming;
-    private final java.util.Set<String> knownKeys = java.util.concurrent.ConcurrentHashMap.newKeySet();
     /** Last-observed subscription key→value snapshot, kept fresh by the NamingService watch; drives
      *  the per-key diff fired to {@link #subListeners}. */
     private final java.util.concurrent.ConcurrentHashMap<String, String> subSnapshot = new java.util.concurrent.ConcurrentHashMap<>();
@@ -169,11 +169,6 @@ public class NacosMetaStore implements MetaStore {
 
                 @Override
                 public void receiveConfigInfo(String configInfo) {
-                    if (configInfo == null) {
-                        knownKeys.remove(prefix);
-                    } else {
-                        knownKeys.add(prefix);
-                    }
                     listener.onChange(prefix, configInfo, configInfo == null);
                 }
 
@@ -184,7 +179,6 @@ public class NacosMetaStore implements MetaStore {
             };
             config.addListener(id, GROUP, configWatch);
             configWatches.put(listener, () -> config.removeListener(id, GROUP, configWatch));
-            knownKeys.add(prefix);
         } catch (NacosException e) {
             log.warn("nacos addListener failed for {}: {}", prefix, e.toString());
         }
@@ -221,12 +215,10 @@ public class NacosMetaStore implements MetaStore {
     public void put(String key, String value) {
         if (isInstanceKey(key)) {
             namingRegister(key, value);
-            knownKeys.add(key);
             return;
         }
         if (isSubKey(key)) {
             namingSubRegister(key, value);
-            knownKeys.add(key);
             return;
         }
         try {
@@ -234,7 +226,6 @@ public class NacosMetaStore implements MetaStore {
             if (!published && (isConnectorOffset(key) || isAgentCardKey(key))) {
                 throw new IllegalStateException("Nacos rejected write for " + key);
             }
-            knownKeys.add(key);
             if (published && isAgentCardKey(key)) {
                 publishAgentCardChange();
             }
@@ -277,7 +268,6 @@ public class NacosMetaStore implements MetaStore {
                 return confirmExisting(id);
             }
             if (config.publishConfigCas(id, GROUP, value, md5Hex(CREATE_PENDING))) {
-                knownKeys.add(key);
                 return CreateResult.CREATED;
             }
             return confirmExisting(id);
@@ -321,9 +311,6 @@ public class NacosMetaStore implements MetaStore {
             if (isCreationMarker(key, v)) {
                 return null;
             }
-            if (v != null) {
-                knownKeys.add(key);
-            }
             return v;
         } catch (NacosException e) {
             if (isConnectorOffset(key)) {
@@ -356,38 +343,45 @@ public class NacosMetaStore implements MetaStore {
 
     @Override
     public Map<String, String> getWithPrefix(String prefix) {
-        if ("/em/connectors/".equals(prefix) || "/em/connector-workers/".equals(prefix)
-            || "/em/tasks/".equals(prefix) || "/em/dlq/".equals(prefix)
-            || org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
-            return listConfigs(prefix);
+        if (prefix == null) {
+            throw new IllegalArgumentException("prefix");
         }
-        if (INSTANCE_PREFIX.equals(prefix)) {
+        Map<String, String> out = new HashMap<>();
+        // Instance and subscription records live in NamingService; every other key lives in
+        // ConfigService. A prefix that merely spans one of those key spaces (for example "/em/")
+        // is answered from both.
+        if (overlaps(prefix, INSTANCE_PREFIX)) {
             // Real cluster-wide instance list via NamingService (the whole point of G6).
-            Map<String, String> instances = namingList();
-            knownKeys.addAll(instances.keySet());
-            return instances;
+            putMatching(out, namingList(), prefix);
         }
-        if (SUB_PREFIX.equals(prefix)) {
+        if (overlaps(prefix, SUB_PREFIX)) {
             // Real cluster-wide subscription list via NamingService.
             Map<String, String> subs = namingSubList();
-            if (subListeners.isEmpty()) {
+            if (subListeners.isEmpty() && SUB_PREFIX.equals(prefix)) {
                 subSnapshot.putAll(subs);
             }
-            knownKeys.addAll(subs.keySet());
-            return subs;
+            putMatching(out, subs, prefix);
         }
-        // ConfigService has no prefix scan — best-effort over locally-observed keys (for non-instance
-        // prefixes the consumers use per-key watch, not full-scan, so this is only a fallback).
-        Map<String, String> out = new HashMap<>();
-        for (String k : knownKeys) {
-            if (k.startsWith(prefix)) {
-                String v = get(k);
-                if (v != null) {
-                    out.put(k, v);
-                }
-            }
+        if (!prefix.startsWith(INSTANCE_PREFIX) && !prefix.startsWith(SUB_PREFIX)) {
+            // ConfigService has no native prefix scan, so ask the Nacos server for every dataId
+            // under the prefix. The result is the server's state, not what this JVM happens to
+            // have observed: peers and restarted instances enumerate the same keys.
+            out.putAll(listConfigs(prefix));
         }
         return out;
+    }
+
+    /** True when {@code prefix} is inside {@code space} or spans it (e.g. "/em/" spans both). */
+    private static boolean overlaps(String prefix, String space) {
+        return space.startsWith(prefix) || prefix.startsWith(space);
+    }
+
+    private static void putMatching(Map<String, String> out, Map<String, String> entries, String prefix) {
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            if (e.getKey().startsWith(prefix)) {
+                out.put(e.getKey(), e.getValue());
+            }
+        }
     }
 
     private Map<String, String> listConfigs(String prefix) {
@@ -462,7 +456,6 @@ public class NacosMetaStore implements MetaStore {
         }
         try {
             boolean ok = config.removeConfig(findDataId(key), GROUP);
-            knownKeys.remove(key);
             if (ok && isAgentCardKey(key)) {
                 publishAgentCardChange();
             }
@@ -577,9 +570,6 @@ public class NacosMetaStore implements MetaStore {
             String expectedContent = expectedOldValue == null ? "" : expectedOldValue;
             String casMd5 = md5Hex(expectedContent);
             boolean ok = config.publishConfigCas(findDataId(key), GROUP, newValue, casMd5);
-            if (ok) {
-                knownKeys.add(key);
-            }
             return ok;
         } catch (NacosException e) {
             if (key.startsWith("/em/assignments/")) {
@@ -715,7 +705,6 @@ public class NacosMetaStore implements MetaStore {
         publishSubInstance(next);
         localSubs.remove(key);
         subSnapshot.remove(key);
-        knownKeys.remove(key);
         return true;
     }
 
@@ -898,7 +887,6 @@ public class NacosMetaStore implements MetaStore {
             Instance registered = registeredInstances.remove(instanceId);
             if (registered != null) {
                 naming.deregisterInstance(SERVICE, registered);
-                knownKeys.remove(key);
                 return true;
             }
             for (boolean healthyOnly : new boolean[] {true, false}) {
@@ -914,7 +902,6 @@ public class NacosMetaStore implements MetaStore {
                         // (PartitionAssigner spreads partitions over it) until its heartbeat TTL
                         // expires, starving subscribers on the partitions it "owns".
                         naming.deregisterInstance(SERVICE, inst);
-                        knownKeys.remove(key);
                         return true;
                     }
                 }
