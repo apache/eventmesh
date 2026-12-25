@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -104,7 +105,8 @@ public class MemoryMeshStoragePlugin
     // alignPullOffset rewinds it on ACK-timeout redelivery, giving at-least-once without
     // re-scanning the whole log every tick.
     private final ConcurrentMap<String, AtomicLong> pullCursors = new ConcurrentHashMap<>();
-    private final AtomicLong litePullCursors = new AtomicLong(0);
+    /** Per-{@code (parent, lite)} pull cursor, same logical-offset contract as {@link #pullCursors}. */
+    private final ConcurrentMap<String, AtomicLong> litePullCursors = new ConcurrentHashMap<>();
 
     private final AtomicLong evictedEvents = new AtomicLong();
 
@@ -133,6 +135,7 @@ public class MemoryMeshStoragePlugin
         synchronized void append(EventMeshFrame frame, long now) {
             frames.add(frame);
             appendedAt.add(now);
+            notifyAll(); // wake pullLite waiters blocked on an empty log
         }
 
         synchronized int size() {
@@ -403,17 +406,28 @@ public class MemoryMeshStoragePlugin
     @Override
     public List<EventMeshFrame> pullLite(String parentTopic, String liteTopic, int maxEvents, long timeoutMs) {
         String key = liteKey(parentTopic, liteTopic);
-        TopicLog log = liteTopics.get(key);
-        if (log == null) {
-            return Collections.emptyList();
-        }
+        TopicLog log = liteTopics.computeIfAbsent(key, k -> new TopicLog());
+        AtomicLong cursor = litePullCursors.computeIfAbsent(key, k -> new AtomicLong(0));
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         synchronized (log) {
-            long from = litePullCursors.get();
-            List<EventMeshFrame> out = log.read(from, maxEvents);
-            if (!out.isEmpty()) {
-                litePullCursors.set(log.nextOffset(from, out.size()));
+            while (true) {
+                long from = cursor.get();
+                List<EventMeshFrame> out = log.read(from, maxEvents);
+                if (!out.isEmpty()) {
+                    cursor.set(log.nextOffset(from, out.size()));
+                    return out;
+                }
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    return Collections.emptyList();
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(log, remainingNanos);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return Collections.emptyList();
+                }
             }
-            return out;
         }
     }
 
@@ -448,6 +462,7 @@ public class MemoryMeshStoragePlugin
         offsets.clear();
         partitions.clear();
         pullCursors.clear();
+        litePullCursors.clear();
         synchronized (pendingAckOrder) {
             pendingAcks.clear();
             pendingAckOrder.clear();
@@ -470,6 +485,7 @@ public class MemoryMeshStoragePlugin
         offsets.keySet().removeIf(k -> k.startsWith(topic + "#"));
         pullCursors.keySet().removeIf(k -> k.startsWith(topic + "#"));
         liteTopics.keySet().removeIf(k -> k.startsWith(topic + "$"));
+        litePullCursors.keySet().removeIf(k -> k.startsWith(topic + "$"));
         return existed;
     }
 
