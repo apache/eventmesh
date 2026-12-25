@@ -333,9 +333,19 @@ public class CloudEventsClient {
     }
 
     /**
-     * {@code GET /session/recommend?clientId=} → {@code {instanceUrl}}: the least-loaded instance for
-     * a new session (§3.3). Single-instance deployments return the contacted instance's URL.
+     * {@code GET /session/recommend} → {@code {instanceUrl}}: the least-loaded live instance for a new
+     * session. The runtime endpoint is admin-only (a participant credential is answered with 403), so
+     * this helper only works when the client is configured with the admin credential, and it returns
+     * an empty string on any non-2xx response. It is not used by the streaming-session flow: {@link
+     * #openSession(String, String)} already returns the {@code instanceUrl} to pin to. Kept for admin
+     * tooling.
+     *
+     * @param clientId ignored by the runtime; kept for source compatibility
+     * @return the recommended instance URL, or an empty string on failure / non-2xx
+     * @deprecated the runtime endpoint is admin-only and not part of the SDK session flow; use
+     *             {@link #openSession(String, String)} and its {@link SessionHandle#instanceUrl}
      */
+    @Deprecated
     public String recommendInstance(String clientId) {
         try {
             byte[] resp = getBytes(baseUrl + "/session/recommend?clientId=" + enc(clientId));

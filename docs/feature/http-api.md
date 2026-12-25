@@ -71,7 +71,7 @@ See [Lite Topic](../feature/lite-topic.md).
 | `/agent/heartbeat` | POST | Keep-alive |
 | `/agent/unregister` | POST | Deregister |
 | `/session/open` / `/session/close` | POST | Open/close a streaming session |
-| `/session/recommend` | POST | Ask the runtime which instance should own a session (sticky) |
+| `/session/recommend` | GET | Admin-only. Least-loaded live instance for a new session (operator / external LB helper; not called by the SDK flow — `/session/open` returns the instance to pin to) |
 | `/session/stream` | GET | Session SSE stream |
 | `/session/publish` / `/session/subscribe` | POST | Mode-2 session pub/sub |
 

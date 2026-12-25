@@ -49,7 +49,7 @@ storage.poll()
 
 ```
 instance dies
-  → client reconnects to a new instance via /session/recommend (see load-balancing.md)
+  → client reconnects to a new instance (any instance; it pins to the instanceUrl returned by /session/open or /events/subscribe, see load-balancing.md)
   → the new instance re-pulls from the business topic
       · lite:  pollLite replays from the lite head (single cursor, naturally replayable)
       · regular: poll starts from the earliest un-ACKed / head

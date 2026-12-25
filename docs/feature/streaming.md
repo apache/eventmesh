@@ -94,8 +94,10 @@ client.subscribeSession(sessionId, chunk -> render(chunk));
 > [Deployment → deployment modes](deployment.md#deployment-modes).
 
 Load balancing for sessions uses the **sticky recommendation** model: the
-runtime's `LoadMeter` self-reports load and `/session/recommend` pins a
-client to an instance; instances never forward each other's session traffic.
+runtime's `LoadMeter` self-reports load, `/session/open` returns the
+`instanceUrl` the client pins to, and the admin-only `/session/recommend`
+exposes the cluster-wide least-loaded instance for operators / external load
+balancers. Instances never forward each other's session traffic.
 
 ## Where the code lives
 

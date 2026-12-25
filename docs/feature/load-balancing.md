@@ -52,27 +52,31 @@ These are written with the existing 5 s heartbeat into
 ## The balancing loop
 
 ```
-① client first connects to any instance
+① client first connects to any instance (external LB / DNS, or an operator
+   picking one with the admin-only GET /session/recommend)
    │
-② GET /session/recommend?clientId=xxx
-   │ → that instance reads the cluster-wide /em/instances/ (all instances + load)
-   │ → score = activeSessions×w1 + byteRate×w2 + cpuLoad×w3
-   │ → overload feedback: cpuLoad>0.8 or inflow>5MB/s → score += 10000 (yield)
-   │ → big-client spreading: check the client's existing session spread; prefer not-yet-saturated instances
-   │
-③ returns the recommended instanceUrl
-   │
-④ POST /session/open → {sessionId, agentId, instanceUrl}
+② POST /session/open → {sessionId, agentId, instanceUrl}
+   │ → instanceUrl is the instance that served the request (its advertisedAddr)
    │ → the SDK pins subsequent turn/close to that instance
    │
-⑤ POST /events/subscribe → {subscriptionId, instanceUrl}
+③ POST /events/subscribe → {subscriptionId, instanceUrl}
    │ → the SDK pins subsequent poll/ack to that instance
    │
-⑥ all further requests go straight to that instance
+④ all further requests go straight to that instance
    │ → instances pull only for their own clients; no peers, no forwarding
    │
-⑦ failure / instance unreachable → the SDK re-fetches /session/recommend for another instance
+⑤ failure / instance unreachable → the client reconnects to any instance
+   (external LB); that instance's /session/open or /events/subscribe returns
+   its own instanceUrl, which the SDK pins to
 ```
+
+`GET /session/recommend` (admin credential required; a participant credential is answered with
+403) is an **operator / external-load-balancer helper**: it reads the cluster-wide
+`/em/instances/` (all live instances + load), scores them
+(`activeSessions×w1 + inflowBytesPerSec×w2 + outflowBytesPerSec×w2 + cpuLoad×w3`, lowest wins;
+instances past the load threshold — `cpuLoad>0.8` or `inflow>5MB/s` — get their score inflated as
+negative feedback) and returns the best `instanceUrl`. It is GET-only, ignores query parameters,
+and is not called by the SDK streaming-session flow.
 
 ## Session-granularity stickiness
 
@@ -104,7 +108,7 @@ These are written with the existing 5 s heartbeat into
 | --- | --- |
 | Load meter | `eventmesh-runtime/.../ingress/LoadMeter.java` |
 | Cluster membership / heartbeat | `eventmesh-runtime/.../cluster/ClusterMembership.java` |
-| Recommend scoring | `UniIngressService` (`/session/recommend`) |
+| Recommend scoring | `UniHttpServer` (`/session/recommend`, admin-only) |
 | Session routing | `eventmesh-runtime/.../session/SessionRouter.java`, `Matchmaker.java` |
 | SDK pinning | `eventmesh-sdks/.../cloudevents/` (`capturePollInstance`, `SessionHandle`) |
 | Tests | `ClusterMembershipLoadTest`, `LoadMeterTest`, `LoadBalancingScoringTest` |
