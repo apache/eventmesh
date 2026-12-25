@@ -34,8 +34,8 @@ public final class Subscription {
     private final String clientId;
     private final String topic;
     private final DistributionMode mode;
-    private final CloudEventFilter filter;
-    private final Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler;
+    private volatile CloudEventFilter filter;
+    private volatile Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler;
 
     // Heartbeat bookkeeping — a subscription whose heartbeat expires is pruned from dispatch.
     private volatile long lastHeartbeatMs;
@@ -80,6 +80,16 @@ public final class Subscription {
     }
 
     void refreshHeartbeat(long nowMs) {
+        this.lastHeartbeatMs = nowMs;
+    }
+
+    /**
+     * Re-subscribe of an existing subscription (#5699): keep the id, take the new filter and
+     * handler, and refresh the heartbeat.
+     */
+    void update(CloudEventFilter filter, Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler, long nowMs) {
+        this.filter = filter == null ? CloudEventFilter.ACCEPT_ALL : filter;
+        this.handler = Objects.requireNonNull(handler, "handler");
         this.lastHeartbeatMs = nowMs;
     }
 
