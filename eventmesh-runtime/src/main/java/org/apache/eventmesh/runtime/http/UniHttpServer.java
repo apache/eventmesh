@@ -1820,11 +1820,14 @@ public class UniHttpServer {
     }
 
     /**
-     * {@code GET /session/recommend?clientId=&limit=} — pick the least-loaded instance for a new
-     * session, returning its {@code instanceUrl}. Single-instance (no cluster membership) → returns
-     * self. Scoring (§3.3): {@code activeSessions×w1 + inflowBytesPerSec×w2 + cpuLoad×w3}, lowest
-     * wins; byte-rate/CPU dominate so a heavy client doesn't pile onto one instance. Overload
-     * avoidance: instances past the load threshold have their score inflated (negative feedback).
+     * {@code GET /session/recommend} (admin credential) — pick the least-loaded live instance for a
+     * new session and return its {@code instanceUrl}. This is an operator / external-load-balancer
+     * helper, not part of the SDK streaming-session flow: the SDK pins to the {@code instanceUrl}
+     * returned by {@code POST /session/open} (the instance it already contacted). Single-instance
+     * (no cluster membership) → returns self. Scoring (§3.3):
+     * {@code activeSessions×w1 + inflowBytesPerSec×w2 + outflowBytesPerSec×w2 + cpuLoad×w3}, lowest
+     * wins; overload avoidance: instances past the load threshold have their score inflated (negative
+     * feedback). Query parameters are ignored.
      */
     private void sessionRecommend(HttpExchange exchange, GateTarget target) throws IOException {
         if (!"GET".equals(exchange.getRequestMethod())) {
@@ -1835,9 +1838,8 @@ public class UniHttpServer {
             writeJson(exchange, 403, error("admin credential required for /session/recommend"));
             return;
         }
-        String clientId = param(exchange.getRequestURI(), "clientId");
         java.util.Map<String, Object> out = new java.util.HashMap<>();
-        String url = recommendInstanceUrl(clientId);
+        String url = recommendInstanceUrl();
         out.put("instanceUrl", url);
         writeJson(exchange, 200, out);
     }
@@ -1845,7 +1847,7 @@ public class UniHttpServer {
     /**
      * Pick the best instance's URL for a new session, or self's advertised URL when not clustered.
      */
-    private String recommendInstanceUrl(String clientId) {
+    private String recommendInstanceUrl() {
         // Single-instance or no membership: return self (or empty if not advertised).
         if (clusterMembership == null) {
             return selfInstanceUrl();
