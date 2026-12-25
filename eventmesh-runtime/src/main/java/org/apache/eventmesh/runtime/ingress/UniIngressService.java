@@ -337,7 +337,7 @@ public class UniIngressService {
      * long-polling channel for this {@code clientId} on subsequent dispatches.
      */
     public void registerChannel(String clientId, PushChannel channel) {
-        pushService.register(clientId);
+        pushService.registerPushChannel(clientId);
         channels.put(clientId, channel);
     }
 
@@ -438,13 +438,16 @@ public class UniIngressService {
      *  Propagates cluster-wide + frees the PushService buffer. */
     public int unsubscribeByClient(String clientId) {
         java.util.Set<String> topics = subscriptionManager.topicsForClient(clientId);
-        int removed = subscriptionManager.unsubscribeByClient(clientId);
+        final int removed = subscriptionManager.unsubscribeByClient(clientId);
+        pushService.removeClient(clientId);
+        // #5698: drop the push channel with the subscription. Leaving it behind made a later
+        // long-poll subscription for the same clientId dispatch into the dead channel.
+        channels.remove(clientId);
         if (cluster != null) {
             for (String topic : topics) {
                 cluster.unsubscribe(topic, clientId);
             }
         }
-        pushService.removeClient(clientId);
         return removed;
     }
 

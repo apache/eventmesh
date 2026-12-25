@@ -66,6 +66,8 @@ public class PushService {
     private final ConcurrentHashMap<String, AtomicInteger> slowCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicInteger> stalledCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> lastPollTime = new ConcurrentHashMap<>();
+    /** Clients whose transport pushes over a connection/webhook instead of draining via poll(). */
+    private final java.util.Set<String> pushChannelClients = ConcurrentHashMap.newKeySet();
     private final int maxPendingPerClient;
     private volatile java.util.function.Consumer<String> pollListener;
     private volatile OverflowPolicy overflowPolicy = OverflowPolicy.BLOCK;
@@ -227,6 +229,7 @@ public class PushService {
         slowCounters.remove(clientId);
         stalledCounters.remove(clientId);
         lastPollTime.remove(clientId);
+        pushChannelClients.remove(clientId);
         LinkedBlockingQueue<BufferedEvent> queue = buffers.remove(clientId);
         if (queue == null) {
             return;
@@ -264,10 +267,29 @@ public class PushService {
     }
 
     /**
+     * Register a client whose deliveries are pushed over a connection or webhook rather than
+     * drained through {@link #poll(String, int, long)} — the gRPC stream, TCP and legacy HTTP
+     * webhook transports. Such a client never calls {@code poll()}, so it has no poll liveness
+     * and {@link #getStaleClientIds(long)} never reports it (#5698).
+     *
+     * <p>The mark is cleared by {@link #removeClient(String)} (unsubscribe) and
+     * {@link #evict(String)}; a plain {@link #register(String)} (e.g. the per-topic subscribe that
+     * follows {@code registerChannel}) leaves it in place.</p>
+     */
+    public void registerPushChannel(String clientId) {
+        register(clientId);
+        pushChannelClients.add(clientId);
+    }
+
+    /**
      * Clear the slow-consumer state machine for a client without touching its buffer.
      *
      * <p>Used by {@link #register(String)} and exposed for an explicit admin reset of an
      * {@code EVICTED} / {@code STALLED} client.</p>
+     *
+     * <p>#5698: {@code lastPollTime} is deliberately not cleared here. {@link #register(String)}
+     * runs on every (re-)subscribe, so clearing it made an actively polling client look like it
+     * had never polled, and the zombie-poll reaper then dropped all of its subscriptions.</p>
      *
      * @param clientId the client to reset
      */
@@ -275,7 +297,6 @@ public class PushService {
         clientStates.remove(clientId);
         slowCounters.remove(clientId);
         stalledCounters.remove(clientId);
-        lastPollTime.remove(clientId);
     }
 
     /**
@@ -364,6 +385,8 @@ public class PushService {
     public void removeClient(String clientId) {
         buffers.remove(clientId);
         resetClientState(clientId);
+        lastPollTime.remove(clientId);
+        pushChannelClients.remove(clientId);
     }
 
     /**
@@ -420,11 +443,18 @@ public class PushService {
      * Clients that haven't polled within {@code thresholdMs} — candidates for stale cleanup
      * (§13.6.5 zombie-poll detection). A client that never polled (no lastPollTime entry) is
      * considered stale once it has a buffer (registered but never collected).
+     *
+     * <p>#5698: clients registered through {@link #registerPushChannel(String)} are never
+     * reported. They are served over a push transport that has no {@code poll()} at all, so the
+     * absence of a poll timestamp says nothing about whether they are alive.</p>
      */
     public java.util.List<String> getStaleClientIds(long thresholdMs) {
         long cutoff = System.currentTimeMillis() - thresholdMs;
         java.util.List<String> stale = new java.util.ArrayList<>();
         for (String cid : buffers.keySet()) {
+            if (pushChannelClients.contains(cid)) {
+                continue;
+            }
             Long last = lastPollTime.get(cid);
             if (last == null || last < cutoff) {
                 stale.add(cid);
