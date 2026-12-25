@@ -61,7 +61,8 @@ public class MetaBackedConnectorOffsetBackend implements ConnectorOffsetBackend 
             return meta.get(key(connectorId));
         } catch (RuntimeException e) {
             // A Meta outage is not "no checkpoint": surface it instead of letting the caller
-            // resume from scratch and replay the whole source.
+            // resume from scratch and replay the whole source. MetaStoreUnavailableException
+            // (issue #5707) already tells "absent" from "unavailable" at the store boundary.
             log.warn("connector offset read failed for {}: {}", connectorId, e.toString());
             throw e;
         }
@@ -75,6 +76,11 @@ public class MetaBackedConnectorOffsetBackend implements ConnectorOffsetBackend 
         try {
             meta.put(key(connectorId), offset);
             return true;
+        } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            // A Meta outage is not a rejected checkpoint: surface it so callers (and the admin
+            // HTTP surface) report 503 instead of a generic write failure.
+            log.warn("connector offset write failed for {}: {}", connectorId, unavailable.toString());
+            throw unavailable;
         } catch (RuntimeException e) {
             log.warn("connector offset write failed for {}: {}", connectorId, e.toString());
             return false;

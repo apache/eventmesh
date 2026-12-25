@@ -126,7 +126,14 @@ public class UniAdminServer {
                     "message", "admin API requires Authorization: Bearer <eventmesh.admin.token>"));
                 return;
             }
-            delegate.handle(exchange);
+            try {
+                delegate.handle(exchange);
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                // #5707: a Meta outage is "unavailable", never an empty listing or a 500.
+                if (exchange.getResponseCode() == -1) {
+                    writeJson(exchange, 503, err("control-plane store unavailable"));
+                }
+            }
         };
     }
 
@@ -349,7 +356,13 @@ public class UniAdminServer {
                 // #5444: listing, so the Connector Runtime's /offsets view can report the real
                 // remote checkpoint state instead of an empty map that looks like "no offsets".
                 Map<String, Object> all = new LinkedHashMap<>();
-                all.put("offsets", admin.getIngress().listConnectorOffsets());
+                try {
+                    all.put("offsets", admin.getIngress().listConnectorOffsets());
+                } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                    // #5707: an unreachable checkpoint store is not "no offsets".
+                    writeJson(exchange, 503, err("checkpoint store unavailable"));
+                    return;
+                }
                 writeJson(exchange, 200, all);
                 return;
             }
@@ -379,6 +392,8 @@ public class UniAdminServer {
                     return;
                 }
                 writeJson(exchange, 200, ack("ok"));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                writeJson(exchange, 503, err("checkpoint store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("offset write failed: " + e.getMessage()));
             }
@@ -426,6 +441,8 @@ public class UniAdminServer {
                 }
                 connectorScheduler.createConnector(def);
                 writeJson(exchange, 200, ack("created"));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("create failed: " + e.getMessage()));
             }
@@ -469,6 +486,8 @@ public class UniAdminServer {
                 }
                 connectorScheduler.registerWorker(id, addr);
                 writeJson(exchange, 200, ack("registered"));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("register failed: " + e.getMessage()));
             }
@@ -483,6 +502,8 @@ public class UniAdminServer {
                 }
                 connectorScheduler.heartbeat(id, addr);
                 writeJson(exchange, 200, ack("ok"));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("heartbeat failed: " + e.getMessage()));
             }
@@ -496,6 +517,8 @@ public class UniAdminServer {
                 }
                 connectorScheduler.leaveWorker(id);
                 writeJson(exchange, 200, ack("left"));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("leave failed: " + e.getMessage()));
             }

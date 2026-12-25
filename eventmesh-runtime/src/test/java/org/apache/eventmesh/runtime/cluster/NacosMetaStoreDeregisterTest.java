@@ -441,8 +441,12 @@ public class NacosMetaStoreDeregisterTest {
             }
         };
         var backend = new org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend(store);
+        // A rejected publish is still a failed write (false); a read that cannot reach the store
+        // is unavailable (#5707), not a silent null.
         org.junit.jupiter.api.Assertions.assertFalse(backend.put("file#source", "43"));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> backend.get("file#source"));
+        org.junit.jupiter.api.Assertions.assertThrows(
+            org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException.class,
+            () -> backend.get("file#source"));
     }
 
     /** A NacosMetaStore wired to in-process fakes + the recorder to assert against. */
