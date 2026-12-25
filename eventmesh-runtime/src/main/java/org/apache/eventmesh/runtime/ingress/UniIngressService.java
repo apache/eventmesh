@@ -23,6 +23,7 @@ import org.apache.eventmesh.api.storage.BrokerAckToken;
 import org.apache.eventmesh.api.storage.DispatchCursor;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.delivery.BrokerSettlement;
 import org.apache.eventmesh.runtime.delivery.DeadLetterSink;
 import org.apache.eventmesh.runtime.delivery.PushChannel;
 import org.apache.eventmesh.runtime.delivery.ReliableDispatcher;
@@ -543,8 +544,15 @@ public class UniIngressService {
                     });
                 } else {
                     var outcome = cluster.dispatchPopWithResult(topic, f,
-                        (clientId, complete) -> deliverLocal(topic, clientId, f, complete),
-                        () -> storage.acknowledgeBroker(topic, popKey));
+                        (clientId, settlement) -> {
+                            if (!deliverLocal(topic, clientId, f, settlement)) {
+                                // #5701: the target no longer exists locally — count it as settled
+                                // so the batch's POP token is not held open by a dead target.
+                                settlement.acknowledge();
+                            }
+                        },
+                        () -> storage.acknowledgeBroker(topic, popKey),
+                        () -> storage.releaseBrokerToken(topic, popKey));
                     if (outcome == org.apache.eventmesh.runtime.cluster.ClusterCoordinator.PopResult.FILTERED) {
                         metrics.incPopWithoutTargets();
                     } else if (outcome == org.apache.eventmesh.runtime.cluster.ClusterCoordinator.PopResult.DEFERRED) {
@@ -556,21 +564,20 @@ public class UniIngressService {
                 DispatchCursor offset = new DispatchCursor(nextOffset(topic));
                 List<Subscription> targets = subscriptionManager.targetsFor(topic, f);
                 if (popKey != null && !targets.isEmpty()) {
-                    java.util.concurrent.atomic.AtomicInteger pending =
-                        new java.util.concurrent.atomic.AtomicInteger(targets.size());
-                    Runnable mqAck = () -> {
-                        if (pending.decrementAndGet() == 0) {
-                            storage.acknowledgeBroker(topic, popKey);
-                        }
-                    };
+                    BrokerSettlement settlement = popBatchSettlement(storage, topic, popKey, targets.size());
                     for (Subscription target : targets) {
                         dispatcher.deliver(topic, partition, offset, f, target.getClientId(),
-                            channelFor(target.getClientId()), mqAck);
+                            channelFor(target.getClientId()), null, settlement);
                     }
                 } else {
                     for (Subscription target : targets) {
                         dispatcher.deliver(topic, partition, offset, f, target.getClientId(),
                             channelFor(target.getClientId()), null);
+                    }
+                    if (popKey != null) {
+                        // #5701: no local target can preserve the message — release the token so
+                        // the broker can redeliver instead of holding it until its invisible time.
+                        storage.releaseBrokerToken(topic, popKey);
                     }
                 }
             }
@@ -612,7 +619,7 @@ public class UniIngressService {
      * caller could inject a frame into a buffer it had just created for a foreign client id.</p>
      */
     public boolean deliverLocal(String topic, String clientId, org.apache.eventmesh.common.wire.EventMeshFrame event) {
-        return deliverLocal(topic, clientId, event, null);
+        return deliverLocal(topic, clientId, event, (Runnable) null);
     }
 
     public boolean deliverLocal(String topic, String clientId, EventMeshFrame event, Runnable onAck) {
@@ -623,6 +630,56 @@ public class UniIngressService {
         DispatchCursor offset = new DispatchCursor(nextOffset(topic));
         dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId), onAck);
         return true;
+    }
+
+    /**
+     * #5701: local delivery whose broker POP token is settled through {@code settlement} when the
+     * delivery leaves the retry loop (client ACK, confirmed DLQ copy, or an abandoned delivery).
+     */
+    public boolean deliverLocal(String topic, String clientId, EventMeshFrame event, BrokerSettlement settlement) {
+        if (!hasLocalClient(clientId)) {
+            log.warn("deliverLocal rejected: no local client {} on topic {}", clientId, topic);
+            return false;
+        }
+        DispatchCursor offset = new DispatchCursor(nextOffset(topic));
+        dispatcher.deliver(topic, -1, offset, event, clientId, channelFor(clientId), null, settlement);
+        return true;
+    }
+
+    /**
+     * #5701: settlement shared by every delivery of one POP batch: the broker token is
+     * acknowledged once all targets settled with the message preserved, or released if any target
+     * could not preserve it (its DLQ copy could not be written).
+     */
+    private static BrokerSettlement popBatchSettlement(MeshStoragePlugin storage, String topic,
+        BrokerAckToken popKey, int targets) {
+        java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger(targets);
+        java.util.concurrent.atomic.AtomicBoolean abandoned = new java.util.concurrent.atomic.AtomicBoolean();
+        return new BrokerSettlement() {
+
+            @Override
+            public void acknowledge() {
+                settle(false);
+            }
+
+            @Override
+            public void release() {
+                settle(true);
+            }
+
+            private void settle(boolean release) {
+                if (release) {
+                    abandoned.set(true);
+                }
+                if (pending.decrementAndGet() == 0) {
+                    if (abandoned.get()) {
+                        storage.releaseBrokerToken(topic, popKey);
+                    } else {
+                        storage.acknowledgeBroker(topic, popKey);
+                    }
+                }
+            }
+        };
     }
 
     public boolean acceptForward(String topic, String clientId, EventMeshFrame event, String handoffId) {

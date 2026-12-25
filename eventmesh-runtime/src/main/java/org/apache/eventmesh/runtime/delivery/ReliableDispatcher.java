@@ -202,7 +202,7 @@ public class ReliableDispatcher {
             }
             Delivery delivery = new Delivery(rec.deliveryId, rec.topic, rec.partition, rec.offset,
                 event, rec.clientId, recoveredChannel, rec.attempt,
-                now + ackTimeoutMs, null);
+                now + ackTimeoutMs);
             liveDeliveries.put(rec.deliveryId, delivery);
             doDeliver(delivery);
             recovered[0]++;
@@ -426,12 +426,33 @@ public class ReliableDispatcher {
     }
 
     /**
+     * #5701: deliver with a {@link BrokerSettlement} instead of a plain ACK callback. The
+     * settlement is acknowledged on client ACK and when a DLQ copy is confirmed, and released when
+     * the DLQ copy could not be written.
+     */
+    public DeliveryId deliver(String topic, int partition, DispatchCursor cursor, EventMeshFrame event,
+        String clientId, PushChannel channel, Runnable mqAckCallback, BrokerSettlement brokerSettlement) {
+        return new DeliveryId(deliver(topic, partition, cursor.value(), event, clientId, channel,
+            mqAckCallback, brokerSettlement));
+    }
+
+    /**
      * Deliver with an optional MQ-layer ACK callback (P2 fix: RocketMQ 5.x POP mode defers broker
      * ACK until the client ACKs). The callback runs inside {@link #ack(String)} after offset advance.
      */
     public String deliver(String topic, int partition, long offset, EventMeshFrame event,
         String clientId, PushChannel channel, Runnable mqAckCallback) {
-        return dispatch(nextDeliveryId(), topic, partition, offset, event, clientId, channel, mqAckCallback);
+        return dispatch(nextDeliveryId(), topic, partition, offset, event, clientId, channel, mqAckCallback, null);
+    }
+
+    /**
+     * #5701: deliver with a {@link BrokerSettlement}. {@code mqAckCallback} may be null when the
+     * settlement also covers the client-ACK path.
+     */
+    public String deliver(String topic, int partition, long offset, EventMeshFrame event,
+        String clientId, PushChannel channel, Runnable mqAckCallback, BrokerSettlement brokerSettlement) {
+        return dispatch(nextDeliveryId(), topic, partition, offset, event, clientId, channel,
+            mqAckCallback, brokerSettlement);
     }
 
     public void forward(String topic, int partition, EventMeshFrame event, String clientId) {
@@ -439,7 +460,7 @@ public class ReliableDispatcher {
             throw new IllegalStateException("Cluster forward resolver is not installed");
         }
         dispatch(handoffId(topic, clientId, event), topic, partition, -1, event, clientId,
-            forwardResolver.apply(topic, clientId), null);
+            forwardResolver.apply(topic, clientId), null, null);
     }
 
     private String handoffId(String topic, String clientId, EventMeshFrame event) {
@@ -468,11 +489,11 @@ public class ReliableDispatcher {
     }
 
     private String dispatch(String deliveryId, String topic, int partition, long offset, EventMeshFrame event,
-        String clientId, PushChannel channel, Runnable mqAckCallback) {
+        String clientId, PushChannel channel, Runnable mqAckCallback, BrokerSettlement brokerSettlement) {
         long now = clock.getAsLong();
         // First attempt waits the full ACK window; tick() redelivers if it expires unacked.
         Delivery delivery = new Delivery(deliveryId, topic, partition, offset, event, clientId, channel,
-            1, now + ackTimeoutMs, mqAckCallback);
+            1, now + ackTimeoutMs, mqAckCallback, brokerSettlement);
         // Keep the live delivery (channel + MQ ACK callback) for the life of the in-flight
         // delivery; the durable store mirrors only its persistable fields. tick() redelivers
         // through the live channel; ack() fires the live MQ callback.
@@ -584,6 +605,7 @@ public class ReliableDispatcher {
                     deliveryId, e.toString());
             }
         }
+        settleBrokerToken(d, true);
         metrics.incAck();
         org.apache.eventmesh.runtime.metrics.UniTrace.end(ackSpan);
         return true;
@@ -704,6 +726,10 @@ public class ReliableDispatcher {
                     } else {
                         delivery.scheduleRetryAt(clock.getAsLong() + backoffMs(delivery.getAttempt()));
                         stateStore.put(toRecord(delivery));
+                        // #5701: the DLQ copy could not be written — release the broker POP token
+                        // so the broker can redeliver the message instead of holding the token
+                        // until its invisible time expires.
+                        settleBrokerToken(delivery, false);
                         log.warn("DLQ persist failed for delivery {}: {}", record.deliveryId,
                             error == null ? "sink returned false" : error.toString());
                     }
@@ -729,13 +755,16 @@ public class ReliableDispatcher {
                 return;
             }
         }
-        retireDeadLetter(record.deliveryId);
+        retireDeadLetter(record.deliveryId, delivery);
     }
 
     private void retainConfirmedDeadLetter(Record record, Delivery delivery) {
         liveDeliveries.remove(record.deliveryId, delivery);
         stateStore.put(new Record(record.deliveryId, record.topic, record.partition, record.offset,
             record.clientId, DLQ_PUBLISHED, clock.getAsLong(), record.encodedEvent));
+        // #5701: the DLQ copy is confirmed even though the ledger write is pending — settle the
+        // broker POP token now so the message is not redelivered and dead-lettered again.
+        settleBrokerToken(delivery, true);
     }
 
     private void retryDeadLetterLedger(Record record) {
@@ -745,7 +774,7 @@ public class ReliableDispatcher {
         try {
             if (deadLetterStore != null
                     && deadLetterStore.recordDeadLetter(record.deliveryId, record.topic + "_DLQ", -1L)) {
-                retireDeadLetter(record.deliveryId);
+                retireDeadLetter(record.deliveryId, null);
                 return;
             }
             stateStore.put(new Record(record.deliveryId, record.topic, record.partition, record.offset,
@@ -760,9 +789,12 @@ public class ReliableDispatcher {
         }
     }
 
-    private void retireDeadLetter(String deliveryId) {
+    private void retireDeadLetter(String deliveryId, Delivery delivery) {
         stateStore.remove(deliveryId);
         liveDeliveries.remove(deliveryId);
+        // #5701: the DLQ copy is confirmed — acknowledge the broker POP token so the message is
+        // not redelivered and dead-lettered again.
+        settleBrokerToken(delivery, true);
         var listener = retiredDeliveryListener;
         if (listener != null) {
             try {
@@ -770,6 +802,32 @@ public class ReliableDispatcher {
             } catch (RuntimeException failure) {
                 log.warn("Retirement listener failed for {}", deliveryId, failure);
             }
+        }
+    }
+
+    /**
+     * #5701: settle the broker POP token a delivery was pulled under, at most once per delivery.
+     * {@code acknowledged} = the message is preserved (client ACK or confirmed DLQ copy); false =
+     * the message could not be preserved (DLQ write failed) and the token is released so the
+     * broker can redeliver it.
+     */
+    private void settleBrokerToken(Delivery delivery, boolean acknowledged) {
+        if (delivery == null) {
+            return;
+        }
+        BrokerSettlement settlement = delivery.getBrokerSettlement();
+        if (settlement == null || !delivery.markBrokerTokenSettled()) {
+            return;
+        }
+        try {
+            if (acknowledged) {
+                settlement.acknowledge();
+            } else {
+                settlement.release();
+            }
+        } catch (RuntimeException e) {
+            log.warn("broker token settlement ({}) failed for delivery={}: {}",
+                acknowledged ? "acknowledge" : "release", delivery.getDeliveryId(), e.toString());
         }
     }
 
