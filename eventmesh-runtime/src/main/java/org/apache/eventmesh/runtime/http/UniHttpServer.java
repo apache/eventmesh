@@ -2034,9 +2034,9 @@ public class UniHttpServer {
             log.debug("session-stream client disconnected: {}", e.toString());
         } finally {
             if (terminalSent) {
-                sessionRouter.endTurn(sessionId);
+                sessionRouter.endTurn(sessionId, sink);
             } else {
-                sessionRouter.cancel(sessionId);
+                sessionRouter.cancel(sessionId, sink);
             }
             exchange.close();
         }
