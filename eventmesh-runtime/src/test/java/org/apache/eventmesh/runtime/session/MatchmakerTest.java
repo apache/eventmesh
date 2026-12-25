@@ -141,6 +141,31 @@ class MatchmakerTest {
 
 
     @Test
+    void staleBoundAgentIsNotReused() {
+        reg("a1", List.of("m1"), 10);
+        matchmaker.open("c1", null); // binds c1→a1
+
+        now.addAndGet(31_000L); // a1's heartbeat is past the 30s TTL
+        reg("a2", List.of("m1"), 10); // fresh
+
+        assertThat(registry.readyAgents()).extracting(AgentRecord::getAgentId).containsExactly("a2");
+        assertThat(matchmaker.open("c1", null).agentId()).isEqualTo("a2");
+        assertThat(registry.binding("c1").getAgentId()).isEqualTo("a2");
+    }
+
+    @Test
+    void freshBoundAgentIsStillReused() {
+        reg("a1", List.of("m1"), 10);
+        matchmaker.open("c1", null); // binds c1→a1
+
+        now.addAndGet(10_000L); // inside the 30s heartbeat TTL
+        registry.heartbeat("a1", 0);
+        reg("a2", List.of("m1"), 10);
+
+        assertThat(matchmaker.open("c1", null).agentId()).isEqualTo("a1");
+    }
+
+    @Test
     void closeRemovesSession() {
         reg("a1", List.of("m1"), 10);
         Matchmaker.OpenResult r = matchmaker.open("c1", null);

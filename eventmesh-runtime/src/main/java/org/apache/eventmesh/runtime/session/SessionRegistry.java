@@ -187,15 +187,22 @@ public class SessionRegistry implements SessionStore {
      * with a {@link BrokerGroupHealth}).
      */
     public List<AgentRecord> readyAgents() {
-        long now = clock.getAsLong();
         List<AgentRecord> out = new ArrayList<>();
         for (AgentRecord r : listAgents()) {
-            boolean fresh = (now - r.getHb()) <= heartbeatTtlMs;
-            if (r.getStatus() != null && AgentStatus.READY.name().equals(r.getStatus()) && fresh && r.getLoad() < r.getCapacity()) {
+            if (r.getStatus() != null && AgentStatus.READY.name().equals(r.getStatus())
+                && isFresh(r) && r.getLoad() < r.getCapacity()) {
                 out.add(r);
             }
         }
         return out;
+    }
+
+    /**
+     * Whether the agent's heartbeat is inside the liveness window. Matchmaking uses this for both
+     * paths: fresh candidates from {@link #readyAgents()} and a client's sticky binding.
+     */
+    public boolean isFresh(AgentRecord agent) {
+        return (clock.getAsLong() - agent.getHb()) <= heartbeatTtlMs;
     }
 
     /** All registered agents regardless of status/freshness (MetaStore + not-yet-visible local writes). */

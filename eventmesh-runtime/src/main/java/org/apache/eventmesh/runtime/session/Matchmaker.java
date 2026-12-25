@@ -92,10 +92,11 @@ public class Matchmaker {
                 // agent gone, or affinity expired — drop the dead binding so the table is bounded
                 // (the session reaper cleans sessions; this is the matching control-plane growth).
                 registry.unbind(clientId);
-            } else if (isRoutable(bound) && health.healthy(bound.getParent()) && matches(bound, model)) {
+            } else if (isRoutable(bound) && registry.isFresh(bound)
+                && health.healthy(bound.getParent()) && matches(bound, model)) {
                 return bound;
             }
-            // else: agent temporarily unavailable (capacity/broker/model) — keep binding for affinity
+            // else: agent temporarily unavailable (capacity/freshness/broker/model) — keep binding for affinity
         }
         // 2. otherwise matchmake a fresh agent
         AgentRecord picked = pick(model);
