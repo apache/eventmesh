@@ -75,25 +75,48 @@ public class SubscriptionManager {
         this.clock = clock;
     }
 
-    /**
-     * Register a subscription.
-     *
-     * @return the new subscription id
-     */
     public String subscribe(String topic, String clientId, DistributionMode mode,
         CloudEventFilter filter, Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler) {
         return subscribe(topic, clientId, mode, filter, handler, null);
     }
 
-    public String subscribe(String topic, String clientId, DistributionMode mode,
+    /**
+     * Register a subscription.
+     *
+     * <p>#5699: a client has at most one subscription per topic. Re-subscribing with the same mode
+     * is idempotent — the existing subscription id is returned and its heartbeat, filter, handler
+     * and removal hook are refreshed. A mode change retires the old subscription and registers a
+     * new one under a new id; the old removal hook is not run, because the caller owns the
+     * replacement and may reuse the same quota slot for it.</p>
+     *
+     * @return the subscription id (the existing one on an idempotent re-subscribe)
+     */
+    public synchronized String subscribe(String topic, String clientId, DistributionMode mode,
         CloudEventFilter filter, Consumer<org.apache.eventmesh.common.wire.EventMeshFrame> handler, Runnable onRemove) {
+        Set<Subscription> subs = topicSubscriptions.computeIfAbsent(topic, k -> ConcurrentHashMap.newKeySet());
+        long now = clock.getAsLong();
+        for (Subscription existing : subs) {
+            if (!clientId.equals(existing.getClientId())) {
+                continue;
+            }
+            if (existing.getMode() == mode) {
+                existing.update(filter, handler, now);
+                if (onRemove != null) {
+                    removalHooks.put(existing.getSubscriptionId(), onRemove);
+                }
+                return existing.getSubscriptionId();
+            }
+            subscriptionsById.remove(existing.getSubscriptionId());
+            subs.remove(existing);
+            removalHooks.remove(existing.getSubscriptionId());
+        }
         String subId = UUID.randomUUID().toString();
-        Subscription sub = new Subscription(subId, clientId, topic, mode, filter, handler, clock.getAsLong());
+        Subscription sub = new Subscription(subId, clientId, topic, mode, filter, handler, now);
         if (onRemove != null) {
             removalHooks.put(subId, onRemove);
         }
         subscriptionsById.put(subId, sub);
-        topicSubscriptions.computeIfAbsent(topic, k -> ConcurrentHashMap.newKeySet()).add(sub);
+        subs.add(sub);
         return subId;
     }
 
@@ -119,27 +142,29 @@ public class SubscriptionManager {
     }
 
     /**
-     * Remove a client's subscription to one topic (any mode). Used by the HTTP {@code /events/unsubscribe}
-     * endpoint so a client can unsubscribe from a specific topic without dropping its other subscriptions.
+     * Remove a client's subscription(s) to one topic (any mode). Used by the HTTP
+     * {@code /events/unsubscribe} endpoint so a client can unsubscribe from a specific topic
+     * without dropping its other subscriptions. Every subscription that client holds on the topic
+     * is removed (#5699).
      *
-     * @return true if a subscription was removed
+     * @return true if at least one subscription was removed
      */
     public boolean unsubscribe(String topic, String clientId) {
         Set<Subscription> subs = topicSubscriptions.get(topic);
         if (subs == null) {
             return false;
         }
-        Subscription toRemove = null;
+        List<Subscription> matches = new ArrayList<>();
         for (Subscription s : subs) {
             if (clientId.equals(s.getClientId())) {
-                toRemove = s;
-                break;
+                matches.add(s);
             }
         }
-        if (toRemove == null) {
-            return false;
+        boolean removed = false;
+        for (Subscription s : matches) {
+            removed |= unsubscribe(s.getSubscriptionId());
         }
-        return unsubscribe(toRemove.getSubscriptionId());
+        return removed;
     }
 
     /**
