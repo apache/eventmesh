@@ -466,9 +466,9 @@ abstract class ClusterE2EHarness {
      * <p>Always empty on broker-managed backends (RocketMQ 5.x POP): PartitionOwnership leaves such
      * topics in poll-all mode, so no assignment rows are ever written.</p>
      *
-     * <p>Reads per key (not via {@code getWithPrefix}): the assignment table lives in the
-     * ConfigService dataId space, which has no prefix scan — {@code getWithPrefix} only replays
-     * keys this particular client has already touched.</p>
+     * <p>Reads per key so a partition whose row is absent or released is simply skipped; the same
+     * rows are also reachable through {@code getWithPrefix("/em/assignments/")}, which enumerates
+     * the ConfigService key space server-side.</p>
      */
     protected Map<Integer, String> partitionOwners(String targetTopic) {
         Map<Integer, String> out = new java.util.HashMap<>();
