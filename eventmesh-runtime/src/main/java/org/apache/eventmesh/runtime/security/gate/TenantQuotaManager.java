@@ -88,6 +88,17 @@ public final class TenantQuotaManager implements QuotaManager {
                 && subscriptions.get() == 0
                 && backlog.get() == 0;
         }
+
+        /**
+         * True when this key holds no quota at all: no gauge units and no throughput charged in
+         * the current window (#5700). Only such keys may be evicted by the key cap.
+         */
+        boolean holdsNothing(long windowMs, long now) {
+            return connections.get() == 0
+                && subscriptions.get() == 0
+                && backlog.get() == 0
+                && (throughput.get() == 0 || now - windowStart >= windowMs);
+        }
     }
 
     public TenantQuotaManager(long maxConnections, long maxSubscriptions,
@@ -116,8 +127,24 @@ public final class TenantQuotaManager implements QuotaManager {
         }
         long now = System.currentTimeMillis();
         evictIdleKeys(now);
-        Usage u = usage.computeIfAbsent(quotaKey, k -> new Usage());
-        enforceKeyCap(quotaKey);
+        Usage u = usage.get(quotaKey);
+        boolean fresh = false;
+        if (u == null) {
+            Usage created = new Usage();
+            Usage raced = usage.putIfAbsent(quotaKey, created);
+            if (raced == null) {
+                u = created;
+                fresh = true;
+            } else {
+                u = raced;
+            }
+        }
+        if (fresh && !enforceKeyCap(quotaKey, now)) {
+            // #5700: every tracked key still holds usage; refuse the new key instead of wiping
+            // live accounting.
+            usage.remove(quotaKey, u);
+            return false;
+        }
         u.lastTouched = now;
         switch (resource) {
             case CONNECTIONS:
@@ -217,24 +244,27 @@ public final class TenantQuotaManager implements QuotaManager {
 
     /**
      * Hard cap: a caller that keeps minting fresh keys must not grow the map without bound.
-     * The key currently being accounted for is never the one evicted.
+     * Only keys that hold nothing are evicted (#5700); the key currently being accounted for is
+     * never the one evicted. Returns {@code false} when the map is still over the cap because
+     * every other key holds usage — the caller must then refuse the new key.
      */
-    private void enforceKeyCap(String keep) {
+    private boolean enforceKeyCap(String keep, long now) {
         while (usage.size() > maxTrackedKeys) {
             Iterator<Map.Entry<String, Usage>> cap = usage.entrySet().iterator();
             boolean removed = false;
             while (cap.hasNext()) {
                 Map.Entry<String, Usage> entry = cap.next();
-                if (!entry.getKey().equals(keep)) {
+                if (!entry.getKey().equals(keep) && entry.getValue().holdsNothing(windowMs, now)) {
                     cap.remove();
                     removed = true;
                     break;
                 }
             }
             if (!removed) {
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     /** Current usage snapshot (metrics / tests). */
