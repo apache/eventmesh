@@ -231,10 +231,10 @@ public class NacosMetaStore implements MetaStore {
             }
         } catch (NacosException e) {
             if (isAgentCardKey(key)) {
-                throw new IllegalStateException("Nacos AgentCard write failed for " + key, e);
+                throw new MetaStoreUnavailableException("Nacos AgentCard write failed for " + key, e);
             }
             if (isConnectorOffset(key)) {
-                throw new IllegalStateException("Nacos checkpoint write failed", e);
+                throw new MetaStoreUnavailableException("Nacos checkpoint write failed", e);
             }
             log.warn("nacos put failed for {}: {}", key, e.toString());
         }
@@ -244,7 +244,7 @@ public class NacosMetaStore implements MetaStore {
     public boolean putIfAbsent(String key, String value) {
         CreateResult result = createIfAbsent(key, value);
         if (result == CreateResult.FAILED) {
-            throw new IllegalStateException("Nacos could not confirm create for " + key);
+            throw new MetaStoreUnavailableException("Nacos could not confirm create for " + key);
         }
         return result == CreateResult.CREATED;
     }
@@ -313,14 +313,8 @@ public class NacosMetaStore implements MetaStore {
             }
             return v;
         } catch (NacosException e) {
-            if (isConnectorOffset(key)) {
-                throw new IllegalStateException("Nacos checkpoint read failed", e);
-            }
-            if (key.startsWith("/em/assignments/")) {
-                throw new IllegalStateException("Nacos assignment read failed for " + key, e);
-            }
-            log.warn("nacos get failed for {}: {}", key, e.toString());
-            return null;
+            // An outage is not "key absent": every prefix reports it the same way.
+            throw new MetaStoreUnavailableException("Nacos read failed for " + key, e);
         }
     }
 
@@ -396,7 +390,7 @@ public class NacosMetaStore implements MetaStore {
                 throw new IllegalStateException("Nacos config query interrupted", interrupted);
             }
         }
-        throw new IllegalStateException("Unable to enumerate Nacos keys under " + prefix, failure);
+        throw new MetaStoreUnavailableException("Unable to enumerate Nacos keys under " + prefix, failure);
     }
 
     private Map<String, String> searchConfigs(String address, String prefix) throws IOException, InterruptedException {
@@ -462,7 +456,7 @@ public class NacosMetaStore implements MetaStore {
             return ok;
         } catch (NacosException e) {
             if (isAgentCardKey(key)) {
-                throw new IllegalStateException("Nacos AgentCard delete failed for " + key, e);
+                throw new MetaStoreUnavailableException("Nacos AgentCard delete failed for " + key, e);
             }
             log.warn("nacos delete failed for {}: {}", key, e.toString());
             return false;
@@ -573,7 +567,7 @@ public class NacosMetaStore implements MetaStore {
             return ok;
         } catch (NacosException e) {
             if (key.startsWith("/em/assignments/")) {
-                throw new IllegalStateException("Nacos assignment CAS failed for " + key, e);
+                throw new MetaStoreUnavailableException("Nacos assignment CAS failed for " + key, e);
             }
             log.warn("nacos tryAcquire (publishConfigCas) failed for {}: {}", key, e.toString());
             return false;
@@ -669,7 +663,7 @@ public class NacosMetaStore implements MetaStore {
                     naming.deregisterInstance(SUB_SERVICE, subInstance());
                     subInstancePublished = false;
                 } catch (NacosException e) {
-                    throw new IllegalStateException("Nacos subscription deregistration failed", e);
+                    throw new MetaStoreUnavailableException("Nacos subscription deregistration failed", e);
                 }
             }
             return;
@@ -684,7 +678,7 @@ public class NacosMetaStore implements MetaStore {
             naming.registerInstance(SUB_SERVICE, inst);
             subInstancePublished = true;
         } catch (NacosException e) {
-            throw new IllegalStateException("Nacos subscription registration failed", e);
+            throw new MetaStoreUnavailableException("Nacos subscription registration failed", e);
         }
     }
 
@@ -723,8 +717,9 @@ public class NacosMetaStore implements MetaStore {
         try {
             return readNamingSubscriptions();
         } catch (NacosException e) {
-            log.warn("naming sub selectInstances failed: {}", e.toString());
-            return Map.of();
+            // An unreachable NamingService is not "no subscriptions": report it like every other
+            // read failure instead of returning an empty map.
+            throw new MetaStoreUnavailableException("Nacos subscription read failed", e);
         }
     }
 
@@ -842,7 +837,7 @@ public class NacosMetaStore implements MetaStore {
             // Re-throw so ClusterMembership.heartbeat() can detect the Meta outage and the
             // PartitionOwnership lease gate can stop polling (split-brain prevention). Swallowing
             // here would let a partitioned instance keep polling with a stale "self owns all" view.
-            throw new RuntimeException("naming register failed for " + instanceId, e);
+            throw new MetaStoreUnavailableException("naming register failed for " + instanceId, e);
         }
     }
 
@@ -865,7 +860,7 @@ public class NacosMetaStore implements MetaStore {
                 out.put(INSTANCE_PREFIX + instanceId, timestamp + "|" + address);
             }
         } catch (NacosException e) {
-            throw new IllegalStateException("Nacos membership read failed", e);
+            throw new MetaStoreUnavailableException("Nacos membership read failed", e);
         }
         return out;
     }

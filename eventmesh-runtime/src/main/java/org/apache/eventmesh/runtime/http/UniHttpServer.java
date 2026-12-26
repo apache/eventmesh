@@ -468,6 +468,10 @@ public class UniHttpServer {
                 writeBestEffort(exchange, e.status(), error(e.getMessage()));
             } catch (QuotaExceededException exhausted) {
                 writeBestEffort(exchange, 429, error(exhausted.getMessage()));
+            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                // #5707: the control-plane store could not answer — the state is unknown, not
+                // absent, so the client must retry instead of treating it as an empty result.
+                writeBestEffort(exchange, 503, error("control-plane store unavailable: " + unavailable.getMessage()));
             } catch (IllegalArgumentException e) {
                 // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
                 // answer 400 JSON, not bubble to the JDK server which drops the connection.

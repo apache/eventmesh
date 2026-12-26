@@ -27,6 +27,12 @@ import java.util.Map;
  * rules. The production implementation adapts {@code eventmesh-meta} (MetaService, nacos/etcd/…);
  * tests use {@link InMemoryMetaStore}. Callers must not assume values survive a Meta outage — the
  * runtime degrades to self-allocated state (§13.2.9).</p>
+ *
+ * <p><b>Read contract (issue #5707):</b> a read never reports an unreachable store as "absent".
+ * {@link #get(String)} returns {@code null} only when the store confirms the key does not exist;
+ * {@link #getWithPrefix(String)} returns only the entries the store confirmed. When the backing
+ * store cannot answer, both throw {@link MetaStoreUnavailableException}, uniformly for every key
+ * space and every implementation.</p>
  */
 public interface MetaStore {
 
@@ -75,10 +81,17 @@ public interface MetaStore {
         return putIfAbsent(key, value) ? CreateResult.CREATED : CreateResult.EXISTS;
     }
 
+    /**
+     * @return the value, or {@code null} only when the store confirms the key does not exist
+     * @throws MetaStoreUnavailableException when the backing store cannot answer
+     */
     String get(String key);
 
     /**
      * All key→value entries whose key starts with {@code prefix}.
+     *
+     * @return the entries the store confirmed; never an empty map to mean "unavailable"
+     * @throws MetaStoreUnavailableException when the backing store cannot answer
      */
     Map<String, String> getWithPrefix(String prefix);
 
@@ -105,6 +118,8 @@ public interface MetaStore {
      * @param expectedOldValue the value we expect to find (null = key absent)
      * @param newValue         the value to install if the expectation holds
      * @return true on success, false on expectation mismatch or backend failure
+     * @throws MetaStoreUnavailableException when the backing store cannot answer (the Nacos
+     *         implementation throws for assignment keys; other keys report a failed CAS as false)
      */
     boolean tryAcquire(String key, String expectedOldValue, String newValue);
 }

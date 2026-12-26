@@ -184,6 +184,12 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             } else {
                 writeJson(ctx, HttpResponseStatus.NOT_FOUND, "{\"error\":\"not_found\"}");
             }
+        } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            // #5707: the control-plane store could not answer — the task state is unknown, not
+            // "not found". Report the outage so a client retries instead of treating it as gone.
+            log.warn("Control-plane store unavailable handling {} {}", req.method(), uri, unavailable);
+            writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                errJson("unavailable", "control-plane store unavailable"));
         } catch (Exception e) {
             log.error("Error handling {} {}", req.method(), uri, e);
             writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR,
@@ -414,6 +420,11 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     /** #5483: map a submit failure to the right status instead of a blanket 400/500. */
     private void writeSubmitFailure(ChannelHandlerContext ctx, Throwable e) {
+        if (e instanceof org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException) {
+            writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                errJson("unavailable", "control-plane store unavailable"));
+            return;
+        }
         if (e instanceof org.apache.eventmesh.runtime.state.TaskStore.PersistenceException) {
             writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
                 errJson("unavailable", "cannot confirm task persistence"));
@@ -575,12 +586,20 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
     private void handleSse(ChannelHandlerContext ctx, FullHttpRequest req) {
         String uri = req.uri();
         String taskId = uri.substring("/a2a/tasks/".length(), uri.length() - "/stream".length());
-        readSnapshot(ctx, taskId, snap -> openStream(ctx, taskId, snap), () ->
-            writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, errJson("internal", "cannot read task")));
+        readSnapshot(ctx, taskId, snap -> openStream(ctx, taskId, snap), failure -> {
+            if (failure instanceof org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException) {
+                // #5707: cannot tell whether the task exists — retryable, not a server bug.
+                writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
+                    errJson("unavailable", "control-plane store unavailable"));
+            } else {
+                writeJson(ctx, HttpResponseStatus.INTERNAL_SERVER_ERROR, errJson("internal", "cannot read task"));
+            }
+        });
     }
 
     private void readSnapshot(ChannelHandlerContext context, String taskId,
-                              java.util.function.Consumer<A2AGatewayService.TaskSnapshot> success, Runnable onError) {
+                              java.util.function.Consumer<A2AGatewayService.TaskSnapshot> success,
+                              java.util.function.Consumer<Throwable> onError) {
         var candidate = new CompletableFuture<A2AGatewayService.TaskSnapshot>();
         var existing = opening.putIfAbsent(taskId, candidate);
         var read = existing == null ? candidate : existing;
@@ -589,7 +608,9 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 if (error == null) {
                     success.accept(snapshot);
                 } else {
-                    onError.run();
+                    Throwable cause = error instanceof java.util.concurrent.CompletionException
+                        && error.getCause() != null ? error.getCause() : error;
+                    onError.accept(cause);
                 }
             }
         }, context.executor());
@@ -720,7 +741,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
                 if (!gatewayService.tracksTask(taskId)) {
                     observePeer();
                 }
-            }, this::observePeer);
+            }, failure -> observePeer());
         }
 
         private void acceptRefresh(A2AGatewayService.TaskSnapshot current) {
