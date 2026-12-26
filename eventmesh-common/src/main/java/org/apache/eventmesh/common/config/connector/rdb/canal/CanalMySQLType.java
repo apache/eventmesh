@@ -18,6 +18,7 @@
 package org.apache.eventmesh.common.config.connector.rdb.canal;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import com.mysql.cj.MysqlType;
@@ -105,7 +106,7 @@ public enum CanalMySQLType {
     }
 
     public static CanalMySQLType valueOfCode(String code) {
-        CanalMySQLType type = TYPES.get(code.toUpperCase());
+        CanalMySQLType type = TYPES.get(code.toUpperCase(Locale.ROOT));
         if (type != null) {
             return type;
         }
