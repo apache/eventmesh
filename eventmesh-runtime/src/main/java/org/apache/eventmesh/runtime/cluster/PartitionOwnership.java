@@ -55,8 +55,9 @@ import lombok.extern.slf4j.Slf4j;
  * plan moves the partition away from it, and the new rightful owner claims it on its next cycle.
  * Only a TTL-evicted owner (heartbeat expired — crashed / partitioned) is taken over regardless
  * of token order, preserving liveness across membership churn.
- * Remote offset (§13.2.4, G5) is not yet here — the local offset store remains the source of truth
- * for delivery progress.</p>
+ * Remote offset replication (§13.2.4, G5) is opt-in for clustered deployments via
+ * {@code eventmesh.offset.meta=true}; the local offset store remains the fast path and is used by
+ * the default configuration.</p>
  */
 @Slf4j
 public class PartitionOwnership {
