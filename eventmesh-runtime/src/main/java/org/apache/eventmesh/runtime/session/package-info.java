@@ -16,11 +16,15 @@
  */
 
 /**
- * SessionStore abstraction (issue #5301 Sub-PR A).
+ * Session registry, router and matchmaker (issue #5301).
  *
- * <p>Depends on: Depends on common.internal, common.util, common.wire, runtime.cluster.
+ * <p>Depends on: common.internal, common.util, common.wire, runtime.ingress, runtime.meta,
+ * runtime.model, runtime.state. The session value objects ({@code AgentRecord},
+ * {@code AgentBinding}, {@code SessionMeta}) moved to {@code org.apache.eventmesh.runtime.model}
+ * (issue #5710) so state and http can consume them without depending on this package.</p>
  *
- * <p>Policy: Public interface consumed by delivery, push, ratelimit. SPI: store backend implementations live in session.internal (planned).
+ * <p>Policy: Public interface consumed by delivery, push, ratelimit. SPI: store backend
+ * implementations live in session.internal (planned).
  *
  * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
  * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.

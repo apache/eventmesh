@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.AckCallback;
+import org.apache.eventmesh.runtime.contract.AckCallback;
 
 import java.net.URI;
 import java.util.ArrayList;

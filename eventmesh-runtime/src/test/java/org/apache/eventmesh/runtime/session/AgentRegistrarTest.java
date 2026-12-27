@@ -20,6 +20,7 @@ package org.apache.eventmesh.runtime.session;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.model.AgentRecord;
 
 import java.util.List;
 

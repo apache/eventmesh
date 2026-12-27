@@ -18,7 +18,7 @@
 package org.apache.eventmesh.runtime.state;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.Delivery;
+import org.apache.eventmesh.runtime.model.Delivery;
 
 import java.util.function.Consumer;
 

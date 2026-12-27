@@ -18,7 +18,11 @@
 /**
  * UniIngressService: routes CloudEvents to the right delivery/push path.
  *
- * <p>Depends on: Depends on common.protocol, common.wire, runtime.delivery, runtime.push, runtime.subscription.
+ * <p>Depends on: common.protocol, common.wire, runtime.cluster, runtime.contract,
+ * runtime.delivery, runtime.metrics, runtime.offset, runtime.push, runtime.ratelimit,
+ * runtime.subscription. Implements {@code RateLimitSnapshotSink} so cluster's
+ * {@code DynamicConfigWatcher} can push rate-limit snapshots without depending on this package
+ * (issue #5710).</p>
  *
  * <p>Policy: Public facade -- boot wires ingress into UniRuntime, but no engine sub-package may bypass it.
  *

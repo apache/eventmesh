@@ -21,6 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.runtime.meta.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 

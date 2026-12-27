@@ -23,16 +23,19 @@ import org.apache.eventmesh.api.storage.BrokerAckToken;
 import org.apache.eventmesh.api.storage.DispatchCursor;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.BrokerSettlement;
+import org.apache.eventmesh.runtime.contract.BrokerSettlement;
+import org.apache.eventmesh.runtime.contract.PushChannel;
 import org.apache.eventmesh.runtime.delivery.DeadLetterSink;
-import org.apache.eventmesh.runtime.delivery.PushChannel;
 import org.apache.eventmesh.runtime.delivery.ReliableDispatcher;
+import org.apache.eventmesh.runtime.metrics.LoadMeter;
 import org.apache.eventmesh.runtime.metrics.UniMetrics;
 import org.apache.eventmesh.runtime.metrics.UniTrace;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.push.LongPollingChannel;
 import org.apache.eventmesh.runtime.push.PushService;
+import org.apache.eventmesh.runtime.ratelimit.RateLimit;
+import org.apache.eventmesh.runtime.ratelimit.RateLimitSnapshotSink;
 import org.apache.eventmesh.runtime.ratelimit.RateLimitedException;
 import org.apache.eventmesh.runtime.ratelimit.TokenBucketRateLimiter;
 import org.apache.eventmesh.runtime.subscription.CloudEventFilter;
@@ -71,7 +74,7 @@ import lombok.extern.slf4j.Slf4j;
  * partition/offset (Phase 1 step 2).</p>
  */
 @Slf4j
-public class UniIngressService {
+public class UniIngressService implements RateLimitSnapshotSink {
 
     private final MeshStoragePlugin storage;
     private final OffsetStore offsetStore;
@@ -342,12 +345,10 @@ public class UniIngressService {
         channels.put(clientId, channel);
     }
 
-    public record RateLimit(long capacity, double rate) {
-    }
-
     private record MetaBucket(RateLimit rule, TokenBucketRateLimiter limiter) {
     }
 
+    @Override
     public synchronized void replaceMetaRateLimits(Map<String, RateLimit> snapshot) {
         Map<String, MetaBucket> next = new HashMap<>();
         snapshot.forEach((topic, rule) -> {

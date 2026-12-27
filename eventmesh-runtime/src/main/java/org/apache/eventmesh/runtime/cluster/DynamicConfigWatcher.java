@@ -17,7 +17,9 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
-import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.ratelimit.RateLimit;
+import org.apache.eventmesh.runtime.ratelimit.RateLimitSnapshotSink;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -32,7 +34,7 @@ import lombok.extern.slf4j.Slf4j;
  * Dynamic configuration hot-reload (§13.6.3). Watches Meta for rule changes and pushes them into
  * the runtime without a restart:
  * <ul>
- *   <li>{@code /em/ratelimit/rules} → {@link UniIngressService#replaceMetaRateLimits} (per-topic
+ *   <li>{@code /em/ratelimit/rules} → {@link RateLimitSnapshotSink#replaceMetaRateLimits} (per-topic
  *       rate-limit rules, §13.6.1).</li>
  * </ul>
  *
@@ -60,12 +62,12 @@ public class DynamicConfigWatcher implements AutoCloseable {
     private static final String RATELIMIT_KEY = "/em/ratelimit/rules";
 
     private final MetaStore meta;
-    private final UniIngressService ingress;
+    private final RateLimitSnapshotSink rateLimitSink;
     private final ObjectMapper mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    public DynamicConfigWatcher(MetaStore meta, UniIngressService ingress) {
+    public DynamicConfigWatcher(MetaStore meta, RateLimitSnapshotSink rateLimitSink) {
         this.meta = meta;
-        this.ingress = ingress;
+        this.rateLimitSink = rateLimitSink;
     }
 
     /** Read the current rules once, then watch for changes. */
@@ -89,7 +91,7 @@ public class DynamicConfigWatcher implements AutoCloseable {
     private synchronized void onUpdate(String value, boolean deleted) {
         receivedUpdate = true;
         if (deleted) {
-            ingress.replaceMetaRateLimits(Map.of());
+            rateLimitSink.replaceMetaRateLimits(Map.of());
         } else if (value != null) {
             applyRateLimitRules(value);
         }
@@ -102,7 +104,7 @@ public class DynamicConfigWatcher implements AutoCloseable {
                 log.warn("rate-limit rules payload is not an array: {}", json);
                 return;
             }
-            Map<String, UniIngressService.RateLimit> snapshot = new HashMap<>();
+            Map<String, RateLimit> snapshot = new HashMap<>();
             for (JsonNode rule : node) {
                 JsonNode topic = rule.path("topic");
                 JsonNode capacity = rule.path("capacity");
@@ -112,9 +114,9 @@ public class DynamicConfigWatcher implements AutoCloseable {
                     || !Double.isFinite(rate.doubleValue()) || rate.doubleValue() < 0 || snapshot.containsKey(topic.textValue())) {
                     throw new IllegalArgumentException("Invalid or duplicate rate-limit rule");
                 }
-                snapshot.put(topic.textValue(), new UniIngressService.RateLimit(capacity.longValue(), rate.doubleValue()));
+                snapshot.put(topic.textValue(), new RateLimit(capacity.longValue(), rate.doubleValue()));
             }
-            ingress.replaceMetaRateLimits(snapshot);
+            rateLimitSink.replaceMetaRateLimits(snapshot);
             log.info("applied {} rate-limit rule(s) from Meta", snapshot.size());
         } catch (Exception e) {
             log.warn("failed to apply rate-limit rules from Meta: {}", e.toString());

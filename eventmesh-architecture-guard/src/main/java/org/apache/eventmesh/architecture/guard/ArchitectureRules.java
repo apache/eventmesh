@@ -19,6 +19,7 @@ package org.apache.eventmesh.architecture.guard;
 
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -120,6 +121,26 @@ public final class ArchitectureRules {
     public static ArchRule ruleRuntimeSubscriptionStateIsolated = noClasses()
             .that().resideInAPackage("org.apache.eventmesh.runtime.ingress..")
             .should().dependOnClassesThat().resideInAPackage("org.apache.eventmesh.runtime.state.internal..");
+
+    // ---- Runtime package acyclicity (issue #5710) ----
+
+    /**
+     * The top-level packages under {@code org.apache.eventmesh.runtime} must form a DAG.
+     *
+     * <p>Issue #5710: the data-plane packages ({@code a2a}, {@code cluster}, {@code delivery},
+     * {@code ingress}, {@code offset}, {@code push}, {@code session}, {@code state}) used to form
+     * one strongly connected component of six two-cycles, so none of them could be extracted into
+     * its own module without dragging the rest along. This slice rule fails CI as soon as a new
+     * reverse edge closes a cycle again. Shared value objects and contracts belong in neutral
+     * packages ({@code contract}, {@code meta}, {@code metrics}, {@code model}, {@code ratelimit},
+     * {@code security}, {@code subscription}); a higher layer may depend on a lower one, never
+     * the other way round.</p>
+     */
+    public static ArchRule ruleRuntimePackagesAcyclic = slices()
+            .matching("org.apache.eventmesh.runtime.(*)..")
+            .should().beFreeOfCycles()
+            .because("runtime top-level packages must stay acyclic so the data plane can be"
+                + " split into modules without circular dependencies (issue #5710)");
 
     // ---- Connector SPI boundary (connector-api module split) ----
     // Plugins live in sub-packages org.apache.eventmesh.connector.<plugin>.. and must only

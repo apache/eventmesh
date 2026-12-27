@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.delivery;
+package org.apache.eventmesh.runtime.contract;
 
 /**
  * #5701: settles the broker POP token a delivery was pulled under (RocketMQ 5.x POP mode). The

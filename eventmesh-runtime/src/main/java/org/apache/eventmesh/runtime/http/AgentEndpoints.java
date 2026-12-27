@@ -127,7 +127,7 @@ final class AgentEndpoints {
             out.put("parent", res.parent());
             out.put("clientParent", res.clientParent());
             support.writeJson(request.exchange(), 200, out);
-        } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+        } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
             // #5707: the control-plane store could not confirm the registration.
             support.writeJson(request.exchange(), 503, HttpJson.error("control-plane store unavailable"));
         } catch (Exception e) {

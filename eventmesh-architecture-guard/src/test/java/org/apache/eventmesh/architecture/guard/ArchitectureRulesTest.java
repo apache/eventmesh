@@ -85,6 +85,27 @@ class ArchitectureRulesTest {
         ArchitectureRules.ruleRuntimeSubscriptionStateIsolated.check(classes);
     }
 
+    // ---- Runtime package acyclicity (issue #5710) ----
+
+    @Test
+    void ruleRuntimePackagesAcyclic_check() {
+        ArchitectureRules.ruleRuntimePackagesAcyclic.check(classes);
+    }
+
+    @Test
+    void ruleRuntimePackagesAcyclic_catches() {
+        // Canary: CycleCanaryA (org.apache.eventmesh.runtime.cyclecanarya) and CycleCanaryB
+        // (org.apache.eventmesh.runtime.cyclecanaryb) reference each other, closing a two-package
+        // cycle. The production import excludes tests, so import the canary packages explicitly.
+        JavaClasses canary = new com.tngtech.archunit.core.importer.ClassFileImporter()
+                .importPackages("org.apache.eventmesh.runtime.cyclecanarya",
+                    "org.apache.eventmesh.runtime.cyclecanaryb");
+        AssertionError expected = assertThrows(AssertionError.class,
+            () -> ArchitectureRules.ruleRuntimePackagesAcyclic.check(canary));
+        assertTrue(expected.getMessage().contains("cyclecanarya"),
+            "rule report should name the cyclic slices");
+    }
+
     @Test
     void ruleConnectorPluginsDependOnlyOnSpi() {
         ArchitectureRules.ruleConnectorPluginsDependOnlyOnSpi.check(classes);

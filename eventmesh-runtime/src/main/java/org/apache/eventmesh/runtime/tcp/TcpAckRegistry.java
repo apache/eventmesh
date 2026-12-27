@@ -17,7 +17,7 @@
 
 package org.apache.eventmesh.runtime.tcp;
 
-import org.apache.eventmesh.runtime.delivery.AckCallback;
+import org.apache.eventmesh.runtime.contract.AckCallback;
 
 import java.util.concurrent.ConcurrentHashMap;
 

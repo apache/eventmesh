@@ -20,6 +20,8 @@ package org.apache.eventmesh.runtime.delivery;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.contract.AckCallback;
+import org.apache.eventmesh.runtime.contract.PushChannel;
 import org.apache.eventmesh.runtime.metrics.UniMetrics;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;

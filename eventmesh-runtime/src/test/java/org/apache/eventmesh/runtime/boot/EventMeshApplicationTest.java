@@ -24,7 +24,7 @@ import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
-import org.apache.eventmesh.runtime.cluster.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaListener;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
 import java.util.ArrayList;

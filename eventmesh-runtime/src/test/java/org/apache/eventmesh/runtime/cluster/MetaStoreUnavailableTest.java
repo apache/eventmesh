@@ -31,6 +31,7 @@ import org.apache.eventmesh.runtime.a2a.InMemoryAgentCardRegistry;
 import org.apache.eventmesh.runtime.admin.UniAdminServer;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 import org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend;
 import org.apache.eventmesh.runtime.state.MetaBackedDeadLetterStore;

@@ -15,27 +15,26 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.delivery;
+package org.apache.eventmesh.runtime.model;
+
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 
 /**
- * Acknowledgement callback a {@link PushChannel} receives with each delivery. The channel MUST
- * call exactly one of {@link #ack()} or {@link #nack(Throwable)} when the subscriber has responded
- * (or, on timeout, the {@link ReliableDispatcher} redelivers without either being called).
+ * Client→agent affinity binding (issue #5710).
+ *
+ * <p>Stored under {@code /em/bindings/<clientId>} in the Meta store. Moved out of
+ * {@code SessionRegistry} into this neutral model package so {@code state.SessionStore} can
+ * return it without depending on the {@code session} package.</p>
  */
-public interface AckCallback {
-
-    /**
-     * Subscriber confirmed receipt; the dispatcher advances the offset and retires the delivery.
-     */
-    void ack();
-
-    default boolean tryAck() {
-        ack();
-        return true;
-    }
-
-    /**
-     * Subscriber rejected the delivery; the dispatcher schedules a retry.
-     */
-    void nack(Throwable reason);
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class AgentBinding {
+    private String agentId;
+    /** Epoch millis the binding was (re)written; the matchmaker treats bindings past the TTL as stale. */
+    private long boundAt;
 }

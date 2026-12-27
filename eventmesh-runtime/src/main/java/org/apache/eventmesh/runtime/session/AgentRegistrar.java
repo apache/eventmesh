@@ -17,6 +17,8 @@
 
 package org.apache.eventmesh.runtime.session;
 
+import org.apache.eventmesh.runtime.model.AgentRecord;
+
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;

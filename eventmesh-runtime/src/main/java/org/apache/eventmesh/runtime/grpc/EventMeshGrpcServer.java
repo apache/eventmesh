@@ -27,7 +27,7 @@ import org.apache.eventmesh.common.protocol.grpc.common.ProtocolKey;
 import org.apache.eventmesh.common.protocol.grpc.common.StatusCode;
 import org.apache.eventmesh.common.util.JsonUtils;
 import org.apache.eventmesh.common.util.UrlGuard;
-import org.apache.eventmesh.runtime.delivery.AckCallback;
+import org.apache.eventmesh.runtime.contract.AckCallback;
 import org.apache.eventmesh.runtime.delivery.CloudEventSerializer;
 import org.apache.eventmesh.runtime.delivery.HttpCaller;
 import org.apache.eventmesh.runtime.delivery.WebHookChannel;
@@ -543,7 +543,7 @@ public class EventMeshGrpcServer {
          * map each topic to a v2 subscription. Returns the derived clientId.
          */
         private String subscribeAll(CloudEvent request,
-            org.apache.eventmesh.runtime.delivery.PushChannel channel) {
+            org.apache.eventmesh.runtime.contract.PushChannel channel) {
             String group = GrpcCloudEventMapper.consumerGroupOf(request);
             String env = org.apache.eventmesh.common.protocol.grpc.common.EventMeshCloudEventUtils
                 .getEnv(request, "");

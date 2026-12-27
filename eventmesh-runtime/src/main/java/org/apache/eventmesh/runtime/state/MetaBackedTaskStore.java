@@ -17,8 +17,8 @@
 
 package org.apache.eventmesh.runtime.state;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
-import org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;

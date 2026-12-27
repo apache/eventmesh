@@ -25,8 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
-import org.apache.eventmesh.runtime.cluster.MetaListener;
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.model.AgentRecord;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;

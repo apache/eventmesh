@@ -17,7 +17,8 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
-import org.apache.eventmesh.runtime.ingress.LoadMeter;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.metrics.LoadMeter;
 
 import java.util.ArrayList;
 import java.util.Collections;

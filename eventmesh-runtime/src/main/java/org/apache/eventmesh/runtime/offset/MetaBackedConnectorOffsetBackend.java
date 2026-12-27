@@ -17,7 +17,7 @@
 
 package org.apache.eventmesh.runtime.offset;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -40,7 +40,7 @@ import lombok.extern.slf4j.Slf4j;
 public class MetaBackedConnectorOffsetBackend implements ConnectorOffsetBackend {
 
     /** Meta key prefix for connector checkpoints. Cluster-shared, namespace-stable. */
-    public static final String PREFIX = "/em/connector-offset/";
+    public static final String PREFIX = org.apache.eventmesh.runtime.meta.MetaKeys.CONNECTOR_OFFSET_PREFIX;
 
     private final MetaStore meta;
 
@@ -76,7 +76,7 @@ public class MetaBackedConnectorOffsetBackend implements ConnectorOffsetBackend 
         try {
             meta.put(key(connectorId), offset);
             return true;
-        } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+        } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
             // A Meta outage is not a rejected checkpoint: surface it so callers (and the admin
             // HTTP surface) report 503 instead of a generic write failure.
             log.warn("connector offset write failed for {}: {}", connectorId, unavailable.toString());

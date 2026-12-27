@@ -468,7 +468,7 @@ public class UniHttpServer {
                 writeBestEffort(exchange, e.status(), error(e.getMessage()));
             } catch (QuotaExceededException exhausted) {
                 writeBestEffort(exchange, 429, error(exhausted.getMessage()));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 // #5707: the control-plane store could not answer — the state is unknown, not
                 // absent, so the client must retry instead of treating it as an empty result.
                 writeBestEffort(exchange, 503, error("control-plane store unavailable: " + unavailable.getMessage()));
@@ -607,7 +607,7 @@ public class UniHttpServer {
             writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
             return false;
         }
-        org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta meta = sessionMeta(sessionId);
+        org.apache.eventmesh.runtime.model.SessionMeta meta = sessionMeta(sessionId);
         if (meta == null) {
             String path = exchange.getRequestURI().getPath();
             if (path.startsWith("/session/publish/") || path.startsWith("/session/subscribe/")) {
@@ -671,7 +671,7 @@ public class UniHttpServer {
         return null;
     }
 
-    private org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta sessionMeta(String sessionId) {
+    private org.apache.eventmesh.runtime.model.SessionMeta sessionMeta(String sessionId) {
         if (sessionRouter != null) {
             return sessionRouter.sessionOf(sessionId);
         }
@@ -1869,7 +1869,7 @@ public class UniHttpServer {
         String bestId = null;
         double bestScore = Double.POSITIVE_INFINITY;
         for (java.util.Map.Entry<String, org.apache.eventmesh.runtime.cluster.ClusterMembership.InstanceInfo> e : live.entrySet()) {
-            org.apache.eventmesh.runtime.ingress.LoadMeter.Snapshot load = e.getValue().load;
+            org.apache.eventmesh.runtime.metrics.LoadMeter.Snapshot load = e.getValue().load;
             double score;
             if (load == null) {
                 // Peer reports no load → treat as lightly loaded (prefer peers that DO report only if

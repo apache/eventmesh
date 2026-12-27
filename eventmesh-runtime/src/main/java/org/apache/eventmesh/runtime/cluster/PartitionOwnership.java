@@ -19,6 +19,7 @@ package org.apache.eventmesh.runtime.cluster;
 
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
 import org.apache.eventmesh.common.util.ThrottledLog;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import java.util.Collections;
 import java.util.List;
@@ -44,7 +45,7 @@ import lombok.extern.slf4j.Slf4j;
  *       instance only pulls its own partitions (no duplicate consumption).</li>
  * </ol>
  *
- * <p>The pull loop ({@link org.apache.eventmesh.runtime.ingress.UniIngressService#pullAndDispatch})
+ * <p>The pull loop ({@code UniIngressService#pullAndDispatch})
  * reads {@link #ownedPartitions(String)} to decide which partitions to poll. When ownership is
  * broker-managed it returns {@code null}; unavailable partition metadata suspends polling.</p>
  *

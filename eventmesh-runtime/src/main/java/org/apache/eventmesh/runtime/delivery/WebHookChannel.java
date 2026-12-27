@@ -18,6 +18,8 @@
 package org.apache.eventmesh.runtime.delivery;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.contract.AckCallback;
+import org.apache.eventmesh.runtime.contract.PushChannel;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;

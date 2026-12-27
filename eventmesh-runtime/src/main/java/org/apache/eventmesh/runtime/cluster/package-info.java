@@ -18,10 +18,14 @@
 /**
  * Cluster membership / heartbeat / partition ownership (issue #5288).
  *
- * <p>Depends on: Depends on common.protocol, runtime.boot, runtime.metrics.
+ * <p>Depends on: common.protocol, common.wire, runtime.contract, runtime.meta, runtime.metrics,
+ * runtime.model, runtime.offset, runtime.ratelimit, runtime.subscription. The meta store
+ * contract lives in {@code runtime.meta}, the rate-limit snapshot sink in
+ * {@code runtime.ratelimit} and the shared egress contracts in {@code runtime.contract}
+ * (issue #5710) -- this package no longer depends on ingress or delivery.</p>
  *
- * <p>Policy: Public API consumed by runtime.push/ratelimit; internal coordination lives in cluster.internal subpackages (none yet -- to be added
-    when cluster grows).
+ * <p>Policy: Public API consumed by runtime.push/ratelimit; internal coordination lives in
+ * cluster.internal subpackages (none yet -- to be added when cluster grows).
  *
  * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
  * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.

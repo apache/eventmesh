@@ -19,7 +19,7 @@ package org.apache.eventmesh.runtime.grpc;
 
 import org.apache.eventmesh.common.protocol.grpc.cloudevents.CloudEvent;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.AckCallback;
+import org.apache.eventmesh.runtime.contract.AckCallback;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -29,7 +29,7 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * The subscribeStream bridge (issue #5411 item 3): adapts one client-held bidi gRPC stream into a
- * {@link org.apache.eventmesh.runtime.delivery.PushChannel}, so the v2 delivery pipeline
+ * {@link org.apache.eventmesh.runtime.contract.PushChannel}, so the v2 delivery pipeline
  * (ReliableDispatcher -> channel.deliver) pushes straight into the stream, and the SDK's
  * client-side ACK (a reply message sent back on the same stream) completes the delivery via
  * {@link #ack(String)}.
@@ -39,7 +39,7 @@ import lombok.extern.slf4j.Slf4j;
  * {@link StreamObserver} underneath.</p>
  */
 @Slf4j
-public class GrpcStreamChannel implements org.apache.eventmesh.runtime.delivery.PushChannel {
+public class GrpcStreamChannel implements org.apache.eventmesh.runtime.contract.PushChannel {
 
     private final StreamObserver<CloudEvent> sink;
     private final AtomicBoolean open = new AtomicBoolean(true);

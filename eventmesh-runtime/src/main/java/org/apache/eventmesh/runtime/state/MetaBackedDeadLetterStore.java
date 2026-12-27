@@ -17,7 +17,7 @@
 
 package org.apache.eventmesh.runtime.state;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import lombok.extern.slf4j.Slf4j;
 

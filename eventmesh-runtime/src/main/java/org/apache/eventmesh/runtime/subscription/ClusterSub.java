@@ -15,18 +15,16 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.cluster;
-
-import org.apache.eventmesh.runtime.subscription.CloudEventFilter;
-import org.apache.eventmesh.runtime.subscription.DistributionMode;
+package org.apache.eventmesh.runtime.subscription;
 
 /**
- * A cluster-wide subscription entry cached from {@link MetaStore}. Serialized pipe-delimited so the
+ * A cluster-wide subscription entry cached from {@code MetaStore}. Serialized pipe-delimited so the
  * store can rebuild the local view from Meta on watch events without a JSON dependency.
  */
 public final class ClusterSub {
 
-    static final CloudEventFilter UNSUPPORTED_FILTER = ignored -> false;
+    /** Marker filter returned when a {@code filterSpec} uses an unsupported syntax (rejects all events). */
+    public static final CloudEventFilter UNSUPPORTED_FILTER = ignored -> false;
 
     private final String clientId;
     private final String instanceId;
