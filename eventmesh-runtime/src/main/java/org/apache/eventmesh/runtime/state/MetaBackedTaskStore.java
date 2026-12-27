@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.state;
 
 import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -226,7 +227,9 @@ public class MetaBackedTaskStore implements TaskStore {
         String value = leaseMs == 0 ? encode(rec) : new Lease(owner, now + leaseMs, now + timeoutMs, rec).serialize(rec);
         MetaStore.CreateResult result = meta.createIfAbsent(key(taskId), value);
         if (result == MetaStore.CreateResult.FAILED) {
-            throw new PersistenceException("Unable to persist task " + taskId);
+            // FAILED means the store could not confirm the create (outage / rejected write):
+            // report it as unavailable, uniform with every other MetaStore read/write.
+            throw new MetaStoreUnavailableException("Unable to persist task " + taskId);
         }
         if (result == MetaStore.CreateResult.EXISTS) {
             return null;
@@ -244,21 +247,52 @@ public class MetaBackedTaskStore implements TaskStore {
 
     @Override
     public boolean updateStatus(String taskId, long expectedTaskEpoch, Status newStatus, String output) {
+        return updateStatusInternal(taskId, expectedTaskEpoch, null, newStatus, output);
+    }
+
+    /**
+     * Update a task's status only if it is still at the exact generation observed by the caller.
+     *
+     * <p>The generation is the task's previous {@code updatedAtMs}. Checking it in the same
+     * read-and-CAS path as the incarnation prevents a stale writer from overwriting a status that
+     * moved between the writer's read and its update, even when both writes happen in the same
+     * millisecond.</p>
+     *
+     * @param taskId           the task id
+     * @param expectedTaskEpoch the task incarnation observed by the caller
+     * @param expectedGeneration the task update generation observed by the caller
+     * @param newStatus        the next status
+     * @param output           the task output
+     * @return true when the task was at the expected incarnation and generation and was updated
+     */
+    public boolean updateStatus(String taskId, long expectedTaskEpoch, long expectedGeneration, Status newStatus,
+        String output) {
+        return updateStatusInternal(taskId, expectedTaskEpoch, expectedGeneration, newStatus, output);
+    }
+
+    private boolean updateStatusInternal(String taskId, long expectedTaskEpoch, Long expectedGeneration,
+        Status newStatus, String output) {
         if (taskId == null || newStatus == null) {
             return false;
         }
         String currentEncoded = meta.get(key(taskId));
         Lease current = lease(currentEncoded);
-        if (current != null && (current.expiresAt <= clock.getAsLong() || !owner.equals(current.owner))) {
+        long now = clock.getAsLong();
+        if (current != null && (current.expiresAt <= now || !owner.equals(current.owner))) {
             return false;
         }
         TaskRecord cur = current == null ? decode(currentEncoded) : current.task;
-        if (cur == null || cur.taskEpoch != expectedTaskEpoch || !TaskStore.isValidTransition(cur.status, newStatus)) {
+        if (cur == null || cur.taskEpoch != expectedTaskEpoch
+            || expectedGeneration != null && cur.updatedAtMs != expectedGeneration
+            || !TaskStore.isValidTransition(cur.status, newStatus)) {
             return false;
         }
-        // Build the candidate new value with bumped updatedAtMs
+        if (cur.updatedAtMs == Long.MAX_VALUE) {
+            return false;
+        }
+        long nextUpdatedAt = Math.max(now, cur.updatedAtMs + 1L);
         TaskRecord next = new TaskRecord(cur.taskId, cur.agentId, cur.clientId, newStatus,
-            cur.createdAtMs, clock.getAsLong(), cur.input, output, cur.taskEpoch, cur.contextId);
+            cur.createdAtMs, nextUpdatedAt, cur.input, output, cur.taskEpoch, cur.contextId);
         return meta.tryAcquire(key(taskId), currentEncoded, current == null ? encode(next) : current.serialize(next));
     }
 
@@ -292,6 +326,24 @@ public class MetaBackedTaskStore implements TaskStore {
             TaskRecord r = decode(value);
             if (r != null && clientId.equals(r.clientId)
                 && (statusFilter == null || r.status == statusFilter)) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * All persisted tasks under {@link #PREFIX}, decoded (any agent, client or status). Used by
+     * the control-plane facade's task enumeration (issue #5708).
+     *
+     * @return every stored task record
+     */
+    public List<TaskRecord> listAllTasks() {
+        Map<String, String> all = meta.getWithPrefix(PREFIX);
+        List<TaskRecord> out = new ArrayList<>();
+        for (String value : all.values()) {
+            TaskRecord r = decode(value);
+            if (r != null) {
                 out.add(r);
             }
         }

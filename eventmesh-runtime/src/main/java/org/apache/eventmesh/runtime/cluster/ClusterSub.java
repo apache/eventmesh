@@ -52,6 +52,11 @@ public final class ClusterSub {
         return mode;
     }
 
+    /** The serialized filter spec ({@code ""} = accept-all, {@code "type:<value>"} = type match). */
+    public String getFilterSpec() {
+        return filterSpec;
+    }
+
     public CloudEventFilter filter() {
         if (filterSpec.isEmpty()) {
             return CloudEventFilter.ACCEPT_ALL;

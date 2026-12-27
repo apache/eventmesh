@@ -606,11 +606,18 @@ public class NacosMetaStoreDeregisterTest {
                         case "removeConfig" -> values.remove((String) args[0]) != null;
                         case "publishConfigCas" -> {
                             String key = (String) args[0];
-                            if (!values.containsKey(key) && args[3].equals("d41d8cd98f00b204e9800998ecf8427e")) {
+                            String current = values.get(key);
+                            String expected = (String) args[3];
+                            if (md5Hex(current == null ? "" : current).equals(expected)) {
                                 values.put(key, (String) args[2]);
                                 yield true;
                             }
-                            yield values.replace(key, "before", (String) args[2]);
+                            if (md5Hex("").equals(expected)
+                                    && (current == null || "eventmesh:pending-create:v1".equals(current))) {
+                                values.put(key, (String) args[2]);
+                                yield true;
+                            }
+                            yield false;
                         }
                         default -> throw new AssertionError(method);
                     });
@@ -731,6 +738,21 @@ public class NacosMetaStoreDeregisterTest {
             org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, scheduler::listConnectors);
         } finally {
             server.stop(0);
+        }
+    }
+
+    private static String md5Hex(String input) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("MD5")
+                .digest(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
         }
     }
 }

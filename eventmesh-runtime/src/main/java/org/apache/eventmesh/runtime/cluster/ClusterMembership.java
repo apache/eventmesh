@@ -212,13 +212,14 @@ public class ClusterMembership {
      * turns into the illegal URL {@code http://host:port|0|0|0|0.42/internal/forward}, silently
      * degrading cluster delivery to local-only delivery. Cut at the load separator instead.
      *
-     * <p>Shared by {@link #addressOf} and {@link NacosMetaStore#namingRegister} so the parsing
-     * stays in one unit-testable place instead of two inline copies.
+     * <p>Shared by {@link #addressOf}, {@link NacosMetaStore#namingRegister} and the
+     * control-plane facade's membership view so the parsing stays in one unit-testable place
+     * instead of several inline copies.
      *
      * @return the address, or {@code null} when the value carries no timestamp/address separator
      *         or the address segment is empty
      */
-    static String addressFromHeartbeat(String value) {
+    public static String addressFromHeartbeat(String value) {
         if (value == null) {
             return null;
         }
@@ -237,8 +238,13 @@ public class ClusterMembership {
 
     /** Mark this instance as leaving (drops the heartbeat key so peers stop seeing it as live). */
     public void leave() {
-        meta.delete(INSTANCE_PREFIX + selfInstanceId);
-        liveCache.remove(selfInstanceId);
+        try {
+            meta.delete(INSTANCE_PREFIX + selfInstanceId);
+        } catch (RuntimeException failure) {
+            log.warn("membership leave failed for {}: {}", selfInstanceId, failure.toString());
+        } finally {
+            liveCache.remove(selfInstanceId);
+        }
     }
 
     private static long parseTimestamp(String heartbeatValue) {

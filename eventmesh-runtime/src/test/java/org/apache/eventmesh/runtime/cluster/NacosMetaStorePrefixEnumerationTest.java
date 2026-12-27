@@ -173,6 +173,21 @@ public class NacosMetaStorePrefixEnumerationTest {
     }
 
     @Test
+    @DisplayName("a prefix ending inside a segment still matches encoded keys")
+    void partialSegmentPrefixIsEnumeratedServerSide() throws Exception {
+        NacosMetaStore writer = store();
+        writer.put("/em/assignments/orders#0", "1:1|node-a");
+        writer.put("/em/assignments/orders#1", "1:2|node-b");
+        writer.put("/em/assignments/orders-archive#0", "1:3|node-c");
+        writer.put("/em/assignments/orders/v2#0", "1:4|node-d");
+
+        NacosMetaStore reader = store();
+        assertEquals(Map.of(
+            "/em/assignments/orders#0", "1:1|node-a",
+            "/em/assignments/orders#1", "1:2|node-b"), reader.getWithPrefix("/em/assignments/orders#"));
+    }
+
+    @Test
     @DisplayName("a prefix spanning the naming and config key spaces returns both")
     void prefixSpanningNamingAndConfigReturnsBoth() throws Exception {
         Instance instance = new Instance();

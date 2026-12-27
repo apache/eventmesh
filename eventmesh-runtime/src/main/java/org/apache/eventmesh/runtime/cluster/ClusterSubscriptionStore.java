@@ -168,30 +168,13 @@ public class ClusterSubscriptionStore implements SubscriptionStore, AutoCloseabl
     }
 
     private void applyChange(String key, String value, boolean deleted) {
-        String rest = key.substring(SUB_PREFIX.length());
-        String topic;
-        String clientId;
-        if (rest.startsWith("#v2/")) {
-            String[] segments = rest.split("/", -1);
-            if (segments.length != 3) {
-                log.warn("ignoring malformed cluster subscription key {}", key);
-                return;
-            }
-            try {
-                topic = decodeId(segments[1]);
-                clientId = decodeId(segments[2]);
-            } catch (IllegalArgumentException e) {
-                log.warn("ignoring malformed cluster subscription key {}", key);
-                return;
-            }
-        } else {
-            int sep = rest.indexOf('/');
-            if (sep < 0) {
-                return;
-            }
-            topic = rest.substring(0, sep);
-            clientId = rest.substring(sep + 1);
+        SubscriptionKey parsed = parseKey(key);
+        if (parsed == null) {
+            log.warn("ignoring malformed cluster subscription key {}", key);
+            return;
         }
+        String topic = parsed.topic();
+        String clientId = parsed.clientId();
         if (deleted) {
             // Remove and drop the bucket inside compute(): ConcurrentHashMap serializes it per key
             // against the concurrent put on the same topic below.
@@ -231,11 +214,59 @@ public class ClusterSubscriptionStore implements SubscriptionStore, AutoCloseabl
         }
     }
 
-    private static String key(String topic, String clientId) {
-        if (!topic.contains("/") && !clientId.contains("/")) {
+    /**
+     * The topic + clientId a subscription key encodes. Shared by {@link #applyChange} and the
+     * control-plane facade so both decode the same key space.
+     *
+     * @param topic    the subscribed topic
+     * @param clientId the subscribing client
+     */
+    public record SubscriptionKey(String topic, String clientId) {
+    }
+
+    /**
+     * Build the Meta key for a {@code (topic, clientId)} subscription: plain
+     * {@code /em/subs/<topic>/<clientId>} or the {@code #v2/} base64url form when either part
+     * contains a {@code '/'}.
+     *
+     * @param topic    the subscribed topic
+     * @param clientId the subscribing client
+     * @return the Meta key
+     */
+    public static String key(String topic, String clientId) {
+        if (!topic.contains("/") && !clientId.contains("/") && !"#v2".equals(topic)) {
             return SUB_PREFIX + topic + "/" + clientId;
         }
         return SUB_PREFIX + "#v2/" + encodeId(topic) + "/" + encodeId(clientId);
+    }
+
+    /**
+     * Parse a subscription Meta key back into its topic and clientId.
+     *
+     * @param key the Meta key
+     * @return the decoded parts, or {@code null} when the key is not a valid subscription key
+     */
+    public static SubscriptionKey parseKey(String key) {
+        if (key == null || !key.startsWith(SUB_PREFIX)) {
+            return null;
+        }
+        String rest = key.substring(SUB_PREFIX.length());
+        if (rest.startsWith("#v2/")) {
+            String[] segments = rest.split("/", -1);
+            if (segments.length != 3) {
+                return null;
+            }
+            try {
+                return new SubscriptionKey(decodeId(segments[1]), decodeId(segments[2]));
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        int sep = rest.indexOf('/');
+        if (sep < 0) {
+            return null;
+        }
+        return new SubscriptionKey(rest.substring(0, sep), rest.substring(sep + 1));
     }
 
     private static String encodeId(String value) {
