@@ -34,6 +34,10 @@ package org.apache.eventmesh.runtime.cluster;
  * <p>Selected via {@code eventmesh.delivery.topology} property. Missing / null →
  * {@link #LOCAL_STICKY_PULL} (backward compatible). Unknown value → {@link IllegalArgumentException}
  * (fail-fast — a typo must not silently degrade to single-instance mode).</p>
+ *
+ * <p>Cluster mode ({@code EventMeshApplication.enableCluster}) overrides the property: it wires
+ * {@link PartitionOwnership} and {@link ClusterCoordinator} and forces
+ * {@link #PARTITION_OWNED_PULL}, so the enum default only applies to a single-instance runtime.</p>
  */
 public enum DeliveryTopology {
 

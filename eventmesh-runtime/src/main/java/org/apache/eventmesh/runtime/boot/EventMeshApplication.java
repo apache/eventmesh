@@ -293,12 +293,14 @@ public class EventMeshApplication {
     private void configureCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
         this.selfInstanceId = selfInstanceId;
 
-        // §13.2 cluster model: sticky delivery + partition fencing.
-        // - Each instance pulls partitions it OWNS (Meta CAS + fencing token, see PartitionOwnership)
-        //   and delivers locally; no cross-instance forwarding.
-        // - Cross-instance forwarding (HttpForwarder / ClusterCoordinator forward path) is REMOVED in
-        //   this release; subscribers are pinned to one instance via the instanceUrl from
-        //   /events/subscribe so SDK poll+ack always land on the same instance.
+        // §13.2 cluster model: partition-owned pull + cross-instance forwarding.
+        // - Each instance pulls only the partitions it OWNS (Meta CAS + fencing token, see
+        //   PartitionOwnership) and dispatches every polled event through the ClusterCoordinator:
+        //   subscribers on this instance are delivered locally, subscribers registered on another
+        //   instance are forwarded to their home instance via HttpForwarder (POST /internal/forward).
+        // - Subscribers stay pinned to one instance through the instanceUrl returned by
+        //   /events/subscribe, so SDK poll+ack always land on the instance holding the subscription;
+        //   that instance then routes by the cluster-wide subscription view (ClusterSubscriptionStore).
         // - Membership heartbeat keeps /session/recommend able to score instances globally by load.
 
         org.apache.eventmesh.runtime.cluster.FencingToken selfToken =
