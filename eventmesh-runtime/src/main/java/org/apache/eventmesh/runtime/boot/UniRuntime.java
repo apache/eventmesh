@@ -22,9 +22,9 @@ import org.apache.eventmesh.api.storage.PhysicalCursor;
 import org.apache.eventmesh.runtime.cluster.ClusterMembership;
 import org.apache.eventmesh.runtime.cluster.DeliveryTopology;
 import org.apache.eventmesh.runtime.cluster.FencingToken;
-import org.apache.eventmesh.runtime.cluster.MetaStore;
 import org.apache.eventmesh.runtime.cluster.PartitionOwnership;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 
 import java.util.Properties;

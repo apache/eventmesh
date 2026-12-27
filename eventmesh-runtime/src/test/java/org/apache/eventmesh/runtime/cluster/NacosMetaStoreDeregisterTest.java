@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.runtime.meta.MetaStore;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.lang.reflect.InvocationHandler;
@@ -445,7 +446,7 @@ public class NacosMetaStoreDeregisterTest {
         // is unavailable (#5707), not a silent null.
         org.junit.jupiter.api.Assertions.assertFalse(backend.put("file#source", "43"));
         org.junit.jupiter.api.Assertions.assertThrows(
-            org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException.class,
+            org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException.class,
             () -> backend.get("file#source"));
     }
 
@@ -638,7 +639,7 @@ public class NacosMetaStoreDeregisterTest {
         assertEquals("distinct", store.get("/em/assignments/orders/1"));
         values.put(".em.assignments.orders.1", "legacy");
         assertEquals("legacy", store.get("/em/assignments/orders#1"));
-        assertEquals(org.apache.eventmesh.runtime.cluster.MetaStore.CreateResult.EXISTS,
+        assertEquals(org.apache.eventmesh.runtime.meta.MetaStore.CreateResult.EXISTS,
             store.createIfAbsent("/em/assignments/orders#1", "ignored"));
     }
 

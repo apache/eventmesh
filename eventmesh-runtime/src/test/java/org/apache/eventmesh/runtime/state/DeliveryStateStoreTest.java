@@ -157,7 +157,7 @@ class DeliveryStateStoreTest {
         assertEquals("d-X", rec.deliveryId);
         assertEquals(3, rec.partition);
         // toDelivery rebuilds the Delivery
-        org.apache.eventmesh.runtime.delivery.Delivery d = rec.toDelivery();
+        org.apache.eventmesh.runtime.model.Delivery d = rec.toDelivery();
         assertEquals("d-X", d.getDeliveryId());
         assertEquals(3, d.getPartition());
         assertEquals(999L, d.getOffset());

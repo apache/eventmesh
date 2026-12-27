@@ -19,7 +19,7 @@ package org.apache.eventmesh.runtime.a2a;
 
 import org.apache.eventmesh.protocol.a2a.AgentIdentity;
 import org.apache.eventmesh.protocol.a2a.model.AgentCard;
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import java.util.List;
 import java.util.Map;
@@ -57,7 +57,7 @@ public class MetaAgentCardRegistry implements AgentCardRegistry, AutoCloseable {
     private final MetaStore.Registration registration;
 
     /** Meta key prefix for agent cards. Cluster-shared, namespace-stable. */
-    public static final String PREFIX = "/em/agent-cards/";
+    public static final String PREFIX = org.apache.eventmesh.runtime.meta.MetaKeys.AGENT_CARD_PREFIX;
 
     private final MetaStore meta;
     private final ObjectMapper json = new ObjectMapper();

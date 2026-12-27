@@ -163,7 +163,7 @@ class LiteStreamCallIntegrationTest {
             org.apache.eventmesh.runtime.ingress.UniIngressService ingress = app.runtime().ingress();
             // MetaStore: Nacos for real-LLM tests (verifies Nacos path); InMemory for mock tests (stable,
             // no cross-test stale-agent issue from Nacos async propagation). MQ is always real rocketmq5.
-            org.apache.eventmesh.runtime.cluster.MetaStore metaStore = (useRealLlm() && E2EConfig.nacosAvailable())
+            org.apache.eventmesh.runtime.meta.MetaStore metaStore = (useRealLlm() && E2EConfig.nacosAvailable())
                 ? new org.apache.eventmesh.runtime.cluster.NacosMetaStore(E2EConfig.NACOS_ADDR)
                 : new org.apache.eventmesh.runtime.cluster.InMemoryMetaStore();
             log.info("SessionRegistry backed by: {}", (useRealLlm() && E2EConfig.nacosAvailable())

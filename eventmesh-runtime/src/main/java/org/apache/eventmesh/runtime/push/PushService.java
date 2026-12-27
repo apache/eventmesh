@@ -18,7 +18,7 @@
 package org.apache.eventmesh.runtime.push;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.AckCallback;
+import org.apache.eventmesh.runtime.contract.AckCallback;
 
 import java.util.ArrayList;
 import java.util.List;

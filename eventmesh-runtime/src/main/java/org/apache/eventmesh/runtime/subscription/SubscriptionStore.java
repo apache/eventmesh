@@ -15,10 +15,9 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.state;
+package org.apache.eventmesh.runtime.subscription;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.List;
 import java.util.Set;
@@ -65,7 +64,7 @@ public interface SubscriptionStore {
      * applying the distribution mode. Simple per-topic round-robin for {@code LOAD_BALANCE} is
      * the caller's responsibility.
      */
-    List<org.apache.eventmesh.runtime.cluster.ClusterSub> targetsFor(String topic, EventMeshFrame event);
+    List<org.apache.eventmesh.runtime.subscription.ClusterSub> targetsFor(String topic, EventMeshFrame event);
 
     /**
      * The unique instance across all registrations for this client, or {@code null} if the

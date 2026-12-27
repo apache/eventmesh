@@ -128,7 +128,7 @@ public class UniAdminServer {
             }
             try {
                 delegate.handle(exchange);
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 // #5707: a Meta outage is "unavailable", never an empty listing or a 500.
                 if (exchange.getResponseCode() == -1) {
                     writeJson(exchange, 503, err("control-plane store unavailable"));
@@ -358,7 +358,7 @@ public class UniAdminServer {
                 Map<String, Object> all = new LinkedHashMap<>();
                 try {
                     all.put("offsets", admin.getIngress().listConnectorOffsets());
-                } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+                } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                     // #5707: an unreachable checkpoint store is not "no offsets".
                     writeJson(exchange, 503, err("checkpoint store unavailable"));
                     return;
@@ -392,7 +392,7 @@ public class UniAdminServer {
                     return;
                 }
                 writeJson(exchange, 200, ack("ok"));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 writeJson(exchange, 503, err("checkpoint store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("offset write failed: " + e.getMessage()));
@@ -441,7 +441,7 @@ public class UniAdminServer {
                 }
                 connectorScheduler.createConnector(def);
                 writeJson(exchange, 200, ack("created"));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("create failed: " + e.getMessage()));
@@ -486,7 +486,7 @@ public class UniAdminServer {
                 }
                 connectorScheduler.registerWorker(id, addr);
                 writeJson(exchange, 200, ack("registered"));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("register failed: " + e.getMessage()));
@@ -502,7 +502,7 @@ public class UniAdminServer {
                 }
                 connectorScheduler.heartbeat(id, addr);
                 writeJson(exchange, 200, ack("ok"));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("heartbeat failed: " + e.getMessage()));
@@ -517,7 +517,7 @@ public class UniAdminServer {
                 }
                 connectorScheduler.leaveWorker(id);
                 writeJson(exchange, 200, ack("left"));
-            } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
                 writeJson(exchange, 503, err("control-plane store unavailable"));
             } catch (Exception e) {
                 writeJson(exchange, 500, err("leave failed: " + e.getMessage()));

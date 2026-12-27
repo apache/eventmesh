@@ -20,6 +20,8 @@ package org.apache.eventmesh.runtime.cluster;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.eventmesh.runtime.meta.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
 
 import java.util.Map;

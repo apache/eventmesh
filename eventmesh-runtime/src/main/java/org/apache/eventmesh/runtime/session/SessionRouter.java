@@ -20,6 +20,8 @@ package org.apache.eventmesh.runtime.session;
 import org.apache.eventmesh.common.stream.StreamChunk;
 import org.apache.eventmesh.common.stream.StreamRequest;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.model.AgentRecord;
+import org.apache.eventmesh.runtime.model.SessionMeta;
 
 import java.util.List;
 import java.util.Set;
@@ -162,7 +164,7 @@ public class SessionRouter {
      * @return the sink the SSE handler drains until a terminal chunk or deadline.
      */
     public StreamSink startStream(String sessionId, String prompt, String model, long timeoutMs) throws Exception {
-        SessionRegistry.SessionMeta meta = registry.session(sessionId);
+        SessionMeta meta = registry.session(sessionId);
         if (meta == null) {
             throw new NoSuchSessionException(sessionId);
         }
@@ -352,7 +354,7 @@ public class SessionRouter {
      * the session is unknown. The HTTP control plane uses it to refuse a caller that is not a
      * party to the session it addresses.
      */
-    public SessionRegistry.SessionMeta sessionOf(String sessionId) {
+    public SessionMeta sessionOf(String sessionId) {
         return registry == null ? null : registry.session(sessionId);
     }
 

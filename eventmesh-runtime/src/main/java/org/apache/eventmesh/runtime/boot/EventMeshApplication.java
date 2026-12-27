@@ -152,8 +152,8 @@ public class EventMeshApplication {
         this.sessionRouter = sessionRouter;
         // Load meter reads active stream count from the session router; wire it to ingress so
         // publish/SSE points account inflow/outflow bytes (§3.2).
-        org.apache.eventmesh.runtime.ingress.LoadMeter lm =
-            new org.apache.eventmesh.runtime.ingress.LoadMeter(sessionRouter::activeStreamCount);
+        org.apache.eventmesh.runtime.metrics.LoadMeter lm =
+            new org.apache.eventmesh.runtime.metrics.LoadMeter(sessionRouter::activeStreamCount);
         runtime.ingress().withLoadMeter(lm);
         return this;
     }
@@ -201,7 +201,7 @@ public class EventMeshApplication {
         String registryType = System.getProperty("eventmesh.a2a.registry", "memory");
         org.apache.eventmesh.runtime.a2a.AgentCardRegistry registry;
         if ("meta".equalsIgnoreCase(registryType)) {
-            org.apache.eventmesh.runtime.cluster.MetaStore meta = runtime.clusterMeta();
+            org.apache.eventmesh.runtime.meta.MetaStore meta = runtime.clusterMeta();
             if (meta == null) {
                 throw new IllegalStateException(
                     "eventmesh.a2a.registry=meta requires a shared MetaStore: enableCluster()"
@@ -269,7 +269,7 @@ public class EventMeshApplication {
     }
 
     /** Enable multi-instance coordination via a Meta-backed ClusterCoordinator (§13.2). */
-    public void enableCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
+    public void enableCluster(org.apache.eventmesh.runtime.meta.MetaStore metaStore, String selfInstanceId) {
         if (clusterMembership != null) {
             throw new IllegalStateException("Cluster already enabled");
         }
@@ -290,7 +290,7 @@ public class EventMeshApplication {
         }
     }
 
-    private void configureCluster(org.apache.eventmesh.runtime.cluster.MetaStore metaStore, String selfInstanceId) {
+    private void configureCluster(org.apache.eventmesh.runtime.meta.MetaStore metaStore, String selfInstanceId) {
         this.selfInstanceId = selfInstanceId;
 
         // §13.2 cluster model: partition-owned pull + cross-instance forwarding.
@@ -319,7 +319,7 @@ public class EventMeshApplication {
         clusterMembership.setSelfAddress(selfAddr.isEmpty()
             ? org.apache.eventmesh.common.util.IPUtils.getLocalAddress() + ":" + httpPort
             : selfAddr);
-        org.apache.eventmesh.runtime.ingress.LoadMeter lm = runtime.ingress().loadMeter();
+        org.apache.eventmesh.runtime.metrics.LoadMeter lm = runtime.ingress().loadMeter();
         if (lm != null) {
             this.clusterMembership.withLoadSupplier(() -> {
                 lm.sample();
@@ -811,7 +811,7 @@ public class EventMeshApplication {
         // otherwise. Always created so ConnectorScheduler can run (single-instance keeps defs +
         // worker registry in-process). `clustered` gates the offset-tier + ClusterCoordinator only.
         boolean clustered = !metaType.isEmpty() && !metaAddr.isEmpty();
-        org.apache.eventmesh.runtime.cluster.MetaStore metaStore;
+        org.apache.eventmesh.runtime.meta.MetaStore metaStore;
         if (clustered) {
             // #5356: in cluster mode an unknown meta type must fail fast — an in-memory store
             // here would silently isolate this instance (no shared assignments, no fencing).

@@ -17,8 +17,8 @@
 
 package org.apache.eventmesh.runtime.controlplane;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
 import org.apache.eventmesh.runtime.cluster.NacosTestMetaBackend;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import java.util.concurrent.atomic.AtomicLong;
 

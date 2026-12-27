@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.model.AgentRecord;
+import org.apache.eventmesh.runtime.model.SessionMeta;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -79,7 +81,7 @@ class SessionRegistryAtomicityTest {
         SessionRegistry reg = new SessionRegistry(new InMemoryMetaStore(), 30_000L, clock::get);
 
         reg.putSession("s1", "c1", "a1");
-        SessionRegistry.SessionMeta m1 = reg.session("s1");
+        SessionMeta m1 = reg.session("s1");
         assertEquals(1000L, m1.getLastActiveAt());
 
         clock.set(5000L);
@@ -88,7 +90,7 @@ class SessionRegistryAtomicityTest {
         // Old reference must not be mutated (P1-2 immutable).
         assertEquals(1000L, m1.getLastActiveAt(), "old reference must not be mutated");
 
-        SessionRegistry.SessionMeta m2 = reg.session("s1");
+        SessionMeta m2 = reg.session("s1");
         assertEquals(5000L, m2.getLastActiveAt());
     }
 }

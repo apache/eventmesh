@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.cluster;
+package org.apache.eventmesh.runtime.meta;
 
 /**
  * Thrown when a {@link MetaStore} operation cannot be answered because the backing store is

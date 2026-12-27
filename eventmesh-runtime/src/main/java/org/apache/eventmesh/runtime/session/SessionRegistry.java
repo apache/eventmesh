@@ -17,7 +17,10 @@
 
 package org.apache.eventmesh.runtime.session;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.model.AgentBinding;
+import org.apache.eventmesh.runtime.model.AgentRecord;
+import org.apache.eventmesh.runtime.model.SessionMeta;
 import org.apache.eventmesh.runtime.state.SessionStore;
 
 import java.util.ArrayList;
@@ -30,10 +33,6 @@ import java.util.function.LongSupplier;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import lombok.AllArgsConstructor;
-import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -453,27 +452,5 @@ public class SessionRegistry implements SessionStore {
             return null;
         }
     }
-
-    /** Client→agent affinity binding. */
-    @Data
-    @Builder
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class AgentBinding {
-        private String agentId;
-        /** Epoch millis the binding was (re)written; the matchmaker treats bindings past the TTL as stale. */
-        private long boundAt;
-    }
-
-    /** Per-session metadata. */
-    @Data
-    @Builder
-    @NoArgsConstructor
-    @AllArgsConstructor
-    public static class SessionMeta {
-        private String clientId;
-        private String agentId;
-        /** Epoch millis the session was last active (OPEN or STREAM_REQ). Drives the session reaper. */
-        private long lastActiveAt;
-    }
 }
+

@@ -17,6 +17,11 @@
 
 package org.apache.eventmesh.runtime.cluster;
 
+import org.apache.eventmesh.runtime.meta.MetaKeys;
+import org.apache.eventmesh.runtime.meta.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException;
+
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -161,7 +166,7 @@ public class NacosMetaStore implements MetaStore {
             }
             return;
         }
-        if (org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
+        if (MetaKeys.AGENT_CARD_PREFIX.equals(prefix)) {
             registerAgentCardListener(listener);
             return;
         }
@@ -197,7 +202,7 @@ public class NacosMetaStore implements MetaStore {
                         naming.unsubscribe(SUB_SERVICE, namingWatch);
                     }
                 }
-            } else if (org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX.equals(prefix)) {
+            } else if (MetaKeys.AGENT_CARD_PREFIX.equals(prefix)) {
                 synchronized (agentCardListeners) {
                     if (agentCardListeners.remove(listener) && agentCardListeners.isEmpty()) {
                         config.removeListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, cardWatch);
@@ -471,7 +476,7 @@ public class NacosMetaStore implements MetaStore {
     }
 
     private static boolean isAgentCardKey(String key) {
-        return key.startsWith(org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX);
+        return key.startsWith(MetaKeys.AGENT_CARD_PREFIX);
     }
 
     private void publishAgentCardChange() {
@@ -519,7 +524,7 @@ public class NacosMetaStore implements MetaStore {
         synchronized (agentCardListeners) {
             Map<String, String> current;
             try {
-                current = listConfigs(org.apache.eventmesh.runtime.a2a.MetaAgentCardRegistry.PREFIX);
+                current = listConfigs(MetaKeys.AGENT_CARD_PREFIX);
             } catch (RuntimeException failure) {
                 log.warn("Cannot refresh AgentCard registrations after a Nacos update", failure);
                 return;

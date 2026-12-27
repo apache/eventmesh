@@ -39,9 +39,9 @@ import java.util.List;
  * heartbeat within the window are excluded from {@link #readyAgents()}.</p>
  *
  * <p>The record types {@code AgentRecord}, {@code AgentBinding}, {@code SessionMeta} live in
- * {@code org.apache.eventmesh.runtime.session} (the implementation package) and are referenced
- * by the interface so that {@code SessionRegistry} can {@code implement} it directly without an
- * adapter. Test fakes in other packages can supply their own record types if needed.</p>
+ * {@code org.apache.eventmesh.runtime.model} (neutral value types, issue #5710) and are
+ * referenced by the interface so that {@code SessionRegistry} can {@code implement} it directly
+ * without an adapter. Test fakes in other packages can supply their own record types if needed.</p>
  */
 public interface SessionStore {
 
@@ -72,12 +72,12 @@ public interface SessionStore {
     /**
      * @return the agent record, or {@code null} if not registered
      */
-    org.apache.eventmesh.runtime.session.AgentRecord agent(String agentId);
+    org.apache.eventmesh.runtime.model.AgentRecord agent(String agentId);
 
     /**
      * All agents eligible for matchmaking: {@code READY} status, fresh heartbeat, not at capacity.
      */
-    List<org.apache.eventmesh.runtime.session.AgentRecord> readyAgents();
+    List<org.apache.eventmesh.runtime.model.AgentRecord> readyAgents();
 
     /**
      * Bind a client to an agent (affinity).
@@ -87,7 +87,7 @@ public interface SessionStore {
     /**
      * @return the binding record, or {@code null} if no binding
      */
-    org.apache.eventmesh.runtime.session.SessionRegistry.AgentBinding binding(String clientId);
+    org.apache.eventmesh.runtime.model.AgentBinding binding(String clientId);
 
     /**
      * @return true if a binding was removed
@@ -102,7 +102,7 @@ public interface SessionStore {
     /**
      * @return the session record, or {@code null} if no session
      */
-    org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta session(String sessionId);
+    org.apache.eventmesh.runtime.model.SessionMeta session(String sessionId);
 
     /**
      * Refresh a session's last-active timestamp (called on each {@code STREAM_REQ}). No-op if

@@ -48,7 +48,7 @@ public interface TaskLedger {
      * Create a task in {@link Status#PENDING}.
      *
      * @return the created task, or {@code null} when a task with this id already exists
-     * @throws org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException when the store
+     * @throws org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException when the store
      *         cannot confirm the create
      */
     @Consistency(ConsistencyLevel.STRONG_CAS)

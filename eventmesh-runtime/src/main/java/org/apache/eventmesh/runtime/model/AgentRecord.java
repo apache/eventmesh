@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.session;
+package org.apache.eventmesh.runtime.model;
 
 import java.util.List;
 
@@ -25,8 +25,8 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * A registered agent's record, stored under {@code /em/agents/<agentId>} in the {@link
- * org.apache.eventmesh.runtime.cluster.MetaStore}. JSON-serialized by {@link SessionRegistry}.
+ * A registered agent's record, stored under {@code /em/agents/<agentId>} in the meta store
+ * ({@code MetaStore}). JSON-serialized by the session registry ({@code SessionRegistry}).
  */
 @Data
 @Builder

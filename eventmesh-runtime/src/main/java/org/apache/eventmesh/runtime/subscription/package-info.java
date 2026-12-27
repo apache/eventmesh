@@ -16,11 +16,12 @@
  */
 
 /**
- * Subscription registry + watcher.
+ * Neutral subscription model, filter and registry (issue #5710).
  *
- * <p>Depends on: Depends on common.protocol, common.wire, runtime.session, runtime.state.
- *
- * <p>Policy: Public API consumed by delivery and ingress.
+ * <p>Depends on: common.protocol, common.wire only -- no other {@code org.apache.eventmesh.runtime}
+ * package. Holds {@code ClusterSub}, {@code SubscriptionStore}, {@code CloudEventFilter},
+ * {@code DistributionMode} and the subscription manager so cluster, ingress, delivery, http,
+ * grpc, tcp and transport can share them without closing a package cycle.</p>
  *
  * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
  * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.

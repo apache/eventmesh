@@ -15,18 +15,17 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.cluster;
-
 /**
- * Notified on a {@link MetaStore} change for a watched prefix.
+ * Neutral control-plane key-value contract shared by the runtime packages (issue #5710).
+ *
+ * <p>Holds {@link org.apache.eventmesh.runtime.meta.MetaStore}, its listener and failure
+ * exception, and the {@link org.apache.eventmesh.runtime.meta.MetaKeys} key-space constants.
+ * The package depends on no other {@code org.apache.eventmesh.runtime} package, so every
+ * higher layer (cluster, state, offset, session, a2a, controlplane, ...) can depend on it
+ * without closing a package cycle.
+ *
+ * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
+ * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.
  */
-@FunctionalInterface
-public interface MetaListener {
-
-    /**
-     * @param key     the changed key
-     * @param value   the new value ({@code null} on delete)
-     * @param deleted true if the key was removed
-     */
-    void onChange(String key, String value, boolean deleted);
-}
+@org.apache.eventmesh.common.Internal
+package org.apache.eventmesh.runtime.meta;

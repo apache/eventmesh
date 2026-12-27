@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.cluster;
+package org.apache.eventmesh.runtime.meta;
 
 import java.util.Map;
 
@@ -25,7 +25,7 @@ import java.util.Map;
  * <p>Replaces the legacy Registry: it holds instance heartbeats, partition-assignment tables,
  * cluster-wide subscription views, clientId→instance routing, offset remote replicas, and dynamic
  * rules. The production implementation adapts {@code eventmesh-meta} (MetaService, nacos/etcd/…);
- * tests use {@link InMemoryMetaStore}. Callers must not assume values survive a Meta outage — the
+ * tests use {@code InMemoryMetaStore}. Callers must not assume values survive a Meta outage — the
  * runtime degrades to self-allocated state (§13.2.9).</p>
  *
  * <p><b>Read contract (issue #5707):</b> a read never reports an unreachable store as "absent".

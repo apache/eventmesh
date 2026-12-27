@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.delivery;
+package org.apache.eventmesh.runtime.contract;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 

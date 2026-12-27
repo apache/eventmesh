@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.apache.eventmesh.runtime.ingress.LoadMeter;
+import org.apache.eventmesh.runtime.metrics.LoadMeter;
 
 import java.util.Map;
 

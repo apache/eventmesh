@@ -33,7 +33,7 @@ import java.util.List;
  * a lost lease and stop polling (see {@code PartitionOwnership}). Point reads are
  * {@link ConsistencyLevel#LINEARIZABLE_READ}; enumerations are
  * {@link ConsistencyLevel#EVENTUAL_READ}. Every operation throws
- * {@link org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException} when the store
+ * {@link org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException} when the store
  * cannot answer.</p>
  */
 public interface MembershipLeaseStore {

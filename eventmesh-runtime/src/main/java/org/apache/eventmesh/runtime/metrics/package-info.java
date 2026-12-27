@@ -16,9 +16,11 @@
  */
 
 /**
- * Runtime metrics (Micrometer + Prometheus).
+ * Runtime metrics and load metering (Micrometer + Prometheus).
  *
- * <p>Depends on: Depends on common.metrics, runtime.boot.
+ * <p>Depends on: common.metrics only -- no other {@code org.apache.eventmesh.runtime} package.
+ * Neutral like {@code meta}/model/contract (issue #5710): {@code LoadMeter} lives here so
+ * cluster, ingress, http and boot can share it without depending on ingress.</p>
  *
  * <p>Policy: Pure observability -- no other runtime sub-package should depend on it other than via MetricsConstants.
  *

@@ -17,8 +17,8 @@
 
 package org.apache.eventmesh.runtime.state.fault;
 
-import org.apache.eventmesh.runtime.cluster.MetaListener;
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaListener;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;

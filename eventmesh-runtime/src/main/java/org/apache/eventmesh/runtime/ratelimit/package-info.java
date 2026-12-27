@@ -16,11 +16,14 @@
  */
 
 /**
- * Rate limiting (group/cluster/topic-level).
+ * Rate limiting (group/cluster/topic-level) and the neutral rate-limit snapshot contract.
  *
- * <p>Depends on: Depends on common.config, runtime.boot, runtime.session.
+ * <p>Depends on: common.config, common.metrics only -- no other {@code org.apache.eventmesh.runtime}
+ * package. {@code RateLimit} and {@code RateLimitSnapshotSink} are the narrow contract (issue
+ * #5710) through which cluster's {@code DynamicConfigWatcher} publishes rules to ingress without
+ * depending on the ingress package.</p>
  *
- * <p>Policy: Public SPI -- may be plugged by other policy engines; not depended on from inside the runtime.
+ * <p>Policy: Public SPI -- may be plugged by other policy engines.
  *
  * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
  * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.

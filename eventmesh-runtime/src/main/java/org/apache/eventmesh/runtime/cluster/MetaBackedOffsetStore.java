@@ -18,6 +18,7 @@
 package org.apache.eventmesh.runtime.cluster;
 
 import org.apache.eventmesh.common.util.ThrottledLog;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
 
 import java.util.Map;

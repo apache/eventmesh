@@ -18,8 +18,8 @@
 package org.apache.eventmesh.runtime.push;
 
 import org.apache.eventmesh.common.wire.EventMeshFrame;
-import org.apache.eventmesh.runtime.delivery.AckCallback;
-import org.apache.eventmesh.runtime.delivery.PushChannel;
+import org.apache.eventmesh.runtime.contract.AckCallback;
+import org.apache.eventmesh.runtime.contract.PushChannel;
 
 /**
  * A {@link PushChannel} backed by a {@link PushService} long-polling buffer for one client.

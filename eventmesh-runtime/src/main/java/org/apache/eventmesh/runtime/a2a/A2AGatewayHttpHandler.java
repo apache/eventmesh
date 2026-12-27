@@ -184,7 +184,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
             } else {
                 writeJson(ctx, HttpResponseStatus.NOT_FOUND, "{\"error\":\"not_found\"}");
             }
-        } catch (org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException unavailable) {
+        } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
             // #5707: the control-plane store could not answer — the task state is unknown, not
             // "not found". Report the outage so a client retries instead of treating it as gone.
             log.warn("Control-plane store unavailable handling {} {}", req.method(), uri, unavailable);
@@ -420,7 +420,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
 
     /** #5483: map a submit failure to the right status instead of a blanket 400/500. */
     private void writeSubmitFailure(ChannelHandlerContext ctx, Throwable e) {
-        if (e instanceof org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException) {
+        if (e instanceof org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException) {
             writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
                 errJson("unavailable", "control-plane store unavailable"));
             return;
@@ -587,7 +587,7 @@ public class A2AGatewayHttpHandler extends SimpleChannelInboundHandler<FullHttpR
         String uri = req.uri();
         String taskId = uri.substring("/a2a/tasks/".length(), uri.length() - "/stream".length());
         readSnapshot(ctx, taskId, snap -> openStream(ctx, taskId, snap), failure -> {
-            if (failure instanceof org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException) {
+            if (failure instanceof org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException) {
                 // #5707: cannot tell whether the task exists — retryable, not a server bug.
                 writeJson(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE,
                     errJson("unavailable", "control-plane store unavailable"));

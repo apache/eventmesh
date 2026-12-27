@@ -20,6 +20,9 @@ package org.apache.eventmesh.runtime.session;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
+import org.apache.eventmesh.runtime.model.AgentBinding;
+import org.apache.eventmesh.runtime.model.AgentRecord;
+import org.apache.eventmesh.runtime.model.SessionMeta;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -115,7 +118,7 @@ class SessionRegistryTest {
         now.addAndGet(1_234L);
         reg.bind("c1", "aY"); // re-bind updates agentId + boundAt
 
-        SessionRegistry.AgentBinding b = reg.binding("c1");
+        AgentBinding b = reg.binding("c1");
         assertThat(b.getAgentId()).isEqualTo("aY");
         assertThat(b.getBoundAt()).isEqualTo(1_001_234L);
         assertThat(reg.binding("unknown")).isNull();
@@ -130,7 +133,7 @@ class SessionRegistryTest {
         SessionRegistry reg = new SessionRegistry(new InMemoryMetaStore(), 30_000L);
 
         reg.putSession("a1:xyz", "c1", "a1");
-        SessionRegistry.SessionMeta m = reg.session("a1:xyz");
+        SessionMeta m = reg.session("a1:xyz");
         assertThat(m.getClientId()).isEqualTo("c1");
         assertThat(m.getAgentId()).isEqualTo("a1");
         assertThat(reg.session("nope")).isNull();

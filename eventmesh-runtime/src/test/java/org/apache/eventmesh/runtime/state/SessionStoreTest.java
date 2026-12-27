@@ -24,7 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.InMemoryMetaStore;
-import org.apache.eventmesh.runtime.session.AgentRecord;
+import org.apache.eventmesh.runtime.model.AgentBinding;
+import org.apache.eventmesh.runtime.model.AgentRecord;
 import org.apache.eventmesh.runtime.session.SessionRegistry;
 
 import java.util.Arrays;
@@ -59,7 +60,7 @@ class SessionStoreTest {
         assertEquals("a1", ready.get(0).getAgentId());
 
         store.bind("client-c", "a1");
-        SessionRegistry.AgentBinding binding = store.binding("client-c");
+        AgentBinding binding = store.binding("client-c");
         assertNotNull(binding);
         assertEquals("a1", binding.getAgentId());
     }

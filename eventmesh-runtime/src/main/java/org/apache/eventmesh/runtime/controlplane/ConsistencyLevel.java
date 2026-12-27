@@ -48,7 +48,7 @@ public enum ConsistencyLevel {
      *
      * <p>Contract: a value returned is confirmed state — {@code null} means the store confirmed
      * absence. When the backing store cannot answer, the read throws
-     * {@link org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException}; it never
+     * {@link org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException}; it never
      * reports an outage as "absent".</p>
      */
     LINEARIZABLE_READ,

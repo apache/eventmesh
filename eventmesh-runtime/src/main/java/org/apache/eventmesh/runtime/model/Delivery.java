@@ -15,18 +15,21 @@
  * limitations under the License.
  */
 
-package org.apache.eventmesh.runtime.delivery;
+package org.apache.eventmesh.runtime.model;
 
 import org.apache.eventmesh.api.storage.DeliveryId;
 import org.apache.eventmesh.api.storage.DispatchCursor;
 import org.apache.eventmesh.api.storage.PhysicalCursor;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
+import org.apache.eventmesh.runtime.contract.BrokerSettlement;
+import org.apache.eventmesh.runtime.contract.PushChannel;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A single in-flight (delivered but not yet ACKed) delivery tracked by {@link ReliableDispatcher}.
+ * A single in-flight (delivered but not yet ACKed) delivery tracked by the reliable dispatcher
+ * ({@code ReliableDispatcher} in {@code org.apache.eventmesh.runtime.delivery}).
  *
  * <p>The carried event is an {@link EventMeshFrame} (EventMesh's internal wire unit); the egress
  * channel converts it to the client's protocol (CloudEvents / MeshMessage) at delivery time.</p>
@@ -75,7 +78,7 @@ public final class Delivery {
             null, brokerSettlement);
     }
 
-    Delivery(String deliveryId, String topic, int partition, long offset, EventMeshFrame event,
+    public Delivery(String deliveryId, String topic, int partition, long offset, EventMeshFrame event,
         String clientId, PushChannel channel, int attempt, long nextAttemptAtMs, Runnable mqAckCallback,
         BrokerSettlement brokerSettlement) {
         this.deliveryId = new DeliveryId(deliveryId);
@@ -170,23 +173,23 @@ public final class Delivery {
      * the token was already settled (e.g. released after a failed DLQ write, then the DLQ retry
      * succeeds) so a later outcome cannot settle the same delivery twice.
      */
-    boolean markBrokerTokenSettled() {
+    public boolean markBrokerTokenSettled() {
         return brokerTokenSettled.compareAndSet(false, true);
     }
 
     /**
      * Schedule the next delivery attempt at the given time, incrementing the attempt counter.
      */
-    void reschedule(long nextAttemptAtMs) {
+    public void reschedule(long nextAttemptAtMs) {
         this.attempt++;
         this.nextAttemptAtMs = nextAttemptAtMs;
     }
 
     /**
      * Move the next-attempt deadline without counting a new attempt (used by nack to apply backoff
-     * before {@link ReliableDispatcher#tick()} performs the actual redelivery).
+     * before the reliable dispatcher's tick performs the actual redelivery).
      */
-    void scheduleRetryAt(long nextAttemptAtMs) {
+    public void scheduleRetryAt(long nextAttemptAtMs) {
         this.nextAttemptAtMs = nextAttemptAtMs;
     }
 }

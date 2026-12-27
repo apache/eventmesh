@@ -25,16 +25,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.eventmesh.runtime.cluster.ClusterMembership;
-import org.apache.eventmesh.runtime.cluster.ClusterSub;
 import org.apache.eventmesh.runtime.cluster.ClusterSubscriptionStore;
-import org.apache.eventmesh.runtime.cluster.MetaStore;
-import org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException;
+import org.apache.eventmesh.runtime.meta.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException;
 import org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend;
 import org.apache.eventmesh.runtime.session.SessionRegistry;
 import org.apache.eventmesh.runtime.state.MetaBackedDeadLetterStore;
 import org.apache.eventmesh.runtime.state.MetaBackedTaskStore;
 import org.apache.eventmesh.runtime.state.TaskStore.Status;
 import org.apache.eventmesh.runtime.state.TaskStore.TaskRecord;
+import org.apache.eventmesh.runtime.subscription.ClusterSub;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
 
 import java.util.ArrayList;

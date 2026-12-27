@@ -17,7 +17,7 @@
 
 package org.apache.eventmesh.runtime.controlplane;
 
-import org.apache.eventmesh.runtime.cluster.MetaStore;
+import org.apache.eventmesh.runtime.meta.MetaStore;
 
 /**
  * Control-plane store facade (issue #5708, roadmap §9.3 Phase 1).
@@ -40,7 +40,7 @@ import org.apache.eventmesh.runtime.cluster.MetaStore;
  *
  * <p>Every record returned by a facade carries its version as a {@link ControlPlaneEpoch}. When
  * the backing store cannot answer, reads, scans, CAS operations and writes throw
- * {@link org.apache.eventmesh.runtime.cluster.MetaStoreUnavailableException}; they never report
+ * {@link org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException}; they never report
  * an outage as "absent", a lost race, or success. {@link ControlPlaneStore#metaBacked(MetaStore)}
  * is the first implementation (Nacos in production, {@code InMemoryMetaStore} in tests); other
  * backends (etcd, ZooKeeper, a database) implement the same interfaces and are held to the same

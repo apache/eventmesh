@@ -18,11 +18,14 @@
 /**
  * Delivery state machine: dispatch, ack, retry, dead-letter (issue #5301).
  *
- * <p>Depends on: Depends on common.protocol, common.internal, common.wire, runtime.push,
- runtime.session, runtime.state, runtime.subscription.
+ * <p>Depends on: common.protocol, common.internal, common.wire, runtime.contract,
+ * runtime.metrics, runtime.model, runtime.offset, runtime.state. The neutral contracts and
+ * value objects ({@code PushChannel}, {@code Delivery}, ...) live in
+ * {@code org.apache.eventmesh.runtime.contract} and {@code org.apache.eventmesh.runtime.model}
+ * (issue #5710) so this package no longer has to be depended on by push/transport/http.</p>
  *
- * <p>Policy: Public API consumed by ingress. Internal transitions (D-3, D-4) live in delivery.internal -- to be introduced when the state machine is
-    split.
+ * <p>Policy: Public API consumed by ingress. Internal transitions (D-3, D-4) live in
+ * delivery.internal -- to be introduced when the state machine is split.
  *
  * <p>Marked {@link org.apache.eventmesh.common.Internal @Internal} as a
  * whole package; public types must carry {@link org.apache.eventmesh.common.Public @Public}.
