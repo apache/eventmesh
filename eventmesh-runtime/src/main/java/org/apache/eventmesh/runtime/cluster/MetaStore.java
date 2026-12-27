@@ -117,9 +117,9 @@ public interface MetaStore {
      * @param key              target key
      * @param expectedOldValue the value we expect to find (null = key absent)
      * @param newValue         the value to install if the expectation holds
-     * @return true on success, false on expectation mismatch or backend failure
-     * @throws MetaStoreUnavailableException when the backing store cannot answer (the Nacos
-     *         implementation throws for assignment keys; other keys report a failed CAS as false)
+     * @return true on success, false on expectation mismatch
+     * @throws MetaStoreUnavailableException when the backing store cannot answer (uniform for
+     *         every prefix: an outage is never reported as a lost race, issue #5708)
      */
     boolean tryAcquire(String key, String expectedOldValue, String newValue);
 }

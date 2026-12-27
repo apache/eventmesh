@@ -88,6 +88,9 @@ public class NacosMetaStore implements MetaStore {
     private static final String ENCODED_DATA_ID_PREFIX = "emv2";
     private static final String CREATE_PENDING = "eventmesh:pending-create:v1";
 
+    private record ConfigWatchKey(String prefix, MetaListener listener) {
+    }
+
     private final String[] servers;
     private final HttpClient searchClient = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(GET_TIMEOUT_MS)).build();
     private final ObjectMapper mapper = new ObjectMapper();
@@ -102,7 +105,7 @@ public class NacosMetaStore implements MetaStore {
     private Listener cardWatch;
     private final EventListener namingWatch = event -> refreshSubSnapshot(event instanceof NamingEvent change
         && change.getInstances() != null && change.getInstances().isEmpty());
-    private final Map<MetaListener, Registration> configWatches = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<ConfigWatchKey, Registration> configWatches = new java.util.concurrent.ConcurrentHashMap<>();
     /** Subscriptions this runtime owns (MetaStore key → encoded ClusterSub) — the naming payload. */
     private final java.util.Map<String, String> localSubs = new java.util.concurrent.ConcurrentHashMap<>();
     /** Identifies the one naming instance carrying {@link #localSubs} (stable for this JVM). */
@@ -150,8 +153,8 @@ public class NacosMetaStore implements MetaStore {
                     try {
                         naming.subscribe(SUB_SERVICE, namingWatch);
                     } catch (NacosException failure) {
-                        log.warn("naming subscribe failed for {}: {}", SUB_SERVICE, failure.toString());
-                        return;
+                        throw new MetaStoreUnavailableException("Nacos subscription watch failed for " + SUB_SERVICE,
+                            failure);
                     }
                 }
                 subListeners.add(listener);
@@ -178,9 +181,10 @@ public class NacosMetaStore implements MetaStore {
                 }
             };
             config.addListener(id, GROUP, configWatch);
-            configWatches.put(listener, () -> config.removeListener(id, GROUP, configWatch));
+            configWatches.put(new ConfigWatchKey(prefix, listener),
+                () -> config.removeListener(id, GROUP, configWatch));
         } catch (NacosException e) {
-            log.warn("nacos addListener failed for {}: {}", prefix, e.toString());
+            throw new MetaStoreUnavailableException("Nacos addListener failed for " + prefix, e);
         }
     }
 
@@ -201,7 +205,7 @@ public class NacosMetaStore implements MetaStore {
                     }
                 }
             } else {
-                Registration registration = configWatches.remove(listener);
+                Registration registration = configWatches.remove(new ConfigWatchKey(prefix, listener));
                 if (registration != null) {
                     registration.close();
                 }
@@ -223,20 +227,18 @@ public class NacosMetaStore implements MetaStore {
         }
         try {
             boolean published = config.publishConfig(findDataId(key), GROUP, value, "text");
-            if (!published && (isConnectorOffset(key) || isAgentCardKey(key))) {
+            if (!published) {
+                // A rejected publish is a failed write for every key space, not just the
+                // checkpoint / agent-card prefixes (issue #5708: uniform write contract).
                 throw new IllegalStateException("Nacos rejected write for " + key);
             }
-            if (published && isAgentCardKey(key)) {
+            if (isAgentCardKey(key)) {
                 publishAgentCardChange();
             }
         } catch (NacosException e) {
-            if (isAgentCardKey(key)) {
-                throw new MetaStoreUnavailableException("Nacos AgentCard write failed for " + key, e);
-            }
-            if (isConnectorOffset(key)) {
-                throw new MetaStoreUnavailableException("Nacos checkpoint write failed", e);
-            }
-            log.warn("nacos put failed for {}: {}", key, e.toString());
+            // An unreachable ConfigService is "unavailable" for every prefix. Silently returning
+            // would let a caller believe a write is durable when it never reached the store.
+            throw new MetaStoreUnavailableException("Nacos write failed for " + key, e);
         }
     }
 
@@ -308,7 +310,7 @@ public class NacosMetaStore implements MetaStore {
         }
         try {
             String v = readConfig(key);
-            if (isCreationMarker(key, v)) {
+            if (isCreationMarker(v)) {
                 return null;
             }
             return v;
@@ -400,14 +402,15 @@ public class NacosMetaStore implements MetaStore {
         }
         Map<String, String> result = new HashMap<>();
         searchConfigs(root, prefix, legacyDataId(prefix), result, false);
-        searchConfigs(root, prefix, dataId(prefix), result, true);
+        searchConfigs(root, prefix, dataId(encodedSearchPrefix(prefix)), result, true);
         return result;
     }
 
     private void searchConfigs(String root, String prefix, String idPrefix, Map<String, String> result,
         boolean encoded) throws IOException, InterruptedException {
         String query = root + "/nacos/v1/cs/configs?search=blur&group=" + GROUP
-            + "&dataId=" + idPrefix + "*&pageSize=100&pageNo=";
+            + "&dataId=" + java.net.URLEncoder.encode(idPrefix + "*", java.nio.charset.StandardCharsets.UTF_8)
+            + "&pageSize=100&pageNo=";
         int pages = 1;
         for (int number = 1; number <= pages; number++) {
             HttpRequest request = HttpRequest.newBuilder(URI.create(query + number))
@@ -432,12 +435,20 @@ public class NacosMetaStore implements MetaStore {
                     if (key == null || !key.startsWith(prefix)) {
                         continue;
                     }
-                    if (!isCreationMarker(prefix, content)) {
+                    if (!isCreationMarker(content)) {
                         result.put(key, content);
                     }
                 }
             }
         }
+    }
+
+    private static String encodedSearchPrefix(String prefix) {
+        if (prefix.isEmpty() || prefix.endsWith("/")) {
+            return prefix;
+        }
+        int slash = prefix.lastIndexOf('/');
+        return slash < 0 ? "" : prefix.substring(0, slash + 1);
     }
 
     @Override
@@ -455,11 +466,7 @@ public class NacosMetaStore implements MetaStore {
             }
             return ok;
         } catch (NacosException e) {
-            if (isAgentCardKey(key)) {
-                throw new MetaStoreUnavailableException("Nacos AgentCard delete failed for " + key, e);
-            }
-            log.warn("nacos delete failed for {}: {}", key, e.toString());
-            return false;
+            throw new MetaStoreUnavailableException("Nacos delete failed for " + key, e);
         }
     }
 
@@ -504,7 +511,7 @@ public class NacosMetaStore implements MetaStore {
             };
             config.addListener(dataId(AGENT_CARD_CHANGE_KEY), GROUP, cardWatch);
         } catch (NacosException e) {
-            throw new IllegalStateException("Cannot watch AgentCard registrations in Nacos", e);
+            throw new MetaStoreUnavailableException("Cannot watch AgentCard registrations in Nacos", e);
         }
     }
 
@@ -543,7 +550,8 @@ public class NacosMetaStore implements MetaStore {
 
     @Override
     public boolean deleteIfValue(String key, String expectedValue) {
-        if (!key.startsWith("/em/tasks/") || expectedValue == null || CREATE_PENDING.equals(expectedValue)) {
+        if (key == null || expectedValue == null || CREATE_PENDING.equals(expectedValue)
+            || isInstanceKey(key) || isSubKey(key)) {
             return false;
         }
         return tryAcquire(key, expectedValue, CREATE_PENDING);
@@ -552,25 +560,25 @@ public class NacosMetaStore implements MetaStore {
     @Override
     public boolean tryAcquire(String key, String expectedOldValue, String newValue) {
         if (isInstanceKey(key) || isSubKey(key)) {
-            // NamingService doesn't support CAS; fall back to plain put (last-writer-wins).
-            // Instance/sub keys are heartbeats and registrations — not fencing-critical.
-            put(key, newValue);
-            return true;
+            throw new UnsupportedOperationException("Nacos NamingService does not support atomic CAS for " + key);
+        }
+        if (expectedOldValue == null) {
+            CreateResult result = createIfAbsent(key, newValue);
+            if (result == CreateResult.FAILED) {
+                throw new MetaStoreUnavailableException("Nacos could not confirm create for " + key);
+            }
+            return result == CreateResult.CREATED;
         }
         try {
             // Nacos 2.x publishConfigCas(dataId, group, content, casMd5): the server rejects the
-            // publish unless its current content MD5 matches casMd5. casMd5 = MD5 of the expected
-            // current content (MD5("") for "key absent"), giving us a true atomic CAS.
-            String expectedContent = expectedOldValue == null ? "" : expectedOldValue;
-            String casMd5 = md5Hex(expectedContent);
-            boolean ok = config.publishConfigCas(findDataId(key), GROUP, newValue, casMd5);
-            return ok;
+            // publish unless its current content MD5 matches casMd5.
+            String casMd5 = md5Hex(expectedOldValue);
+            return config.publishConfigCas(findDataId(key), GROUP, newValue, casMd5);
         } catch (NacosException e) {
-            if (key.startsWith("/em/assignments/")) {
-                throw new MetaStoreUnavailableException("Nacos assignment CAS failed for " + key, e);
-            }
-            log.warn("nacos tryAcquire (publishConfigCas) failed for {}: {}", key, e.toString());
-            return false;
+            // A CAS the store could not evaluate is "unavailable", never "lost the race":
+            // returning false here would let a stale writer mistake an outage for a conflict
+            // (issue #5708: uniform STRONG_CAS contract for every prefix).
+            throw new MetaStoreUnavailableException("Nacos CAS failed for " + key, e);
         }
     }
 
@@ -623,13 +631,8 @@ public class NacosMetaStore implements MetaStore {
 
     // ---- NamingService routing for /em/instances/* ----
 
-    private static boolean isCreationMarker(String key, String value) {
-        return (key.startsWith("/em/tasks/") || key.startsWith("/em/dlq/")
-            || key.startsWith("/em/connector-generations/")) && CREATE_PENDING.equals(value);
-    }
-
-    private static boolean isConnectorOffset(String key) {
-        return key != null && key.startsWith(org.apache.eventmesh.runtime.offset.MetaBackedConnectorOffsetBackend.PREFIX);
+    private static boolean isCreationMarker(String value) {
+        return CREATE_PENDING.equals(value);
     }
 
     private static boolean isInstanceKey(String key) {
@@ -725,7 +728,7 @@ public class NacosMetaStore implements MetaStore {
 
     private Map<String, String> readNamingSubscriptions() throws NacosException {
         Map<String, String> out = new HashMap<>();
-        for (Instance inst : naming.selectInstances(SUB_SERVICE, true)) {
+        for (Instance inst : naming.selectInstances(SUB_SERVICE, true, false)) {
             Map<String, String> meta = inst.getMetadata();
             if (meta == null) {
                 continue;
@@ -845,7 +848,7 @@ public class NacosMetaStore implements MetaStore {
     private Map<String, String> namingList() {
         Map<String, String> out = new HashMap<>();
         try {
-            for (Instance inst : naming.selectInstances(SERVICE, true)) {
+            for (Instance inst : naming.selectInstances(SERVICE, true, false)) {
                 Map<String, String> meta = inst.getMetadata();
                 String instanceId = meta != null ? meta.get("instanceId") : null;
                 if (instanceId == null) {
@@ -903,8 +906,7 @@ public class NacosMetaStore implements MetaStore {
             }
             return false;
         } catch (NacosException e) {
-            log.warn("naming deregister failed for {}: {}", instanceId, e.toString());
-            return false;
+            throw new MetaStoreUnavailableException("Nacos naming deregister failed for " + instanceId, e);
         }
     }
 
