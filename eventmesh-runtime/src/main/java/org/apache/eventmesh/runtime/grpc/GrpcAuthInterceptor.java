@@ -17,6 +17,10 @@
 
 package org.apache.eventmesh.runtime.grpc;
 
+import org.apache.eventmesh.runtime.edge.EdgeAuth;
+import org.apache.eventmesh.runtime.edge.ErrorCode;
+import org.apache.eventmesh.runtime.metrics.UniMetrics;
+
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
@@ -42,35 +46,36 @@ public class GrpcAuthInterceptor implements ServerInterceptor {
         Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER);
 
     private final String token;
+    private final UniMetrics metrics;
 
     public GrpcAuthInterceptor(String token) {
+        this(token, null);
+    }
+
+    /**
+     * @param metrics optional edge metrics recorder; when present, every rejected call is counted
+     *                in {@code eventmesh_edge_auth_rejected_count} (#5711)
+     */
+    public GrpcAuthInterceptor(String token, UniMetrics metrics) {
         this.token = token;
+        this.metrics = metrics;
     }
 
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
         ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        String presented = bearer(headers);
-        if (presented == null
-            || !java.security.MessageDigest.isEqual(
-                presented.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                token.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-            call.close(Status.UNAUTHENTICATED
-                    .withDescription("legacy gRPC bridge requires Authorization: Bearer <eventmesh.grpc.token>"),
+        // #5711: the same edge bearer extraction/comparison the HTTP edge uses.
+        String presented = EdgeAuth.bearerToken(headers.get(AUTHORIZATION));
+        if (!EdgeAuth.constantTimeEquals(token, presented)) {
+            if (metrics != null) {
+                metrics.incEdgeAuthRejected();
+            }
+            call.close(ErrorCode.UNAUTHORIZED.grpcStatus(
+                    "legacy gRPC bridge requires Authorization: Bearer <eventmesh.grpc.token>"),
                 new Metadata());
             return new ServerCall.Listener<ReqT>() {
             };
         }
         return next.startCall(call, headers);
-    }
-
-    /** {@code "Bearer x"} -> {@code "x"}; anything else -> null (missing/malformed). */
-    private static String bearer(Metadata headers) {
-        String header = headers.get(AUTHORIZATION);
-        if (header == null || !header.startsWith("Bearer ")) {
-            return null;
-        }
-        String presented = header.substring("Bearer ".length());
-        return presented.isEmpty() ? null : presented;
     }
 }
