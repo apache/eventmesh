@@ -17,10 +17,15 @@
 
 package org.apache.eventmesh.runtime.http;
 
+import org.apache.eventmesh.runtime.edge.AckStateMachine;
+import org.apache.eventmesh.runtime.edge.EdgeRequestContext;
+import org.apache.eventmesh.runtime.edge.EdgeTraceContext;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
+import org.apache.eventmesh.runtime.metrics.UniMetrics;
 import org.apache.eventmesh.runtime.push.ConnectionPushPump;
 import org.apache.eventmesh.runtime.push.WsConnection;
 import org.apache.eventmesh.runtime.security.gate.QuotaExceededException;
+import org.apache.eventmesh.runtime.security.gate.RequestContext;
 
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -176,39 +181,57 @@ public class UniWsServer {
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
             if (msg instanceof io.netty.handler.codec.http.FullHttpRequest) {
+                long startedNanos = System.nanoTime();
+                boolean failed = false;
                 io.netty.handler.codec.http.FullHttpRequest req =
                     (io.netty.handler.codec.http.FullHttpRequest) msg;
-                var context = subscriptionContext(req, ctx);
-                var decision = gate.authorizeSubscription(context);
-                if (!decision.isAllowed()) {
-                    reject(ctx, req, decision.getRejectStatus(), decision.getReason());
-                    return;
-                }
                 try {
-                    var connection = gate.reserveConnection(context);
-                    ctx.channel().closeFuture().addListener(closed -> connection.close());
-                } catch (QuotaExceededException exhausted) {
-                    reject(ctx, req, 429, exhausted.getMessage());
-                    return;
+                    var context = subscriptionContext(req, ctx);
+                    var decision = gate.authorizeSubscription(context);
+                    if (!decision.isAllowed()) {
+                        failed = true;
+                        UniMetrics metrics = ingress.getMetrics();
+                        if (metrics != null) {
+                            metrics.incEdgeAuthRejected();
+                        }
+                        reject(ctx, req, decision.getRejectStatus(), decision.getReason());
+                        return;
+                    }
+                    try {
+                        var connection = gate.reserveConnection(context);
+                        ctx.channel().closeFuture().addListener(closed -> connection.close());
+                    } catch (QuotaExceededException exhausted) {
+                        failed = true;
+                        reject(ctx, req, 429, exhausted.getMessage());
+                        return;
+                    }
+                } finally {
+                    // #5711: the WS handshake is a transport-edge request like an HTTP call, so it
+                    // feeds the same edge metrics contract.
+                    UniMetrics metrics = ingress.getMetrics();
+                    if (metrics != null) {
+                        metrics.incEdgeRequest();
+                        if (failed) {
+                            metrics.incEdgeError();
+                        }
+                        metrics.addEdgeLatencyNanos(System.nanoTime() - startedNanos);
+                    }
                 }
             }
             ctx.fireChannelRead(msg);
         }
 
-        private org.apache.eventmesh.runtime.security.gate.RequestContext subscriptionContext(
+        private RequestContext subscriptionContext(
             io.netty.handler.codec.http.FullHttpRequest req, ChannelHandlerContext ctx) {
             String clientId = parseClientId(req.uri());
             String credential = req.headers().get("Authorization");
             String remote = ctx.channel().remoteAddress() instanceof InetSocketAddress
                 ? ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress().getHostAddress() : null;
-            return org.apache.eventmesh.runtime.security.gate.RequestContext
-                    .builder(org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE)
-                    .clientId(clientId)
-                    .credential(credential)
-                    .remoteAddress(remote)
-                    .source("ws")
-                    .traceContext(java.util.Collections.emptyMap())
-                    .build();
+            return EdgeRequestContext.builder(
+                    RequestContext.Operation.SUBSCRIBE, "ws", null, clientId, null,
+                    credential, remote,
+                    EdgeTraceContext.extract(name -> req.headers().get(name)))
+                .build();
         }
 
         private void reject(ChannelHandlerContext ctx,
@@ -276,7 +299,14 @@ public class UniWsServer {
                 JsonNode node = MAPPER.readTree(text);
                 String type = node.has("type") ? node.get("type").asText() : null;
                 if ("ack".equals(type) && node.has("deliveryId")) {
-                    ingress.ack(node.get("deliveryId").asText());
+                    // #5711: use the shared ACK state machine so the ownership check (#5453) and
+                    // the fenced-owner outcome (#5432) apply on the WS transport too.
+                    AckStateMachine.Result result =
+                        AckStateMachine.acknowledge(ingress, node.get("deliveryId").asText(), clientId);
+                    if (!result.accepted()) {
+                        log.debug("ws ack not accepted from {}: {} ({})",
+                            clientId, result.message(), result.outcome());
+                    }
                 } else if ("unsubscribe".equals(type)) {
                     log.debug("ws unsubscribe control frame from {}", clientId);
                 }

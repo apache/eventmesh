@@ -21,11 +21,13 @@ import org.apache.eventmesh.common.protocol.ByteTransport;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.protocol.api.FrameAdaptors;
 import org.apache.eventmesh.runtime.admin.UniAdminService;
-import org.apache.eventmesh.runtime.delivery.StaleOwnerException;
+import org.apache.eventmesh.runtime.edge.AckStateMachine;
+import org.apache.eventmesh.runtime.edge.EdgeAuth;
+import org.apache.eventmesh.runtime.edge.EdgeErrors;
+import org.apache.eventmesh.runtime.edge.EdgeRequestContext;
+import org.apache.eventmesh.runtime.edge.EdgeTraceContext;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
-import org.apache.eventmesh.runtime.ratelimit.RateLimitedException;
-import org.apache.eventmesh.runtime.security.gate.QuotaExceededException;
 import org.apache.eventmesh.runtime.security.gate.QuotaHandle;
 import org.apache.eventmesh.runtime.security.gate.RequestContext;
 import org.apache.eventmesh.runtime.subscription.DistributionMode;
@@ -81,7 +83,7 @@ public class UniHttpServer {
     static final long MAX_BATCH_BODY_SIZE = BoundedBodyReader.MAX_BATCH_BODY_SIZE;
 
     /** #5458: maximum number of elements in one {@code publish-batch} request. */
-    static final int MAX_BATCH_ELEMENTS = 1000;
+    static final int MAX_BATCH_ELEMENTS = HttpTargetResolvers.MAX_BATCH_ELEMENTS;
 
     /**
      * #5458: per-instance budget of request bytes in flight. Each request reserves its whole
@@ -108,6 +110,10 @@ public class UniHttpServer {
     private final UniIngressService ingress;
     private final UniAdminService admin;
     private final ObjectMapper mapper = new ObjectMapper();
+    private final HttpTargetResolvers resolvers = new HttpTargetResolvers(mapper);
+    /** #5711: lite / legacy endpoint families extracted behind their own seams. */
+    private LiteHttpEndpoints liteEndpoints;
+    private LegacyHttpEndpoints legacyEndpoints;
 
     private HttpServer server;
     /** #5453: optional dedicated listener for {@code /internal/forward} (never the traffic port). */
@@ -312,36 +318,38 @@ public class UniHttpServer {
         // #5453: every context is registered through register(..), which runs the security gate
         // before the handler. A handler can no longer opt out of authorization by simply not
         // calling checkSecurity(..).
-        register("/events/publish", this::publish, this::publishFrameTarget);
-        register("/events/publish-batch", this::publishBatch, this::publishBatchTarget);
-        register("/events/subscribe", this::subscribe, this::jsonBodyTarget);
-        register("/events/unsubscribe", this::unsubscribe, this::jsonBodyTarget);
-        register("/events/ack", this::ack, this::jsonBodyTarget);
-        register("/events/poll", this::poll, this::queryTarget);
-        register("/events/request", this::request, this::publishFrameTarget);
-        register("/events/reply", this::reply, this::jsonBodyTarget);
-        register("/events/stream", this::stream, this::queryTarget);
-        register("/events/lite/create", this::liteCreate, this::rawBodyTarget);
+        register("/events/publish", this::publish, resolvers::publishFrameTarget);
+        register("/events/publish-batch", this::publishBatch, resolvers::publishBatchTarget);
+        register("/events/subscribe", this::subscribe, resolvers::jsonBodyTarget);
+        register("/events/unsubscribe", this::unsubscribe, resolvers::jsonBodyTarget);
+        register("/events/ack", this::ack, resolvers::jsonBodyTarget);
+        register("/events/poll", this::poll, resolvers::queryTarget);
+        register("/events/request", this::request, resolvers::publishFrameTarget);
+        register("/events/reply", this::reply, resolvers::jsonBodyTarget);
+        register("/events/stream", this::stream, resolvers::queryTarget);
+        LiteHttpEndpoints lite = liteEndpoints();
+        register("/events/lite/create", lite::create, resolvers::rawBodyTarget);
         // NOTE: publish-bytes/poll-bytes must precede publish/poll — HttpServer matches by longest
         // prefix and "/events/lite/publish" is a prefix of "/events/lite/publish-bytes".
-        register("/events/lite/publish-bytes", this::litePublishBytes, this::rawBodyTarget);
-        register("/events/lite/poll-bytes", this::litePollBytes, this::queryTarget);
-        register("/events/lite/publish", this::litePublish, this::publishFrameTarget);
-        register("/events/lite/poll", this::litePoll, this::queryTarget);
-        register("/agent/register", this::agentRegister, this::jsonBodyTarget);
-        register("/agent/ready", this::agentReady, this::jsonBodyTarget);
-        register("/agent/heartbeat", this::agentHeartbeat, this::jsonBodyTarget);
-        register("/agent/unregister", this::agentUnregister, this::jsonBodyTarget);
-        register("/session/open", this::sessionOpen, this::jsonBodyTarget);
-        register("/session/recommend", this::sessionRecommend, this::queryTarget);
-        register("/session/close", this::sessionClose, this::jsonBodyTarget);
-        register("/session/stream", this::sessionStream, this::jsonBodyTarget);
-        register("/session/publish", this::sessionPublish, this::jsonBodyTarget);
-        register("/session/subscribe", this::sessionSubscribe, this::pathTarget);
+        register("/events/lite/publish-bytes", lite::publishBytes, resolvers::rawBodyTarget);
+        register("/events/lite/poll-bytes", lite::pollBytes, resolvers::queryTarget);
+        register("/events/lite/publish", lite::publish, resolvers::publishFrameTarget);
+        register("/events/lite/poll", lite::poll, resolvers::queryTarget);
+        register("/agent/register", this::agentRegister, resolvers::jsonBodyTarget);
+        register("/agent/ready", this::agentReady, resolvers::jsonBodyTarget);
+        register("/agent/heartbeat", this::agentHeartbeat, resolvers::jsonBodyTarget);
+        register("/agent/unregister", this::agentUnregister, resolvers::jsonBodyTarget);
+        register("/session/open", this::sessionOpen, resolvers::jsonBodyTarget);
+        register("/session/recommend", this::sessionRecommend, resolvers::queryTarget);
+        register("/session/close", this::sessionClose, resolvers::jsonBodyTarget);
+        register("/session/stream", this::sessionStream, resolvers::jsonBodyTarget);
+        register("/session/publish", this::sessionPublish, resolvers::jsonBodyTarget);
+        register("/session/subscribe", this::sessionSubscribe, resolvers::pathTarget);
         if (legacyBridge != null) {
-            register("/eventmesh/publish", this::legacyPublish, this::rawBodyTarget);
-            register("/eventmesh/subscribe", this::legacySubscribe, this::rawBodyTarget);
-            register("/eventmesh/unsubscribe", this::legacyUnsubscribe, this::rawBodyTarget);
+            LegacyHttpEndpoints legacy = legacyEndpoints();
+            register("/eventmesh/publish", legacy::publish, resolvers::rawBodyTarget);
+            register("/eventmesh/subscribe", legacy::subscribe, resolvers::rawBodyTarget);
+            register("/eventmesh/unsubscribe", legacy::unsubscribe, resolvers::rawBodyTarget);
         }
         // #5376: the receiving side of cross-instance forwarding (HttpForwarder POSTs here).
         // #5453: never on the public traffic port when a dedicated internal listener is configured.
@@ -387,67 +395,52 @@ public class UniHttpServer {
 
     // ---- #5453: single security enforcement point ----
 
-    /**
-     * Everything the gate needs to know about a request, resolved once before the handler runs —
-     * plus the already-read body / parsed JSON / built frames, so the handler reuses exactly the
-     * same bytes instead of reading the stream a second time.
-     *
-     * <p>#5453: this is deliberately NOT cached in {@code HttpExchange} attributes — the JDK stores
-     * those per <i>context</i>, not per request, so a second request on the same path would see the
-     * first request's body.</p>
-     */
-    private static final class GateTarget {
-
-        private RequestContext subscriptionContext;
-        private final String topic;
-        private final String clientId;
-        private final byte[] body;
-        private final JsonNode json;
-        private final EventMeshFrame frame;
-        private final List<EventMeshFrame> frames;
-        /** #5455: the identity the credential resolved to; set by the gate before the handler runs. */
-        private org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity;
-        /** #5480: true when authenticated with the control-plane admin credential. */
-        private boolean isAdmin;
-
-        GateTarget(String topic, String clientId, byte[] body, JsonNode json,
-            EventMeshFrame frame, List<EventMeshFrame> frames) {
-            this.topic = topic;
-            this.clientId = clientId;
-            this.body = body;
-            this.json = json;
-            this.frame = frame;
-            this.frames = frames;
+    /** #5711: lite-topic endpoints (extracted to {@link LiteHttpEndpoints}). */
+    private LiteHttpEndpoints liteEndpoints() {
+        if (liteEndpoints == null) {
+            liteEndpoints = new LiteHttpEndpoints(ingress, mapper, this::writeJson);
         }
-
-        static GateTarget of(String topic, String clientId) {
-            return new GateTarget(topic, clientId, null, null, null, null);
-        }
-
-        /** The request body, or {@code null} when the resolver did not read one. */
-        byte[] body() {
-            return body;
-        }
-
-        /** The request body parsed as JSON, or {@code null} when the resolver did not parse one. */
-        JsonNode json() {
-            return json;
-        }
-
-        /** #5455: the client the credential is bound to, or {@code null} when unbound / not resolved. */
-        String identityClientId() {
-            return identity == null ? null : identity.clientId();
-        }
+        return liteEndpoints;
     }
 
-    /** Resolves the gate target of a request; reads the body exactly once. */
-    private interface TargetResolver {
-        GateTarget resolve(HttpExchange exchange) throws IOException;
+    /** #5711: legacy {@code /eventmesh/*} endpoints (extracted to {@link LegacyHttpEndpoints}). */
+    private LegacyHttpEndpoints legacyEndpoints() {
+        if (legacyEndpoints == null) {
+            legacyEndpoints = new LegacyHttpEndpoints(legacyBridge, new LegacyHttpEndpoints.Support() {
+                @Override
+                public void writeJson(HttpExchange exchange, int status, Object body) throws IOException {
+                    UniHttpServer.this.writeJson(exchange, status, body);
+                }
+
+                @Override
+                public String subscribeWithCapacity(GateTarget target, List<String> topics, String clientId,
+                    DistributionMode mode) {
+                    return UniHttpServer.this.subscribeWithCapacity(target, topics, clientId, mode);
+                }
+            });
+        }
+        return legacyEndpoints;
     }
 
-    /** A handler that receives the resolved (and already gated) request. */
-    private interface GatedHandler {
-        void handle(HttpExchange exchange, GateTarget target) throws IOException;
+    /** #5711: edge request / error / latency counters, recorded for every gated endpoint. */
+    private void recordEdgeMetrics(long startedNanos, boolean failed) {
+        org.apache.eventmesh.runtime.metrics.UniMetrics metrics = ingress == null ? null : ingress.getMetrics();
+        if (metrics == null) {
+            return;
+        }
+        metrics.incEdgeRequest();
+        if (failed) {
+            metrics.incEdgeError();
+        }
+        metrics.addEdgeLatencyNanos(System.nanoTime() - startedNanos);
+    }
+
+    /** #5711: authentication / authorization rejection counter (gate, control plane, internal forward). */
+    private void recordAuthRejected() {
+        org.apache.eventmesh.runtime.metrics.UniMetrics metrics = ingress == null ? null : ingress.getMetrics();
+        if (metrics != null) {
+            metrics.incEdgeAuthRejected();
+        }
     }
 
     /**
@@ -457,30 +450,27 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
+            long startedNanos = System.nanoTime();
             long allowance = BoundedBodyReader.maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
+                recordEdgeMetrics(startedNanos, true);
                 writeJson(exchange, 503, error("server busy: too many request bytes in flight"));
                 return;
             }
+            boolean failed = false;
             try {
                 handleGated(exchange, resolver, handler);
             } catch (BoundedBodyReader.RequestBodyException e) {
+                failed = true;
                 writeBestEffort(exchange, e.status(), error(e.getMessage()));
-            } catch (QuotaExceededException exhausted) {
-                writeBestEffort(exchange, 429, error(exhausted.getMessage()));
-            } catch (org.apache.eventmesh.runtime.meta.MetaStoreUnavailableException unavailable) {
-                // #5707: the control-plane store could not answer — the state is unknown, not
-                // absent, so the client must retry instead of treating it as an empty result.
-                writeBestEffort(exchange, 503, error("control-plane store unavailable: " + unavailable.getMessage()));
-            } catch (IllegalArgumentException e) {
-                // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
-                // answer 400 JSON, not bubble to the JDK server which drops the connection.
-                writeBestEffort(exchange, 400, error("bad request: " + e.getMessage()));
             } catch (Exception e) {
-                // #5485: top-level catch — an uncaught handler exception used to close the
-                // connection with no response at all, so clients saw an empty reply.
-                writeBestEffort(exchange, 500, error("internal error: " + e));
+                // #5711: one error-code translation for every transport (see EdgeErrors). The body
+                // limit keeps its own status because it is raised while reading, before the handler.
+                failed = true;
+                EdgeErrors.Translation translated = EdgeErrors.translate(e);
+                writeBestEffort(exchange, translated.httpStatus(), error(translated.message()));
             } finally {
+                recordEdgeMetrics(startedNanos, failed);
                 releaseBytes(allowance);
             }
         });
@@ -550,7 +540,7 @@ public class UniHttpServer {
     private ControlPlaneCredential resolveControlPlaneCredential(HttpExchange exchange) throws IOException {
         String header = exchange.getRequestHeaders().getFirst("Authorization");
         if (adminToken != null && !adminToken.isEmpty()
-            && constantTimeEquals("Bearer " + adminToken, header)) {
+            && EdgeAuth.bearerMatches(adminToken, header)) {
             return new ControlPlaneCredential(null);
         }
         if (identityResolver != null) {
@@ -562,6 +552,7 @@ public class UniHttpServer {
         }
         if (adminToken == null || adminToken.isEmpty()) {
             if (identityResolver == null) {
+                recordAuthRejected();
                 writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
                     + ADMIN_TOKEN_PROPERTY + "=<secret> or -D"
                     + org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY
@@ -569,9 +560,11 @@ public class UniHttpServer {
                 return null;
             }
             // Per-client credentials are configured; an unknown one is simply unauthenticated.
+            recordAuthRejected();
             writeJson(exchange, 401, error("unauthorized: unknown control-plane credential"));
             return null;
         }
+        recordAuthRejected();
         log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
             exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
         writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
@@ -602,6 +595,7 @@ public class UniHttpServer {
         // #5480: a bound credential *is* its principal — declaring a different id in the body or
         // query is a spoof attempt on every session path, mode 1 and mode 2 alike.
         if (caller != null && !caller.isEmpty() && claimed != null && !claimed.equals(caller)) {
+            recordAuthRejected();
             log.warn("SECURITY: credential bound to {} claimed participant {} on session {}",
                 caller, claimed, sessionId);
             writeJson(exchange, 403, error("participant identity does not match authenticated credential"));
@@ -634,6 +628,7 @@ public class UniHttpServer {
             }
         }
         if (!caller.equals(meta.getClientId()) && !caller.equals(meta.getAgentId())) {
+            recordAuthRejected();
             log.warn("control-plane request rejected: {} is not a participant of session {}", caller, sessionId);
             writeJson(exchange, 403, error("not a participant of session " + sessionId));
             return false;
@@ -678,85 +673,6 @@ public class UniHttpServer {
         return matchmaker == null ? null : matchmaker.sessionOf(sessionId);
     }
 
-    /** Identity from the query string ({@code topic} / {@code clientId}). */
-    private GateTarget queryTarget(HttpExchange exchange) {
-        return GateTarget.of(param(exchange.getRequestURI(), "topic"), param(exchange.getRequestURI(), "clientId"));
-    }
-
-    /** Identity from the JSON body ({@code topic} / {@code clientId}). */
-    private GateTarget jsonBodyTarget(HttpExchange exchange) throws IOException {
-        byte[] body = readAll(exchange);
-        JsonNode json;
-        try {
-            json = body.length == 0 ? mapper.createObjectNode() : mapper.readTree(body);
-        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-            // #5453: a malformed body must still be gated (authentication first) and then answered
-            // with the handler's own 400, never with an unhandled 500 from the wrapper.
-            json = mapper.createObjectNode();
-        }
-        return new GateTarget(text(json, "topic"), text(json, "clientId"), body, json, null, null);
-    }
-
-    /** No body identity (session paths carry their session id in the path; #5454 adds the admin policy). */
-    private GateTarget pathTarget(HttpExchange exchange) {
-        return GateTarget.of(null, null);
-    }
-
-    /** Opaque body (legacy bridge, lite publish-bytes): the gate still authenticates the caller. */
-    private GateTarget rawBodyTarget(HttpExchange exchange) throws IOException {
-        return new GateTarget(param(exchange.getRequestURI(), "topic"), null, readAll(exchange), null, null, null);
-    }
-
-    /**
-     * Single-event CloudEvents body: build the frame so signature / ACL filters see the real
-     * payload. A malformed body yields a null frame — the gate still authenticates, and the
-     * handler answers with its own 400 (including the A2A class-confusion hint).
-     */
-    private GateTarget publishFrameTarget(HttpExchange exchange) throws IOException {
-        String topic = param(exchange.getRequestURI(), "topic");
-        byte[] body = readAll(exchange);
-        EventMeshFrame frame = null;
-        try {
-            frame = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(body));
-        } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException ignored) {
-            // malformed body — the handler reports it
-        }
-        return new GateTarget(topic, null, body, null, frame, null);
-    }
-
-    /** Batch CloudEvents array: every element is gated exactly like a single publish. */
-    private GateTarget publishBatchTarget(HttpExchange exchange) throws IOException {
-        String topic = param(exchange.getRequestURI(), "topic");
-        byte[] body = readAll(exchange);
-        List<EventMeshFrame> frames = null;
-        try {
-            JsonNode node = mapper.readTree(body);
-            if (node.isArray()) {
-                // #5458: a batch is bounded on three axes — total body (readBounded), element
-                // count, and the size of each individual element.
-                if (node.size() > MAX_BATCH_ELEMENTS) {
-                    throw new BoundedBodyReader.RequestBodyException(413,
-                        "too many events in one batch (max " + MAX_BATCH_ELEMENTS + ")");
-                }
-                frames = new java.util.ArrayList<>(node.size());
-                for (JsonNode el : node) {
-                    byte[] encoded = mapper.writeValueAsBytes(el);
-                    if (encoded.length > MAX_MESSAGE_SIZE) {
-                        throw new BoundedBodyReader.RequestBodyException(413,
-                            "event too large (max " + MAX_MESSAGE_SIZE + " bytes)");
-                    }
-                    frames.add(FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(encoded)));
-                }
-            }
-        } catch (BoundedBodyReader.RequestBodyException e) {
-            throw e;
-        } catch (RuntimeException | org.apache.eventmesh.protocol.api.exception.ProtocolHandleException
-            | com.fasterxml.jackson.core.JsonProcessingException ignored) {
-            // malformed body — the handler reports it
-        }
-        return new GateTarget(topic, null, body, null, null, frames);
-    }
-
     /**
      * #5453: {@code POST /internal/forward} is not a data-plane endpoint — it authenticates with
      * the internal token, which is now mandatory (fail closed with 503 when unset) and compared in
@@ -776,12 +692,14 @@ public class UniHttpServer {
             }
             String token = internalToken;
             if (token == null || token.isEmpty()) {
+                recordAuthRejected();
                 writeJson(exchange, 503, error("internal forwarding is fail-closed: set -D"
                     + INTERNAL_TOKEN_PROPERTY + "=<secret> to enable cross-instance forwarding"));
                 return;
             }
             String header = exchange.getRequestHeaders().getFirst("Authorization");
-            if (!constantTimeEquals("Bearer " + token, header)) {
+            if (!EdgeAuth.bearerMatches(token, header)) {
+                recordAuthRejected();
                 log.warn("internal forward rejected from {}: bad or missing internal token",
                     exchange.getRemoteAddress());
                 writeJson(exchange, 401, error("unauthorized"));
@@ -795,61 +713,6 @@ public class UniHttpServer {
                 releaseBytes(MAX_MESSAGE_SIZE);
             }
         };
-    }
-
-    /** Length-independent, content constant-time comparison (#5446 pattern). */
-    private static boolean constantTimeEquals(String expected, String actual) {
-        if (actual == null) {
-            return false;
-        }
-        return java.security.MessageDigest.isEqual(
-            expected.getBytes(StandardCharsets.UTF_8), actual.getBytes(StandardCharsets.UTF_8));
-    }
-
-    /**
-     * Infer the #5304 operation from the request path so the gate / ACL match per action.
-     */
-    private org.apache.eventmesh.runtime.security.gate.RequestContext.Operation inferOperation(HttpExchange exchange) {
-        String path = exchange.getRequestURI().getPath();
-        if (path.startsWith("/events/publish") || path.startsWith("/events/lite/publish")
-                || path.startsWith("/events/reply") || path.startsWith("/eventmesh/publish")) {
-            return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.PUBLISH;
-        }
-        if (path.startsWith("/events/poll") || path.startsWith("/events/subscribe")
-                || path.startsWith("/events/unsubscribe") || path.startsWith("/events/stream")
-                || path.startsWith("/events/lite/poll")
-                || path.startsWith("/eventmesh/subscribe") || path.startsWith("/eventmesh/unsubscribe")) {
-            return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.SUBSCRIBE;
-        }
-        if (path.startsWith("/events/ack")) {
-            return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.ACK;
-        }
-        if (path.startsWith("/agent/") || path.startsWith("/session/")) {
-            return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.ADMIN;
-        }
-        return org.apache.eventmesh.runtime.security.gate.RequestContext.Operation.PUBLISH;
-    }
-
-    /**
-     * Map a gate operation onto the ACL rule action for the legacy {@code filterChain} path
-     * (#5457) — the gate path gets it from {@code RequestContext.aclAction()}.
-     */
-    private static org.apache.eventmesh.runtime.security.AclRule.Action aclActionFor(
-        org.apache.eventmesh.runtime.security.gate.RequestContext.Operation operation) {
-        switch (operation) {
-            case PUBLISH:
-                return org.apache.eventmesh.runtime.security.AclRule.Action.PUBLISH;
-            case SUBSCRIBE:
-            case ACK:
-                return org.apache.eventmesh.runtime.security.AclRule.Action.SUBSCRIBE;
-            case A2A:
-                return org.apache.eventmesh.runtime.security.AclRule.Action.REQUEST;
-            case ADMIN:
-                return org.apache.eventmesh.runtime.security.AclRule.Action.ADMIN;
-            case CONNECTOR:
-            default:
-                return org.apache.eventmesh.runtime.security.AclRule.Action.CONNECTOR;
-        }
     }
 
     /**
@@ -870,6 +733,7 @@ public class UniHttpServer {
             identityResolver == null ? null : identityResolver.resolve(credential);
         if (identityResolver != null && identity == null) {
             // An identity map is configured, so an unbound credential is not authenticated at all.
+            recordAuthRejected();
             log.warn("SECURITY: unbound credential from {} on {}", exchange.getRemoteAddress(),
                 exchange.getRequestURI().getPath());
             writeJson(exchange, 401, error("unknown credential"));
@@ -877,6 +741,7 @@ public class UniHttpServer {
         }
         if (identity != null) {
             if (claimedTenant != null && !claimedTenant.equals(identity.tenantId())) {
+                recordAuthRejected();
                 log.warn("SECURITY: credential bound to tenant {} presented emtenantid={} on {} from {}",
                     identity.tenantId(), claimedTenant, exchange.getRequestURI().getPath(),
                     exchange.getRemoteAddress());
@@ -884,6 +749,7 @@ public class UniHttpServer {
                 return false;
             }
             if (claimedClient != null && identity.clientId() != null && !claimedClient.equals(identity.clientId())) {
+                recordAuthRejected();
                 log.warn("SECURITY: credential bound to client {} presented clientId={} on {} from {}",
                     identity.clientId(), claimedClient, exchange.getRequestURI().getPath(),
                     exchange.getRemoteAddress());
@@ -898,15 +764,11 @@ public class UniHttpServer {
         String clientId = identity != null ? identity.clientId() : claimedClient;
 
         if (securityGate != null) {
-            org.apache.eventmesh.runtime.security.gate.RequestContext.Builder rc =
-                org.apache.eventmesh.runtime.security.gate.RequestContext.builder(inferOperation(exchange))
-                    .topic(target.topic)
-                    .clientId(clientId)
-                    .tenantId(tenant)
-                    .credential(credential)
-                    .remoteAddress(exchange.getRemoteAddress().getAddress().getHostAddress())
-                    .source("http")
-                    .traceContext(java.util.Collections.emptyMap());
+            RequestContext.Operation operation =
+                EdgeRequestContext.inferHttpOperation(exchange.getRequestURI().getPath());
+            RequestContext.Builder rc = EdgeRequestContext.builder(operation, "http", target.topic, clientId,
+                tenant, credential, exchange.getRemoteAddress().getAddress().getHostAddress(),
+                EdgeTraceContext.extract(name -> exchange.getRequestHeaders().getFirst(name)));
             if (identity != null) {
                 // Quota and audit follow the authenticated tenant, never the payload.
                 rc.principal(identity.tenantId())
@@ -919,6 +781,7 @@ public class UniHttpServer {
             org.apache.eventmesh.runtime.security.gate.GateDecision decision = subscription
                 ? securityGate.authorizeSubscription(context) : securityGate.check(context, frame);
             if (!decision.isAllowed()) {
+                recordAuthRejected();
                 writeJson(exchange, decision.getRejectStatus(), error(decision.getReason()));
                 return false;
             }
@@ -934,7 +797,8 @@ public class UniHttpServer {
         org.apache.eventmesh.runtime.security.FilterContext ctx =
             new org.apache.eventmesh.runtime.security.FilterContext(target.topic, clientId, tenant, credential,
                 exchange.getRemoteAddress().getAddress().getHostAddress(),
-                aclActionFor(inferOperation(exchange)));
+                EdgeRequestContext.aclActionFor(
+                    EdgeRequestContext.inferHttpOperation(exchange.getRequestURI().getPath())));
         // For non-publish endpoints there's no EventMeshFrame to check; build a minimal
         // security-check frame so the filter chain has *something* to evaluate. The filters
         // themselves read tenant / credential from the FilterContext, so a frame with empty
@@ -943,6 +807,7 @@ public class UniHttpServer {
             : org.apache.eventmesh.common.wire.EventMeshFrame.event(java.util.Collections.emptyMap(), new byte[0]);
         org.apache.eventmesh.runtime.security.FilterVerdict verdict = filterChain.check(stubFrame, ctx);
         if (!verdict.isAllowed()) {
+            recordAuthRejected();
             writeJson(exchange, verdict.getRejectStatus(), error(verdict.getReason()));
             return false;
         }
@@ -1000,8 +865,8 @@ public class UniHttpServer {
             // §6.6: a RateLimitedException (per-topic token bucket exhausted) is a 429, not a 500 —
             // lets clients distinguish "slow down, retry" from a genuine server fault. The future
             // wraps it in ExecutionException, so unwrap the cause chain.
-            if (isRateLimited(e)) {
-                writeJson(exchange, 429, error("rate limited: " + e.getMessage()));
+            if (EdgeErrors.isRateLimited(e)) {
+                writeJson(exchange, 429, error(EdgeErrors.rateLimitedMessage(e)));
             } else {
                 writeJson(exchange, 500, error("publish failed: " + e.getMessage()));
             }
@@ -1082,8 +947,8 @@ public class UniHttpServer {
             out.put("results", perEvent);
             writeJson(exchange, 502, out);
         } catch (Exception e) {
-            if (isRateLimited(e)) {
-                writeJson(exchange, 429, error("rate limited: " + e.getMessage()));
+            if (EdgeErrors.isRateLimited(e)) {
+                writeJson(exchange, 429, error(EdgeErrors.rateLimitedMessage(e)));
             } else {
                 writeJson(exchange, 500, error("batch publish failed: " + e.getMessage()));
             }
@@ -1363,32 +1228,13 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing clientId"));
             return;
         }
-        // #5453: a delivery may only be completed by the client it was dispatched to. Completing
-        // a foreign delivery advanced that subscriber's offset and lost the message for its owner.
-        String owner = ingress.deliveryOwner(deliveryId);
-        if (owner != null && !owner.equals(clientId)) {
-            log.warn("ack rejected: delivery {} belongs to another client (caller={})", deliveryId, clientId);
-            writeJson(exchange, 403, error("delivery does not belong to client " + clientId));
-            return;
-        }
-        try {
-            if (ingress.ack(deliveryId)) {
-                writeJson(exchange, 200, ack("acked"));
-            } else if (ingress.deliveryOwner(deliveryId) != null) {
-                writeJson(exchange, 503, error("delivery still pending, retry ACK"));
-            } else {
-                writeJson(exchange, 404, error("unknown deliveryId"));
-            }
-        } catch (StaleOwnerException e) {
-            // #5432: the reliability layer rejected the ACK because this instance was fenced off
-            // the delivery's partition. Letting the exception escape the handler left the client
-            // with a closed connection and no response at all, and the retry was then answered
-            // with "unknown deliveryId" — the subscriber could neither learn what happened nor
-            // recover. Report it explicitly: the delivery is dropped here and the broker
-            // redelivers to the new owner (POP invisibleTime), so a retry is safe.
-            log.warn("ack rejected: delivery={} fenced on {}#{}", deliveryId, e.topic(), e.partition());
-            writeJson(exchange, 409, error("delivery fenced: partition ownership moved on " + e.topic()
-                + "#" + e.partition() + "; the broker redelivers to the new owner, retry the delivery"));
+        // #5711: the ACK state machine (ownership check → ack → pending/unknown → fenced) is the
+        // shared contract for every transport; see AckStateMachine.
+        AckStateMachine.Result result = AckStateMachine.acknowledge(ingress, deliveryId, clientId);
+        if (result.accepted()) {
+            writeJson(exchange, result.httpStatus(), ack(result.message()));
+        } else {
+            writeJson(exchange, result.httpStatus(), error(result.message()));
         }
     }
 
@@ -1503,209 +1349,7 @@ public class UniHttpServer {
         }
         try (QuotaHandle connection = target.subscriptionContext == null ? null
                 : securityGate.reserveConnection(target.subscriptionContext)) {
-            pumpStream(exchange, clientId);
-        }
-    }
-
-    private void pumpStream(HttpExchange exchange, String clientId) throws IOException {
-        exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
-        exchange.getResponseHeaders().add("Cache-Control", "no-cache");
-        exchange.sendResponseHeaders(200, 0);
-        OutputStream out = exchange.getResponseBody();
-        org.apache.eventmesh.runtime.push.SseConnection conn = new org.apache.eventmesh.runtime.push.SseConnection(out);
-        org.apache.eventmesh.runtime.push.ConnectionPushPump pump =
-            new org.apache.eventmesh.runtime.push.ConnectionPushPump(ingress.getPushService(), clientId, conn);
-        long lastWrite = System.nanoTime();
-        try {
-            while (conn.isOpen()) {
-                if (pump.pumpOnce(100) > 0) {
-                    lastWrite = System.nanoTime();
-                } else if (System.nanoTime() - lastWrite >= TimeUnit.SECONDS.toNanos(10)) {
-                    out.write(": keepalive\n\n".getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                    lastWrite = System.nanoTime();
-                }
-                Thread.sleep(20);
-            }
-        } catch (IOException disconnected) {
-            log.debug("SSE stream closed for {}: {}", clientId, disconnected.toString());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
-            conn.close();
-            exchange.close();
-        }
-    }
-
-    private void writeSse(OutputStream out, org.apache.eventmesh.common.stream.StreamChunk chunk) throws IOException {
-        String json = mapper.writeValueAsString(chunk);
-        out.write(("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8));
-        out.flush();
-    }
-
-    // ---- lite topic handlers (RIP-83, 5.x-only) ----
-
-    /** {@code POST /events/lite/create?topic=<parent>&lite=<lite>} — ensure parent is lite-capable + declare lite sub-topic. */
-    private void liteCreate(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (!ingress.isLiteCapable()) {
-            writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
-            return;
-        }
-        String parent = param(exchange.getRequestURI(), "topic");
-        String lite = param(exchange.getRequestURI(), "lite");
-        if (parent == null || lite == null) {
-            writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        try {
-            target.body(); // drain any body
-            int qc = intParam(exchange.getRequestURI(), "queueCount", 4);
-            if (qc == 4) {
-                ingress.createLiteTopic(parent, lite);
-            } else {
-                ingress.createLiteTopic(parent, lite, qc);
-            }
-            writeJson(exchange, 200, ack("created"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("create lite topic failed: " + e.getMessage()));
-        }
-    }
-
-    /** {@code POST /events/lite/publish?topic=<parent>&lite=<lite>} body=structured CloudEvent → 202. */
-    private void litePublish(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (!ingress.isLiteCapable()) {
-            writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
-            return;
-        }
-        String parent = param(exchange.getRequestURI(), "topic");
-        String lite = param(exchange.getRequestURI(), "lite");
-        if (parent == null || lite == null) {
-            writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        try {
-            // Ingress: structured CloudEvents JSON body → internal EventMeshFrame. (#5299)
-            EventMeshFrame event = target.frame;
-            if (event == null) {
-                event = FrameAdaptors.get("cloudevents").toFrame(new ByteTransport(target.body()));
-            }
-            ingress.publishLiteFrame(parent, lite, event).get(10, TimeUnit.SECONDS);
-            writeJson(exchange, 202, ack("accepted"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("lite publish failed: " + e.getMessage()));
-        }
-    }
-
-    /** {@code GET /events/lite/poll?topic=<parent>&lite=<lite>&max=&timeoutMs=} → CloudEvent JSON array from the LMQ. */
-    private void litePoll(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"GET".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (!ingress.isLiteCapable()) {
-            writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
-            return;
-        }
-        String parent = param(exchange.getRequestURI(), "topic");
-        String lite = param(exchange.getRequestURI(), "lite");
-        if (parent == null || lite == null) {
-            writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        try {
-            int max = intParam(exchange.getRequestURI(), "max", 100);
-            long timeoutMs = longParam(exchange.getRequestURI(), "timeoutMs", 1000L);
-            // Egress: drain EventMeshFrames from the LMQ, serialize each as CloudEvents JSON
-            // via the egress adapter. (#5299)
-            List<EventMeshFrame> events = ingress.pollLiteFrames(parent, lite, max, timeoutMs);
-            com.fasterxml.jackson.databind.node.ArrayNode arr = mapper.createArrayNode();
-            for (EventMeshFrame e : events) {
-                arr.add(mapper.readTree(FrameAdaptors.toCloudEventsJson(e)));
-            }
-            writeJson(exchange, 200, arr);
-        } catch (NumberFormatException e) {
-            writeJson(exchange, 400, error("invalid max/timeoutMs parameter"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("lite poll failed: " + e.getMessage()));
-        }
-    }
-
-    /**
-     * {@code POST /events/lite/publish-bytes?topic=<parent>&lite=<lite>} — publish a raw byte payload
-     * (a {@link org.apache.eventmesh.common.wire.EventMeshFrame}) to a lite topic, bypassing CloudEvents
-     * serialization. The request body IS the frame bytes (Content-Type arbitrary). The internal
-     * runtime↔agent streaming wire uses this endpoint (§1.3). 202 on success.
-     */
-    private void litePublishBytes(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (!ingress.isLiteCapable()) {
-            writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
-            return;
-        }
-        String parent = param(exchange.getRequestURI(), "topic");
-        String lite = param(exchange.getRequestURI(), "lite");
-        if (parent == null || lite == null) {
-            writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        try {
-            byte[] payload = target.body();
-            if (payload.length == 0) {
-                writeJson(exchange, 400, error("empty body"));
-                return;
-            }
-            ingress.publishLiteBytes(parent, lite, payload).get(10, TimeUnit.SECONDS);
-            writeJson(exchange, 202, ack("accepted"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("lite publish-bytes failed: " + e.getMessage()));
-        }
-    }
-
-    /**
-     * {@code GET /events/lite/poll-bytes?topic=<parent>&lite=<lite>&max=&timeoutMs=} → JSON array of
-     * base64-encoded raw payloads from the LMQ (each a {@link org.apache.eventmesh.common.wire.EventMeshFrame}).
-     * The byte counterpart of {@link #litePoll}; used by the agent over the internal streaming wire.
-     */
-    private void litePollBytes(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"GET".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        if (!ingress.isLiteCapable()) {
-            writeJson(exchange, 501, error("storage does not support lite topic (needs rocketmq5)"));
-            return;
-        }
-        String parent = param(exchange.getRequestURI(), "topic");
-        String lite = param(exchange.getRequestURI(), "lite");
-        if (parent == null || lite == null) {
-            writeJson(exchange, 400, error("missing query param 'topic' and/or 'lite'"));
-            return;
-        }
-        try {
-            int max = intParam(exchange.getRequestURI(), "max", 100);
-            long timeoutMs = longParam(exchange.getRequestURI(), "timeoutMs", 1000L);
-            java.util.List<byte[]> payloads = ingress.pollLiteBytes(parent, lite, max, timeoutMs);
-            com.fasterxml.jackson.databind.node.ArrayNode arr = mapper.createArrayNode();
-            java.util.Base64.Encoder b64 = java.util.Base64.getEncoder();
-            for (byte[] p : payloads) {
-                arr.add(b64.encodeToString(p));
-            }
-            writeJson(exchange, 200, arr);
-        } catch (NumberFormatException e) {
-            writeJson(exchange, 400, error("invalid max/timeoutMs parameter"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("lite poll-bytes failed: " + e.getMessage()));
+            HttpSsePump.pumpBufferedEvents(exchange, ingress, clientId);
         }
     }
 
@@ -1722,10 +1366,12 @@ public class UniHttpServer {
         }
         String principal = target.identityClientId();
         if (principal == null || principal.isEmpty()) {
+            recordAuthRejected();
             writeJson(exchange, 403, error("authenticated credential has no participant identity"));
             return null;
         }
         if (claimed != null && !claimed.equals(principal)) {
+            recordAuthRejected();
             log.warn("SECURITY: credential bound to {} claimed {}={} on {}",
                 principal, fieldName, claimed, exchange.getRequestURI().getPath());
             writeJson(exchange, 403, error(fieldName + " does not match authenticated credential"));
@@ -1839,6 +1485,7 @@ public class UniHttpServer {
             return;
         }
         if (!target.isAdmin) {
+            recordAuthRejected();
             writeJson(exchange, 403, error("admin credential required for /session/recommend"));
             return;
         }
@@ -1995,14 +1642,11 @@ public class UniHttpServer {
             // Header send lives inside the try so an early client disconnect (sendResponseHeaders
             // throws IOException after startStream already registered the sink + published STREAM_REQ)
             // still hits the finally and cancels the session — otherwise the sink orphans until reaper.
-            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
-            exchange.getResponseHeaders().add("Cache-Control", "no-cache");
-            exchange.sendResponseHeaders(200, 0);
-            OutputStream out = exchange.getResponseBody();
+            OutputStream out = HttpSsePump.openStream(exchange);
             while (sink.isActive()) {
                 long remaining = sink.remainingMs();
                 if (remaining <= 0) {
-                    writeSse(out, sessionTimeoutChunk(sink));
+                    HttpSsePump.writeSse(out, mapper, HttpSsePump.timeoutChunk(sink));
                     terminalSent = true;
                     break;
                 }
@@ -2014,11 +1658,11 @@ public class UniHttpServer {
                     break;
                 }
                 if (chunk == null) {
-                    writeSse(out, sessionTimeoutChunk(sink));
+                    HttpSsePump.writeSse(out, mapper, HttpSsePump.timeoutChunk(sink));
                     terminalSent = true;
                     break;
                 }
-                writeSse(out, chunk);
+                HttpSsePump.writeSse(out, mapper, chunk);
                 if (chunk.isDone()) {
                     terminalSent = true;
                     break;
@@ -2030,7 +1674,7 @@ public class UniHttpServer {
             // non-terminal. Drain so the terminal done/error marker always reaches the client.
             org.apache.eventmesh.common.stream.StreamChunk tail;
             while ((tail = sink.pollNoWait()) != null) {
-                writeSse(out, tail);
+                HttpSsePump.writeSse(out, mapper, tail);
                 if (tail.isDone()) {
                     terminalSent = true;
                     break;
@@ -2046,12 +1690,6 @@ public class UniHttpServer {
             }
             exchange.close();
         }
-    }
-
-    private static org.apache.eventmesh.common.stream.StreamChunk sessionTimeoutChunk(
-        org.apache.eventmesh.runtime.session.SessionRouter.StreamSink sink) {
-        return org.apache.eventmesh.common.stream.StreamChunk.builder()
-            .sessionId(sink.sessionId).seq(-1).chunk("").done(true).error("timeout").build();
     }
 
     /**
@@ -2141,10 +1779,7 @@ public class UniHttpServer {
             return;
         }
         try {
-            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
-            exchange.getResponseHeaders().add("Cache-Control", "no-cache");
-            exchange.sendResponseHeaders(200, 0);
-            OutputStream out = exchange.getResponseBody();
+            OutputStream out = HttpSsePump.openStream(exchange);
             while (sink.isActive()) {
                 org.apache.eventmesh.common.stream.StreamChunk chunk;
                 try {
@@ -2156,7 +1791,7 @@ public class UniHttpServer {
                 if (chunk == null) {
                     continue;
                 }
-                writeSse(out, chunk);
+                HttpSsePump.writeSse(out, mapper, chunk);
                 if (chunk.isDone()) {
                     break;
                 }
@@ -2169,65 +1804,7 @@ public class UniHttpServer {
         }
     }
 
-    // ---- legacy /eventmesh/* handlers (old EventMeshHttpClient compat) ----
-
-    private void legacyPublish(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        try {
-            legacyBridge.publish(target.body()).get(10, TimeUnit.SECONDS);
-            writeJson(exchange, 200, ack("ok"));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("legacy publish failed: " + e.getMessage()));
-        }
-    }
-
-    private void legacySubscribe(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        try {
-            legacyBridge.subscribe(target.body(), request -> subscribeWithCapacity(target,
-                request.getTopics(), request.getClientId(), request.getMode()));
-            writeJson(exchange, 200, ack("ok"));
-        } catch (QuotaExceededException exhausted) {
-            throw exhausted;
-        } catch (IllegalArgumentException e) {
-            writeJson(exchange, 400, error("legacy subscribe failed: " + e.getMessage()));
-        } catch (Exception e) {
-            writeJson(exchange, 500, error("legacy subscribe failed: " + e.getMessage()));
-        }
-    }
-
-    private void legacyUnsubscribe(HttpExchange exchange, GateTarget target) throws IOException {
-        if (!"POST".equals(exchange.getRequestMethod())) {
-            writeJson(exchange, 405, error("method not allowed"));
-            return;
-        }
-        int removed = legacyBridge.unsubscribe(target.body());
-        java.util.Map<String, Object> out = new java.util.HashMap<>();
-        out.put("status", "ok");
-        out.put("removed", removed);
-        writeJson(exchange, 200, out);
-    }
-
     // ---- helpers ----
-
-    /** True if {@code e} (or any wrapped cause) is a {@link RateLimitedException} — the future
-     *  returned by ingress.publish wraps it in ExecutionException, so check the chain. */
-    private static boolean isRateLimited(Throwable e) {
-        Throwable t = e;
-        while (t != null) {
-            if (t instanceof RateLimitedException) {
-                return true;
-            }
-            t = t.getCause();
-        }
-        return false;
-    }
 
     private void writeJson(HttpExchange exchange, int status, Object body) throws IOException {
         byte[] out = mapper.writeValueAsBytes(body);
@@ -2267,7 +1844,7 @@ public class UniHttpServer {
         if (body == null || body.length == 0 || body.length > 4096) {
             return false;
         }
-        String head = new String(body, 0, Math.min(body.length, 4096), java.nio.charset.StandardCharsets.UTF_8);
+        String head = new String(body, 0, Math.min(body.length, 4096), StandardCharsets.UTF_8);
         return head.contains("\"jsonrpc\"") && head.contains("\"2.0\"");
     }
 
@@ -2341,26 +1918,14 @@ public class UniHttpServer {
     }
 
     private static String param(URI uri, String name) {
-        String query = uri.getQuery();
-        if (query == null) {
-            return null;
-        }
-        for (String pair : query.split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq > 0 && pair.substring(0, eq).equals(name)) {
-                return java.net.URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
-            }
-        }
-        return null;
+        return HttpQuery.param(uri, name);
     }
 
     private static int intParam(URI uri, String name, int dflt) {
-        String v = param(uri, name);
-        return v == null ? dflt : Integer.parseInt(v);
+        return HttpQuery.intParam(uri, name, dflt);
     }
 
     private static long longParam(URI uri, String name, long dflt) {
-        String v = param(uri, name);
-        return v == null ? dflt : Long.parseLong(v);
+        return HttpQuery.longParam(uri, name, dflt);
     }
 }

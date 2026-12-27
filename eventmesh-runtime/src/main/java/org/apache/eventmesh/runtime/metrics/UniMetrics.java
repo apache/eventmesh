@@ -57,7 +57,11 @@ public class UniMetrics {
     private final LongCounter requestReplyCount;
     private final LongCounter popWithoutTargets;
     private final LongCounter popDeferred;
+    private final LongCounter edgeRequests;
+    private final LongCounter edgeErrors;
+    private final LongCounter edgeAuthRejected;
     private final LongHistogram dispatchLatency;
+    private final LongHistogram edgeLatency;
 
     // Internal mirrors for synchronous reads (tests + admin snapshot). OTel is the export path.
     private final AtomicLong publishMirror = new AtomicLong();
@@ -71,6 +75,10 @@ public class UniMetrics {
     private final AtomicLong popWithoutTargetsMirror = new AtomicLong();
     private final AtomicLong popDeferredMirror = new AtomicLong();
     private final AtomicLong dispatchLatencyNanosMirror = new AtomicLong();
+    private final AtomicLong edgeRequestsMirror = new AtomicLong();
+    private final AtomicLong edgeErrorsMirror = new AtomicLong();
+    private final AtomicLong edgeAuthRejectedMirror = new AtomicLong();
+    private final AtomicLong edgeLatencyNanosMirror = new AtomicLong();
 
     public UniMetrics() {
         this(GlobalOpenTelemetry.get().getMeter(METER_NAME));
@@ -91,8 +99,21 @@ public class UniMetrics {
             "Cluster POP messages filtered out by known subscriptions");
         this.popDeferred = counter(meter, "eventmesh_pop_deferred_count",
             "Cluster POP messages deferred due to missing subscriptions or unknown filters");
+        // #5711: the shared transport-edge contract — every transport (HTTP, SSE, WS, gRPC)
+        // records the same three counters + a latency histogram.
+        this.edgeRequests = counter(meter, "eventmesh_edge_requests_count",
+            "Requests handled at the transport edge (HTTP endpoints and WebSocket handshakes)");
+        this.edgeErrors = counter(meter, "eventmesh_edge_errors_count",
+            "Edge requests that ended in a translated failure or saturation rejection");
+        this.edgeAuthRejected = counter(meter, "eventmesh_edge_auth_rejected_count",
+            "Requests rejected by an edge authentication or authorization check");
         this.dispatchLatency = meter.histogramBuilder("eventmesh_dispatch_latency_nanos")
             .setDescription("Per-batch dispatch latency")
+            .setUnit("ns")
+            .ofLongs()
+            .build();
+        this.edgeLatency = meter.histogramBuilder("eventmesh_edge_request_latency_nanos")
+            .setDescription("Edge request handling latency")
             .setUnit("ns")
             .ofLongs()
             .build();
@@ -153,6 +174,30 @@ public class UniMetrics {
         popDeferredMirror.incrementAndGet();
     }
 
+    /** #5711: one request entered a transport edge. */
+    public void incEdgeRequest() {
+        edgeRequests.add(1);
+        edgeRequestsMirror.incrementAndGet();
+    }
+
+    /** #5711: one edge request ended in a translated error or saturation rejection. */
+    public void incEdgeError() {
+        edgeErrors.add(1);
+        edgeErrorsMirror.incrementAndGet();
+    }
+
+    /** #5711: one request was rejected by an edge authentication / authorization check. */
+    public void incEdgeAuthRejected() {
+        edgeAuthRejected.add(1);
+        edgeAuthRejectedMirror.incrementAndGet();
+    }
+
+    /** #5711: record how long one edge request was handled. */
+    public void addEdgeLatencyNanos(long nanos) {
+        edgeLatency.record(nanos);
+        edgeLatencyNanosMirror.addAndGet(nanos);
+    }
+
     // ---- synchronous read accessors (mirrors) ----
 
     public long getPublishCount() {
@@ -197,6 +242,22 @@ public class UniMetrics {
 
     public long getDispatchLatencyNanos() {
         return dispatchLatencyNanosMirror.get();
+    }
+
+    public long getEdgeRequestCount() {
+        return edgeRequestsMirror.get();
+    }
+
+    public long getEdgeErrorCount() {
+        return edgeErrorsMirror.get();
+    }
+
+    public long getEdgeAuthRejectedCount() {
+        return edgeAuthRejectedMirror.get();
+    }
+
+    public long getEdgeLatencyNanos() {
+        return edgeLatencyNanosMirror.get();
     }
 
     /**

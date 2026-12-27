@@ -31,6 +31,7 @@ import org.apache.eventmesh.runtime.contract.AckCallback;
 import org.apache.eventmesh.runtime.delivery.CloudEventSerializer;
 import org.apache.eventmesh.runtime.delivery.HttpCaller;
 import org.apache.eventmesh.runtime.delivery.WebHookChannel;
+import org.apache.eventmesh.runtime.edge.AckStateMachine;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.push.BufferedEvent;
 import org.apache.eventmesh.runtime.push.PushService;
@@ -154,7 +155,7 @@ public class EventMeshGrpcServer {
                 .addService(new ConsumerImpl())
                 .addService(new HeartbeatImpl());
         if (token != null && !token.isEmpty()) {
-            builder.intercept(new GrpcAuthInterceptor(token));
+            builder.intercept(new GrpcAuthInterceptor(token, ingress.getMetrics()));
         } else {
             log.warn("legacy gRPC bridge starting WITHOUT a token (eventmesh.grpc.token unset): "
                 + "every publish/subscribe is open — dev-only configuration");
@@ -477,7 +478,7 @@ public class EventMeshGrpcServer {
                     boolean isAck = message.getAttributesMap().containsKey(DELIVERY_ID_ATTR)
                         && !message.getAttributesMap().containsKey(ProtocolKey.SUB_MESSAGE_TYPE);
                     if (isAck) {
-                        ackFromClient(message);
+                        ackFromClient(message, clientId);
                         return;
                     }
                     if (clientId == null) {
@@ -527,14 +528,19 @@ public class EventMeshGrpcServer {
         }
 
         /** Fire the pending stream ACK when the client echoes the delivery id back. */
-        private void ackFromClient(CloudEvent message) {
+        private void ackFromClient(CloudEvent message, String clientId) {
             String deliveryId = attr(message, DELIVERY_ID_ATTR);
             AckCallback callback = deliveryId == null ? null : pendingStreamAcks.remove(deliveryId);
             if (callback != null) {
                 callback.ack();
             } else {
                 // Fallback: long-polling style ACK via the ingress (delivery ids are shared).
-                ingress.ack(deliveryId);
+                // #5711: the shared ACK state machine applies the ownership check and fenced outcome.
+                AckStateMachine.Result result = AckStateMachine.acknowledge(ingress, deliveryId, clientId);
+                if (!result.accepted()) {
+                    log.debug("grpc stream ack not accepted from {}: {} ({})",
+                        clientId, result.message(), result.outcome());
+                }
             }
         }
 
