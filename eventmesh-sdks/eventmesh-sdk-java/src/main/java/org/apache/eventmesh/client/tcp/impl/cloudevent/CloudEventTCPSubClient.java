@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.format.EventFormat;
@@ -58,7 +59,7 @@ import lombok.extern.slf4j.Slf4j;
 class CloudEventTCPSubClient extends TcpClient implements EventMeshTCPSubClient<CloudEvent> {
 
     private final List<SubscriptionItem> subscriptionItems = Collections.synchronizedList(new ArrayList<>());
-    private ReceiveMsgHook<CloudEvent> callback;
+    private volatile ReceiveMsgHook<CloudEvent> callback;
 
     public CloudEventTCPSubClient(EventMeshTCPClientConfig eventMeshTcpClientConfig) {
         super(eventMeshTcpClientConfig);
@@ -67,7 +68,7 @@ class CloudEventTCPSubClient extends TcpClient implements EventMeshTCPSubClient<
     @Override
     public void init() throws EventMeshException {
         try {
-            open(new CloudEventTCPSubHandler(contexts));
+            open(new CloudEventTCPSubHandler(contexts, callbackExecutor));
             hello();
             heartbeat();
             log.info("SimpleSubClientImpl|{}|started!", CLIENTNO);
@@ -145,8 +146,8 @@ class CloudEventTCPSubClient extends TcpClient implements EventMeshTCPSubClient<
     private class CloudEventTCPSubHandler extends AbstractEventMeshTCPSubHandler<CloudEvent> {
 
         public CloudEventTCPSubHandler(
-            ConcurrentHashMap<Object, RequestContext> contexts) {
-            super(contexts);
+            ConcurrentHashMap<Object, RequestContext> contexts, ExecutorService callbackExecutor) {
+            super(contexts, callbackExecutor);
         }
 
         @Override
@@ -159,8 +160,9 @@ class CloudEventTCPSubClient extends TcpClient implements EventMeshTCPSubClient<
 
         @Override
         public void callback(CloudEvent cloudEvent, ChannelHandlerContext ctx) {
-            if (callback != null) {
-                callback.handle(cloudEvent).ifPresent(
+            ReceiveMsgHook<CloudEvent> currentCallback = callback;
+            if (currentCallback != null) {
+                currentCallback.handle(cloudEvent).ifPresent(
                     responseMessage -> ctx.writeAndFlush(MessageUtils.buildPackage(responseMessage, Command.RESPONSE_TO_SERVER)));
             }
         }

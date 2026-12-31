@@ -30,8 +30,11 @@ import java.net.ServerSocket;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -79,6 +82,7 @@ public class TcpClientTest {
 
         Assertions.assertEquals(0, client.goodbyeCount.get());
         Assertions.assertTrue(getField(client, "workers", EventLoopGroup.class).isShutdown());
+        Assertions.assertTrue(getField(client, "callbackExecutor", ExecutorService.class).isShutdown());
         Assertions.assertFalse(Thread.currentThread().isInterrupted());
 
         Assertions.assertDoesNotThrow(client::close);
@@ -106,6 +110,7 @@ public class TcpClientTest {
         Assertions.assertTrue(heartTask.isCancelled());
         Assertions.assertNull(getField(client, "heartTask", ScheduledFuture.class));
         Assertions.assertTrue(getField(client, "workers", EventLoopGroup.class).isShutdown());
+        Assertions.assertTrue(getField(client, "callbackExecutor", ExecutorService.class).isShutdown());
         Assertions.assertFalse(Thread.currentThread().isInterrupted());
 
         Assertions.assertDoesNotThrow(client::close);
@@ -155,6 +160,7 @@ public class TcpClientTest {
 
         Assertions.assertEquals(0, client.goodbyeCount.get());
         Assertions.assertTrue(getField(client, "workers", EventLoopGroup.class).isShutdown());
+        Assertions.assertTrue(getField(client, "callbackExecutor", ExecutorService.class).isShutdown());
         Assertions.assertFalse(Thread.currentThread().isInterrupted());
     }
 
@@ -175,6 +181,7 @@ public class TcpClientTest {
         Assertions.assertTrue(heartTask.isCancelled());
         EventLoopGroup workers = getField(client, "workers", EventLoopGroup.class);
         Assertions.assertTrue(workers.isShuttingDown());
+        Assertions.assertTrue(getField(client, "callbackExecutor", ExecutorService.class).isShutdown());
         Assertions.assertTrue(server.disconnectedLatch.await(5, TimeUnit.SECONDS));
         workers.terminationFuture().sync();
         Assertions.assertTrue(workers.isShutdown());
@@ -187,6 +194,35 @@ public class TcpClientTest {
         try (TestTcpClient ignored = client) {
             Assertions.assertThrows(IllegalStateException.class, () -> client.send(MessageUtils.heartBeat()));
         }
+    }
+
+    @Test
+    void ioTimeoutAndSendFailureRemoveRequestContextWithoutLeak() throws Exception {
+        server = new TestTcpServer();
+        client = new TestTcpClient(buildConfig(server.port));
+
+        Package failedBeforeOpen = MessageUtils.heartBeat();
+        Assertions.assertThrows(IllegalStateException.class, () -> client.io(failedBeforeOpen, 200L));
+        Assertions.assertFalse(client.contexts.containsKey(RequestContext.key(failedBeforeOpen)));
+
+        client.open(client.newResponseHandler());
+        Package timedOutRequest = MessageUtils.heartBeat();
+        ExecutionException timeoutEx = Assertions.assertThrows(ExecutionException.class,
+            () -> client.io(timedOutRequest, 200L));
+        Assertions.assertTrue(hasCause(timeoutEx, TimeoutException.class),
+            "Expected TimeoutException in cause chain, got: " + timeoutEx);
+        Assertions.assertFalse(client.contexts.containsKey(RequestContext.key(timedOutRequest)));
+    }
+
+    private static boolean hasCause(Throwable throwable, Class<? extends Throwable> expectedType) {
+        Throwable current = throwable;
+        while (current != null) {
+            if (expectedType.isInstance(current)) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private static EventMeshTCPClientConfig buildConfig(int port) {
