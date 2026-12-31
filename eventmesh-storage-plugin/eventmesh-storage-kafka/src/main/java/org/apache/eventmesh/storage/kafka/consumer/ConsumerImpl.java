@@ -26,11 +26,8 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,11 +42,10 @@ public class ConsumerImpl {
 
     private final KafkaConsumer<String, CloudEvent> kafkaConsumer;
     private final Properties properties;
-    private AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicBoolean started = new AtomicBoolean(false);
     private EventListener eventListener;
-    private KafkaConsumerRunner kafkaConsumerRunner;
-    private ExecutorService executorService;
-    private Set<String> topicsSet;
+    private final KafkaConsumerRunner kafkaConsumerRunner;
+    private final ExecutorService executorService;
 
     public ConsumerImpl(final Properties properties) {
         // Setting the ClassLoader to null is necessary for Kafka consumer configuration
@@ -65,18 +61,24 @@ public class ConsumerImpl {
 
         this.properties = props;
         this.kafkaConsumer = new KafkaConsumer<String, CloudEvent>(props);
-        kafkaConsumerRunner = new KafkaConsumerRunner(this.kafkaConsumer);
-        executorService = Executors.newFixedThreadPool(10);
-        topicsSet = new HashSet<>();
+        this.kafkaConsumerRunner = new KafkaConsumerRunner(this.kafkaConsumer);
+        this.executorService = Executors.newSingleThreadExecutor();
 
         Thread.currentThread().setContextClassLoader(original);
+    }
+
+    ConsumerImpl(final Properties properties, final KafkaConsumer<String, CloudEvent> kafkaConsumer) {
+        this.properties = properties;
+        this.kafkaConsumer = kafkaConsumer;
+        this.kafkaConsumerRunner = new KafkaConsumerRunner(this.kafkaConsumer);
+        this.executorService = Executors.newSingleThreadExecutor();
     }
 
     public Properties attributes() {
         return properties;
     }
 
-    public void start() {
+    public synchronized void start() {
         if (this.started.compareAndSet(false, true)) {
             executorService.submit(kafkaConsumerRunner);
         }
@@ -84,7 +86,7 @@ public class ConsumerImpl {
 
     public synchronized void shutdown() {
         if (this.started.compareAndSet(true, false)) {
-            // Shutdown the executor and interrupt any running tasks
+            // Shutdown the executor and wake up the consumer polling loop
             kafkaConsumerRunner.shutdown();
             executorService.shutdown();
         }
@@ -103,38 +105,38 @@ public class ConsumerImpl {
     }
 
     public synchronized void subscribe(String topic) {
+        if (topic == null || topic.trim().isEmpty()) {
+            throw new StorageRuntimeException(
+                String.format("Kafka consumer can't attach to %s.", topic));
+        }
         try {
-            // Get the current subscription
-            topicsSet.add(topic);
-            List<String> topics = new ArrayList<>(topicsSet);
-            this.kafkaConsumer.subscribe(topics);
+            this.kafkaConsumerRunner.subscribe(topic);
         } catch (Exception e) {
             log.error("Error while subscribing the Kafka consumer to topic: ", e);
             throw new StorageRuntimeException(
-                String.format("Kafka consumer can't attach to %s.", topic));
+                String.format("Kafka consumer can't attach to %s.", topic), e);
         }
     }
 
     public synchronized void unsubscribe(String topic) {
         try {
-            // Kafka will unsubscribe *all* topic if calling unsubscribe, so we
-            this.kafkaConsumer.unsubscribe();
-            topicsSet.remove(topic);
-            List<String> topics = new ArrayList<>(topicsSet);
-            this.kafkaConsumer.subscribe(topics);
+            this.kafkaConsumerRunner.unsubscribe(topic);
         } catch (Exception e) {
             log.error("Error while unsubscribing the Kafka consumer: ", e);
-            throw new StorageRuntimeException(String.format("kafka push consumer fails to unsubscribe topic: %s", topic));
+            throw new StorageRuntimeException(String.format("kafka push consumer fails to unsubscribe topic: %s", topic), e);
         }
     }
 
     public void updateOffset(List<CloudEvent> cloudEvents, AbstractContext context) {
+        if (cloudEvents == null || cloudEvents.isEmpty()) {
+            return;
+        }
         Long maxOffset = cloudEvents.stream().map(cloudEvent -> this.kafkaConsumerRunner.getOffset(cloudEvent)).max(Long::compare).get();
         cloudEvents.forEach(cloudEvent -> this.updateOffset(cloudEvent.getSubject(), maxOffset));
     }
 
     public void updateOffset(String topicName, long offset) {
-        this.kafkaConsumer.seek(new TopicPartition(topicName, 1), offset);
+        this.kafkaConsumerRunner.seek(new TopicPartition(topicName, 1), offset);
     }
 
     public void registerEventListener(EventListener listener) {
