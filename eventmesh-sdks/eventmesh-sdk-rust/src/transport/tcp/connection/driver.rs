@@ -1,0 +1,353 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! 负责单条已建立 socket 的读写、心跳与推送路由。
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::codec::{Encoder, Framed};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::config::TcpConfig;
+use crate::error::Error;
+
+use super::super::codec::TcpCodec;
+use super::super::frame::{Command, Package};
+use super::super::message;
+use super::dispatcher::{OutboundCommand, PendingKey, RpcDispatcher};
+use super::supervisor::{ConnectionState, SocketPhase};
+use super::InboundPackage;
+
+#[derive(Debug)]
+pub(super) enum IoExitReason {
+    Cancelled,
+    AllSendersDropped,
+    IoError(Error),
+    ServerClosed,
+    SlowConsumer,
+    HeartbeatFailed(Error),
+    Terminal(Error),
+}
+
+impl IoExitReason {
+    /// 入队的帧已经编码完成；如果写出时发生超时或 socket 错误，不仅 `join()` 会保留原始错误，
+    /// 对应发送方也能直接感知到这次写失败。
+    fn flush_error(&self) -> Error {
+        match self {
+            Self::IoError(Error::Timeout(timeout)) => Error::Timeout(*timeout),
+            Self::IoError(Error::Io(error)) => Error::Io(match error.raw_os_error() {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::new(error.kind(), error.to_string()),
+            }),
+            Self::IoError(error) => Error::Tcp(error.to_string()),
+            _ => Error::ChannelClosed("TCP socket write cancelled".into()),
+        }
+    }
+}
+
+/// supervisor 会在多次 socket 重连之间复用这些通道。
+pub(super) struct DriverChannels {
+    pub(super) outbound_rx: mpsc::Receiver<OutboundCommand>,
+    pub(super) pending_cancel_rx: mpsc::UnboundedReceiver<PendingKey>,
+    pub(super) inbound_tx: mpsc::Sender<InboundPackage>,
+}
+
+/// 独占一条 socket，并在该 socket 退出前借用连接的队列与 pending 请求表。
+/// 每次重连都会创建新的 driver，不会跨代复用。
+pub(super) struct SocketDriver<'a> {
+    pub(super) framed: Framed<TcpStream, TcpCodec>,
+    pub(super) generation: u64,
+    pub(super) cancel: CancellationToken,
+    pub(super) shutdown: &'a CancellationToken,
+    pub(super) stop_reconnect: &'a CancellationToken,
+    pub(super) state: &'a Mutex<ConnectionState>,
+    pub(super) config: &'a TcpConfig,
+    pub(super) channels: &'a mut DriverChannels,
+    pub(super) dispatcher: &'a mut RpcDispatcher,
+    pub(super) is_producer: bool,
+}
+
+impl SocketDriver<'_> {
+    pub(super) async fn run(mut self) -> IoExitReason {
+        use tokio::time::MissedTickBehavior;
+
+        let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval());
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        // 每条 socket 同时最多只保留一个在途心跳探测；
+        // 心跳间隔较短时，不能覆盖尚未回包的序列号，也不能顺延它的超时截止时间。
+        let mut heartbeat_seq = None;
+        let timeout = self.config.control_timeout();
+        let heartbeat_expiry = tokio::time::sleep(timeout);
+        tokio::pin!(heartbeat_expiry);
+        let mut missed_heartbeat = false;
+
+        // 每轮循环开头先检查取消状态，但循环内部对各就绪队列、socket 和心跳保持公平轮询，
+        // 防止持续的出站流量把读事件或心跳饿死。
+        while !self.cancel.is_cancelled() {
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+
+                key = self.channels.pending_cancel_rx.recv() => {
+                    if let Some(key) = key {
+                        self.dispatcher.cancel(&key);
+                    }
+                }
+
+                command = self.channels.outbound_rx.recv() => {
+                    match command {
+                        Some(OutboundCommand::SendAndFlush { frame, completion_tx }) => {
+                            // 如果发送方在排队期间就已取消，直接跳过，不再往 socket 写。
+                            if completion_tx.is_closed() {
+                                continue;
+                            }
+                            match self.write_frame(frame).await {
+                                Ok(()) => {
+                                    let _ = completion_tx.send(Ok(()));
+                                }
+                                Err(reason) => {
+                                    let _ = completion_tx.send(Err(reason.flush_error()));
+                                    return reason;
+                                }
+                            }
+                        }
+                        Some(OutboundCommand::Request { frame, key, response_tx }) => {
+                            if !self.dispatcher.register(key, response_tx) {
+                                continue;
+                            }
+                            if let Err(reason) = self.write_frame(frame).await {
+                                // 先让 supervisor 把这一代 socket 退役，再去唤醒包括重放在内的挂起 RPC。
+                                return reason;
+                            }
+                        }
+                        None => {
+                            debug!("all senders dropped, stopping connection task");
+                            return IoExitReason::AllSendersDropped;
+                        }
+                    }
+                }
+
+                result = self.framed.next() => {
+                    match result {
+                        Some(Ok(package)) if package.header.cmd == Command::HeartbeatResponse => {
+                            if heartbeat_seq.is_none() || package.header.seq != heartbeat_seq {
+                                debug!("ignoring unmatched TCP heartbeat response");
+                                continue;
+                            }
+                            if let Err(error) = message::response_from_pkg(&package)
+                                .ensure_success("heartbeat rejected")
+                            {
+                                warn!(%error, "TCP heartbeat rejected");
+                                return IoExitReason::HeartbeatFailed(error);
+                            }
+                            heartbeat_seq = None;
+                            missed_heartbeat = false;
+                        }
+                        Some(Ok(package)) => {
+                            if let Some(reason) = self.handle_inbound(package).await {
+                                return reason;
+                            }
+                        }
+                        Some(Err(error)) => {
+                            warn!(%error, "read error, connection lost");
+                            return IoExitReason::IoError(error);
+                        }
+                        None => {
+                            info!("connection closed by server");
+                            return IoExitReason::ServerClosed;
+                        }
+                    }
+                }
+
+                _ = heartbeat.tick(), if heartbeat_seq.is_none() => {
+                    let probe = message::heartbeat();
+                    heartbeat_seq = probe.header.seq.clone();
+                    if let Err(reason) = self.write_frame(probe).await {
+                        return reason;
+                    }
+                    match super::deadline_after(timeout) {
+                        Ok(deadline) => heartbeat_expiry.as_mut().reset(deadline),
+                        Err(error) => return IoExitReason::HeartbeatFailed(error),
+                    }
+                    debug!("heartbeat sent");
+                }
+
+                _ = &mut heartbeat_expiry, if heartbeat_seq.is_some() => {
+                    warn!(?timeout, "TCP heartbeat timed out");
+                    if missed_heartbeat {
+                        return IoExitReason::HeartbeatFailed(Error::Timeout(timeout));
+                    }
+                    missed_heartbeat = true;
+                    heartbeat_seq = None;
+                }
+            }
+        }
+        // 只有在整条连接主动 shutdown 且 socket 空闲时才发送 GOODBYE。
+        // 如果写入中途被打断则直接早退，避免发 GOODBYE 时顺带把半截业务帧刷出去。
+        if self.shutdown.is_cancelled() {
+            let budget = timeout.min(Duration::from_millis(100));
+            let _ = tokio::time::timeout(budget, self.framed.send(message::goodbye())).await;
+        }
+        debug!("socket driver cancelled");
+        IoExitReason::Cancelled
+    }
+
+    async fn handle_inbound(&mut self, package: Package) -> Option<IoExitReason> {
+        // 会话级控制帧不能排在业务 handler 后面处理，尤其是重定向帧后面很可能紧跟着 EOF。
+        match package.header.cmd {
+            Command::RedirectToClient => {
+                return Some(match message::redirect_error(package.body) {
+                    Some(error) => IoExitReason::Terminal(error),
+                    None => {
+                        warn!("invalid TCP redirect");
+                        IoExitReason::IoError(Error::Tcp("invalid TCP redirect".into()))
+                    }
+                });
+            }
+            Command::ServerGoodbyeRequest => {
+                let response = message::echo_response(Command::ServerGoodbyeResponse, package);
+                return self.write_frame(response).await.err();
+            }
+            _ => {}
+        }
+
+        let seq = package.header.seq.clone().unwrap_or_default();
+        if let Some(response_tx) =
+            self.dispatcher
+                .take_response(self.generation, package.header.cmd, seq)
+        {
+            if package.header.code == 0
+                && matches!(
+                    package.header.cmd,
+                    Command::ListenResponse | Command::SubscribeResponse
+                )
+            {
+                // 趁后面可能紧跟的 EOF 到来前先把就绪状态落定。
+                // 重放与用户侧订阅变更本身是串行的，因此在有待确认重放计数时，
+                // 收到的只可能是重放对应的响应。
+                let mut state = self.state.lock().await;
+                match (&mut state.phase, package.header.cmd) {
+                    (SocketPhase::Connected, Command::ListenResponse)
+                    | (SocketPhase::Replaying(1), Command::SubscribeResponse) => {
+                        state.phase = SocketPhase::Ready;
+                    }
+                    (SocketPhase::Replaying(left), Command::SubscribeResponse) => *left -= 1,
+                    _ => {}
+                }
+            }
+            if package.header.cmd == Command::ResponseToClient {
+                // 推送 handler 是通过出站队列发 ACK 的，而只有当前 driver 自己在消费出站队列，
+                // 所以这里必须直接写出 ACK，绝不能走队列等待，否则会死锁。
+                let ack =
+                    message::delivery_ack(Command::ResponseToClientAck, package.header.seq.clone());
+                if let Err(reason) = self.write_frame(ack).await {
+                    // 即使写 ACK 失败需要退役当前 socket，也先把已经收到的业务响应交还给调用方。
+                    let _ = response_tx.send(Ok(package));
+                    return Some(reason);
+                }
+            }
+            let _ = response_tx.send(Ok(package));
+            return None;
+        }
+
+        // 只转发属于当前角色的业务推送；没有配置 handler 的 Producer 在拿到连接后会立刻关掉 inbox。
+        match package.header.cmd {
+            Command::AsyncMessageToClient
+            | Command::BroadcastMessageToClient
+            | Command::RequestToClient
+                if !self.is_producer => {}
+            // 迟到的错误响应可能只有 header 没有 body；它只是一个 RPC 状态，
+            // 既不是业务推送，也不应触发会话重连。
+            Command::ResponseToClient if self.is_producer && package.header.code == 0 => {}
+            // 回复帧（RESPONSE_TO_SERVER）没有对应的挂起 RPC，但 Runtime 仍可能在本地刷完之后
+            // 独立于投递 ACK 拒绝它，这里只记录告警。
+            Command::ResponseToServer if package.header.code != 0 => {
+                warn!(
+                    seq = package.header.seq.as_deref(),
+                    code = package.header.code,
+                    desc = package.header.desc.as_deref(),
+                    "Runtime rejected TCP reply (RESPONSE_TO_SERVER)"
+                );
+                return None;
+            }
+            cmd => {
+                debug!(?cmd, "dropping unmatched TCP response");
+                return None;
+            }
+        }
+
+        let position = if self.is_producer {
+            0
+        } else {
+            let mut state = self.state.lock().await;
+            // Consumer 在 shutdown 时会停止消费 inbox，但仍允许正在运行的 handler
+            // 把当前回复和 ACK 刷回这条 socket。
+            if self.stop_reconnect.is_cancelled() {
+                return None;
+            }
+            state.deliveries.received += 1;
+            state.deliveries.received
+        };
+        match self.channels.inbound_tx.try_send(InboundPackage {
+            generation: self.generation,
+            position,
+            package,
+        }) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(
+                    "inbound channel full — disconnecting to trigger server redelivery of \
+                     unacked messages"
+                );
+                Some(IoExitReason::SlowConsumer)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                debug!("inbound channel closed (no push reader)");
+                None
+            }
+        }
+    }
+
+    async fn write_frame<T>(&mut self, frame: T) -> Result<(), IoExitReason>
+    where
+        TcpCodec: Encoder<T, Error = Error>,
+    {
+        let timeout = self.config.control_timeout();
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(IoExitReason::Cancelled),
+            result = tokio::time::timeout(timeout, self.framed.send(frame)) => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => {
+                    warn!(%error, "TCP write failed; connection lost");
+                    Err(IoExitReason::IoError(error))
+                }
+                Err(_) => {
+                    warn!(?timeout, "TCP write timed out; connection lost");
+                    Err(IoExitReason::IoError(Error::Timeout(timeout)))
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
