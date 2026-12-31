@@ -18,25 +18,33 @@
 package org.apache.eventmesh.runtime.tcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import org.apache.eventmesh.api.SendCallback;
 import org.apache.eventmesh.api.SendResult;
 import org.apache.eventmesh.api.storage.MeshStoragePlugin;
+import org.apache.eventmesh.common.protocol.SubscriptionItem;
+import org.apache.eventmesh.common.protocol.SubscriptionMode;
+import org.apache.eventmesh.common.protocol.SubscriptionType;
 import org.apache.eventmesh.common.protocol.tcp.Command;
 import org.apache.eventmesh.common.protocol.tcp.Header;
 import org.apache.eventmesh.common.protocol.tcp.Package;
+import org.apache.eventmesh.common.protocol.tcp.Subscription;
 import org.apache.eventmesh.common.protocol.tcp.UserAgent;
 import org.apache.eventmesh.common.wire.EventMeshFrame;
 import org.apache.eventmesh.runtime.ingress.UniIngressService;
 import org.apache.eventmesh.runtime.offset.InMemoryOffsetStore;
+import org.apache.eventmesh.runtime.push.PushService;
+import org.apache.eventmesh.runtime.subscription.SubscriptionManager;
 import org.apache.eventmesh.runtime.tcp.internal.NettyTcpPushChannel;
 import org.apache.eventmesh.runtime.tcp.internal.PackageRouter;
 import org.apache.eventmesh.runtime.tcp.internal.TcpRequest;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,11 +52,13 @@ import java.util.Properties;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 
 import io.cloudevents.CloudEvent;
 import io.cloudevents.core.builder.CloudEventBuilder;
+import io.netty.channel.Channel;
 import io.netty.channel.embedded.EmbeddedChannel;
 
 /**
@@ -141,6 +151,97 @@ class UniTcpServerTest {
         assertEquals(1, ingress.getOffsetStore().readOffset("orders", "c1", -1),
             "offset advanced after the legacy TCP client ACKed the push");
         assertEquals(1, ingress.getMetrics().getAckCount());
+    }
+
+    @Test
+    void heartbeatKeepsSubscriptionAlive() {
+        AtomicLong clock = new AtomicLong();
+        UniIngressService ingress = ingressWithClock(clock);
+        EmbeddedChannel client = connect(ingress, new ConcurrentHashMap<>(), "c1");
+        subscribe(client);
+
+        clock.addAndGet(60_000L);
+        client.writeInbound(new Package(new Header(Command.HEARTBEAT_REQUEST, 0, "ok", "h1")));
+        clock.addAndGet(60_000L);
+        assertEquals(1, ingress.getSubscriptionManager().activeSubscriptions("orders").size(),
+            "a connected client that heartbeats must stay subscribed");
+
+        // Without a heartbeat it still expires.
+        clock.addAndGet(60_000L);
+        assertEquals(0, ingress.getSubscriptionManager().activeSubscriptions("orders").size());
+    }
+
+    @Test
+    void heartbeatOfAnotherConnectionDoesNotKeepSubscriptionAlive() {
+        AtomicLong clock = new AtomicLong();
+        UniIngressService ingress = ingressWithClock(clock);
+        ConcurrentHashMap<String, Channel> channels = new ConcurrentHashMap<>();
+        subscribe(connect(ingress, channels, "c1"));
+        EmbeddedChannel publisher = connect(ingress, channels, "c1");
+
+        clock.addAndGet(60_000L);
+        publisher.writeInbound(new Package(new Header(Command.HEARTBEAT_REQUEST, 0, "ok", "h1")));
+        clock.addAndGet(60_000L);
+        assertEquals(0, ingress.getSubscriptionManager().activeSubscriptions("orders").size());
+    }
+
+    @Test
+    void goodbyeRemovesSubscriberAndItsPushChannel() {
+        UniIngressService ingress = ingressWithClock(new AtomicLong());
+        EmbeddedChannel client = connect(ingress, new ConcurrentHashMap<>(), "c1");
+        subscribe(client);
+
+        client.writeInbound(new Package(new Header(Command.CLIENT_GOODBYE_REQUEST, 0, "ok", "g1")));
+
+        assertSame(Command.CLIENT_GOODBYE_RESPONSE, ((Package) client.readOutbound()).getHeader().getCommand());
+        assertEquals(0, ingress.getSubscriptionManager().activeSubscriptions("orders").size());
+        assertFalse(ingress.hasLocalClient("c1"), "push channel must go with the subscription");
+    }
+
+    @Test
+    void goodbyeOfAnotherConnectionKeepsSubscriber() {
+        UniIngressService ingress = ingressWithClock(new AtomicLong());
+        ConcurrentHashMap<String, Channel> channels = new ConcurrentHashMap<>();
+        subscribe(connect(ingress, channels, "c1"));
+        EmbeddedChannel publisher = connect(ingress, channels, "c1");
+
+        publisher.writeInbound(new Package(new Header(Command.CLIENT_GOODBYE_REQUEST, 0, "ok", "g1")));
+
+        assertEquals(1, ingress.getSubscriptionManager().activeSubscriptions("orders").size());
+    }
+
+    @Test
+    void unsubscribeDropsPushChannel() {
+        UniIngressService ingress = ingressWithClock(new AtomicLong());
+        EmbeddedChannel client = connect(ingress, new ConcurrentHashMap<>(), "c1");
+        subscribe(client);
+
+        client.writeInbound(new Package(new Header(Command.UNSUBSCRIBE_REQUEST, 0, "ok", "u1")));
+
+        assertFalse(ingress.hasLocalClient("c1"), "push channel must go with the subscription");
+    }
+
+    private static UniIngressService ingressWithClock(AtomicLong clock) {
+        return new UniIngressService(new InMemoryStorage(), new InMemoryOffsetStore(),
+            new SubscriptionManager(SubscriptionManager.DEFAULT_MAX_IDLE_MS, clock::get),
+            new PushService(), 30_000L, 6, clock::get);
+    }
+
+    private static EmbeddedChannel connect(UniIngressService ingress, ConcurrentHashMap<String, Channel> channels,
+        String group) {
+        EmbeddedChannel ch = new EmbeddedChannel(
+            new UniTcpServer.FrameHandler(ingress, new TcpAckRegistry(), pkg -> null, channels));
+        UserAgent ua = UserAgent.builder().group(group).host("test").port(1).build();
+        ch.writeInbound(new Package(new Header(Command.HELLO_REQUEST, 0, "ok", "s0"), ua));
+        assertSame(Command.HELLO_RESPONSE, ((Package) ch.readOutbound()).getHeader().getCommand());
+        return ch;
+    }
+
+    private static void subscribe(EmbeddedChannel ch) {
+        ch.writeInbound(new Package(new Header(Command.SUBSCRIBE_REQUEST, 0, "ok", "s1"),
+            new Subscription(Collections.singletonList(
+                new SubscriptionItem("orders", SubscriptionMode.CLUSTERING, SubscriptionType.ASYNC)))));
+        assertSame(Command.SUBSCRIBE_RESPONSE, ((Package) ch.readOutbound()).getHeader().getCommand());
     }
 
     private static UniTcpServer.FrameHandler newHandler(UniIngressService ingress, PackageRouter router) {

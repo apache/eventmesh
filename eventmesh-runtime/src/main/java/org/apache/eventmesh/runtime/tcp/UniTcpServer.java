@@ -159,10 +159,16 @@ public class UniTcpServer {
                     respond(ctx, pkg, true);
                     return;
                 case HEARTBEAT_REQUEST:
-                case LISTEN_REQUEST:
-                case CLIENT_GOODBYE_REQUEST:
-                    // No-op protocol pings — ACK so the client's io() future completes.
+                    refreshSubscriptions(ctx);
                     respond(ctx, pkg, true);
+                    return;
+                case LISTEN_REQUEST:
+                    // No-op — ACK so the client's io() future completes.
+                    respond(ctx, pkg, true);
+                    return;
+                case CLIENT_GOODBYE_REQUEST:
+                    respond(ctx, pkg, true);
+                    handleGoodbye(ctx);
                     return;
                 case SUBSCRIBE_REQUEST:
                     handleSubscribe(ctx, pkg);
@@ -230,9 +236,31 @@ public class UniTcpServer {
                 respond(ctx, pkg, false);
                 return;
             }
-            ingress.getSubscriptionManager().unsubscribeByClient(clientId);
+            ingress.unsubscribeByClient(clientId);
             clientChannels.remove(clientId);
             respond(ctx, pkg, true);
+        }
+
+        /**
+         * A push client never polls, so its heartbeat is what keeps its subscriptions from expiring.
+         * Connections of one group share a clientId: only the one events are pushed to counts.
+         */
+        private void refreshSubscriptions(ChannelHandlerContext ctx) {
+            String clientId = ctx.channel().attr(CLIENT_ID).get();
+            if (clientId != null && clientChannels.get(clientId) == ctx.channel()) {
+                ingress.getSubscriptionManager().heartbeatClient(clientId);
+            }
+        }
+
+        /**
+         * The SDK says goodbye on close without unsubscribing first. A connection that is not the
+         * one events are pushed to (a publisher, or one already replaced) leaves the subscriber alone.
+         */
+        private void handleGoodbye(ChannelHandlerContext ctx) {
+            String clientId = ctx.channel().attr(CLIENT_ID).get();
+            if (clientId != null && clientChannels.remove(clientId, ctx.channel())) {
+                ingress.unsubscribeByClient(clientId);
+            }
         }
 
         private static String clientIdFromHello(Package pkg) {

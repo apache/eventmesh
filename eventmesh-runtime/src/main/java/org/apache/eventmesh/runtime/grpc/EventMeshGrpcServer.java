@@ -513,7 +513,8 @@ public class EventMeshGrpcServer {
 
                 private void closeStream() {
                     if (clientId != null) {
-                        GrpcStreamChannel channel = streamChannels.remove(clientId);
+                        // Stays in the map, closed, so heartbeats stop refreshing the subscription.
+                        GrpcStreamChannel channel = streamChannels.get(clientId);
                         if (channel != null) {
                             channel.close();
                         }
@@ -557,6 +558,8 @@ public class EventMeshGrpcServer {
                 .getIdc(request, "");
             String clientId = clientId(group, env, idc);
             clientRegistry.register(clientId, group);
+            // The new channel replaces any earlier stream; subscribeStream adds its own afterwards.
+            streamChannels.remove(clientId);
             ingress.registerChannel(clientId, channel);
             for (SubscriptionItem item : itemsOf(request)) {
                 DistributionMode mode = item != null && item.getMode() != null
@@ -617,6 +620,12 @@ public class EventMeshGrpcServer {
                 responseObserver.onCompleted();
                 return;
             }
+            // Push clients never poll, so the heartbeat is what keeps their subscriptions from
+            // expiring. Webhook clients have no stream; a client whose stream closed must expire.
+            GrpcStreamChannel stream = streamChannels.get(clientId);
+            if (stream == null || stream.isOpen()) {
+                ingress.getSubscriptionManager().heartbeatClient(clientId);
+            }
             responseObserver.onNext(GrpcCloudEventMapper.okResponse());
             responseObserver.onCompleted();
         }
@@ -668,7 +677,7 @@ public class EventMeshGrpcServer {
     private Map<String, String> diagnosticSnapshot() {
         Map<String, String> snap = new HashMap<>();
         snap.put("clients", Integer.toString(clientRegistry.size()));
-        snap.put("streamChannels", Integer.toString(streamChannels.size()));
+        snap.put("streamChannels", Long.toString(streamChannels.values().stream().filter(GrpcStreamChannel::isOpen).count()));
         return snap;
     }
 }
