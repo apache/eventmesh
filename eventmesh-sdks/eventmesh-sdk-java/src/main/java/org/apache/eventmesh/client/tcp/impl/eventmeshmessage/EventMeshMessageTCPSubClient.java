@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 
 import io.netty.channel.ChannelHandlerContext;
 
@@ -49,7 +50,7 @@ import lombok.extern.slf4j.Slf4j;
 class EventMeshMessageTCPSubClient extends TcpClient implements EventMeshTCPSubClient<EventMeshMessage> {
 
     private final List<SubscriptionItem> subscriptionItems = Collections.synchronizedList(new ArrayList<>());
-    private ReceiveMsgHook<EventMeshMessage> callback;
+    private volatile ReceiveMsgHook<EventMeshMessage> callback;
 
     public EventMeshMessageTCPSubClient(EventMeshTCPClientConfig eventMeshTcpClientConfig) {
         super(eventMeshTcpClientConfig);
@@ -58,7 +59,7 @@ class EventMeshMessageTCPSubClient extends TcpClient implements EventMeshTCPSubC
     @Override
     public void init() throws EventMeshException {
         try {
-            open(new EventMeshMessageTCPSubHandler(contexts));
+            open(new EventMeshMessageTCPSubHandler(contexts, callbackExecutor));
             hello();
             heartbeat();
             log.info("SimpleSubClientImpl|{}|started!", CLIENTNO);
@@ -133,8 +134,9 @@ class EventMeshMessageTCPSubClient extends TcpClient implements EventMeshTCPSubC
 
     private class EventMeshMessageTCPSubHandler extends AbstractEventMeshTCPSubHandler<EventMeshMessage> {
 
-        public EventMeshMessageTCPSubHandler(ConcurrentHashMap<Object, RequestContext> contexts) {
-            super(contexts);
+        public EventMeshMessageTCPSubHandler(ConcurrentHashMap<Object, RequestContext> contexts,
+            ExecutorService callbackExecutor) {
+            super(contexts, callbackExecutor);
         }
 
         @Override
@@ -144,8 +146,9 @@ class EventMeshMessageTCPSubClient extends TcpClient implements EventMeshTCPSubC
 
         @Override
         public void callback(EventMeshMessage eventMeshMessage, ChannelHandlerContext ctx) {
-            if (callback != null) {
-                callback.handle(eventMeshMessage).ifPresent(
+            ReceiveMsgHook<EventMeshMessage> currentCallback = callback;
+            if (currentCallback != null) {
+                currentCallback.handle(eventMeshMessage).ifPresent(
                     responseMessage -> ctx.writeAndFlush(MessageUtils.buildPackage(responseMessage, Command.RESPONSE_TO_SERVER)));
             }
         }

@@ -28,15 +28,19 @@ import java.io.Closeable;
 import java.net.InetSocketAddress;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import io.netty.bootstrap.Bootstrap;
@@ -74,6 +78,14 @@ public abstract class TcpClient implements Closeable {
     }
 
     protected final transient ConcurrentHashMap<Object, RequestContext> contexts = new ConcurrentHashMap<>();
+
+    private final transient AtomicReference<Thread> callbackThreadRef = new AtomicReference<>();
+
+    private final transient BlockingQueue<Runnable> callbackQueue = new LinkedBlockingQueue<>();
+
+    protected final transient ExecutorService callbackExecutor = createCallbackExecutor();
+
+    private static final long CALLBACK_EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 5L;
 
     protected final transient String host;
     protected final transient int port;
@@ -143,6 +155,7 @@ public abstract class TcpClient implements Closeable {
         Channel currentChannel = channel;
         Object remoteAddress = remoteAddress(currentChannel);
         try {
+            shutdownCallbackExecutor(remoteAddress);
             if (currentChannel != null) {
                 if (currentChannel.isActive()) {
                     try {
@@ -236,15 +249,19 @@ public abstract class TcpClient implements Closeable {
         if (previousContext != null) {
             log.info("duplicate key : {}", key);
         }
-        send(msg);
-        Supplier<Package> supplier = () -> {
-            try {
-                return context.getResponse(timeout);
-            } catch (ExecutionException | InterruptedException | TimeoutException exception) {
-                throw new RuntimeException(exception);
-            }
-        };
-        return CompletableFuture.supplyAsync(supplier, asyncPool).get();
+        try {
+            send(msg);
+            Supplier<Package> supplier = () -> {
+                try {
+                    return context.getResponse(timeout);
+                } catch (ExecutionException | InterruptedException | TimeoutException exception) {
+                    throw new RuntimeException(exception);
+                }
+            };
+            return CompletableFuture.supplyAsync(supplier, asyncPool).get();
+        } finally {
+            contexts.remove(key, context);
+        }
     }
 
     // todo: remove hello
@@ -257,6 +274,49 @@ public abstract class TcpClient implements Closeable {
     protected void goodbye() throws Exception {
         Package msg = MessageUtils.goodbye();
         this.io(msg, EventMeshCommon.DEFAULT_TIME_OUT_MILLS);
+    }
+
+    private ExecutorService createCallbackExecutor() {
+        EventMeshThreadFactory delegate = new EventMeshThreadFactory("EventMeshTCPCallback", true);
+        return new ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            callbackQueue,
+            runnable -> {
+                Thread thread = delegate.newThread(runnable);
+                callbackThreadRef.set(thread);
+                return thread;
+            });
+    }
+
+    private void shutdownCallbackExecutor(Object remoteAddress) {
+        if (callbackExecutor.isShutdown()) {
+            return;
+        }
+        callbackExecutor.shutdown();
+        if (Thread.currentThread() == callbackThreadRef.get()) {
+            callbackQueue.clear();
+            return;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            callbackExecutor.shutdownNow();
+            return;
+        }
+        try {
+            if (!callbackExecutor.awaitTermination(CALLBACK_EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                log.warn("tcp client callback executor did not terminate in time, forcing shutdown.|remote address={}",
+                    remoteAddress);
+                callbackExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            callbackExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+            log.warn("shutdown tcp client callback executor failed.|remote address={}", remoteAddress, e);
+        } catch (Exception e) {
+            log.warn("shutdown tcp client callback executor failed.|remote address={}", remoteAddress, e);
+        }
     }
 
     private Object remoteAddress(Channel currentChannel) {
