@@ -67,8 +67,17 @@ Retry policy per delivery (defaults in `ReliableDispatcher`):
 - **Backoff**: exponential from 1 s, capped at 16 s, ±20 % jitter to spread
   retry storms (`DEFAULT_JITTER_RATIO`).
 - **Attempt budget**: 6 attempts (initial + 5 retries) by default.
-- **Terminal failure** → the event is written to the DLQ *ledger*
-  (`DeadLetterStore`, meta-backed when clustered) and the delivery retired.
+- **Terminal failure** → the event is published to `<topic>_DLQ`
+  (`DeadLetterSink`) and, when clustered, recorded in the DLQ *ledger*
+  (`DeadLetterStore`, `/em/dlq/<deliveryId>` via idempotent Meta CAS). Only
+  after both confirm is the delivery retired from `DeliveryStateStore` (and
+  its `PushService` ACK callback removed). If `<topic>_DLQ` succeeds while
+  Meta is unreachable, `ReliableDispatcher` settles the broker POP token
+  (`BrokerSettlement.acknowledge()`), keeps a `DLQ_PUBLISHED` marker in
+  `DeliveryStateStore`, and retries only the ledger write every 1 s (even
+  across restarts) without republishing to `<topic>_DLQ`. If `<topic>_DLQ`
+  itself fails, the delivery stays pending for retry and its broker POP token
+  is released (`BrokerSettlement.release()`) so the broker can redeliver.
 
 Operators inspect and replay the DLQ through the admin plane:
 `GET /admin/dlq/browse?topic=…&max=…`, `POST /admin/dlq/replay?topic=…&max=…`
@@ -192,21 +201,52 @@ transport, see [Streaming & Push Transports](streaming.md).
 
 When several instances run with a meta store, each topic partition is owned
 by exactly one instance (`PARTITION_OWNED_PULL`). If ownership moves while a
-delivery is in flight, the old owner's ACK is fenced: it raises
-`StaleOwnerException`, writes nothing, and the broker redelivers to the new
-owner. Details: [Control plane → delivery topology](control-plane.md#1-deliverytopology).
+partition-scoped delivery (`partition >= 0`) is in flight, the old owner's
+subscriber ACK is fenced: `ReliableDispatcher#acknowledge` raises
+`StaleOwnerException` (returned as HTTP `409` on `POST /events/ack`), writes
+no offset, and skips any broker callback so the new owner's state stays
+authoritative (outbound cross-instance handoffs checked in `completeHandoff`
+are dropped silently without throwing, and unscoped `deliverLocal` deliveries
+with `partition = -1` are not partition-fenced). `PartitionOwnership` refreshes
+every 5 s: planned rebalances release via `releaseStale` (`RELEASED` tombstone)
+within 1-2 refresh cycles (≤ 5 s unowned gap after release; ≤ 10 s total
+convergence), graceful `EventMeshApplication#shutdown()` deletes the instance
+lease via `ClusterMembership#leave()` so survivors take over via CAS on the
+next 5 s refresh (≤ 5 s), and hard crashes (or standalone
+`UniRuntime#shutdown()`, which does not call `leave()`) wait for
+`ClusterMembership` TTL expiry (15 s in `EventMeshApplication`, 30 s in
+standalone `UniRuntime`) plus up to one 5 s refresh (≤ 20 s / ≤ 35 s). Details:
+[Control plane → delivery topology](control-plane.md#1-deliverytopology).
 
 ## Delivery failure matrix (per backend)
 
 | Scenario | Behavior | Visible signal | Recovery |
 | --- | --- | --- | --- |
 | Local disk full (RocksDB offset/state write fails) | write returns `false` / throws | `offsetWriteFailures` counter; `pendingDeliveries` stops dropping | Free disk; deliveries stay in flight and retry |
-| Meta unreachable during DLQ record | store throws; dispatcher keeps delivery in flight | WARN logs | Retry succeeds once Meta heals; records are idempotent |
+| Meta unreachable during DLQ ledger record | `<topic>_DLQ` already confirmed: POP token settled; record kept in `DeliveryStateStore` as `DLQ_PUBLISHED` until ledger write succeeds | `pendingDeliveries` stays > 0; `DLQ ledger failed` / `DLQ ledger retry failed` WARN logs | Ledger-only retry every 1 s succeeds once Meta heals (no duplicate `<topic>_DLQ` write; records are idempotent) |
+| Meta unreachable during partition refresh (`PARTITION_OWNED_PULL`) | `PartitionOwnership` invalidates lease (`ownedPartitions == []`, fail-closed) and stops polling; control-plane routes return HTTP `503` (`MetaStoreUnavailableException`) | `/admin/health` `partitionOwnership` empty; OTel `eventmesh_partition_owner` omitted; HTTP `503` + WARN logs | Heartbeat + assignment CAS reconverge within ≤ 15 s (≤ 30 s worst case) once Meta heals |
 | Push write failure (SSE/WS) | connection pump **nacks** the dispatcher | re-delivery counter | Event re-dispatched immediately |
 | Process kill -9 | WAL + persisted delivery state survive | — | Boot recovery re-dispatches in-flight records |
 
 Full per-store failure behavior:
 [Control plane → state store failure matrix](control-plane.md#state-store-failure-matrix).
+
+## Release invariants and SLO audit targets
+
+A release-time invariant audit walks published events end to end across
+`publish → delivery → subscriber ACK → broker ACK → DLQ` and checks six
+measurable targets against the runtime stores, traces, and counters. Full
+metric derivations, instrumentation caveats, and Prometheus alert rules live in
+[Observability → Suggested SLOs](observability.md#suggested-slos).
+
+| Audit target | Release pass criterion | Runtime & audit source |
+| --- | --- | --- |
+| **Message loss (no loss)** | `0` unacknowledged losses (`lost == 0`): after quiescence (`eventmesh_pending_deliveries == 0`, `eventmesh_pending_queue_size == 0`), every accepted publish that is neither `emttl`-expired nor filtered out (`PopResult.FILTERED` / `eventmesh_pop_without_targets_count`) reaches subscriber ACK or confirmed DLQ completion for every matched target (`BROADCAST`/`MULTICAST`: each matching subscriber; `LOAD_BALANCE`: one subscriber) | Per-target conservation by CloudEvent `(source, id)` across `eventmesh_publish_count`, `eventmesh_ack_count`, `eventmesh_dlq_count`, `eventmesh_pop_without_targets_count`, `eventmesh_pending_deliveries`, and `<topic>_DLQ` / `DeadLetterStore` |
+| **At-least-once & commit ordering** | `100 %` of ACKed targets observe the event ≥ 1 time; `OffsetStore` advances monotonically strictly after subscriber ACK and strictly before `DeliveryStateStore` retirement (never on `ReliableDispatcher.recover()`); broker POP tokens (`BrokerSettlement`) acknowledge only after all matched targets ACK or confirm a DLQ write (plus legitimate `PopResult.FILTERED` drops and gone local targets where `deliverLocal` returns `false`), and release on DLQ write failure, remote POP forward failure (`HttpForwarder.forwardWithAck`), or no matching subscription (single-instance empty targets or clustered `PopResult.DEFERRED`) | `OffsetStore` + `DeliveryStateStore` commit ordering, `BrokerSettlement`, `eventmesh_dispatched_count`, `eventmesh_ack_count`, `eventmesh_pop_without_targets_count`, `eventmesh_pop_deferred_count`, `RocksDBOffsetStore.getOffsetWriteFailures()` |
+| **Duplicate detectability & rate** | `100 %` of duplicates from retry, crash recovery, cross-instance handoff, or broker replay preserve original CloudEvent `(source, id)`; handoff retries deduplicate on the receiver RocksDB store for 24 h (`RocksDBDeliveryStateStore.acceptForward`); steady-state runtime redelivery rate ≤ 0.1 % | Subscriber `(source, id)` audit: `(total_deliveries - distinct_(source,id)) / total_deliveries`; runtime proxy: `eventmesh_redeliveries_count / eventmesh_dispatched_count`; `UniTrace` `dispatch` (replays) and `retry` (runtime timeout/nack) spans |
+| **DLQ completion rate** | `100 %` eventually (`≥ 99.9 %` within 60 s steady state): after exhausting `DEFAULT_MAX_ATTEMPTS` (6), `<topic>_DLQ` confirms, `DeadLetterStore` (`/em/dlq/<deliveryId>`) records when clustered, `DeliveryStateStore` retires (and `PushService.removeCallback` drops the ACK callback), and `BrokerSettlement` settles; `DLQ_PUBLISHED` ledger retries never republish to `<topic>_DLQ` | `<topic>_DLQ` (`GET /admin/dlq/browse`), `DeadLetterStore` (`/em/dlq/`), `eventmesh_pending_deliveries == 0`, `eventmesh_dlq_count`, `BrokerSettlement` |
+| **Ownership switch window & fencing** | In `PARTITION_OWNED_PULL` over partition-indexed storage (Kafka, RocketMQ 4.x), `0` concurrent owners (`StaleOwnerException` / HTTP `409` blocks stale offset writes on partition-scoped `partition >= 0` subscriber ACKs; outbound handoffs in `completeHandoff` drop silently without throwing, and unscoped `deliverLocal` deliveries use `partition = -1`); unowned gap ≤ 5 s after release (≤ 10 s total convergence) on planned rebalance, ≤ 5 s on graceful `EventMeshApplication` `leave()`, and ≤ 20 s on crash takeover (`EventMeshApplication` 15 s TTL + 5 s refresh; ≤ 35 s under `UniRuntime`'s 30 s embedder TTL, which also applies to `UniRuntime.shutdown()`) | Authoritative `ControlPlaneStore.assignments()` (`/em/assignments/`), `PartitionOwnership.ownedPartitions`, OTel `eventmesh_partition_owner`, `GET /admin/health` `partitionOwnership` |
+| **Meta recovery time** | `0` silent empty/absent responses during outage (`MetaStoreUnavailableException` / HTTP `503`; `PartitionOwnership` fails closed to `[]`); once Meta returns, heartbeats, partition ownership, `DLQ_PUBLISHED` ledger retirements, and non-`503` control-plane responses converge within ≤ 15 s (≤ 30 s worst case with live Nacos reconnect and TTL expiry) | Control-plane HTTP `503` clearance, `PartitionOwnership` / `eventmesh_partition_owner` restoration, `eventmesh_pending_deliveries` draining `DLQ_PUBLISHED` |
 
 ## Where the code lives
 
@@ -218,4 +258,5 @@ Full per-store failure behavior:
 | Offset store | `eventmesh-runtime/.../offset/RocksDBOffsetStore.java` |
 | Push buffer + ACK callbacks (shared by all transports) | `eventmesh-runtime/.../push/PushService.java` |
 | Push transports (nack on failure) | `eventmesh-runtime/.../push/ConnectionPushPump.java` |
+| Metrics, SLOs & alert rules | [Observability](observability.md), `eventmesh-runtime/.../metrics/UniMetrics.java` |
 | Tests | `RecoveryRedispatchTest`, `DeliveryRecoveryTest`, `CrossStoreFaultInjectionTest`, `AckTimeoutRedeliveryIntegrationTest`, `SseReconnectIntegrationTest`, `WsBoundaryIntegrationTest` |
