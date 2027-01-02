@@ -67,16 +67,16 @@ public class MyX509TrustManager implements X509TrustManager {
     }
 
     @Override
-    public void checkClientTrusted(final X509Certificate[] x509Certificates, final String s) throws CertificateException {
+    public void checkClientTrusted(final X509Certificate[] x509Certificates, final String authType) throws CertificateException {
+        myTrustManager.checkClientTrusted(x509Certificates, authType);
     }
 
     @Override
     public void checkServerTrusted(final X509Certificate[] certificates, final String authType) throws CertificateException {
-        if (certificates != null && certificates.length == 1) {
-            certificates[0].checkValidity();
-        } else {
-            myTrustManager.checkServerTrusted(certificates, authType);
-        }
+        // Always delegate to the truststore-backed manager. Previously a chain of exactly one
+        // certificate was only checked for validity dates, so any self-signed or otherwise
+        // untrusted single-certificate chain passed regardless of the configured truststore.
+        myTrustManager.checkServerTrusted(certificates, authType);
     }
 
     @Override

@@ -23,6 +23,7 @@ import org.apache.eventmesh.runtime.admin.handler.AdminHandlerManager;
 import org.apache.eventmesh.runtime.admin.handler.HttpHandler;
 import org.apache.eventmesh.runtime.configuration.EventMeshAdminConfiguration;
 import org.apache.eventmesh.runtime.core.protocol.http.processor.AdminMetricsProcessor;
+import org.apache.eventmesh.runtime.security.AccessTokenGuard;
 import org.apache.eventmesh.runtime.util.HttpResponseUtils;
 
 import java.net.URI;
@@ -63,6 +64,8 @@ public class EventMeshAdminServer extends AbstractHTTPServer {
     private HttpConnectionHandler httpConnectionHandler = new HttpConnectionHandler();
 
     private AdminHandlerManager adminHandlerManager;
+
+    private final AccessTokenGuard authGuard = AccessTokenGuard.forAdmin();
 
     @Getter
     private ThreadPoolExecutor adminMetricsExecutor;
@@ -115,6 +118,22 @@ public class EventMeshAdminServer extends AbstractHTTPServer {
         started.compareAndSet(false, true);
     }
 
+    /**
+     * Answers an unauthenticated admin request: 503 while no admin token is configured
+     * (fail-closed), 401 when a token is configured but missing or wrong.
+     */
+    private void rejectUnauthorizedRequest(final ChannelHandlerContext ctx, final AccessTokenGuard.Result result) {
+        final HttpResponseStatus status = result == AccessTokenGuard.Result.LOCKED
+            ? HttpResponseStatus.SERVICE_UNAVAILABLE
+            : HttpResponseStatus.UNAUTHORIZED;
+        final String body = result == AccessTokenGuard.Result.LOCKED
+            ? "{\"message\":\"admin_locked: set -Deventmesh.admin.token (or EVENTMESH_ADMIN_TOKEN) to enable the admin API\"}"
+            : "{\"message\":\"unauthorized: missing or invalid admin bearer token\"}";
+        ctx.channel().eventLoop().execute(() -> ctx.writeAndFlush(
+                HttpResponseUtils.buildHttpResponse(body, ctx, HttpHeaderValues.APPLICATION_JSON, status))
+            .addListener(ChannelFutureListener.CLOSE));
+    }
+
     private void initThreadPool() {
         adminMetricsExecutor = ThreadPoolFactory.createThreadPoolExecutor(
             eventMeshAdminConfiguration.getEventMeshServerAdminThreadNum(),
@@ -162,6 +181,11 @@ public class EventMeshAdminServer extends AbstractHTTPServer {
         }
 
         private void parseHttpRequest(ChannelHandlerContext ctx, HttpRequest httpRequest) {
+            final AccessTokenGuard.Result authResult = authGuard.check(httpRequest);
+            if (authResult != AccessTokenGuard.Result.ALLOWED) {
+                rejectUnauthorizedRequest(ctx, authResult);
+                return;
+            }
             String uriStr = httpRequest.uri();
             URI uri = URI.create(uriStr);
             Optional<HttpHandler> httpHandlerOpt = adminHandlerManager.getHttpHandler(uri.getPath());

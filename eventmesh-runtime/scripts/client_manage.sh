@@ -37,6 +37,12 @@ function printEg() {
 #localIp=`ifconfig|grep "inet addr:"|grep -v "127.0.0.1"|cut -d: -f2|awk '{print $1}'`
 ADDR="127.0.0.1:10106"
 echo "localAddress : ${ADDR}"
+# The admin server is fail-closed: it answers 503 until -Deventmesh.admin.token is set and
+# 401 without a matching "Authorization: Bearer <token>" header.
+AUTH=()
+if [ -n "${EVENTMESH_ADMIN_TOKEN}" ]; then
+        AUTH=(-H "Authorization: Bearer ${EVENTMESH_ADMIN_TOKEN}")
+fi
 #parse command line options
 ARGS=`getopt -o ai:s:r: --long -n 'client_manage.sh' -- "$@"`
 if [ $? != 0 ] ; then echo "Failed parsing options." >&2 ; exit 1 ; fi
@@ -46,30 +52,30 @@ while true
 do
         case "$3" in
                 -a|--all)
-                        msg=`curl "http://${ADDR}/clientManage/rejectAllClient"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/rejectAllClient"`;echo ${msg};break;;
                 -i|--ipport)
                         CLIENT_IP=$4
                         CLIENT_PORT=$5
-                        msg=`curl "http://${ADDR}/clientManage/rejectClientByIpPort?ip=${CLIENT_IP}&port=${CLIENT_PORT}"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/rejectClientByIpPort?ip=${CLIENT_IP}&port=${CLIENT_PORT}"`;echo ${msg};break;;
                 -s|--subsystem)
                         SUB_SYSTEM=$4
-                        msg=`curl "http://${ADDR}/clientManage/rejectClientBySubSystem?subSystem=${SUB_SYSTEM}"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/rejectClientBySubSystem?subSystem=${SUB_SYSTEM}"`;echo ${msg};break;;
                 -x|--redirectbyip)
                         CLIENT_IP=$4
                         CLIENT_PORT=$5
                         DEST_PROXY_IP=$6
                         DEST_PROXY_PORT=$7
-                        msg=`curl "http://${ADDR}/clientManage/redirectClientByIpPort?ip=${CLIENT_IP}&port=${CLIENT_PORT}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/redirectClientByIpPort?ip=${CLIENT_IP}&port=${CLIENT_PORT}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
                 -y|--redirectbypath)
                         CLIENT_PATH=$4
                         DEST_PROXY_IP=$5
                         DEST_PROXY_PORT=$6
-                        msg=`curl "http://${ADDR}/clientManage/redirectClientByPath?path=${CLIENT_PATH}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/redirectClientByPath?path=${CLIENT_PATH}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
                 -r|--redirect)
                         SUB_SYSTEM=$4
                         DEST_PROXY_IP=$5
                         DEST_PROXY_PORT=$6
-                        msg=`curl "http://${ADDR}/clientManage/redirectClientBySubSystem?subSystem=${SUB_SYSTEM}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
+                        msg=`curl "${AUTH[@]}" "http://${ADDR}/clientManage/redirectClientBySubSystem?subSystem=${SUB_SYSTEM}&destProxyIp=${DEST_PROXY_IP}&destProxyPort=${DEST_PROXY_PORT}"`;echo ${msg};break;;
                 --)
                         shift;
                         break;;

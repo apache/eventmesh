@@ -33,6 +33,7 @@ import org.apache.eventmesh.runtime.util.HttpRequestUtil;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.HttpRequest;
@@ -121,6 +122,7 @@ public class ConfigurationHandler extends AbstractHttpHandler {
                 throw new IllegalArgumentException("Invalid param 'format': " + format);
         }
         filters.add(new IPAddressToStringFilter());
+        filters.add(new SensitiveValueFilter());
 
         GetConfigurationResponse getConfigurationResponse = new GetConfigurationResponse(
             commonConfiguration,
@@ -207,6 +209,40 @@ public class ConfigurationHandler extends AbstractHttpHandler {
                     return null;
                 }
             }
+        }
+    }
+
+    /**
+     * Masks configuration values that carry secrets (storage/registry passwords, SSL keystore
+     * passwords, private keys, ...). The endpoint is an operator overview, not a way to read
+     * back credentials configured on the node.
+     */
+    static class SensitiveValueFilter implements ValueFilter {
+
+        static final String MASK = "******";
+
+        @Override
+        public Object apply(Object object, String name, Object value) {
+            if (value == null || !isSensitive(name)) {
+                return value;
+            }
+            if (value instanceof String && ((String) value).isEmpty()) {
+                return value;
+            }
+            return MASK;
+        }
+
+        static boolean isSensitive(String name) {
+            if (name == null) {
+                return false;
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            return lower.contains("password")
+                || lower.contains("passwd")
+                || lower.contains("secret")
+                || lower.contains("credential")
+                || lower.contains("privatekey")
+                || lower.endsWith("pass");
         }
     }
 
