@@ -23,6 +23,7 @@ import org.apache.eventmesh.runtime.admin.UniAdminService;
 import org.apache.eventmesh.runtime.cluster.DeliveryTopology;
 import org.apache.eventmesh.runtime.http.UniHttpServer;
 import org.apache.eventmesh.runtime.offset.OffsetStore;
+import org.apache.eventmesh.runtime.security.SecretResolver;
 import org.apache.eventmesh.spi.EventMeshExtensionFactory;
 
 import java.util.Properties;
@@ -737,7 +738,7 @@ public class EventMeshApplication {
             return null;
         }
         try {
-            char[] pass = System.getProperty("eventmesh.tls.keystore.password", "").toCharArray();
+            char[] pass = SecretResolver.resolve("eventmesh.tls.keystore.password").toCharArray();
             // The shared eventmesh.tls.* material is a PKCS12/JKS keystore; netty's
             // SslContextBuilder only accepts PEM pairs or a KeyManagerFactory, so build the
             // KMF from the keystore exactly like TlsContextFactory does for the traffic port.
@@ -756,7 +757,7 @@ public class EventMeshApplication {
 
             String trust = System.getProperty("eventmesh.tls.truststore", "");
             if (!trust.isEmpty()) {
-                char[] trustPass = System.getProperty("eventmesh.tls.truststore.password", "")
+                char[] trustPass = SecretResolver.resolve("eventmesh.tls.truststore.password")
                     .toCharArray();
                 java.security.KeyStore trustStore = java.security.KeyStore.getInstance("PKCS12");
                 try (java.io.InputStream is = new java.io.FileInputStream(trust)) {
@@ -908,9 +909,9 @@ public class EventMeshApplication {
         // TLS (optional, §13.4.1): -Deventmesh.tls.keystore=<path> [+ .password / .truststore / .truststore.password / .protocol]
         String tlsKeystore = System.getProperty("eventmesh.tls.keystore", "");
         if (!tlsKeystore.isEmpty()) {
-            char[] tlsPass = System.getProperty("eventmesh.tls.keystore.password", "").toCharArray();
+            char[] tlsPass = SecretResolver.resolve("eventmesh.tls.keystore.password").toCharArray();
             String tlsTrust = System.getProperty("eventmesh.tls.truststore", "");
-            char[] tlsTrustPass = System.getProperty("eventmesh.tls.truststore.password", "").toCharArray();
+            char[] tlsTrustPass = SecretResolver.resolve("eventmesh.tls.truststore.password").toCharArray();
             String tlsProto = System.getProperty("eventmesh.tls.protocol", "TLSv1.3");
             javax.net.ssl.SSLContext ctx =
                 org.apache.eventmesh.runtime.http.TlsContextFactory.fromKeystore(

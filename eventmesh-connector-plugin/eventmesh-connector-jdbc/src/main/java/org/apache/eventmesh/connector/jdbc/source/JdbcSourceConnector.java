@@ -18,6 +18,7 @@
 package org.apache.eventmesh.connector.jdbc.source;
 
 import org.apache.eventmesh.connector.SourceConnector;
+import org.apache.eventmesh.connector.jdbc.JdbcUrlGuard;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -44,6 +45,7 @@ public class JdbcSourceConnector implements SourceConnector {
     @Override
     public void init(Properties props) {
         String url = props.getProperty("connector.jdbcUrl", "jdbc:mysql://localhost:3306/test");
+        JdbcUrlGuard.validate(url);
         query = props.getProperty("connector.query", "SELECT * FROM events WHERE id > ? ORDER BY id LIMIT 100");
         lastId = props.getProperty("connector.lastId", "0");
         try {

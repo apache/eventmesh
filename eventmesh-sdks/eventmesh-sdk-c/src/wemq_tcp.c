@@ -441,6 +441,16 @@ int wemq_ssl_recv (int fd, void *msg, uint32_t * len, int iTimeOut, SSL * ssl)
   }
 
   *len = ntohl (*(uint32_t *) msg);
+  /* The frame must hold at least the 4-byte total length and the 4-byte header
+     length, and it must fit into the caller's fixed-size receive buffer
+     (TCP_BUF_SIZE). Without these bounds a hostile peer could make
+     uiRemain underflow (len < 4) or overflow the heap buffer (len > TCP_BUF_SIZE). */
+  if (*len < 8 || *len > (uint32_t) TCP_BUF_SIZE)
+  {
+    LOGRMB (RMB_LOG_ERROR, "invalid msg length %u, expected 8..%u\n",
+            *len, (uint32_t) TCP_BUF_SIZE);
+    return -3;
+  }
 
   uiRemain = *len - 4;
   while (uiRemain > 0)
@@ -668,6 +678,16 @@ int wemq_tcp_recv (int fd, void *msg, uint32_t * len, int iTimeOut, SSL * ssl)
   }
 
   *len = ntohl (*(uint32_t *) msg);
+  /* The frame must hold at least the 4-byte total length and the 4-byte header
+     length, and it must fit into the caller's fixed-size receive buffer
+     (TCP_BUF_SIZE). Without these bounds a hostile peer could make
+     uiRemain underflow (len < 4) or overflow the heap buffer (len > TCP_BUF_SIZE). */
+  if (*len < 8 || *len > (uint32_t) TCP_BUF_SIZE)
+  {
+    LOGRMB (RMB_LOG_ERROR, "invalid msg length %u, expected 8..%u\n",
+            *len, (uint32_t) TCP_BUF_SIZE);
+    return -3;
+  }
 
   uiRemain = *len - 4;
   while (uiRemain > 0)

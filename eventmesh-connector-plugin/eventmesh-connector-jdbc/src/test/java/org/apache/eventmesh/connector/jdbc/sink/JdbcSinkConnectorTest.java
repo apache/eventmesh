@@ -17,7 +17,10 @@
 
 package org.apache.eventmesh.connector.jdbc.sink;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import java.util.Collections;
+import java.util.Properties;
 
 import org.junit.jupiter.api.Test;
 
@@ -30,6 +33,16 @@ import io.cloudevents.core.builder.CloudEventBuilder;
  * init() (where init only parses config), and the commit() no-op contract.
  */
 class JdbcSinkConnectorTest {
+
+    @Test
+    void initRejectsUnsafeJdbcUrlsBeforeConnecting() {
+        Properties props = new Properties();
+        props.setProperty("connector.jdbcUrl", "jdbc:h2:mem:test");
+        assertThrows(IllegalArgumentException.class, () -> new JdbcSinkConnector().init(props));
+
+        props.setProperty("connector.jdbcUrl", "jdbc:mysql://localhost:3306/test?statementInterceptors=com.evil.X");
+        assertThrows(IllegalArgumentException.class, () -> new JdbcSinkConnector().init(props));
+    }
 
     @Test
     void commitIsNoOp() {

@@ -17,14 +17,50 @@
 
 package org.apache.eventmesh.common.util;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import inet.ipaddr.IPAddress;
+import inet.ipaddr.IPAddressString;
+
 public class IPUtilsTest {
+
+    private static final List<IPAddress> RESERVED_V4 = Arrays.asList(
+        new IPAddressString("127.0.0.0/8").getAddress(),
+        new IPAddressString("10.0.0.0/8").getAddress(),
+        new IPAddressString("169.254.169.254/32").getAddress());
+    private static final List<IPAddress> RESERVED_V6 = Collections.singletonList(
+        new IPAddressString("::1/128").getAddress());
 
     @Test
     public void testLocalhostIP() {
         Assertions.assertNotNull(IPUtils.getLocalAddress());
     }
 
+    @Test
+    public void testReservedIpLiteralIsRejected() {
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("127.0.0.1", RESERVED_V4, RESERVED_V6));
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("169.254.169.254", RESERVED_V4, RESERVED_V6));
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("10.1.2.3", RESERVED_V4, RESERVED_V6));
+    }
+
+    @Test
+    public void testReservedIpInUrlIsRejected() {
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("http://127.0.0.1:8080/callback", RESERVED_V4, RESERVED_V6));
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("https://169.254.169.254/latest/meta-data", RESERVED_V4, RESERVED_V6));
+    }
+
+    @Test
+    public void testReservedIpv6LiteralIsRejected() {
+        Assertions.assertFalse(IPUtils.isValidDomainOrIp("::1", RESERVED_V4, RESERVED_V6));
+    }
+
+    @Test
+    public void testPublicIpLiteralIsAllowed() {
+        Assertions.assertTrue(IPUtils.isValidDomainOrIp("93.184.216.34", RESERVED_V4, RESERVED_V6));
+    }
 }

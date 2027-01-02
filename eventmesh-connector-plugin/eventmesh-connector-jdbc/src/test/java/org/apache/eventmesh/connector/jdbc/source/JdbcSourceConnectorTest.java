@@ -17,6 +17,10 @@
 
 package org.apache.eventmesh.connector.jdbc.source;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.util.Properties;
+
 import org.junit.jupiter.api.Test;
 
 import io.cloudevents.CloudEvent;
@@ -28,6 +32,16 @@ import io.cloudevents.core.builder.CloudEventBuilder;
  * init() (where init only parses config), and the commit() no-op contract.
  */
 class JdbcSourceConnectorTest {
+
+    @Test
+    void initRejectsUnsafeJdbcUrlsBeforeConnecting() {
+        Properties props = new Properties();
+        props.setProperty("connector.jdbcUrl", "jdbc:h2:mem:test");
+        assertThrows(IllegalArgumentException.class, () -> new JdbcSourceConnector().init(props));
+
+        props.setProperty("connector.jdbcUrl", "jdbc:mysql://localhost:3306/test?autoDeserialize=true");
+        assertThrows(IllegalArgumentException.class, () -> new JdbcSourceConnector().init(props));
+    }
 
     @Test
     void commitIsNoOp() {

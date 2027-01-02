@@ -18,6 +18,7 @@
 package org.apache.eventmesh.connector.jdbc.sink;
 
 import org.apache.eventmesh.connector.SinkConnector;
+import org.apache.eventmesh.connector.jdbc.JdbcUrlGuard;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -40,6 +41,7 @@ public class JdbcSinkConnector implements SinkConnector {
     public void init(Properties props) {
         this.props = props;
         String url = props.getProperty("connector.jdbcUrl", "jdbc:mysql://localhost:3306/test");
+        JdbcUrlGuard.validate(url);
         insertSql = props.getProperty("connector.insertSql", "INSERT INTO events (id, data) VALUES (?, ?)");
         try {
             conn = DriverManager.getConnection(url);

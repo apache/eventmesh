@@ -31,3 +31,21 @@
 ```bash
 bin/start-connector.sh with -Dconnector.class=...JdbcSourceConnector -Dconnector.mode=source -Dconnector.jdbcUrl=jdbc:mysql://db:3306/mydb
 ```
+
+## URL restrictions
+
+`connector.jdbcUrl` is validated by `JdbcUrlGuard` before it reaches
+`DriverManager.getConnection`, because MySQL/MariaDB describe connection behavior in the
+URL itself and several properties load arbitrary classes or read local files:
+
+- Only the `jdbc:mysql:` and `jdbc:mariadb:` schemes are accepted; any other JDBC driver
+  URL is rejected with `IllegalArgumentException`.
+- The connection properties `autoDeserialize`, `detectCustomCollations`,
+  `statementInterceptors`, `queryInterceptors`, `exceptionInterceptors`,
+  `connectionLifecycleInterceptors`, `socketFactory`, `authenticationPlugins`,
+  `propertiesTransform`, `allowLoadLocalInfile`, `allowUrlInLocalInfile` and
+  `allowLoadLocalInfileInPath` are rejected (case-insensitive, including percent-encoded
+  spellings and `;`-separated parameters).
+
+Regular options such as `useSSL`, `serverTimezone` or `characterEncoding` are unaffected.
+
