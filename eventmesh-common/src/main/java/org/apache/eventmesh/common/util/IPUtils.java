@@ -187,10 +187,8 @@ public class IPUtils {
         if (StringUtils.isBlank(url)) {
             return false;
         }
-        // Engine only need to verify DNS transformed result
-        if (isValidIp(url)) {
-            return true;
-        }
+        // Literal IPs must be checked against the reserved ranges too. An early "valid IP"
+        // shortcut let loopback/link-local/RFC1918 literals skip the blacklist entirely.
         IPAddress ipAddress = domain2Ip(url);
         if (ipAddress == null) {
             return false;

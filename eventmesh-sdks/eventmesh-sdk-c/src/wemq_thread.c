@@ -2367,6 +2367,22 @@ static int32_t _wemq_thread_do_recv_sync (WemqThreadCtx * pThreadCtx)
               pThreadCtx->m_stWeMQMSG.uiHeaderLen);
       return -1;
     }
+    /* The declared total/header lengths must describe the frame that was actually
+       received; otherwise the memcpy below could read past the received bytes. */
+    if (pThreadCtx->m_stWeMQMSG.uiTotalLen < 8
+        || pThreadCtx->m_stWeMQMSG.uiTotalLen > (uint32_t) iRet
+        || pThreadCtx->m_stWeMQMSG.uiTotalLen - 8
+           < pThreadCtx->m_stWeMQMSG.uiHeaderLen)
+    {
+      LOGRMB (RMB_LOG_ERROR,
+              "[%s] [Type:%d] [TID:%lu] [LocalPort:%d] [proxy ip:%s|port:%u] frame length %d does not match total len %u / header len %u",
+              STATE_MAP[pThreadCtx->m_iState], pThreadCtx->m_contextType,
+              pThreadCtx->m_threadID, pThreadCtx->m_iLocalPort,
+              pThreadCtx->m_cProxyIP, pThreadCtx->m_uiProxyPort, iRet,
+              pThreadCtx->m_stWeMQMSG.uiTotalLen,
+              pThreadCtx->m_stWeMQMSG.uiHeaderLen);
+      return -1;
+    }
     if (pThreadCtx->m_stWeMQMSG.uiHeaderLen > 0)
     {
       memcpy (pThreadCtx->m_stWeMQMSG.cStrJsonHeader,
@@ -2710,8 +2726,22 @@ static int32_t _wemq_thread_do_recv_async (WemqThreadCtx * pThreadCtx,
         ulLastTime = tv.tv_sec * 1000000 + tv.tv_usec;
         ulNowTime = ulLastTime;
 
-        iRemind = ntohl (*(uint32_t *) pThreadCtx->m_pRecvBuff);
-        iRemind -= TCP_PKG_LEN_BTYES;
+        {
+          uint32_t uiDeclaredLen =
+            ntohl (*(uint32_t *) pThreadCtx->m_pRecvBuff);
+          if (uiDeclaredLen < (uint32_t) (TCP_PKG_LEN_BTYES * 2)
+              || uiDeclaredLen > (uint32_t) TCP_BUF_SIZE)
+          {
+            LOGRMB (RMB_LOG_ERROR,
+                    "[%s] [Type:%d] [TID:%lu] [LocalPort:%d] invalid msg length %u, expected %d..%d",
+                    STATE_MAP[pThreadCtx->m_iState], pThreadCtx->m_contextType,
+                    pThreadCtx->m_threadID, pThreadCtx->m_iLocalPort,
+                    uiDeclaredLen, TCP_PKG_LEN_BTYES * 2, TCP_BUF_SIZE);
+            _wemq_thread_reset_sockFd (pThreadCtx, isRecvNewConnect);
+            return -2;
+          }
+          iRemind = (int) (uiDeclaredLen - TCP_PKG_LEN_BTYES);
+        }
         while (iRemind > 0)
         {
           int iRecv;
@@ -2797,6 +2827,23 @@ static int32_t _wemq_thread_do_recv_async (WemqThreadCtx * pThreadCtx,
                   "[%s] [Type:%d] [TID:%lu] [LocalPort:%d] Decode Wemq Header complete, header len %d is 0 or too long",
                   STATE_MAP[pThreadCtx->m_iState], pThreadCtx->m_contextType,
                   pThreadCtx->m_threadID, pThreadCtx->m_iLocalPort,
+                  pThreadCtx->m_stWeMQMSG.uiHeaderLen);
+          return -1;
+        }
+        /* iRecvd counts every byte of the frame stored in the buffer (4-byte length
+           prefix included). The declared lengths must stay within that frame before
+           any memcpy. */
+        if (pThreadCtx->m_stWeMQMSG.uiTotalLen < 8
+            || pThreadCtx->m_stWeMQMSG.uiTotalLen > (uint32_t) iRecvd
+            || pThreadCtx->m_stWeMQMSG.uiTotalLen - 8
+               < pThreadCtx->m_stWeMQMSG.uiHeaderLen)
+        {
+          LOGRMB (RMB_LOG_ERROR,
+                  "[%s] [Type:%d] [TID:%lu] [LocalPort:%d] frame length %d does not match total len %u / header len %u",
+                  STATE_MAP[pThreadCtx->m_iState], pThreadCtx->m_contextType,
+                  pThreadCtx->m_threadID, pThreadCtx->m_iLocalPort,
+                  iRecvd,
+                  pThreadCtx->m_stWeMQMSG.uiTotalLen,
                   pThreadCtx->m_stWeMQMSG.uiHeaderLen);
           return -1;
         }

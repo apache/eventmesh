@@ -112,6 +112,25 @@ TLS terminates at the traffic HTTP server. Keys (read at boot by
 Embedders can instead call `withTls(SSLContext)` /
 `withClientAuth(boolean)` before `start()`.
 
+The two password keys are resolved by `SecretResolver` and never have to be passed
+as `-D` arguments (which every local user can read from `ps` / `/proc/<pid>/cmdline`).
+For each key, in order of precedence:
+
+1. `<key>.file` system property, or `<KEY>_FILE` environment variable — path of a file
+   whose content is the password (trailing `CR`/`LF` stripped); intended for Kubernetes
+   secret mounts and systemd credentials. A configured but unreadable file fails startup.
+2. `<key>` system property (legacy `-D` form, still supported).
+3. `<KEY>` environment variable — e.g. `EVENTMESH_TLS_KEYSTORE_PASSWORD`,
+   `EVENTMESH_TLS_TRUSTSTORE_PASSWORD` — not exposed in the process command line.
+
+```bash
+# preferred: password from a mounted secret file
+java -Deventmesh.tls.keystore=/etc/eventmesh/server.p12 \
+     -Deventmesh.tls.keystore.password.file=/run/secrets/tls-keystore-password ...
+# or from the environment
+EVENTMESH_TLS_KEYSTORE_PASSWORD=... java -Deventmesh.tls.keystore=/etc/eventmesh/server.p12 ...
+```
+
 ## Admin plane: fail-closed token guard (issue #5364)
 
 Every admin endpoint **except `/admin/health`** is wrapped by a bearer-token
