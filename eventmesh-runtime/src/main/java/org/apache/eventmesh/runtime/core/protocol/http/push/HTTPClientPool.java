@@ -23,7 +23,6 @@ import org.apache.http.config.Registry;
 import org.apache.http.config.RegistryBuilder;
 import org.apache.http.conn.socket.ConnectionSocketFactory;
 import org.apache.http.conn.socket.PlainConnectionSocketFactory;
-import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
 import org.apache.http.impl.DefaultConnectionReuseStrategy;
 import org.apache.http.impl.client.CloseableHttpClient;
@@ -31,14 +30,9 @@ import org.apache.http.impl.client.DefaultConnectionKeepAliveStrategy;
 import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
-import org.apache.http.ssl.SSLContexts;
-import org.apache.http.ssl.TrustStrategy;
 
 import java.io.IOException;
-import java.security.KeyManagementException;
-import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -98,16 +92,21 @@ public class HTTPClientPool {
     public CloseableHttpClient getHttpClient(final int maxTotal, final int idleTimeInSeconds, final SSLContext sslContext) {
 
         SSLContext innerSSLContext = sslContext;
-        try {
-            innerSSLContext = innerSSLContext == null ? SSLContexts.custom().loadTrustMaterial(new TheTrustStrategy()).build() : innerSSLContext;
-
-        } catch (KeyManagementException | NoSuchAlgorithmException | KeyStoreException e) {
-            log.error("Get sslContext error", e);
-            return HttpClients.createDefault();
+        if (innerSSLContext == null) {
+            // Never fall back to a trust-all context: use the JVM's default trust material so
+            // subscriber callback endpoints are verified like any other HTTPS connection.
+            try {
+                innerSSLContext = SSLContext.getDefault();
+            } catch (NoSuchAlgorithmException e) {
+                log.error("Get sslContext error", e);
+                return HttpClients.createDefault();
+            }
         }
 
         if (connectionManager == null) {
-            final SSLConnectionSocketFactory sslsf = new SSLConnectionSocketFactory(innerSSLContext, NoopHostnameVerifier.INSTANCE);
+            // The single-argument factory keeps the default hostname verifier (HTTPS endpoint
+            // identification stays enabled instead of NoopHostnameVerifier.INSTANCE).
+            final SSLConnectionSocketFactory sslsf = new SSLConnectionSocketFactory(innerSSLContext);
             final Registry<ConnectionSocketFactory> socketFactoryRegistry = RegistryBuilder.<ConnectionSocketFactory>create()
                 .register("http", PlainConnectionSocketFactory.getSocketFactory())
                 .register("https", sslsf)
@@ -130,13 +129,5 @@ public class HTTPClientPool {
             .setConnectionReuseStrategy(new DefaultConnectionReuseStrategy())
             .setRetryHandler(new DefaultHttpRequestRetryHandler())
             .build();
-    }
-
-    private static class TheTrustStrategy implements TrustStrategy {
-
-        @Override
-        public boolean isTrusted(final X509Certificate[] chain, final String authType) {
-            return true;
-        }
     }
 }

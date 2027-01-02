@@ -16,14 +16,20 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+# The admin server is fail-closed: it answers 503 until -Deventmesh.admin.token is set and
+# 401 without a matching "Authorization: Bearer <token>" header.
+AUTH=()
+if [ -n "${EVENTMESH_ADMIN_TOKEN}" ]; then
+        AUTH=(-H "Authorization: Bearer ${EVENTMESH_ADMIN_TOKEN}")
+fi
 if [ $# -eq 0 ]
 then
-        curl -s 'http://127.0.0.1:10106/clientManage/showClient?'
+        curl -s "${AUTH[@]}" 'http://127.0.0.1:10106/clientManage/showClient?'
 elif [ $# -eq 1 ]
 then
         TOPIC=$1
-        curl -s "http://127.0.0.1:10106/clientManage/showListenClientByTopic?topic=${TOPIC}"
+        curl -s "${AUTH[@]}" "http://127.0.0.1:10106/clientManage/showListenClientByTopic?topic=${TOPIC}"
 else
         CLIENT_SYSTEM=$1
-        curl -s "http://127.0.0.1:10106/clientManage/showClientBySystem?subSystem=${CLIENT_SYSTEM}"
+        curl -s "${AUTH[@]}" "http://127.0.0.1:10106/clientManage/showClientBySystem?subSystem=${CLIENT_SYSTEM}"
 fi

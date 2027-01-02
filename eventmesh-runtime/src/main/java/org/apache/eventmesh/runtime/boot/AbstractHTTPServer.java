@@ -33,6 +33,7 @@ import org.apache.eventmesh.runtime.core.protocol.http.async.AsyncContext;
 import org.apache.eventmesh.runtime.core.protocol.http.processor.HandlerService;
 import org.apache.eventmesh.runtime.core.protocol.http.processor.inf.HttpRequestProcessor;
 import org.apache.eventmesh.runtime.metrics.http.EventMeshHttpMetricsManager;
+import org.apache.eventmesh.runtime.security.AccessTokenGuard;
 import org.apache.eventmesh.runtime.util.HttpRequestUtil;
 import org.apache.eventmesh.runtime.util.RemotingHelper;
 import org.apache.eventmesh.runtime.util.TraceUtils;
@@ -131,6 +132,17 @@ public abstract class AbstractHTTPServer extends AbstractRemotingServer {
     @Setter
     @Getter
     private HandlerService handlerService;
+
+    /**
+     * Bearer-token gate for the HTTP traffic plane, installed by {@link EventMeshHTTPServer}.
+     * {@code null} means no gate (e.g. embedded servers or tests that opt out).
+     */
+    private volatile AccessTokenGuard trafficAuthGuard;
+
+    public void setTrafficAuthGuard(final AccessTokenGuard guard) {
+        this.trafficAuthGuard = guard;
+    }
+
     private final transient ThreadPoolExecutor asyncContextCompleteHandler =
         ThreadPoolFactory.createThreadPoolExecutor(10, 10, "EventMesh-http-asyncContext");
 
@@ -288,6 +300,17 @@ public abstract class AbstractHTTPServer extends AbstractRemotingServer {
             }
 
             HttpRequest httpRequest = (HttpRequest) msg;
+
+            final AccessTokenGuard guard = trafficAuthGuard;
+            if (guard != null) {
+                final AccessTokenGuard.Result authResult = guard.check(httpRequest);
+                if (authResult != AccessTokenGuard.Result.ALLOWED) {
+                    ReferenceCountUtil.release(httpRequest);
+                    sendError(ctx, authResult == AccessTokenGuard.Result.LOCKED
+                        ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.UNAUTHORIZED);
+                    return;
+                }
+            }
 
             if (Objects.nonNull(handlerService) && handlerService.isProcessorWrapper(httpRequest)) {
                 handlerService.handler(ctx, httpRequest, asyncContextCompleteHandler);

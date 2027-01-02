@@ -54,6 +54,7 @@ import org.apache.eventmesh.runtime.core.protocol.http.retry.HttpRetryer;
 import org.apache.eventmesh.runtime.core.protocol.producer.ProducerManager;
 import org.apache.eventmesh.runtime.meta.MetaStorage;
 import org.apache.eventmesh.runtime.metrics.http.EventMeshHttpMetricsManager;
+import org.apache.eventmesh.runtime.security.AccessTokenGuard;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -101,6 +102,7 @@ public class EventMeshHTTPServer extends AbstractHTTPServer {
         this.eventMeshHttpConfiguration = eventMeshHttpConfiguration;
         this.metaStorage = eventMeshServer.getMetaStorage();
         this.acl = eventMeshServer.getAcl();
+        setTrafficAuthGuard(AccessTokenGuard.forTraffic());
     }
 
     public void init() throws Exception {
